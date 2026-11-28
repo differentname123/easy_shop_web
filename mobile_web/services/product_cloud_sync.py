@@ -381,6 +381,34 @@ def extract_sync_fingerprint(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+def _should_expired_deal_propagate(
+    expired_fp: Dict[str, Any],
+    active_fp: Dict[str, Any],
+    *,
+    allow_equal_ts: bool = False,
+) -> bool:
+    """判断一侧的过期摘标 (`deal_expired`) 是否应覆盖另一侧的在架好价 (`deal_ready`)。
+
+    因果不变量：过期事件只代表特定 `source_item_id` 的生命周期结束，绝不能用旧单过期
+    （或其 72h 定时回收时钟）误杀另一侧不同 `source_item_id` 的在架好价。
+    """
+    src_id = str(expired_fp.get("deal_item_id") or "").strip()
+    dst_id = str(active_fp.get("deal_item_id") or "").strip()
+    src_ms = expired_fp.get("deal_updated_ms")
+    dst_ms = active_fp.get("deal_updated_ms")
+    if src_id and dst_id:
+        if src_id != dst_id:
+            return False
+        if src_ms is not None and dst_ms is not None:
+            return src_ms >= dst_ms if allow_equal_ts else src_ms > dst_ms
+        return True
+    if src_ms is None:
+        return False
+    if dst_ms is None:
+        return True
+    return src_ms > dst_ms
+
+
 def _should_protect_cloud_deal(
     local_fp: Dict[str, Any],
     cloud_fp: Optional[Dict[str, Any]],
@@ -413,11 +441,7 @@ def _should_protect_cloud_deal(
         return False
 
     if local_fp.get("deal_expired"):
-        if l_id and c_id and l_id != c_id:
-            return True
-        if c_ms is not None and l_ms is not None and c_ms > l_ms:
-            return True
-        return False
+        return not _should_expired_deal_propagate(local_fp, cloud_fp, allow_equal_ts=True)
 
     return False
 
@@ -929,23 +953,29 @@ def _should_pull_cloud_detail(cloud_fp: Dict[str, Any], local_fp: Dict[str, Any]
 def _should_pull_cloud_deal(cloud_fp: Dict[str, Any], local_fp: Dict[str, Any]) -> bool:
     """判定是否将云端线报（尤其真实 user_submit 与过期摘标）单向/优先同步回本地。"""
     if cloud_fp.get("deal_ready"):
-        if cloud_fp.get("is_user_submit_deal"):
-            return bool((not local_fp.get("deal_ready")) or cloud_fp.get("deal_sig") != local_fp.get("deal_sig"))
         if cloud_fp.get("deal_sig") == local_fp.get("deal_sig"):
             return False
+        if cloud_fp.get("is_user_submit_deal"):
+            c_id = str(cloud_fp.get("deal_item_id") or "").strip()
+            l_id = str(local_fp.get("deal_item_id") or "").strip()
+            c_ms = cloud_fp.get("deal_updated_ms")
+            l_ms = local_fp.get("deal_updated_ms")
+            if local_fp.get("deal_ready"):
+                if local_fp.get("is_user_submit_deal"):
+                    if c_ms is not None:
+                        return bool(l_ms is None or c_ms >= l_ms)
+                    return l_ms is None
+                return True
+            if local_fp.get("deal_expired") and c_id and l_id and c_id == l_id:
+                if c_ms is not None and l_ms is not None and l_ms > c_ms:
+                    return False
+            return True
         if not local_fp.get("deal_ready") and not local_fp.get("deal_expired"):
             return True
         return _should_protect_cloud_deal(local_fp, cloud_fp)
 
     if cloud_fp.get("deal_expired") and local_fp.get("deal_ready"):
-        if cloud_fp.get("is_user_submit_deal"):
-            return True
-        c_id = str(cloud_fp.get("deal_item_id") or "").strip()
-        l_id = str(local_fp.get("deal_item_id") or "").strip()
-        if c_id and l_id and c_id == l_id:
-            return True
-        c_ms, l_ms = cloud_fp.get("deal_updated_ms"), local_fp.get("deal_updated_ms")
-        return bool(c_ms is not None and (l_ms is None or c_ms > l_ms))
+        return _should_expired_deal_propagate(cloud_fp, local_fp, allow_equal_ts=True)
 
     return False
 

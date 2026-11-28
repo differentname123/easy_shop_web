@@ -13,6 +13,7 @@ import uuid
 from fastapi import HTTPException
 from PIL import Image
 
+from .auto_reply import AutoReplyService
 from .channels import ChannelRegistry
 from .client.im_ws import XianyuIMHub, sanitize_peer_nick
 from .client.seller import validate_reply_text
@@ -50,6 +51,7 @@ def _serialize_message(m: Dict[str, Any]) -> Dict[str, Any]:
         "created_at_ms": int(m.get("created_at_ms") or 0),
         "created_at": _iso_utc(m.get("created_at")),
         "delivery_status": str(m.get("delivery_status") or "sent"),
+        "reply_source": str(m.get("reply_source") or ""),
         "error": str(m.get("error") or ""),
     }
 
@@ -108,11 +110,23 @@ class ChannelIMService:
         *,
         hub: Optional[XianyuIMHub] = None,
         auto_start: bool = True,
+        auto_reply_service: Optional[AutoReplyService] = None,
     ) -> None:
         self.repo = repo
         self.registry = registry
         self.hub = hub if hub is not None else XianyuIMHub()
         self.auto_start = bool(auto_start)
+        self.auto_reply = (
+            auto_reply_service
+            if auto_reply_service is not None
+            else AutoReplyService(
+                repo,
+                send_reply_fn=lambda owner, ch, ext_id, cid, text: self.send_item_reply(
+                    owner, ch, ext_id, cid, text, reply_source="auto"
+                ),
+                sync_now_fn=lambda owner, ch: self.hub.sync_now(_account_key(owner, ch)),
+            )
+        )
         self._bind_adapter_hooks()
 
     def _bind_adapter_hooks(self) -> None:
@@ -157,6 +171,12 @@ class ChannelIMService:
                 ext_id,
                 conversations=group_convs,
                 item_meta=item_metas.get(ext_id),
+            )
+            self.auto_reply.notify_conversations(
+                owner,
+                channel,
+                ext_id,
+                [str(c.get("cid") or "") for c in group_convs if isinstance(c, dict) and c.get("cid")],
             )
 
     def _on_im_state_change(self, key: str, info: Dict[str, Any]) -> None:
@@ -255,7 +275,85 @@ class ChannelIMService:
             "im_message": str(live.get("im_message") or acct.get("im_message") or ""),
             "im_error_code": str(live.get("im_error_code") or acct.get("im_error_code") or ""),
             "im_last_sync_at": str(live.get("im_last_sync_at") or _iso_utc(acct.get("im_last_sync_at"))),
+            "auto_reply_enabled": self.repo.is_auto_reply_enabled(owner, adapter.channel_code),
             "total_unread_messages": total_unread,
+        }
+
+    def get_auto_reply_settings(self, owner: str, channel_code: str) -> Dict[str, Any]:
+        adapter = self._adapter(channel_code)
+        return {
+            "channel": adapter.channel_code,
+            "enabled": self.repo.is_auto_reply_enabled(owner, adapter.channel_code),
+        }
+
+    def set_auto_reply_enabled(self, owner: str, channel_code: str, enabled: bool) -> Dict[str, Any]:
+        adapter = self._adapter(channel_code)
+        doc = self.repo.set_auto_reply_enabled(owner, adapter.channel_code, bool(enabled))
+        is_on = bool(doc.get("auto_reply_enabled", enabled))
+        scanned = self.auto_reply.scan_account_pending(owner, adapter.channel_code) if is_on else 0
+        return {
+            "channel": adapter.channel_code,
+            "enabled": is_on,
+            "scanned": scanned,
+        }
+
+    def set_item_auto_reply_enabled(
+        self,
+        owner: str,
+        channel_code: str,
+        external_item_id: str,
+        enabled: bool,
+    ) -> Dict[str, Any]:
+        adapter = self._adapter(channel_code)
+        ext_id = str(external_item_id or "").strip()
+        if not ext_id:
+            raise HTTPException(status_code=400, detail="无效的商品 ID")
+        doc = self.repo.set_channel_item_auto_reply(owner, adapter.channel_code, ext_id, bool(enabled))
+        if not doc or doc.get("status") == "pending":
+            raise HTTPException(status_code=404, detail="未找到该渠道商品")
+        is_on = self.repo.is_item_auto_reply_enabled(doc)
+        account_on = self.repo.is_auto_reply_enabled(owner, adapter.channel_code)
+        scanned = (
+            self.auto_reply.scan_item_pending(owner, adapter.channel_code, ext_id)
+            if (is_on and account_on)
+            else 0
+        )
+        return {
+            "channel": adapter.channel_code,
+            "external_item_id": ext_id,
+            "enabled": is_on,
+            "account_enabled": account_on,
+            "scanned": scanned,
+        }
+
+    def list_auto_reply_logs(
+        self,
+        owner: str,
+        channel_code: str,
+        *,
+        external_item_id: str = "",
+        outcome: str = "all",
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        adapter = self._adapter(channel_code)
+        clean_ext_id = str(external_item_id or "").strip()
+        rows = self.repo.list_auto_reply_logs(
+            owner,
+            adapter.channel_code,
+            external_item_id=clean_ext_id,
+            outcome=outcome,
+            limit=limit,
+        )
+        logs = []
+        for row in rows:
+            item = dict(row)
+            item["created_at"] = _iso_utc(item.get("created_at"))
+            logs.append(item)
+        return {
+            "channel": adapter.channel_code,
+            "external_item_id": clean_ext_id,
+            "enabled": self.repo.is_auto_reply_enabled(owner, adapter.channel_code),
+            "logs": logs,
         }
 
     def get_item_conversations(
@@ -284,6 +382,8 @@ class ChannelIMService:
             "status": str(doc.get("status") or ""),
             "im_state": im_st["im_state"],
             "im_message": im_st["im_message"],
+            "auto_reply_enabled": self.repo.is_item_auto_reply_enabled(doc),
+            "account_auto_reply_enabled": self.repo.is_auto_reply_enabled(owner, adapter.channel_code),
             "unread_message_count": int(doc.get("unread_message_count") or 0),
             "conversation_count": len(convs),
             "conversations": convs,
@@ -348,6 +448,7 @@ class ChannelIMService:
         msg_type: str,
         preview_text: str,
         send_fn: Callable[[], Dict[str, Any]],
+        reply_source: str = "human",
     ) -> Dict[str, Any]:
         client_uuid = f"-{int(time.time() * 1000)}{uuid.uuid4().hex[:6]}"
         now = datetime.now(timezone.utc)
@@ -361,6 +462,7 @@ class ChannelIMService:
             "created_at_ms": int(now.timestamp() * 1000),
             "created_at": now,
             "delivery_status": "sending",
+            "reply_source": reply_source if reply_source in ("auto", "human") else "human",
             "error": "",
         }
         self.repo.append_channel_item_message(owner, adapter.channel_code, ext_id, clean_cid, pending_msg)
@@ -402,6 +504,8 @@ class ChannelIMService:
         external_item_id: str,
         cid: str,
         text: str,
+        *,
+        reply_source: str = "human",
     ) -> Dict[str, Any]:
         ok_txt, clean_or_err = validate_reply_text(text)
         if not ok_txt:
@@ -416,6 +520,7 @@ class ChannelIMService:
             clean_cid,
             msg_type="text",
             preview_text=clean_or_err,
+            reply_source=reply_source,
             send_fn=lambda: self.hub.send_message(
                 key,
                 cid=clean_cid,
@@ -443,6 +548,7 @@ class ChannelIMService:
             clean_cid,
             msg_type="image",
             preview_text="[图片]",
+            reply_source="human",
             send_fn=lambda: self.hub.send_image_message(
                 key,
                 cid=clean_cid,
@@ -454,4 +560,5 @@ class ChannelIMService:
         )
 
     def shutdown(self) -> None:
+        self.auto_reply.shutdown()
         self.hub.shutdown()

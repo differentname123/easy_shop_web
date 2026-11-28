@@ -104,6 +104,7 @@
     .btn-soft { background: #eef0f4; color: var(--text); }
     .btn-danger-soft { background: var(--red-bg); color: var(--red); }
     .btn-blue-soft { background: var(--blue-bg); color: var(--blue); }
+    .btn-green-soft { background: var(--green-bg); color: var(--green); }
     .btn-sm { min-height: 36px; padding: 0 12px; font-size: 13px; border-radius: 10px; }
     .btn-xs { min-height: 30px; padding: 0 10px; font-size: 12px; border-radius: 8px; }
 
@@ -685,7 +686,7 @@
     .chat-buyer-tab {
       border: 1px solid var(--border);
       background: #f8fafc;
-      color: var(--ink);
+      color: var(--text);
       border-radius: 999px;
       padding: 6px 12px;
       font-size: 12px;
@@ -732,14 +733,151 @@
     .chat-msg-row.peer .chat-bubble {
       background: var(--card);
       border: 1px solid var(--border);
-      color: var(--ink);
+      color: var(--text);
       border-top-left-radius: 4px;
     }
     .chat-msg-row.me .chat-bubble {
-      background: var(--brand);
-      color: #111827;
+      background: #ffe8df;
+      border: 1px solid #ffd1c2;
+      color: var(--text);
       font-weight: 500;
       border-top-right-radius: 4px;
+    }
+    .ai-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border: 1px solid var(--border);
+      background: #f8fafc;
+      border-radius: 999px;
+      padding: 3px 4px 3px 8px;
+      cursor: pointer;
+      flex-shrink: 0;
+      font-family: inherit;
+    }
+    .ai-switch.on {
+      background: var(--green-bg);
+      border-color: #bfead3;
+    }
+    .ai-switch.dimmed { opacity: 0.65; }
+    .ai-switch:disabled { opacity: 0.55; cursor: not-allowed; }
+    .ai-switch-label {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--sub);
+      line-height: 1;
+    }
+    .ai-switch.on .ai-switch-label { color: var(--green); }
+    .ai-switch-track {
+      width: 28px;
+      height: 16px;
+      border-radius: 999px;
+      background: #cbd5e1;
+      position: relative;
+      transition: background 0.16s;
+    }
+    .ai-switch.on .ai-switch-track { background: var(--green); }
+    .ai-switch-knob {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #fff;
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      transition: transform 0.16s;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+    }
+    .ai-switch.on .ai-switch-knob { transform: translateX(12px); }
+    .item-chat-strip {
+      margin-top: 10px;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      background: #f8fafc;
+      overflow: hidden;
+    }
+    .item-strip-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .item-strip-row + .item-strip-row { border-top: 1px dashed var(--border); }
+    .item-strip-row.strip-ai-row { background: #ffffff; }
+    .strip-text {
+      flex: 1;
+      min-width: 0;
+      color: var(--sub);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .strip-arrow {
+      font-size: 11px;
+      color: var(--muted);
+      flex-shrink: 0;
+      font-weight: 600;
+    }
+    .btn-icon-more {
+      flex: 0 0 38px !important;
+      width: 38px;
+      padding: 0;
+      font-size: 16px;
+      letter-spacing: 1px;
+    }
+    .drawer-seg-tabs {
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      padding: 6px 12px;
+      display: flex;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .drawer-seg-btn {
+      flex: 1;
+      border: 1px solid var(--border);
+      background: #f8fafc;
+      color: var(--sub);
+      border-radius: 10px;
+      padding: 7px 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      font-family: inherit;
+    }
+    .drawer-seg-btn.active {
+      background: var(--dark);
+      border-color: var(--dark);
+      color: #fff;
+    }
+    .setting-switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+      border-radius: 12px;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+    }
+    .action-sheet-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .action-sheet-btn {
+      width: 100%;
+      min-height: 46px;
+      justify-content: flex-start;
+      padding: 0 14px;
+      font-size: 14px;
     }
     .chat-msg-row.system .chat-bubble {
       background: #e2e8f0;
@@ -1059,30 +1197,24 @@
                 <div class="prod-title">{{ it.title || it.product_name || '未填标题' }}</div>
                 <div class="price-row">
                   <span class="price-main"><small>¥</small>{{ it.price }}</span>
-                  <span class="pill" :class="it.status === 'ready' ? 'pill-green' : 'pill-amber'">
-                    {{ it.status === 'ready' ? '选品库' : '草稿' }}
-                  </span>
-                  <span v-if="it.status !== 'ready' && it.copy_status === 'generating'" class="pill pill-blue">
-                    ⏳ 文案生成中
-                  </span>
-                  <span v-else-if="it.status !== 'ready' && it.copy_status === 'failed'" class="pill pill-red">
-                    ⚠️ 文案失败
-                  </span>
-                  <span v-else-if="it.status !== 'ready' && it.description" class="pill pill-green">
-                    ✨ 文案已就绪
-                  </span>
                   <span v-if="onlineItemFor(it.listing_id)" class="pill pill-blue">
-                    🟢 已上架{{ activeChannel.name }}
+                    已上架{{ activeChannel.name }}
                   </span>
                   <span v-else-if="isListingPublishing(it.listing_id)" class="pill pill-blue">
                     ⏳ 后台上架中
                   </span>
-                  <span v-else-if="it.publish_failure" class="pill pill-red">⚠️ 上架失败</span>
-                  <span v-if="it.off_promotion_alert" class="pill pill-red">⚠️ 上游已失效</span>
-                  <span v-if="it.template_name && it.template_name !== '不用模板'" class="pill pill-gray">📋 {{ it.template_name }}</span>
+                  <span v-else-if="it.status === 'ready'" class="pill pill-green">待上架</span>
+                  <template v-else>
+                    <span class="pill pill-amber">草稿</span>
+                    <span v-if="it.copy_status === 'generating'" class="pill pill-blue">⏳ 生成文案中</span>
+                    <span v-else-if="it.copy_status === 'failed'" class="pill pill-red">⚠️ 文案失败</span>
+                  </template>
+                  <span v-if="it.publish_failure" class="pill pill-red">⚠️ 上架失败</span>
+                  <span v-if="it.off_promotion_alert" class="pill pill-red">⚠️ 上游失效</span>
                 </div>
                 <div style="font-size: 12px; color: var(--muted);">
                   {{ platformLabel(it.platform) }} · {{ it.images.length }}张图
+                  <span v-if="it.template_name && it.template_name !== '不用模板'"> · {{ it.template_name }}</span>
                   <span v-if="onlineItemFor(it.listing_id)?.want_info"> · {{ onlineItemFor(it.listing_id).want_info }}</span>
                 </div>
                 <div v-if="it.full_description || it.description"
@@ -1186,14 +1318,11 @@
 
           <div class="status-banner">
             <div style="min-width: 0;">
-              <div style="font-weight: 700; font-size: 14px;">
-                {{ activeChannel.name }}账号：
+              <div style="font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                <span>{{ activeChannel.name }}</span>
                 <span :style="{ color: activeChannel.online ? 'var(--green)' : 'var(--red)' }">
                   {{ activeChannel.online ? ('在线 · ' + (activeChannel.nickname || activeChannel.account_id)) : (activeChannel.bound ? '已掉线' : '未绑定') }}
                 </span>
-              </div>
-              <div style="font-size: 12px; color: var(--muted);">
-                {{ sellingData.synced_at ? ('上次同步：' + formatTime(sellingData.synced_at)) : '点击刷新拉取当前线上真实在售商品' }}
               </div>
               <div
                 v-if="activeChannel.bound && activeChannel.capabilities && activeChannel.capabilities.im_messaging"
@@ -1205,13 +1334,17 @@
                   v-if="(sellingData.total_unread_messages || activeChannel.total_unread_messages || 0) > 0"
                   style="color: var(--red); font-weight: 700;"
                 >· 待回复 {{ sellingData.total_unread_messages || activeChannel.total_unread_messages }} 条</span>
+                <span v-else-if="sellingData.synced_at">· {{ formatTime(sellingData.synced_at) }}</span>
                 <button
                   v-if="(sellingData.im_state || activeChannel.im_state) !== 'online'"
                   class="btn btn-soft btn-sm"
-                  style="padding: 2px 8px; font-size: 11px;"
+                  style="padding: 2px 8px; min-height: 22px; font-size: 11px;"
                   :disabled="imReconnecting"
                   @click="reconnectChannelIm(activeChannelCode)"
                 >{{ imReconnecting ? '重连中' : '重连消息' }}</button>
+              </div>
+              <div v-else style="font-size: 12px; color: var(--muted);">
+                {{ sellingData.synced_at ? ('上次同步：' + formatTime(sellingData.synced_at)) : '点击刷新拉取线上真实在售商品' }}
               </div>
               <div
                 v-if="activeChannel.bound && (sellingData.im_message || activeChannel.im_message) && (sellingData.im_state || activeChannel.im_state) !== 'online'"
@@ -1240,6 +1373,22 @@
             </div>
           </div>
 
+          <div
+            v-if="activeChannel.bound && activeChannel.capabilities && activeChannel.capabilities.im_messaging && !autoReplyEnabled"
+            class="status-banner"
+            style="background: var(--amber-bg); border-color: #fde68a;"
+          >
+            <div style="font-size: 12px; color: var(--amber); font-weight: 600;">
+              🤖 全店自动回复总开关已暂停（仅手动处理）
+            </div>
+            <button
+              class="btn btn-soft btn-sm"
+              style="min-height: 28px; font-size: 12px;"
+              :disabled="autoReplyBusy"
+              @click="toggleAutoReply(activeChannelCode)"
+            >{{ autoReplyBusy ? '开启中' : '立即开启' }}</button>
+          </div>
+
           <!-- 上游失效品一键清理条 -->
           <div
             v-if="offPromoOnlineItems.length > 0 && activeChannel.capabilities && activeChannel.capabilities.auto_downshelf"
@@ -1254,7 +1403,7 @@
           </div>
 
           <div v-if="!activeChannel.bound && sellingData.online_items.length === 0 && sellingData.abnormal_items.length === 0 && (sellingData.downshelf_items || []).length === 0" class="empty-state">
-            <p>绑定{{ activeChannel.name }}账号后，可后台上下架商品、同步选品库、跳转帖子查看效果并监控上游货源</p>
+            <p>绑定{{ activeChannel.name }}账号后，可后台上下架商品、同步选品库、管理买家咨询与自动回复</p>
             <button class="btn btn-primary" @click="startQrLogin(activeChannelCode)">立即扫码绑定</button>
           </div>
 
@@ -1262,6 +1411,13 @@
             <div class="filter-chips">
               <button class="btn btn-xs" :class="sellingFilter === 'online' ? 'btn-dark' : 'btn-soft'" @click="sellingFilter = 'online'">
                 在售 ({{ sellingData.online_count || sellingData.online_items.length || 0 }})
+              </button>
+              <button
+                class="btn btn-xs"
+                :class="sellingFilter === 'has_msg' ? 'btn-dark' : 'btn-soft'"
+                @click="sellingFilter = 'has_msg'"
+              >
+                有咨询 ({{ hasMsgSellingItems.length }})<span v-if="sellingData.total_unread_messages > 0" class="im-badge">{{ sellingData.total_unread_messages }}</span>
               </button>
               <button class="btn btn-xs" :class="sellingFilter === 'downshelf' ? 'btn-dark' : 'btn-soft'" @click="sellingFilter = 'downshelf'">
                 已下架 ({{ sellingData.downshelf_count || (sellingData.downshelf_items || []).length || 0 }})
@@ -1301,21 +1457,42 @@
                       <span v-if="ab.off_promotion_alert" class="pill pill-red">上游源已失效</span>
                     </div>
                     <div style="font-size: 12px; color: var(--sub);">ID: {{ ab.item_id }}</div>
-                    <div v-if="ab.conversation_count > 0" class="conv-preview">
-                      💬 {{ ab.last_message_preview || '有买家咨询' }}
-                    </div>
+                  </div>
+                </div>
+                <div
+                  v-if="ab.conversation_count > 0 || (ab.auto_reply_summary && ab.auto_reply_summary.total_count > 0)"
+                  class="item-chat-strip"
+                >
+                  <div v-if="ab.conversation_count > 0" class="item-strip-row" @click="openItemChat(ab, 'chat')">
+                    <span class="strip-text">💬 {{ ab.last_message_preview || '有买家咨询' }}</span>
+                    <span v-if="ab.unread_message_count > 0" class="im-badge">{{ ab.unread_message_count }}</span>
+                    <span v-else class="strip-arrow">{{ ab.conversation_count }}人 ›</span>
+                  </div>
+                  <div
+                    v-if="ab.auto_reply_summary && ab.auto_reply_summary.total_count > 0"
+                    class="item-strip-row strip-ai-row"
+                    @click="openItemChat(ab, 'logs')"
+                  >
+                    <span class="pill" :class="autoReplyOutcomeClass(ab.auto_reply_summary.last_log && ab.auto_reply_summary.last_log.outcome)">
+                      {{ autoReplyOutcomeLabel(ab.auto_reply_summary.last_log && ab.auto_reply_summary.last_log.outcome) }}
+                    </span>
+                    <span class="strip-text">{{ lastLogBrief(ab.auto_reply_summary) || '查看本品复盘' }}</span>
+                    <span class="strip-arrow">复盘({{ ab.auto_reply_summary.total_count }}) ›</span>
                   </div>
                 </div>
                 <div class="actions-row">
                   <button
                     v-if="activeChannel.capabilities && activeChannel.capabilities.im_messaging"
                     class="btn btn-soft btn-sm"
-                    @click="openItemChat(ab)"
+                    @click="openItemChat(ab, 'chat')"
                   >💬 对话<span v-if="ab.conversation_count">({{ ab.conversation_count }})</span><span v-if="ab.unread_message_count" class="im-badge">{{ ab.unread_message_count }}</span></button>
-                  <a v-if="ab.item_url" class="btn btn-blue-soft btn-sm" style="flex: 1.2;" :href="ab.item_url" target="_blank" rel="noopener">🔗 看帖子 ↗</a>
-                  <button class="btn btn-soft btn-sm" @click="openLinkModal(ab)">
-                    {{ ab.linked_listing_id ? '改关联' : '关联' }}
-                  </button>
+                  <button
+                    v-if="activeChannel.capabilities && activeChannel.capabilities.im_messaging"
+                    class="btn btn-soft btn-sm"
+                    @click="openItemChat(ab, 'logs')"
+                  >🤖 复盘<span v-if="ab.auto_reply_summary && ab.auto_reply_summary.total_count">({{ ab.auto_reply_summary.total_count }})</span></button>
+                  <a v-if="ab.item_url" class="btn btn-blue-soft btn-sm" :href="ab.item_url" target="_blank" rel="noopener">🔗 帖子</a>
+                  <button class="btn btn-soft btn-sm btn-icon-more" title="更多操作" @click="openItemActionSheet(ab)">⋯</button>
                 </div>
               </div>
               <div v-if="sellingData.abnormal_items.length === 0" class="empty-state">
@@ -1341,22 +1518,42 @@
                       <span v-if="dw.downshelved_at"> · 下架于 {{ formatTime(dw.downshelved_at) }}</span>
                       <span v-if="dw.linked_listing_title"> · 选品：{{ dw.linked_listing_title.slice(0, 14) }}</span>
                     </div>
-                    <div v-if="dw.conversation_count > 0" class="conv-preview">
-                      💬 {{ dw.last_message_preview || '有买家咨询' }}
-                    </div>
+                  </div>
+                </div>
+                <div
+                  v-if="dw.conversation_count > 0 || (dw.auto_reply_summary && dw.auto_reply_summary.total_count > 0)"
+                  class="item-chat-strip"
+                >
+                  <div v-if="dw.conversation_count > 0" class="item-strip-row" @click="openItemChat(dw, 'chat')">
+                    <span class="strip-text">💬 {{ dw.last_message_preview || '有买家咨询' }}</span>
+                    <span v-if="dw.unread_message_count > 0" class="im-badge">{{ dw.unread_message_count }}</span>
+                    <span v-else class="strip-arrow">{{ dw.conversation_count }}人 ›</span>
+                  </div>
+                  <div
+                    v-if="dw.auto_reply_summary && dw.auto_reply_summary.total_count > 0"
+                    class="item-strip-row strip-ai-row"
+                    @click="openItemChat(dw, 'logs')"
+                  >
+                    <span class="pill" :class="autoReplyOutcomeClass(dw.auto_reply_summary.last_log && dw.auto_reply_summary.last_log.outcome)">
+                      {{ autoReplyOutcomeLabel(dw.auto_reply_summary.last_log && dw.auto_reply_summary.last_log.outcome) }}
+                    </span>
+                    <span class="strip-text">{{ lastLogBrief(dw.auto_reply_summary) || '查看本品复盘' }}</span>
+                    <span class="strip-arrow">复盘({{ dw.auto_reply_summary.total_count }}) ›</span>
                   </div>
                 </div>
                 <div class="actions-row">
                   <button
                     v-if="activeChannel.capabilities && activeChannel.capabilities.im_messaging"
                     class="btn btn-soft btn-sm"
-                    @click="openItemChat(dw)"
+                    @click="openItemChat(dw, 'chat')"
                   >💬 对话<span v-if="dw.conversation_count">({{ dw.conversation_count }})</span><span v-if="dw.unread_message_count" class="im-badge">{{ dw.unread_message_count }}</span></button>
-                  <a v-if="dw.item_url" class="btn btn-blue-soft btn-sm" style="flex: 1.2;" :href="dw.item_url" target="_blank" rel="noopener">🔗 看原帖 ↗</a>
-                  <a v-if="dw.linked_main_item_code" class="btn btn-soft btn-sm" style="flex: 0.9;" :href="mainProductUrl(dw.linked_main_item_code)" target="_blank" rel="noopener">本店商品 ↗</a>
-                  <button class="btn btn-soft btn-sm" @click="openLinkModal(dw)">
-                    {{ dw.linked_listing_id ? '改关联' : '关联' }}
-                  </button>
+                  <button
+                    v-if="activeChannel.capabilities && activeChannel.capabilities.im_messaging"
+                    class="btn btn-soft btn-sm"
+                    @click="openItemChat(dw, 'logs')"
+                  >🤖 复盘<span v-if="dw.auto_reply_summary && dw.auto_reply_summary.total_count">({{ dw.auto_reply_summary.total_count }})</span></button>
+                  <a v-if="dw.item_url" class="btn btn-blue-soft btn-sm" :href="dw.item_url" target="_blank" rel="noopener">🔗 原帖</a>
+                  <button class="btn btn-soft btn-sm btn-icon-more" title="更多操作" @click="openItemActionSheet(dw)">⋯</button>
                 </div>
               </div>
               <div v-if="(sellingData.downshelf_items || []).length === 0" class="empty-state">
@@ -1364,55 +1561,94 @@
               </div>
             </template>
 
-            <!-- 正常在售 -->
+            <!-- 正常在售 & 有咨询（共用统一卡片视图） -->
             <template v-else>
-              <div v-for="on in sellingData.online_items" :key="'on_' + on.item_id" class="card" :class="{ 'card-alert': on.off_promotion_alert || on.link_mode === 'removed' }">
+              <div
+                v-for="on in (sellingFilter === 'has_msg' ? hasMsgSellingItems : sellingData.online_items)"
+                :key="'on_' + on.item_id"
+                class="card"
+                :class="{ 'card-alert': on.off_promotion_alert || on.link_mode === 'removed' }"
+              >
                 <div class="prod-row">
                   <img class="thumb thumb-sm" :src="on.pic_url || ''" alt="" />
                   <div class="prod-meta">
-                    <div class="prod-title">{{ on.title }}</div>
+                    <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;">
+                      <div class="prod-title" style="flex: 1;">{{ on.title }}</div>
+                      <button
+                        v-if="activeChannel.capabilities && activeChannel.capabilities.im_messaging"
+                        type="button"
+                        class="ai-switch"
+                        :class="{ on: on.auto_reply_enabled !== false && autoReplyEnabled, dimmed: !autoReplyEnabled }"
+                        :disabled="!!itemAutoReplyBusyMap[on.item_id]"
+                        :title="!autoReplyEnabled ? '全店总开关已暂停' : (on.auto_reply_enabled === false ? '点击开启本品自动回复' : '点击暂停本品自动回复')"
+                        @click.stop="toggleItemAutoReply(on)"
+                      >
+                        <span class="ai-switch-label">{{ !autoReplyEnabled ? '总关' : (on.auto_reply_enabled === false ? '手动' : '自动') }}</span>
+                        <span class="ai-switch-track"><span class="ai-switch-knob"></span></span>
+                      </button>
+                    </div>
                     <div class="price-row">
                       <span class="price-main"><small>¥</small>{{ on.price }}</span>
-                      <span class="pill pill-green">正常在售</span>
-                      <span v-if="on.link_mode === 'removed'" class="pill pill-amber">已从选品库移出（待同步下架）</span>
-                      <span v-else-if="on.off_promotion_alert" class="pill pill-red">⚠️ 上游源已失效</span>
+                      <span v-if="on.link_mode === 'removed'" class="pill pill-amber">选品库已移出</span>
+                      <span v-else-if="on.off_promotion_alert" class="pill pill-red">⚠️ 上游失效</span>
                       <span v-else-if="on.upstream_status === 'online'" class="pill pill-blue">
-                        上游有货{{ on.upstream_live_price ? (' ¥' + on.upstream_live_price) : '' }}
+                        上游{{ on.upstream_live_price ? (' ¥' + on.upstream_live_price) : '有货' }}
                       </span>
-                      <span v-else class="pill pill-gray">非选品库商品</span>
+                      <span v-else class="pill pill-gray">未关联选品</span>
                     </div>
                     <div style="font-size: 12px; color: var(--muted);">
-                      {{ on.want_info || '暂无热度' }}
+                      {{ on.want_info || '暂无想要热度' }}
                       <span v-if="on.linked_listing_title"> · 选品：{{ on.linked_listing_title.slice(0, 14) }}</span>
-                    </div>
-                    <div v-if="on.conversation_count > 0" class="conv-preview">
-                      💬 {{ on.last_message_preview || '有买家咨询' }}
                     </div>
                   </div>
                 </div>
+
+                <!-- 买家最新消息 & 本品自动回复复盘直达条 -->
+                <div
+                  v-if="on.conversation_count > 0 || (on.auto_reply_summary && on.auto_reply_summary.total_count > 0)"
+                  class="item-chat-strip"
+                >
+                  <div v-if="on.conversation_count > 0" class="item-strip-row" @click="openItemChat(on, 'chat')">
+                    <span class="strip-text">💬 {{ on.last_message_preview || '有买家咨询' }}</span>
+                    <span v-if="on.unread_message_count > 0" class="im-badge">{{ on.unread_message_count }}</span>
+                    <span v-else class="strip-arrow">{{ on.conversation_count }}人 ›</span>
+                  </div>
+                  <div
+                    v-if="on.auto_reply_summary && on.auto_reply_summary.total_count > 0"
+                    class="item-strip-row strip-ai-row"
+                    @click="openItemChat(on, 'logs')"
+                  >
+                    <span class="pill" :class="autoReplyOutcomeClass(on.auto_reply_summary.last_log && on.auto_reply_summary.last_log.outcome)">
+                      {{ autoReplyOutcomeLabel(on.auto_reply_summary.last_log && on.auto_reply_summary.last_log.outcome) }}
+                    </span>
+                    <span class="strip-text">{{ lastLogBrief(on.auto_reply_summary) || '查看本品自动回复复盘' }}</span>
+                    <span class="strip-arrow">复盘({{ on.auto_reply_summary.total_count }}) ›</span>
+                  </div>
+                </div>
+
                 <div class="actions-row">
                   <button
                     v-if="activeChannel.capabilities && activeChannel.capabilities.im_messaging"
                     class="btn btn-soft btn-sm"
-                    @click="openItemChat(on)"
+                    @click="openItemChat(on, 'chat')"
                   >💬 对话<span v-if="on.conversation_count">({{ on.conversation_count }})</span><span v-if="on.unread_message_count" class="im-badge">{{ on.unread_message_count }}</span></button>
-                  <a v-if="on.item_url" class="btn btn-blue-soft btn-sm" style="flex: 1.2;" :href="on.item_url" target="_blank" rel="noopener">🔗 看帖子 ↗</a>
-                  <a v-if="on.linked_main_item_code" class="btn btn-soft btn-sm" style="flex: 0.9;" :href="mainProductUrl(on.linked_main_item_code)" target="_blank" rel="noopener">本店商品 ↗</a>
                   <button
-                    v-if="activeChannel.capabilities && activeChannel.capabilities.auto_downshelf"
-                    class="btn btn-danger-soft btn-sm"
-                    :disabled="isItemDownshelving(on.item_id)"
-                    @click="confirmDownshelf(on.item_id, on.title)"
-                  >{{ isItemDownshelving(on.item_id) ? '下架中...' : '下架' }}</button>
-                  <button class="btn btn-soft btn-sm" @click="openLinkModal(on)">
-                    {{ on.linked_listing_id ? '改关联' : '关联' }}
-                  </button>
+                    v-if="activeChannel.capabilities && activeChannel.capabilities.im_messaging"
+                    class="btn btn-soft btn-sm"
+                    @click="openItemChat(on, 'logs')"
+                  >🤖 复盘<span v-if="on.auto_reply_summary && on.auto_reply_summary.total_count">({{ on.auto_reply_summary.total_count }})</span></button>
+                  <a v-if="on.item_url" class="btn btn-blue-soft btn-sm" :href="on.item_url" target="_blank" rel="noopener">🔗 帖子</a>
+                  <button class="btn btn-soft btn-sm btn-icon-more" title="更多操作" @click="openItemActionSheet(on)">⋯</button>
                 </div>
               </div>
 
-              <div v-if="sellingData.online_items.length === 0" class="empty-state">
-                <p>当前{{ activeChannel.name }}暂无在售商品</p>
-                <button class="btn btn-soft btn-sm" :disabled="isChannelSyncing" @click="syncActiveChannel()">刷新同步</button>
+              <div
+                v-if="(sellingFilter === 'has_msg' ? hasMsgSellingItems.length : sellingData.online_items.length) === 0"
+                class="empty-state"
+              >
+                <p>{{ sellingFilter === 'has_msg' ? '暂无收到买家咨询或复盘记录的在售商品' : ('当前' + activeChannel.name + '暂无在售商品') }}</p>
+                <button v-if="sellingFilter === 'has_msg'" class="btn btn-soft btn-sm" @click="sellingFilter = 'online'">查看全部在售</button>
+                <button v-else class="btn btn-soft btn-sm" :disabled="isChannelSyncing" @click="syncActiveChannel()">刷新同步</button>
               </div>
             </template>
           </template>
@@ -1465,6 +1701,26 @@
                 @click="reconnectChannelIm(ch.channel)"
               >{{ imReconnecting ? '重连中' : '重连消息' }}</button>
             </div>
+          </div>
+
+          <div
+            v-if="ch.bound && ch.capabilities && ch.capabilities.im_messaging"
+            class="setting-switch-row"
+          >
+            <div style="min-width: 0;">
+              <div style="font-size: 13px; font-weight: 700;">🤖 全店自动回复总开关</div>
+              <div style="font-size: 11px; color: var(--muted);">默认开启；也可在单品卡片上单独开关</div>
+            </div>
+            <button
+              type="button"
+              class="ai-switch"
+              :class="{ on: ch.auto_reply_enabled !== false }"
+              :disabled="autoReplyBusy"
+              @click="toggleAutoReply(ch.channel)"
+            >
+              <span class="ai-switch-label">{{ ch.auto_reply_enabled !== false ? '已开启' : '已暂停' }}</span>
+              <span class="ai-switch-track"><span class="ai-switch-knob"></span></span>
+            </button>
           </div>
 
           <div class="actions-row" style="margin-top: 0;">
@@ -1956,6 +2212,56 @@
     </div>
   </div>
 
+  <!-- 单品更多操作面板 -->
+  <div v-if="itemActionSheet.visible && itemActionSheet.item" class="modal-mask" style="z-index: 65;" @click.self="closeItemActionSheet">
+    <div class="modal-sheet">
+      <div style="display: flex; align-items: center; gap: 10px; padding-bottom: 6px; border-bottom: 1px solid var(--border);">
+        <img
+          v-if="itemActionSheet.item.pic_url"
+          :src="itemActionSheet.item.pic_url"
+          alt="商品图"
+          style="width: 40px; height: 40px; border-radius: 8px; object-fit: cover; flex-shrink: 0;"
+        />
+        <div style="min-width: 0; flex: 1;">
+          <div style="font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+            {{ itemActionSheet.item.title || ('商品 ' + itemActionSheet.item.item_id) }}
+          </div>
+          <div style="font-size: 12px; color: var(--muted);">ID: {{ itemActionSheet.item.item_id }}</div>
+        </div>
+        <button class="link-btn" @click="closeItemActionSheet">关闭</button>
+      </div>
+
+      <div class="action-sheet-list">
+        <a
+          v-if="itemActionSheet.item.item_url"
+          class="btn btn-blue-soft action-sheet-btn"
+          :href="itemActionSheet.item.item_url"
+          target="_blank"
+          rel="noopener"
+          @click="closeItemActionSheet"
+        >🔗 查看闲鱼原帖 ↗</a>
+        <a
+          v-if="itemActionSheet.item.linked_main_item_code"
+          class="btn btn-soft action-sheet-btn"
+          :href="mainProductUrl(itemActionSheet.item.linked_main_item_code)"
+          target="_blank"
+          rel="noopener"
+          @click="closeItemActionSheet"
+        >🛒 查看本店上游商品 ↗</a>
+        <button
+          class="btn btn-soft action-sheet-btn"
+          @click="closeItemActionSheet(); openLinkModal(itemActionSheet.item)"
+        >🔗 {{ itemActionSheet.item.linked_listing_id ? '修改选品库关联' : '关联到选品库商品' }}</button>
+        <button
+          v-if="itemActionSheet.item.status === 'online' && activeChannel.capabilities && activeChannel.capabilities.auto_downshelf"
+          class="btn btn-danger-soft action-sheet-btn"
+          :disabled="isItemDownshelving(itemActionSheet.item.item_id)"
+          @click="closeItemActionSheet(); confirmDownshelf(itemActionSheet.item.item_id, itemActionSheet.item.title)"
+        >⬇️ {{ isItemDownshelving(itemActionSheet.item.item_id) ? '下架中...' : '下架该闲鱼商品' }}</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 页内确认弹窗（替代 window.confirm，支持双行动确认） -->
   <div v-if="confirmModal.visible" class="modal-mask center" style="z-index: 70;" @click.self="closeConfirmModal">
     <div class="modal-card" style="text-align: left;">
@@ -1983,7 +2289,7 @@
     </div>
   </div>
 
-  <!-- 商品买家对话抽屉 -->
+  <!-- 商品买家对话 & 本品自动回复复盘抽屉 -->
   <div v-if="chatDrawer.visible" class="chat-overlay">
     <div class="chat-header">
       <button class="btn btn-soft btn-sm" @click="closeItemChat">← 返回</button>
@@ -1991,19 +2297,52 @@
         v-if="chatDrawer.item && chatDrawer.item.pic_url"
         :src="chatDrawer.item.pic_url"
         alt="商品图"
-        style="width: 38px; height: 38px; border-radius: 8px; object-fit: cover; flex-shrink: 0;"
+        style="width: 36px; height: 36px; border-radius: 8px; object-fit: cover; flex-shrink: 0;"
       />
       <div style="min-width: 0; flex: 1;">
         <div style="font-weight: 700; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
           {{ (chatDrawer.item && chatDrawer.item.title) || ('商品 ' + (chatDrawer.item && chatDrawer.item.item_id)) }}
         </div>
-        <div style="font-size: 12px; color: var(--sub); display: flex; align-items: center; gap: 6px;">
+        <div style="font-size: 11px; color: var(--sub); display: flex; align-items: center; gap: 6px;">
           <span v-if="chatDrawer.item && chatDrawer.item.price" style="color: var(--red); font-weight: 700;">¥{{ chatDrawer.item.price }}</span>
           <span>ID: {{ chatDrawer.item && chatDrawer.item.item_id }}</span>
         </div>
       </div>
-      <button class="btn btn-soft btn-sm" :disabled="chatDrawer.loading" @click="refreshItemChat({ silent: false })">
-        {{ chatDrawer.loading ? '刷新中' : '↻ 刷新' }}
+      <button
+        v-if="chatDrawer.item"
+        type="button"
+        class="ai-switch"
+        :class="{ on: chatDrawer.item.auto_reply_enabled !== false && autoReplyEnabled, dimmed: !autoReplyEnabled }"
+        :disabled="!!itemAutoReplyBusyMap[chatDrawer.item.item_id]"
+        @click="toggleItemAutoReply(chatDrawer.item)"
+      >
+        <span class="ai-switch-label">{{ !autoReplyEnabled ? '总关' : (chatDrawer.item.auto_reply_enabled === false ? '手动' : '自动') }}</span>
+        <span class="ai-switch-track"><span class="ai-switch-knob"></span></span>
+      </button>
+      <button
+        class="btn btn-soft btn-sm"
+        style="min-width: 34px; padding: 0 8px;"
+        :disabled="chatDrawer.loading || chatDrawer.logsLoading"
+        @click="chatDrawer.tab === 'logs' ? loadItemAutoReplyLogs({ silent: false }) : refreshItemChat({ silent: false })"
+      >↻</button>
+    </div>
+
+    <div class="drawer-seg-tabs">
+      <button
+        type="button"
+        class="drawer-seg-btn"
+        :class="{ active: chatDrawer.tab === 'chat' }"
+        @click="switchChatDrawerTab('chat')"
+      >
+        💬 买家对话 ({{ chatDrawer.conversations.length || 0 }})
+      </button>
+      <button
+        type="button"
+        class="drawer-seg-btn"
+        :class="{ active: chatDrawer.tab === 'logs' }"
+        @click="switchChatDrawerTab('logs')"
+      >
+        🤖 本品复盘 ({{ chatDrawer.logs.length || (chatDrawer.item && chatDrawer.item.auto_reply_summary && chatDrawer.item.auto_reply_summary.total_count) || 0 }})
       </button>
     </div>
 
@@ -2016,102 +2355,169 @@
         @click="reconnectChannelIm(chatDrawer.channel, true)"
       >{{ imReconnecting ? '重连中' : '重新连接' }}</button>
     </div>
-
-    <div v-if="chatDrawer.conversations.length > 0" class="chat-buyer-tabs">
-      <button
-        v-for="conv in chatDrawer.conversations"
-        :key="conv.cid"
-        class="chat-buyer-tab"
-        :class="{ active: chatDrawer.activeCid === conv.cid }"
-        @click="selectChatBuyer(conv.cid)"
-      >
-        <span>{{ conv.peer_nick || ('买家 ' + (conv.peer_user_id || conv.cid).slice(-4)) }}</span>
-        <span v-if="conv.unread_count > 0" class="im-badge">{{ conv.unread_count }}</span>
-      </button>
+    <div
+      v-else-if="itemAutoReplySkipHint(chatDrawer.item)"
+      class="chat-warning"
+      style="background: #f8fafc; border-bottom-color: var(--border); color: var(--sub);"
+    >
+      <span>🤖 {{ itemAutoReplySkipHint(chatDrawer.item) }}</span>
     </div>
 
-    <div ref="chatMessagesRef" class="chat-messages">
-      <div v-if="chatDrawer.loading && chatDrawer.conversations.length === 0" class="empty-state" style="margin-top: 24px;">
-        <p>正在同步买家对话记录...</p>
+    <!-- 抽屉子视图 A：买家对话 -->
+    <template v-if="chatDrawer.tab === 'chat'">
+      <div v-if="chatDrawer.conversations.length > 0" class="chat-buyer-tabs">
+        <button
+          v-for="conv in chatDrawer.conversations"
+          :key="conv.cid"
+          class="chat-buyer-tab"
+          :class="{ active: chatDrawer.activeCid === conv.cid }"
+          @click="selectChatBuyer(conv.cid)"
+        >
+          <span>{{ conv.peer_nick || ('买家 ' + (conv.peer_user_id || conv.cid).slice(-4)) }}</span>
+          <span v-if="conv.unread_count > 0" class="im-badge">{{ conv.unread_count }}</span>
+        </button>
       </div>
-      <div v-else-if="!activeChatConv" class="empty-state" style="margin-top: 24px;">
-        <div style="font-size: 30px;">💬</div>
-        <p>该商品暂未收到买家私信</p>
+
+      <div ref="chatMessagesRef" class="chat-messages">
+        <div v-if="chatDrawer.loading && chatDrawer.conversations.length === 0" class="empty-state" style="margin-top: 24px;">
+          <p>正在同步买家对话记录...</p>
+        </div>
+        <div v-else-if="!activeChatConv" class="empty-state" style="margin-top: 24px;">
+          <div style="font-size: 30px;">💬</div>
+          <p>该商品暂未收到买家私信</p>
+        </div>
+        <template v-else>
+          <div v-if="activeChatConv.has_gap" class="warn-box" style="margin-bottom: 4px;">
+            ⚠️ 曾检测到断线空窗，建议点右上角「↻」或重新连接核对最新消息。
+          </div>
+          <div
+            v-for="msg in activeChatMessages"
+            :key="msg.client_uuid || msg.message_id"
+            class="chat-msg-row"
+            :class="msg.sender === 'me' ? 'me' : (msg.sender === 'system' ? 'system' : 'peer')"
+          >
+            <div class="chat-bubble">
+              <img
+                v-if="msg.image_url"
+                :src="msg.image_url"
+                alt="聊天图片"
+                style="max-width: 180px; border-radius: 8px; display: block; margin-bottom: 4px; cursor: zoom-in;"
+                @click="zoomImageUrl = msg.image_url"
+              />
+              <span v-if="msg.text && !(msg.image_url && msg.text === '[图片]')">{{ msg.text }}</span>
+              <span v-else-if="!msg.image_url">[{{ msg.msg_type || '消息' }}]</span>
+            </div>
+            <div v-if="msg.sender !== 'system'" class="chat-meta">
+              <span>{{ msg.sender === 'me' ? (msg.reply_source === 'auto' ? '我 · 🤖自动回复' : '我 · 手动') : (activeChatConv.peer_nick || '买家') }}</span>
+              <span v-if="msg.created_at">{{ formatTime(msg.created_at) }}</span>
+              <span v-if="msg.sender === 'me' && msg.delivery_status === 'sending'" style="color: var(--sub);">发送中...</span>
+              <span v-else-if="msg.sender === 'me' && msg.delivery_status === 'sent'" style="color: var(--green);">已送达</span>
+              <span v-else-if="msg.sender === 'me' && msg.delivery_status === 'uncertain'" style="color: var(--amber);">状态存疑</span>
+              <template v-else-if="msg.sender === 'me' && msg.delivery_status === 'failed'">
+                <span style="color: var(--red);">发送失败{{ msg.error ? ('：' + msg.error) : '' }}</span>
+                <button
+                  v-if="msg.text && msg.msg_type !== 'image'"
+                  class="chat-retry-btn"
+                  @click="restoreFailedDraft(msg)"
+                >填入重编</button>
+              </template>
+            </div>
+          </div>
+        </template>
       </div>
-      <template v-else>
-        <div v-if="activeChatConv.has_gap" class="warn-box" style="margin-bottom: 4px;">
-          ⚠️ 曾检测到断线空窗，建议点右上角「刷新」或重新连接核对最新消息。
+
+      <div v-if="activeChatConv" class="chat-composer">
+        <div class="chat-composer-row">
+          <input
+            ref="chatImageInputRef"
+            type="file"
+            accept="image/*"
+            style="display: none;"
+            @change="onPickChatImage"
+          />
+          <button
+            class="chat-icon-btn"
+            title="发送图片附件"
+            @click="triggerPickChatImage"
+          >🖼️</button>
+          <textarea
+            v-model="currentChatDraft"
+            class="chat-input"
+            rows="2"
+            placeholder="输入回复话术（Enter 发送，Shift+Enter 换行，支持粘贴截图）"
+            @keydown.enter.exact.prevent="sendChatReply"
+            @paste="onChatPaste"
+          ></textarea>
+          <button
+            class="btn btn-primary"
+            style="min-width: 72px; height: 42px;"
+            :disabled="!currentChatDraft.trim()"
+            @click="sendChatReply"
+          >发送</button>
+        </div>
+        <div style="font-size: 11px; color: var(--muted); margin-top: 5px; display: flex; justify-content: space-between; gap: 8px;">
+          <span>手动回复后，AI 将自动把该买家交给您接管，不再插手。</span>
+          <span v-if="activeConvSendingCount > 0" style="color: var(--blue); flex-shrink: 0;">后台发送中({{ activeConvSendingCount }})...</span>
+        </div>
+      </div>
+    </template>
+
+    <!-- 抽屉子视图 B：本品自动回复复盘记录 -->
+    <template v-else>
+      <div class="chat-buyer-tabs">
+        <button
+          v-for="opt in [
+            { k: 'all', label: '全部' },
+            { k: 'sent', label: '已回复' },
+            { k: 'abstained', label: '主动放弃' },
+            { k: 'blocked_guard', label: '规则拦截' },
+            { k: 'aborted_changed', label: '发前变化' },
+            { k: 'send_failed', label: '发送失败' }
+          ]"
+          :key="'item_ar_' + opt.k"
+          class="chat-buyer-tab"
+          :class="{ active: chatDrawer.logsOutcome === opt.k }"
+          @click="chatDrawer.logsOutcome = opt.k; loadItemAutoReplyLogs({ silent: false });"
+        >{{ opt.label }}</button>
+      </div>
+
+      <div class="chat-messages">
+        <div v-if="chatDrawer.logsLoading && chatDrawer.logs.length === 0" class="empty-state" style="margin-top: 24px;">
+          <p>正在加载本品自动回复复盘记录...</p>
+        </div>
+        <div v-else-if="chatDrawer.logs.length === 0" class="empty-state" style="margin-top: 24px;">
+          <div style="font-size: 30px;">🤖</div>
+          <p>该商品暂无符合条件的自动回复记录</p>
         </div>
         <div
-          v-for="msg in activeChatMessages"
-          :key="msg.client_uuid || msg.message_id"
-          class="chat-msg-row"
-          :class="msg.sender === 'me' ? 'me' : (msg.sender === 'system' ? 'system' : 'peer')"
+          v-for="(log, idx) in chatDrawer.logs"
+          :key="'item_log_' + (log.trigger_message_id || idx) + '_' + idx"
+          style="background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 12px; display: flex; flex-direction: column; gap: 7px; font-size: 12px;"
         >
-          <div class="chat-bubble">
-            <img
-              v-if="msg.image_url"
-              :src="msg.image_url"
-              alt="聊天图片"
-              style="max-width: 180px; border-radius: 8px; display: block; margin-bottom: 4px; cursor: zoom-in;"
-              @click="zoomImageUrl = msg.image_url"
-            />
-            <span v-if="msg.text && !(msg.image_url && msg.text === '[图片]')">{{ msg.text }}</span>
-            <span v-else-if="!msg.image_url">[{{ msg.msg_type || '消息' }}]</span>
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+            <span style="font-weight: 700; color: var(--text);">
+              买家：{{ log.peer_nick || log.peer_user_id || '未知' }}
+            </span>
+            <span class="pill" :class="autoReplyOutcomeClass(log.outcome)">{{ autoReplyOutcomeLabel(log.outcome) }}</span>
           </div>
-          <div v-if="msg.sender !== 'system'" class="chat-meta">
-            <span>{{ msg.sender === 'me' ? '我' : (activeChatConv.peer_nick || '买家') }}</span>
-            <span v-if="msg.created_at">{{ formatTime(msg.created_at) }}</span>
-            <span v-if="msg.sender === 'me' && msg.delivery_status === 'sending'" style="color: var(--sub);">发送中...</span>
-            <span v-else-if="msg.sender === 'me' && msg.delivery_status === 'sent'" style="color: var(--green);">已送达</span>
-            <span v-else-if="msg.sender === 'me' && msg.delivery_status === 'uncertain'" style="color: var(--amber);">状态存疑</span>
-            <template v-else-if="msg.sender === 'me' && msg.delivery_status === 'failed'">
-              <span style="color: var(--red);">发送失败{{ msg.error ? ('：' + msg.error) : '' }}</span>
-              <button
-                v-if="msg.text && msg.msg_type !== 'image'"
-                class="chat-retry-btn"
-                @click="restoreFailedDraft(msg)"
-              >填入重编</button>
-            </template>
+          <div style="color: var(--muted);">
+            <span v-if="log.created_at">{{ formatTime(log.created_at) }}</span>
+            <span v-if="log.latency_ms"> · 耗时 {{ (log.latency_ms / 1000).toFixed(1) }}s</span>
+            <span v-if="log.ai_attempts && log.ai_attempts > 1"> · AI重试 {{ log.ai_attempts - 1 }} 次</span>
+            <span v-if="log.llm_model_used"> · {{ log.llm_model_used }}</span>
+          </div>
+          <div v-if="log.buyer_messages && log.buyer_messages.length > 0" style="background: #f8fafc; border: 1px solid var(--border); padding: 7px 9px; border-radius: 8px; color: var(--sub);">
+            <strong>买家询问：</strong>{{ log.buyer_messages[log.buyer_messages.length - 1].text }}
+          </div>
+          <div v-if="log.final_reply_text || log.generated_reply" style="background: var(--green-bg); padding: 7px 9px; border-radius: 8px; color: var(--text);">
+            <strong>{{ log.final_reply_text ? '已发送回复' : '模型拟稿' }}：</strong>{{ log.final_reply_text || log.generated_reply }}
+          </div>
+          <div style="color: var(--sub);">
+            <strong>判定依据：</strong>{{ log.outcome_reason || log.llm_reason || '-' }}
           </div>
         </div>
-      </template>
-    </div>
-
-    <div v-if="activeChatConv" class="chat-composer">
-      <div class="chat-composer-row">
-        <input
-          ref="chatImageInputRef"
-          type="file"
-          accept="image/*"
-          style="display: none;"
-          @change="onPickChatImage"
-        />
-        <button
-          class="chat-icon-btn"
-          title="发送图片附件"
-          @click="triggerPickChatImage"
-        >🖼️</button>
-        <textarea
-          v-model="currentChatDraft"
-          class="chat-input"
-          rows="2"
-          placeholder="输入回复话术（Enter 发送，Shift+Enter 换行，支持粘贴截图）"
-          @keydown.enter.exact.prevent="sendChatReply"
-          @paste="onChatPaste"
-        ></textarea>
-        <button
-          class="btn btn-primary"
-          style="min-width: 72px; height: 42px;"
-          :disabled="!currentChatDraft.trim()"
-          @click="sendChatReply"
-        >发送</button>
       </div>
-      <div style="font-size: 11px; color: var(--muted); margin-top: 5px; display: flex; justify-content: space-between; gap: 8px;">
-        <span>发文字或图片直接同步闲鱼买家（不消官方红点）；请勿发站外二维码或导流文字。</span>
-        <span v-if="activeConvSendingCount > 0" style="color: var(--blue); flex-shrink: 0;">后台发送中({{ activeConvSendingCount }})...</span>
-      </div>
-    </div>
+    </template>
   </div>
 
   <!-- 全屏图片放大 -->
@@ -2121,6 +2527,6 @@
 </div>
 
 <script src="/static/vue.global.prod.js"></script>
-<script src="/static/app.js?v=11"></script>
+<script src="/static/app.js?v=12"></script>
 </body>
 </html>

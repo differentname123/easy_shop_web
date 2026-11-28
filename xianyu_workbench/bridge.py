@@ -56,16 +56,24 @@ def open_mongo_connection(config: Optional[WorkbenchConfig] = None) -> Tuple[Any
     return mongo_base.db, mongo_base.close
 
 
-def generate_ai_copy(prompt: str, timeout: float = 90.0) -> Dict[str, Any]:
+def generate_ai_copy(
+    prompt: str,
+    timeout: float = 90.0,
+    *,
+    preset_model_group: str = "medium",
+    stop_on_timeout: bool = False,
+    max_retries_per_model: int = 2,
+) -> Dict[str, Any]:
     """统一封装大模型文本生成调用。"""
     _ensure_mobile_web_on_path()
     from infrastructure.ai_api.model_api import generate_content
 
     return generate_content(
         prompt=prompt,
-        preset_model_group="medium",
+        preset_model_group=preset_model_group,
         timeout=timeout,
-        max_retries_per_model=2,
+        stop_on_timeout=stop_on_timeout,
+        max_retries_per_model=max_retries_per_model,
     )
 
 
@@ -117,3 +125,17 @@ def parse_ai_json(raw_text: str) -> Any:
             if m:
                 return json.loads(m.group(0))
             raise
+
+
+def sanitize_ecommerce_text(raw_text: Any, *, preserve_newlines: bool = True) -> str:
+    """剥离第三方电商口令、链接与内部占位符，复用主站公共文本清洗器。"""
+    text = str(raw_text or "")
+    if not text:
+        return ""
+    try:
+        _ensure_mobile_web_on_path()
+        from models.product import strip_ecommerce_tokens_and_urls
+
+        return str(strip_ecommerce_tokens_and_urls(text, preserve_newlines=preserve_newlines) or "").strip()
+    except Exception:
+        return re.sub(r"https?://\S+", "", text).strip()

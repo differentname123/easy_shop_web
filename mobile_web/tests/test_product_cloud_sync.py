@@ -798,3 +798,258 @@ def test_cloud_sync_five_block_whitelist_user_submit_isolation_and_bidirectional
     assert local_col.bulk_write_calls == l_writes
 
 
+def test_cloud_expired_or_older_user_submit_never_clobbers_newer_local_deals():
+    """回归验证：云端旧爆料的过期摘标或更早期的在架用户爆料，绝不能覆盖本地刚上线的新好价；同 ID 过期与更新鲜云端爆料仍正常收敛。"""
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    t_old = now - datetime.timedelta(hours=2)
+    t_expired = now - datetime.timedelta(minutes=15)
+    t_newer = now + datetime.timedelta(minutes=2)
+
+    local_docs = [
+        # 1) 核心线上事故场景：本地刚过审上线新 user_submit (now)，云端仍停留在旧 user_submit 的过期态 (t_expired)
+        #    即便本地 updated_at 推上了云端让该商品进入云端增量窗口，云端旧单过期绝不能把本地新爆料覆盖成已过期！
+        {
+            "_id": "l_new_us",
+            "platform": "pdd",
+            "product_id": "938607731218",
+            "name": "脆升升薯条",
+            "price": 18.0,
+            "activity_price": 13.0,
+            "updated_at": now,
+            "deal_info": {
+                "is_deal_tip": True,
+                "source_site": "user_submit",
+                "source_item_id": "us_new_active_1",
+                "reliability_score": 20,
+                "deal_price": 11.0,
+                "user_share_images": ["/api/deals/image/dsi_aaaaaaaaaaaaaaaaaaaa"],
+                "updated_at": now,
+            },
+        },
+        # 2) 本地有更新鲜的爬虫好价 (now)，云端停留旧 user_submit 过期态 (t_expired) -> 云端旧过期也不能误杀本地新爬虫单
+        {
+            "_id": "l_new_crawler",
+            "platform": "jd",
+            "product_id": "2000001",
+            "name": "维达抽纸",
+            "price": 29.9,
+            "activity_price": 19.9,
+            "updated_at": now,
+            "deal_info": {
+                "is_deal_tip": True,
+                "source_site": "guangdiu",
+                "source_item_id": "gd_new_active_2",
+                "reliability_score": 20,
+                "deal_price": 16.9,
+                "updated_at": now,
+            },
+        },
+        # 3) 本地有更新的 user_submit (now)，云端有更早期的在架 user_submit (t_old) -> 不能用云端旧单回滚本地新单
+        {
+            "_id": "l_newer_than_cloud_us",
+            "platform": "pdd",
+            "product_id": "1025805682302",
+            "name": "可口可乐",
+            "price": 10.9,
+            "activity_price": 10.9,
+            "updated_at": now,
+            "deal_info": {
+                "is_deal_tip": True,
+                "source_site": "user_submit",
+                "source_item_id": "us_local_newer_3",
+                "reliability_score": 20,
+                "deal_price": 6.0,
+                "updated_at": now,
+            },
+        },
+        # 4) 本地镜像云端同一条 user_submit，且云端已将其过期 (same source_item_id, now) -> 应正常同步过期摘标到本地
+        {
+            "_id": "l_same_exp",
+            "platform": "pdd",
+            "product_id": "2000002",
+            "name": "同单过期验证品",
+            "price": 19.9,
+            "activity_price": 19.9,
+            "updated_at": t_old,
+            "deal_info": {
+                "is_deal_tip": True,
+                "source_site": "user_submit",
+                "source_item_id": "us_same_4",
+                "reliability_score": 20,
+                "deal_price": 12.0,
+                "updated_at": t_old,
+            },
+        },
+        # 5) 本地有旧 user_submit (t_old)，云端收到更新鲜的真实 user_submit (t_newer) -> 应正常同步更新到本地
+        {
+            "_id": "l_cloud_wins_newer",
+            "platform": "pdd",
+            "product_id": "2000003",
+            "name": "云端更新鲜爆料品",
+            "price": 29.9,
+            "activity_price": 29.9,
+            "updated_at": t_old,
+            "deal_info": {
+                "is_deal_tip": True,
+                "source_site": "user_submit",
+                "source_item_id": "us_local_old_5",
+                "reliability_score": 20,
+                "deal_price": 19.9,
+                "updated_at": t_old,
+            },
+        },
+        # 6) 普通爬虫单：云端旧单在 72h 定时回收时钟 (t_newer > now) 才被标为过期，但本地当前在架的是另一条新单 -> 绝不能误杀
+        {
+            "_id": "l_diff_crawler_exp",
+            "platform": "jd",
+            "product_id": "2000004",
+            "name": "不同ID爬虫过期隔离",
+            "price": 59.9,
+            "activity_price": 49.9,
+            "updated_at": now,
+            "deal_info": {
+                "is_deal_tip": True,
+                "source_site": "tehuicaicai",
+                "source_item_id": "tc_new_6",
+                "reliability_score": 20,
+                "deal_price": 39.9,
+                "updated_at": now,
+            },
+        },
+    ]
+
+    cloud_docs = [
+        {
+            "_id": "c_old_exp_us",
+            "platform": "pdd",
+            "product_id": "938607731218",
+            "name": "脆升升薯条",
+            "price": 18.0,
+            "activity_price": 13.0,
+            "updated_at": t_old,
+            "deal_info": {
+                "is_deal_tip": False,
+                "expired_at": t_expired,
+                "source_site": "user_submit",
+                "source_item_id": "us_old_expired_1",
+                "reliability_score": 20,
+                "deal_price": 11.0,
+                "user_share_images": [],
+                "updated_at": t_expired,
+            },
+        },
+        {
+            "_id": "c_old_exp_us_2",
+            "platform": "jd",
+            "product_id": "2000001",
+            "name": "维达抽纸",
+            "price": 29.9,
+            "activity_price": 19.9,
+            "updated_at": t_old,
+            "deal_info": {
+                "is_deal_tip": False,
+                "expired_at": t_expired,
+                "source_site": "user_submit",
+                "source_item_id": "us_old_expired_2",
+                "reliability_score": 20,
+                "deal_price": 18.9,
+                "updated_at": t_expired,
+            },
+        },
+        {
+            "_id": "c_older_active_us",
+            "platform": "pdd",
+            "product_id": "1025805682302",
+            "name": "可口可乐",
+            "price": 10.9,
+            "activity_price": 10.9,
+            "updated_at": t_old,
+            "deal_info": {
+                "is_deal_tip": True,
+                "source_site": "user_submit",
+                "source_item_id": "us_cloud_older_3",
+                "reliability_score": 20,
+                "deal_price": 8.9,
+                "updated_at": t_old,
+            },
+        },
+        {
+            "_id": "c_same_exp",
+            "platform": "pdd",
+            "product_id": "2000002",
+            "name": "同单过期验证品",
+            "price": 19.9,
+            "activity_price": 19.9,
+            "updated_at": now,
+            "deal_info": {
+                "is_deal_tip": False,
+                "expired_at": now,
+                "source_site": "user_submit",
+                "source_item_id": "us_same_4",
+                "reliability_score": 20,
+                "deal_price": 12.0,
+                "updated_at": now,
+            },
+        },
+        {
+            "_id": "c_newer_us",
+            "platform": "pdd",
+            "product_id": "2000003",
+            "name": "云端更新鲜爆料品",
+            "price": 29.9,
+            "activity_price": 29.9,
+            "updated_at": t_newer,
+            "deal_info": {
+                "is_deal_tip": True,
+                "source_site": "user_submit",
+                "source_item_id": "us_cloud_newer_5",
+                "reliability_score": 20,
+                "deal_price": 15.9,
+                "updated_at": t_newer,
+            },
+        },
+        {
+            "_id": "c_diff_crawler_exp",
+            "platform": "jd",
+            "product_id": "2000004",
+            "name": "不同ID爬虫过期隔离",
+            "price": 59.9,
+            "activity_price": 49.9,
+            "updated_at": t_old,
+            "deal_info": {
+                "is_deal_tip": False,
+                "expired_at": t_newer,
+                "source_site": "guangdiu",
+                "source_item_id": "gd_ancient_6",
+                "reliability_score": 20,
+                "deal_price": 45.0,
+                "updated_at": t_newer,
+            },
+        },
+    ]
+
+    local_col = _FakeSyncCollection(local_docs)
+    cloud_col = _FakeSyncCollection(cloud_docs)
+
+    rep1 = sync_mod.run_sync_round(local_col, cloud_col, window_days=3.0)
+    assert rep1["local_synced_from_cloud_updated"] == 2  # 仅同单过期(2000002)与云端更新鲜爆料(2000003)回流
+
+    local_by_key = {(d["platform"], d["product_id"]): d for d in local_col.docs}
+    assert local_by_key[("pdd", "938607731218")]["deal_info"]["is_deal_tip"] is True
+    assert local_by_key[("pdd", "938607731218")]["deal_info"]["source_item_id"] == "us_new_active_1"
+    assert local_by_key[("jd", "2000001")]["deal_info"]["is_deal_tip"] is True
+    assert local_by_key[("jd", "2000001")]["deal_info"]["source_item_id"] == "gd_new_active_2"
+    assert local_by_key[("pdd", "1025805682302")]["deal_info"]["source_item_id"] == "us_local_newer_3"
+    assert local_by_key[("pdd", "2000002")]["deal_info"]["is_deal_tip"] is False
+    assert local_by_key[("pdd", "2000003")]["deal_info"]["source_item_id"] == "us_cloud_newer_5"
+    assert local_by_key[("jd", "2000004")]["deal_info"]["is_deal_tip"] is True
+    assert local_by_key[("jd", "2000004")]["deal_info"]["source_item_id"] == "tc_new_6"
+
+    # 幂等二次同步：不再产生额外回流写库
+    l_writes = local_col.bulk_write_calls
+    rep2 = sync_mod.run_sync_round(local_col, cloud_col, window_days=3.0)
+    assert rep2["local_synced_from_cloud_planned"] == 0
+    assert local_col.bulk_write_calls == l_writes
+
+
+

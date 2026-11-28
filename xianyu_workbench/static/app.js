@@ -145,7 +145,7 @@ createApp({
     const activeChannelCode = ref('xianyu');
     const channelBusy = ref('');
     const reconcilePreviewLoading = ref(false);
-    const sellingFilter = ref('online'); // online | downshelf | abnormal
+    const sellingFilter = ref('online'); // online | has_msg | downshelf | abnormal
     const sellingData = ref({
       online_items: [],
       abnormal_items: [],
@@ -165,13 +165,17 @@ createApp({
     let jobsPollTimer = null;
     let prevActiveJobIds = new Set();
 
-    // 商品买家对话抽屉与消息监控状态
+    // 商品买家对话 & 本品复盘抽屉与消息监控状态
     const chatMessagesRef = ref(null);
     const chatImageInputRef = ref(null);
     const imReconnecting = ref(false);
+    const autoReplyBusy = ref(false);
+    const itemAutoReplyBusyMap = ref({});
+    const itemActionSheet = ref({ visible: false, item: null });
     const chatDrawer = ref({
       visible: false,
       channel: 'xianyu',
+      tab: 'chat', // chat | logs
       item: null,
       conversations: [],
       activeCid: '',
@@ -181,6 +185,9 @@ createApp({
       draftsByCid: {},
       pendingByCid: {},
       sendingCountByCid: {},
+      logs: [],
+      logsLoading: false,
+      logsOutcome: 'all',
     });
     const activeChatConv = computed(() => {
       const convs = chatDrawer.value.conversations || [];
@@ -244,6 +251,15 @@ createApp({
         capabilities: {},
       };
     });
+    const autoReplyEnabled = computed(() => {
+      if (typeof sellingData.value.auto_reply_enabled === 'boolean') {
+        return sellingData.value.auto_reply_enabled;
+      }
+      if (typeof activeChannel.value.auto_reply_enabled === 'boolean') {
+        return activeChannel.value.auto_reply_enabled;
+      }
+      return true;
+    });
 
     const onlineByListingId = computed(() => {
       const map = {};
@@ -277,6 +293,21 @@ createApp({
       return (sellingData.value.online_items || []).filter(
         (x) => x.off_promotion_alert && x.link_mode !== 'removed'
       );
+    });
+
+    const hasMsgSellingItems = computed(() => {
+      return (sellingData.value.online_items || [])
+        .filter(
+          (x) =>
+            (x.conversation_count || 0) > 0 ||
+            (x.unread_message_count || 0) > 0 ||
+            ((x.auto_reply_summary && x.auto_reply_summary.total_count) || 0) > 0
+        )
+        .sort((a, b) => {
+          const unreadDiff = (b.unread_message_count || 0) - (a.unread_message_count || 0);
+          if (unreadDiff !== 0) return unreadDiff;
+          return String(b.last_message_at || '').localeCompare(String(a.last_message_at || ''));
+        });
     });
 
     const isChannelSyncing = computed(() => {
@@ -943,9 +974,15 @@ createApp({
         chatDrawer.value.activeCid = selectDefaultChatCid(convs, chatDrawer.value.activeCid);
         chatDrawer.value.imState = data.im_state || '';
         chatDrawer.value.imMessage = data.im_message || '';
+        if (chatDrawer.value.item && typeof data.auto_reply_enabled === 'boolean') {
+          chatDrawer.value.item.auto_reply_enabled = data.auto_reply_enabled;
+        }
         const nextConv = convs.find((c) => c.cid === chatDrawer.value.activeCid) || convs[0];
         const nextCount = ((nextConv && nextConv.messages) || []).length;
         if (!silent || nextCount > prevCount) scrollChatToBottom();
+        if (silent && chatDrawer.value.tab === 'logs') {
+          loadItemAutoReplyLogs({ silent: true }).catch(() => {});
+        }
       } catch (e) {
         if (!silent) showToast(e.message);
       } finally {
@@ -988,12 +1025,14 @@ createApp({
       };
     }
 
-    function openItemChat(item) {
+    function openItemChat(item, initialTab = 'chat') {
       if (!item || !item.item_id) return;
+      itemActionSheet.value.visible = false;
       chatDrawer.value = {
         visible: true,
         channel: activeChannelCode.value,
-        item,
+        tab: initialTab === 'logs' ? 'logs' : 'chat',
+        item: { ...item },
         conversations: [],
         activeCid: '',
         imState: sellingData.value.im_state || (activeChannel.value && activeChannel.value.im_state) || '',
@@ -1002,8 +1041,30 @@ createApp({
         draftsByCid: {},
         pendingByCid: {},
         sendingCountByCid: {},
+        logs: [],
+        logsLoading: false,
+        logsOutcome: 'all',
       };
       refreshItemChat({ silent: false });
+      loadItemAutoReplyLogs({ silent: initialTab !== 'logs' });
+    }
+
+    function switchChatDrawerTab(tab) {
+      chatDrawer.value.tab = tab === 'logs' ? 'logs' : 'chat';
+      if (chatDrawer.value.tab === 'logs') {
+        loadItemAutoReplyLogs({ silent: false });
+      } else {
+        scrollChatToBottom();
+      }
+    }
+
+    function openItemActionSheet(item) {
+      if (!item) return;
+      itemActionSheet.value = { visible: true, item };
+    }
+
+    function closeItemActionSheet() {
+      itemActionSheet.value.visible = false;
     }
 
     function selectChatBuyer(cid) {
@@ -1191,6 +1252,137 @@ createApp({
         showToast(e.message);
       } finally {
         imReconnecting.value = false;
+      }
+    }
+
+    async function toggleAutoReply(channelCode = activeChannelCode.value) {
+      if (autoReplyBusy.value) return;
+      const code = channelCode || activeChannelCode.value;
+      const chObj = channels.value.find((c) => c.channel === code);
+      const currentOn = code === activeChannelCode.value
+        ? autoReplyEnabled.value
+        : (chObj && typeof chObj.auto_reply_enabled === 'boolean' ? chObj.auto_reply_enabled : true);
+      const next = !currentOn;
+      autoReplyBusy.value = true;
+      try {
+        const res = await api(`/api/channels/${encodeURIComponent(code)}/auto-reply`, {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled: next }),
+        });
+        if (code === activeChannelCode.value) {
+          sellingData.value.auto_reply_enabled = !!res.enabled;
+        }
+        if (chObj) chObj.auto_reply_enabled = !!res.enabled;
+        await refreshMeAndChannels().catch(() => {});
+        showToast(res.enabled ? '全店自动回复已开启' : '全店自动回复已暂停');
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        autoReplyBusy.value = false;
+      }
+    }
+
+    function _syncItemAutoReplyInState(itemId, enabled) {
+      for (const bucket of ['online_items', 'downshelf_items', 'abnormal_items']) {
+        const list = sellingData.value[bucket] || [];
+        for (const row of list) {
+          if (row && row.item_id === itemId) row.auto_reply_enabled = enabled;
+        }
+      }
+      if (chatDrawer.value.item && chatDrawer.value.item.item_id === itemId) {
+        chatDrawer.value.item.auto_reply_enabled = enabled;
+      }
+      if (itemActionSheet.value.item && itemActionSheet.value.item.item_id === itemId) {
+        itemActionSheet.value.item.auto_reply_enabled = enabled;
+      }
+    }
+
+    async function toggleItemAutoReply(item) {
+      if (!item || !item.item_id) return;
+      const id = item.item_id;
+      if (itemAutoReplyBusyMap.value[id]) return;
+      const next = item.auto_reply_enabled === false;
+      itemAutoReplyBusyMap.value = { ...itemAutoReplyBusyMap.value, [id]: true };
+      const code = (chatDrawer.value.visible && chatDrawer.value.channel) || activeChannelCode.value;
+      try {
+        const res = await api(
+          `/api/channels/${encodeURIComponent(code)}/items/${encodeURIComponent(id)}/auto-reply`,
+          { method: 'PATCH', body: JSON.stringify({ enabled: next }) }
+        );
+        const isOn = !!res.enabled;
+        _syncItemAutoReplyInState(id, isOn);
+        showToast(
+          isOn
+            ? (res.scanned > 0 ? `本品自动回复已开启，正在处理 ${res.scanned} 条未读咨询` : '本品自动回复已开启')
+            : '本品自动回复已暂停'
+        );
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        const copy = { ...itemAutoReplyBusyMap.value };
+        delete copy[id];
+        itemAutoReplyBusyMap.value = copy;
+      }
+    }
+
+    function autoReplyOutcomeLabel(outcome) {
+      const map = {
+        sent: '已自动回复',
+        abstained: '主动放弃',
+        blocked_guard: '规则拦截',
+        aborted_changed: '发前变化',
+        send_failed: '发送失败',
+      };
+      return map[outcome] || outcome || '-';
+    }
+
+    function autoReplyOutcomeClass(outcome) {
+      if (outcome === 'sent') return 'pill-green';
+      if (outcome === 'abstained') return 'pill-gray';
+      if (outcome === 'aborted_changed') return 'pill-amber';
+      return 'pill-red';
+    }
+
+    function itemAutoReplySkipHint(item) {
+      if (!autoReplyEnabled.value) {
+        return '全店自动回复总开关已暂停，可在「我的」页重新开启。';
+      }
+      if (!item) return '';
+      if (item.auto_reply_enabled === false) {
+        return '本品已单独暂停自动回复，买家咨询将留给您手动处理。';
+      }
+      if (!item.linked_listing_id || item.link_mode === 'unlinked' || item.link_mode === 'removed') {
+        return '该商品未关联有效选品库记录，为防误报价已跳过自动回复。';
+      }
+      if (item.off_promotion_alert || (item.upstream_status && item.upstream_status !== 'online')) {
+        return '上游货源活动失效或暂不可用，AI 已自动停回保护安全。';
+      }
+      return '';
+    }
+
+    function lastLogBrief(summary) {
+      const last = summary && summary.last_log;
+      if (!last) return '';
+      return last.final_reply_text || last.generated_reply || last.outcome_reason || '';
+    }
+
+    async function loadItemAutoReplyLogs({ silent = false } = {}) {
+      const item = chatDrawer.value.item;
+      if (!item || !item.item_id) return;
+      if (!silent) chatDrawer.value.logsLoading = true;
+      try {
+        const code = chatDrawer.value.channel || activeChannelCode.value;
+        const outcome = chatDrawer.value.logsOutcome || 'all';
+        const res = await api(
+          `/api/channels/${encodeURIComponent(code)}/auto-reply/logs?external_item_id=${encodeURIComponent(item.item_id)}&outcome=${encodeURIComponent(outcome)}&limit=60`
+        );
+        if (chatDrawer.value.item && chatDrawer.value.item.item_id === item.item_id) {
+          chatDrawer.value.logs = res.logs || [];
+        }
+      } catch (e) {
+        if (!silent) showToast(e.message);
+      } finally {
+        chatDrawer.value.logsLoading = false;
       }
     }
 
@@ -1898,6 +2090,7 @@ createApp({
     function handlePopState() {
       history.pushState({ page: 'workbench' }, '', location.href);
       if (zoomImageUrl.value) { zoomImageUrl.value = ''; return; }
+      if (itemActionSheet.value.visible) { closeItemActionSheet(); return; }
       if (chatDrawer.value.visible) { closeItemChat(); return; }
       if (confirmModal.value.visible) { closeConfirmModal(); return; }
       if (jobDetailModal.value.visible) { jobDetailModal.value.visible = false; return; }
@@ -1958,6 +2151,21 @@ createApp({
       channels,
       activeChannelCode,
       activeChannel,
+      autoReplyEnabled,
+      autoReplyBusy,
+      itemAutoReplyBusyMap,
+      itemActionSheet,
+      hasMsgSellingItems,
+      toggleAutoReply,
+      toggleItemAutoReply,
+      openItemActionSheet,
+      closeItemActionSheet,
+      switchChatDrawerTab,
+      loadItemAutoReplyLogs,
+      itemAutoReplySkipHint,
+      lastLogBrief,
+      autoReplyOutcomeLabel,
+      autoReplyOutcomeClass,
       channelBusy,
       isChannelSyncing,
       reconcilePreviewLoading,

@@ -47,12 +47,13 @@ def _parse_utc_dt(value: Any) -> Optional[datetime]:
 
 
 class WorkbenchRepository:
-    # 工作台自有 5 张核心表
+    # 工作台自有核心表
     USERS_COL = "xy_users"
     LISTINGS_COL = "xy_listings"
     CHANNELS_COL = "xy_channels"
     CHANNEL_ITEMS_COL = "xy_channel_items"
     JOBS_COL = "xy_channel_jobs"
+    AUTO_REPLY_LOGS_COL = "xy_auto_reply_logs"
 
     FAVORITES_COL = "favorites"
     PRODUCTS_COL = "products"
@@ -91,6 +92,10 @@ class WorkbenchRepository:
     @property
     def jobs_col(self):
         return self.db.get_collection(self.JOBS_COL)
+
+    @property
+    def auto_reply_logs_col(self):
+        return self.db.get_collection(self.AUTO_REPLY_LOGS_COL)
 
     @property
     def favorites_col(self):
@@ -136,6 +141,8 @@ class WorkbenchRepository:
             )
             self.jobs_col.create_index([("job_id", 1)], unique=True)
             self.jobs_col.create_index([("owner", 1), ("channel", 1), ("created_at", -1)])
+            self.auto_reply_logs_col.create_index([("owner", 1), ("channel", 1), ("created_at", -1)])
+            self.auto_reply_logs_col.create_index([("owner", 1), ("channel", 1), ("cid", 1), ("trigger_message_id", 1)])
             self._indexes_ready = True
             self.migrate_legacy_channel_docs()
             return True
@@ -628,6 +635,7 @@ class WorkbenchRepository:
             "im_message": "",
             "im_error_code": "",
             "im_last_sync_at": None,
+            "auto_reply_enabled": True,
             "group_counts": {},
             "synced_at": None,
             "created_at": now,
@@ -639,6 +647,19 @@ class WorkbenchRepository:
             upsert=True,
         )
         return self.get_channel_account(flt["owner"], flt["channel"]) or {}
+
+    def is_auto_reply_enabled(self, owner: str, channel: str) -> bool:
+        doc = self.get_channel_account(owner, channel)
+        if not isinstance(doc, dict) or "auto_reply_enabled" not in doc or doc.get("auto_reply_enabled") is None:
+            return True
+        return bool(doc.get("auto_reply_enabled"))
+
+    def set_auto_reply_enabled(self, owner: str, channel: str, enabled: bool) -> Dict[str, Any]:
+        return self.upsert_channel_account(
+            owner,
+            channel,
+            {"auto_reply_enabled": bool(enabled), "updated_at": datetime.now(timezone.utc)},
+        )
 
     # =========================================================================
     # 渠道商品实体仓储 (xy_channel_items: 每件渠道商品独立文档，下架改状态不删记录)
@@ -688,6 +709,7 @@ class WorkbenchRepository:
             "downshelved_at": None,
             "last_synced_at": None,
             "sync_order": 0,
+            "auto_reply_enabled": True,
             "conversations": [],
             "conversation_count": 0,
             "unread_message_count": 0,
@@ -1063,6 +1085,11 @@ class WorkbenchRepository:
             m["image_url"] = str(m.get("image_url") or "")
             m["delivery_status"] = str(m.get("delivery_status") or "sent")
             m["error"] = str(m.get("error") or "")
+            rs = str(m.get("reply_source") or "").strip()
+            if rs:
+                m["reply_source"] = rs
+            else:
+                m.pop("reply_source", None)
             return m
 
         for raw in list(existing_msgs or []) + list(incoming_msgs or []):
@@ -1080,7 +1107,10 @@ class WorkbenchRepository:
             if hit_idx is not None:
                 prev = merged[hit_idx]
                 if prev.get("delivery_status") == "sending" or item.get("delivery_status") == "sent":
-                    merged[hit_idx] = {**prev, **item}
+                    combined = {**prev, **item}
+                    if not item.get("reply_source") and prev.get("reply_source"):
+                        combined["reply_source"] = prev["reply_source"]
+                    merged[hit_idx] = combined
             else:
                 idx = len(merged)
                 merged.append(item)
@@ -1194,6 +1224,7 @@ class WorkbenchRepository:
                     "has_gap": bool(inc.get("has_gap", False)),
                     "last_message_preview": preview[:120],
                     "last_message_at": eff_dt,
+                    "auto_handled_msg_id": str(prev.get("auto_handled_msg_id") or ""),
                     "messages": merged_msgs,
                     "updated_at": now,
                 }
@@ -1298,6 +1329,179 @@ class WorkbenchRepository:
                 ext_id,
                 set_fields=summary_fields,
             )
+
+    def mark_conv_auto_handled(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+        cid: str,
+        message_id: str,
+    ) -> bool:
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        clean_cid = str(cid or "").strip()
+        clean_mid = str(message_id or "").strip()
+        if not (clean_owner and clean_ch and ext_id and clean_cid and clean_mid):
+            return False
+        with self._conv_lock:
+            existing_doc = self.get_channel_item(clean_owner, clean_ch, ext_id)
+            if not existing_doc:
+                return False
+            convs = [deepcopy(c) for c in (existing_doc.get("conversations") or []) if isinstance(c, dict)]
+            target = next((c for c in convs if str(c.get("cid") or "") == clean_cid), None)
+            if target is None:
+                return False
+            target["auto_handled_msg_id"] = clean_mid
+            now = datetime.now(timezone.utc)
+            self._upsert_channel_item(
+                clean_owner,
+                clean_ch,
+                ext_id,
+                set_fields={"conversations": convs, "updated_at": now},
+            )
+            return True
+
+    @staticmethod
+    def is_item_auto_reply_enabled(item_doc: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(item_doc, dict):
+            return False
+        val = item_doc.get("auto_reply_enabled")
+        if val is None:
+            return True
+        return bool(val)
+
+    def set_channel_item_auto_reply(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+        enabled: bool,
+    ) -> Optional[Dict[str, Any]]:
+        self.ensure_indexes()
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        clean_ext_id = str(external_item_id or "").strip()
+        if not clean_owner or not clean_ch or not clean_ext_id:
+            return None
+        existing = self.get_channel_item(clean_owner, clean_ch, clean_ext_id)
+        if not existing:
+            return None
+        now = datetime.now(timezone.utc)
+        self.channel_items_col.update_one(
+            {
+                "owner": clean_owner,
+                "channel": clean_ch,
+                "external_item_id": clean_ext_id,
+            },
+            {
+                "$set": {
+                    "auto_reply_enabled": bool(enabled),
+                    "updated_at": now,
+                }
+            },
+        )
+        return self.get_channel_item(clean_owner, clean_ch, clean_ext_id)
+
+    def insert_auto_reply_log(self, log_doc: Dict[str, Any]) -> Dict[str, Any]:
+        self.ensure_indexes()
+        stored = deepcopy(log_doc)
+        stored.setdefault("created_at", datetime.now(timezone.utc))
+        self.auto_reply_logs_col.insert_one(stored)
+        stored.pop("_id", None)
+        return stored
+
+    def list_auto_reply_logs(
+        self,
+        owner: str,
+        channel: str,
+        *,
+        external_item_id: Optional[str] = None,
+        outcome: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        self.ensure_indexes()
+        query: Dict[str, Any] = {
+            "owner": str(owner or "").strip(),
+            "channel": str(channel or "").strip().lower(),
+        }
+        clean_ext_id = str(external_item_id or "").strip()
+        if clean_ext_id:
+            query["external_item_id"] = clean_ext_id
+        clean_outcome = str(outcome or "").strip()
+        if clean_outcome and clean_outcome != "all":
+            query["outcome"] = clean_outcome
+        safe_limit = max(1, min(200, int(limit or 50)))
+        cursor = (
+            self.auto_reply_logs_col.find(query, {"_id": 0})
+            .sort([("created_at", -1)])
+            .limit(safe_limit)
+        )
+        return [dict(d) for d in cursor if isinstance(d, dict)]
+
+    def get_item_auto_reply_summaries(
+        self,
+        owner: str,
+        channel: str,
+        external_item_ids: Sequence[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        self.ensure_indexes()
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        clean_ids = list({str(i or "").strip() for i in external_item_ids if str(i or "").strip()})
+        if not clean_owner or not clean_ch or not clean_ids:
+            return {}
+        cursor = (
+            self.auto_reply_logs_col.find(
+                {
+                    "owner": clean_owner,
+                    "channel": clean_ch,
+                    "external_item_id": {"$in": clean_ids},
+                },
+                {"_id": 0},
+            )
+            .sort([("created_at", -1)])
+        )
+        summaries: Dict[str, Dict[str, Any]] = {}
+        for doc in cursor:
+            if not isinstance(doc, dict):
+                continue
+            ext_id = str(doc.get("external_item_id") or "").strip()
+            if not ext_id:
+                continue
+            entry = summaries.get(ext_id)
+            if entry is None:
+                bmsgs = doc.get("buyer_messages") or []
+                last_bmsg = ""
+                if isinstance(bmsgs, list) and bmsgs:
+                    tail = bmsgs[-1]
+                    last_bmsg = str(tail.get("text") or "") if isinstance(tail, dict) else str(tail or "")
+                entry = {
+                    "total_count": 0,
+                    "sent_count": 0,
+                    "abstained_count": 0,
+                    "blocked_count": 0,
+                    "last_log": {
+                        "outcome": str(doc.get("outcome") or ""),
+                        "outcome_reason": str(doc.get("outcome_reason") or doc.get("llm_reason") or ""),
+                        "peer_nick": str(doc.get("peer_nick") or doc.get("peer_user_id") or ""),
+                        "last_buyer_text": last_bmsg,
+                        "final_reply_text": str(doc.get("final_reply_text") or ""),
+                        "generated_reply": str(doc.get("generated_reply") or ""),
+                        "created_at": doc.get("created_at"),
+                    },
+                }
+                summaries[ext_id] = entry
+            entry["total_count"] += 1
+            outcome = str(doc.get("outcome") or "").strip()
+            if outcome == "sent":
+                entry["sent_count"] += 1
+            elif outcome == "abstained":
+                entry["abstained_count"] += 1
+            elif outcome in ("blocked_guard", "aborted_changed", "send_failed"):
+                entry["blocked_count"] += 1
+        return summaries
 
     # =========================================================================
     # 渠道后台异步任务仓储 (xy_channel_jobs)

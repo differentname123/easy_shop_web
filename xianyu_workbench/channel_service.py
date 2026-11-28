@@ -70,6 +70,102 @@ def _live_price_of(product_doc: Optional[Dict[str, Any]]) -> Tuple[str, Optional
         return "online", None
 
 
+def build_listing_lookup(
+    listings: Sequence[Dict[str, Any]],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], List[Tuple[str, Dict[str, Any]]]]:
+    """构建选品库 ID 与规范化标题查找索引（SSOT，供在售列表与自动回复共用）。"""
+    by_id: Dict[str, Dict[str, Any]] = {}
+    by_norm_title: Dict[str, Dict[str, Any]] = {}
+    listing_norms: List[Tuple[str, Dict[str, Any]]] = []
+    for lst in listings:
+        lid = str(lst.get("listing_id") or "").strip()
+        if lid:
+            by_id[lid] = lst
+        nt = _norm_title(lst.get("title"))
+        if nt:
+            by_norm_title.setdefault(nt, lst)
+            listing_norms.append((nt, lst))
+    return by_id, by_norm_title, listing_norms
+
+
+def match_channel_item_listing(
+    entry: Dict[str, Any],
+    *,
+    by_id: Dict[str, Dict[str, Any]],
+    by_norm_title: Dict[str, Dict[str, Any]],
+    listing_norms: Sequence[Tuple[str, Dict[str, Any]]],
+    hist_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[Optional[Dict[str, Any]], str, str]:
+    """解析渠道商品关联的选品文档、关联方式与 listing_id。"""
+    explicit_lid = str(entry.get("listing_id") or "").strip()
+    if explicit_lid:
+        if explicit_lid in by_id:
+            return by_id[explicit_lid], "manual", explicit_lid
+        # 曾由工作台发布或关联，现已移出选品库（dismissed）或记录已清理，仍保留溯源以便同步精准下架
+        linked_lst = (hist_by_id or {}).get(explicit_lid)
+        return linked_lst, "removed", explicit_lid
+
+    ext_norm = _norm_title(entry.get("title"))
+    if ext_norm:
+        linked_lst: Optional[Dict[str, Any]] = None
+        if ext_norm in by_norm_title:
+            linked_lst = by_norm_title[ext_norm]
+        elif len(ext_norm) >= 10:
+            for lnorm, lst in listing_norms:
+                if len(lnorm) >= 10 and (ext_norm in lnorm or lnorm in ext_norm):
+                    linked_lst = lst
+                    break
+        if linked_lst is not None:
+            resolved_lid = str(linked_lst.get("listing_id") or "").strip()
+            if resolved_lid:
+                return linked_lst, "auto_title", resolved_lid
+    return None, "unlinked", ""
+
+
+def resolve_channel_item_context(
+    repo: WorkbenchRepository,
+    owner: str,
+    item_doc: Dict[str, Any],
+) -> Dict[str, Any]:
+    """解析单件渠道商品关联的在售选品与上游商品实时状态。"""
+    explicit_lid = str(item_doc.get("listing_id") or "").strip()
+    active_listings = (
+        [x for x in [repo.get_listing_by_id(owner, explicit_lid)] if x and _normalize_listing_status(x.get("status")) != "dismissed"]
+        if explicit_lid
+        else repo.list_all_active_listings(owner)
+    )
+    by_id, by_norm_title, listing_norms = build_listing_lookup(active_listings)
+    hist_by_id = repo.batch_get_listings_by_ids(owner, [explicit_lid]) if explicit_lid and explicit_lid not in by_id else {}
+    linked_lst, link_mode, resolved_lid = match_channel_item_listing(
+        item_doc,
+        by_id=by_id,
+        by_norm_title=by_norm_title,
+        listing_norms=listing_norms,
+        hist_by_id=hist_by_id,
+    )
+    if linked_lst is None or link_mode == "removed":
+        return {
+            "listing": None,
+            "listing_id": resolved_lid,
+            "link_mode": link_mode,
+            "product": None,
+            "upstream_status": "removed" if link_mode == "removed" else "unlinked",
+            "upstream_live_price": None,
+        }
+    plat = normalize_platform(linked_lst.get("platform"))
+    pid = clean_id(linked_lst.get("product_id"))
+    prod = repo.get_product_one(plat, pid) if (plat and pid) else None
+    up_status, up_price = _live_price_of(prod)
+    return {
+        "listing": linked_lst,
+        "listing_id": resolved_lid,
+        "link_mode": link_mode,
+        "product": prod,
+        "upstream_status": up_status,
+        "upstream_live_price": up_price,
+    }
+
+
 class ChannelService:
     """隔离具体销售平台的账户绑定、状态检测、在售同步、手动上下架与选品库对齐。"""
 
@@ -127,19 +223,11 @@ class ChannelService:
         self,
         owner: str,
         raw_items: Sequence[Dict[str, Any]],
+        *,
+        channel_code: str = "",
     ) -> List[Dict[str, Any]]:
         listings = self.repo.list_all_active_listings(owner)
-        by_id: Dict[str, Dict[str, Any]] = {}
-        by_norm_title: Dict[str, Dict[str, Any]] = {}
-        listing_norms: List[Tuple[str, Dict[str, Any]]] = []
-        for lst in listings:
-            lid = str(lst.get("listing_id") or "").strip()
-            if lid:
-                by_id[lid] = lst
-            nt = _norm_title(lst.get("title"))
-            if nt:
-                by_norm_title.setdefault(nt, lst)
-                listing_norms.append((nt, lst))
+        by_id, by_norm_title, listing_norms = build_listing_lookup(listings)
 
         missing_explicit_lids: List[str] = []
         for entry in raw_items:
@@ -158,42 +246,34 @@ class ChannelService:
             ext_id = str(entry.get("external_item_id") or entry.get("item_id") or "").strip()
             if not ext_id:
                 continue
-            linked_lst: Optional[Dict[str, Any]] = None
-            link_mode = "unlinked"
-            resolved_lid = ""
-
-            explicit_lid = str(entry.get("listing_id") or "").strip()
-            if explicit_lid:
-                if explicit_lid in by_id:
-                    linked_lst = by_id[explicit_lid]
-                    link_mode = "manual"
-                    resolved_lid = explicit_lid
-                else:
-                    # 曾由工作台发布或关联，现已移出选品库（dismissed）或记录已清理，仍保留溯源以便同步精准下架
-                    linked_lst = hist_by_id.get(explicit_lid)
-                    link_mode = "removed"
-                    resolved_lid = explicit_lid
-            else:
-                ext_norm = _norm_title(entry.get("title"))
-                if ext_norm:
-                    if ext_norm in by_norm_title:
-                        linked_lst = by_norm_title[ext_norm]
-                        link_mode = "auto_title"
-                    elif len(ext_norm) >= 10:
-                        for lnorm, lst in listing_norms:
-                            if len(lnorm) >= 10 and (ext_norm in lnorm or lnorm in ext_norm):
-                                linked_lst = lst
-                                link_mode = "auto_title"
-                                break
-                    if linked_lst is not None:
-                        resolved_lid = str(linked_lst.get("listing_id") or "").strip()
-
+            linked_lst, link_mode, resolved_lid = match_channel_item_listing(
+                entry,
+                by_id=by_id,
+                by_norm_title=by_norm_title,
+                listing_norms=listing_norms,
+                hist_by_id=hist_by_id,
+            )
             if resolved_lid:
                 matched_pairs[ext_id] = (linked_lst, link_mode, resolved_lid)
                 if linked_lst is not None:
                     keys.append((linked_lst.get("platform"), linked_lst.get("product_id")))
 
         prod_map = self.repo.batch_get_products(keys) if keys else {}
+        ids_by_channel: Dict[str, List[str]] = {}
+        for raw_entry in raw_items:
+            eid = str(raw_entry.get("external_item_id") or raw_entry.get("item_id") or "").strip()
+            ch_key = str(channel_code or raw_entry.get("channel") or "xianyu").strip().lower()
+            if eid and ch_key:
+                ids_by_channel.setdefault(ch_key, []).append(eid)
+        ar_summaries: Dict[str, Dict[str, Any]] = {}
+        for ch_key, eids in ids_by_channel.items():
+            for eid, summary in self.repo.get_item_auto_reply_summaries(owner, ch_key, eids).items():
+                formatted = dict(summary)
+                if isinstance(formatted.get("last_log"), dict):
+                    last = dict(formatted["last_log"])
+                    last["created_at"] = _iso_utc(last.get("created_at"))
+                    formatted["last_log"] = last
+                ar_summaries[eid] = formatted
 
         decorated: List[Dict[str, Any]] = []
         for raw_entry in raw_items:
@@ -230,6 +310,14 @@ class ChannelService:
                 ),
                 "last_message_preview": str((latest_conv or {}).get("last_message_preview") or ""),
                 "has_message_gap": any(bool(c.get("has_gap")) for c in raw_convs),
+                "auto_reply_enabled": self.repo.is_item_auto_reply_enabled(raw_entry),
+                "auto_reply_summary": ar_summaries.get(ext_id) or {
+                    "total_count": 0,
+                    "sent_count": 0,
+                    "abstained_count": 0,
+                    "blocked_count": 0,
+                    "last_log": None,
+                },
             }
             pair = matched_pairs.get(ext_id)
             if not pair:
@@ -324,7 +412,7 @@ class ChannelService:
         account_doc: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
         raw_items = self.repo.list_channel_items(owner, channel_code)
-        decorated = self._decorate_channel_items(owner, raw_items)
+        decorated = self._decorate_channel_items(owner, raw_items, channel_code=channel_code)
         online_items = [x for x in decorated if x["status"] == "online"]
         abnormal_items = [x for x in decorated if x["status"] == "abnormal"]
         downshelf_items = sorted(
@@ -375,6 +463,11 @@ class ChannelService:
             "im_message": im_message,
             "im_error_code": im_error_code,
             "im_last_sync_at": im_last_sync_at,
+            "auto_reply_enabled": (
+                True
+                if "auto_reply_enabled" not in doc or doc.get("auto_reply_enabled") is None
+                else bool(doc.get("auto_reply_enabled"))
+            ),
         }
 
     def _build_selling_payload(
@@ -612,7 +705,7 @@ class ChannelService:
             page=page,
             page_size=page_size,
         )
-        items = self._decorate_channel_items(owner, rows)
+        items = self._decorate_channel_items(owner, rows, channel_code=adapter.channel_code)
         counts = self.repo.get_channel_item_counts(owner, adapter.channel_code)
         account_doc = self.repo.get_channel_account(owner, adapter.channel_code) or {}
         safe_page = max(1, int(page or 1))
@@ -642,7 +735,7 @@ class ChannelService:
         doc = self.repo.get_channel_item(owner, adapter.channel_code, ext_id)
         if not doc or doc.get("status") == "pending":
             raise HTTPException(status_code=404, detail="渠道商品不存在")
-        return self._decorate_channel_items(owner, [doc])[0]
+        return self._decorate_channel_items(owner, [doc], channel_code=adapter.channel_code)[0]
 
     def link_selling_item(
         self,

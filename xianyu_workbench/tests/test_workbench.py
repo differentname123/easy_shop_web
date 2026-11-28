@@ -3875,6 +3875,1173 @@ def test_im_image_reply_endpoint_live_probe_and_isolation(tmp_path):
         assert selling["im_last_sync_at"] == live_probe_ts
 
 
+def _seed_auto_reply_env(tmp_path, ai_fn):
+    db = _MemoryDB()
+    cfg = WorkbenchConfig(
+        auth_secret="test_secret_autoreply_123",
+        data_dir=tmp_path / "data",
+        screenshot_dir=tmp_path / "data" / "eval_screenshots",
+        upload_dir=tmp_path / "data" / "uploads",
+        publish_fail_dir=tmp_path / "data" / "publish_failures",
+        channel_profiles_dir=tmp_path / "data" / "channel_profiles",
+        deal_image_dir=tmp_path / "deal_images",
+    )
+    for d in (cfg.screenshot_dir, cfg.upload_dir, cfg.publish_fail_dir, cfg.channel_profiles_dir, cfg.deal_image_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    repo = WorkbenchRepository(db)
+    repo.ensure_indexes()
+    svc = WorkbenchService(repo, cfg, ai_generator=_default_offline_ai)
+    registry = ChannelRegistry()
+    adapter = _FakeChannelAdapter(cfg.channel_profiles_dir, auto_publish=True, auto_downshelf=True)
+    adapter.capabilities = ChannelCapabilities(
+        qr_login=True,
+        status_check=True,
+        sync_selling=True,
+        auto_publish=True,
+        auto_downshelf=True,
+        im_messaging=True,
+    )
+    adapter.online_state = True
+    registry.register(adapter)
+
+    ws_holder: Dict[str, _FakeLwpWebSocket] = {}
+
+    def _mint_ok(_dir: str) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "user_id": "my_uid_1",
+            "nickname": "掌柜测试",
+            "access_token": "tok_ar_1",
+            "device_id": "dev_ar",
+            "app_key": "444e9908a51d1cb236a27862abc769c9",
+            "expired_ms": 86400000,
+            "ding_ua": "TestDingUA",
+        }
+
+    async def _connect_ok(_headers):
+        ws = _FakeLwpWebSocket(my_uid="my_uid_1", send_mode="ok")
+        now_ms = int(time.time() * 1000) - 3600_000  # 1小时前发送，模拟服务宕机重启后仍在1天内
+        ws.modify_time_ms = now_ms
+        ws.peer_msgs[0]["message"]["createAt"] = now_ms
+        ws.peer_msgs[0]["message"]["content"] = _make_b64_text_content("在吗，这个包邮吗？")
+        ws.peer_msgs[0]["message"]["extension"]["reminderContent"] = "在吗，这个包邮吗？"
+        ws_holder["ws"] = ws
+        return ws
+
+    hub = XianyuIMHub(mint_fn=_mint_ok, ws_connect_fn=_connect_ok, send_delay_range=(0.0, 0.0), min_send_interval_sec=0.0)
+    ch_svc = ChannelService(repo, registry, inter_item_delay_range=(0.0, 0.0))
+
+    from xianyu_workbench.auto_reply import AutoReplyService
+
+    im_ref: Dict[str, ChannelIMService] = {}
+    ar_svc = AutoReplyService(
+        repo,
+        send_reply_fn=lambda owner, ch, ext_id, cid, text: im_ref["svc"].send_item_reply(
+            owner, ch, ext_id, cid, text, reply_source="auto"
+        ),
+        sync_now_fn=lambda owner, ch: hub.sync_now(f"{ch}::{owner}"),
+        ai_generator=ai_fn,
+        min_reply_delay_sec=0.0,
+    )
+    im_svc = ChannelIMService(repo, registry, hub=hub, auto_start=True, auto_reply_service=ar_svc)
+    im_ref["svc"] = im_svc
+    job_runner = ChannelJobRunner(repo, ch_svc)
+    app = create_app(
+        cfg,
+        db=db,
+        service=svc,
+        channel_registry=registry,
+        channel_service=ch_svc,
+        job_runner=job_runner,
+        im_service=im_svc,
+    )
+    return db, cfg, repo, svc, registry, ch_svc, im_svc, ar_svc, hub, ws_holder, app
+
+
+def test_auto_reply_context_sanitization_and_eligibility_guards(tmp_path):
+    from xianyu_workbench.auto_reply import AutoReplyService, build_reply_context
+
+    captured_prompts = []
+    sent_calls = []
+
+    def _fake_ai(prompt: str) -> Dict[str, Any]:
+        captured_prompts.append(prompt)
+        return {
+            "status": "✅ 成功",
+            "content": json.dumps({"reply": "在的，12盒装非偏远包邮的", "reason": "商品背景已明确规格和包邮"}, ensure_ascii=False),
+            "metrics": {"model_used": "fake-flash"},
+        }
+
+    db = _MemoryDB()
+    repo = WorkbenchRepository(db)
+    repo.ensure_indexes()
+    repo.upsert_channel_account("seller_x", "xianyu", {"bound": True, "online": True, "im_state": "online", "account_id": "my_1"})
+
+    # 上游商品含敏感平台词与内部凑单逻辑，必须严格脱敏且剔除 tutorial_text/price_logic
+    db.cols["products"].insert_one({
+        "platform": "pdd",
+        "product_id": "p_100",
+        "name": "拼多多百亿补贴XX纯牛奶250ml*12盒",
+        "brand": "XX乳业",
+        "category": "乳制品",
+        "mall_name": "XX拼多多官方旗舰店",
+        "activity_price": 25.0,
+        "is_off_promotion": False,
+        "specs": [{"label": "规格", "value": "250ml*12盒"}, {"label": "店铺名称", "value": "拼多多自营"}],
+        "format_info": {"p_100_0": {"core_entities": [{"brand": "XX", "name": "纯牛奶", "spec": "12盒"}]}},
+        "deal_info": {
+            "is_deal_tip": True,
+            "deal_price": 24.5,
+            "card_highlight": "拼多多旗舰店直发新鲜日期",
+            "tutorial_text": "先领拼多多10元券再去凑单",
+            "price_logic": "淘宝百亿补贴凑单2件",
+        },
+    })
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db.cols["listings_unused"] = _MemoryCollection()
+    repo.upsert_listing(
+        "seller_x",
+        "pdd",
+        "p_100",
+        set_fields={"updated_at": now},
+        set_on_insert={
+            "listing_id": "lst_100",
+            "owner": "seller_x",
+            "platform": "pdd",
+            "product_id": "p_100",
+            "status": "ready",
+            "title": "XX纯牛奶250ml*12盒全新",
+            "description": "全新未拆封，日期新鲜。",
+            "template_ids": ["direct_fast", "no_refund"],
+            "price": 32.0,
+            "images": [{"url": "https://img.example.com/1.jpg", "origin": "official"}],
+            "created_at": now,
+        },
+    )
+    repo.record_channel_publication(
+        "seller_x",
+        "xianyu",
+        listing_id="lst_100",
+        external_item_id="xy_100",
+        item_url="https://www.goofish.com/item?id=xy_100",
+        title="XX纯牛奶250ml*12盒全新",
+        price="32.00",
+    )
+
+    def _send_fn(owner, ch, ext_id, cid, text):
+        sent_calls.append((owner, ch, ext_id, cid, text))
+        repo.append_channel_item_message(
+            owner,
+            ch,
+            ext_id,
+            cid,
+            {
+                "message_id": f"auto_srv_{len(sent_calls)}",
+                "client_uuid": f"auto_uuid_{len(sent_calls)}",
+                "sender": "me",
+                "msg_type": "text",
+                "text": text,
+                "created_at": datetime.datetime.now(datetime.timezone.utc),
+                "delivery_status": "sent",
+                "reply_source": "auto",
+            },
+        )
+        return {"ok": True, "delivery_status": "sent"}
+
+    ar = AutoReplyService(repo, send_reply_fn=_send_fn, ai_generator=_fake_ai, min_reply_delay_sec=0.0)
+    try:
+        # 1. 验证上下文脱敏：绝不出现拼多多/淘宝/凑单教程
+        ctx = build_reply_context(
+            repo.get_channel_item("seller_x", "xianyu", "xy_100"),
+            repo.get_listing_by_id("seller_x", "lst_100"),
+            repo.get_product_one("pdd", "p_100"),
+            {"messages": [{"sender": "peer", "msg_type": "text", "text": "在吗"}]},
+        )
+        ctx_str = json.dumps(ctx, ensure_ascii=False)
+        assert "拼多多" not in ctx_str and "淘宝" not in ctx_str and "凑单" not in ctx_str
+        assert "250ml*12盒" in ctx_str and "微利走量" in ctx_str and "官方旗舰店" in ctx_str
+
+        # 2. 正常 1 小时内待回复文本 -> 成功自动回复，并写复盘日志
+        msg_1h = now - datetime.timedelta(hours=1)
+        repo.upsert_channel_item_conversations(
+            "seller_x",
+            "xianyu",
+            "xy_100",
+            conversations=[{
+                "cid": "cid_ok",
+                "peer_user_id": "buyer_1",
+                "peer_nick": "买家A",
+                "unread_count": 1,
+                "last_message_at": msg_1h,
+                "messages": [{"message_id": "m_1", "sender": "peer", "msg_type": "text", "text": "几盒装，包邮吗？", "created_at": msg_1h}],
+            }],
+        )
+        assert ar.process_conversation("seller_x", "xianyu", "xy_100", "cid_ok") == "sent"
+        assert len(sent_calls) == 1
+        assert "12盒" in sent_calls[0][4]
+
+        # 3. 同一条对话同步回流（无 reply_source）后，_merge_conv_messages 保留 reply_source="auto"；买家再追问仍可继续自动回复
+        msg_now = datetime.datetime.now(datetime.timezone.utc)
+        repo.upsert_channel_item_conversations(
+            "seller_x",
+            "xianyu",
+            "xy_100",
+            conversations=[{
+                "cid": "cid_ok",
+                "peer_user_id": "buyer_1",
+                "peer_nick": "买家A",
+                "unread_count": 1,
+                "last_message_at": msg_now,
+                "messages": [
+                    {"message_id": "m_1", "sender": "peer", "msg_type": "text", "text": "几盒装，包邮吗？", "created_at": msg_1h},
+                    {"message_id": "auto_srv_1", "client_uuid": "auto_uuid_1", "sender": "me", "msg_type": "text", "text": "在的，12盒装非偏远包邮的", "created_at": msg_now},
+                    {"message_id": "m_2", "sender": "peer", "msg_type": "text", "text": "全新未拆的吧？", "created_at": msg_now},
+                ],
+            }],
+        )
+        assert ar.process_conversation("seller_x", "xianyu", "xy_100", "cid_ok") == "sent"
+        assert len(sent_calls) == 2
+
+        # 4. 超过 1 天（25小时前）的消息 -> 跳过不回
+        old_dt = now - datetime.timedelta(hours=25)
+        repo.upsert_channel_item_conversations(
+            "seller_x",
+            "xianyu",
+            "xy_100",
+            conversations=[{
+                "cid": "cid_old",
+                "peer_user_id": "buyer_old",
+                "peer_nick": "旧买家",
+                "unread_count": 1,
+                "last_message_at": old_dt,
+                "messages": [{"message_id": "m_old", "sender": "peer", "msg_type": "text", "text": "在吗", "created_at": old_dt}],
+            }],
+        )
+        assert ar.process_conversation("seller_x", "xianyu", "xy_100", "cid_old") == "message_older_than_1d"
+        assert len(sent_calls) == 2
+
+        # 5. 会话中出现非纯文本（图片）-> 跳过并记 blocked_guard
+        repo.upsert_channel_item_conversations(
+            "seller_x",
+            "xianyu",
+            "xy_100",
+            conversations=[{
+                "cid": "cid_img",
+                "peer_user_id": "buyer_img",
+                "peer_nick": "发图买家",
+                "unread_count": 1,
+                "last_message_at": msg_now,
+                "messages": [
+                    {"message_id": "m_img1", "sender": "peer", "msg_type": "image", "text": "[图片]", "created_at": msg_1h},
+                    {"message_id": "m_img2", "sender": "peer", "msg_type": "text", "text": "看看这个", "created_at": msg_now},
+                ],
+            }],
+        )
+        assert ar.process_conversation("seller_x", "xianyu", "xy_100", "cid_img") == "non_text_peer_message"
+        assert len(sent_calls) == 2
+
+        # 6. 卖家曾手动回复过的会话 -> 拦截不再自动插话
+        repo.upsert_channel_item_conversations(
+            "seller_x",
+            "xianyu",
+            "xy_100",
+            conversations=[{
+                "cid": "cid_human",
+                "peer_user_id": "buyer_h",
+                "peer_nick": "人工买家",
+                "unread_count": 1,
+                "last_message_at": msg_now,
+                "messages": [
+                    {"message_id": "m_h1", "sender": "me", "msg_type": "text", "text": "我帮你查一下", "created_at": msg_1h},
+                    {"message_id": "m_h2", "sender": "peer", "msg_type": "text", "text": "好的谢谢", "created_at": msg_now},
+                ],
+            }],
+        )
+        assert ar.process_conversation("seller_x", "xianyu", "xy_100", "cid_human") == "manual_replied"
+        assert len(sent_calls) == 2
+
+        # 7. 未在工作台记录的外部商品 -> 跳过（同时保持 xy_100 仍在售）
+        repo.upsert_channel_selling(
+            "seller_x",
+            "xianyu",
+            online_items=[
+                {"item_id": "xy_100", "title": "XX纯牛奶250ml*12盒全新", "price": "32.00"},
+                {"item_id": "xy_external_only", "title": "个人闲置旧耳机", "price": "50.00"},
+            ],
+            abnormal_items=[],
+            group_counts={"online": 2, "abnormal": 0, "downshelf": 0},
+            synced_at=now,
+        )
+        repo.upsert_channel_item_conversations(
+            "seller_x",
+            "xianyu",
+            "xy_external_only",
+            conversations=[{
+                "cid": "cid_ext",
+                "peer_user_id": "buyer_ext",
+                "peer_nick": "外部买家",
+                "unread_count": 1,
+                "last_message_at": msg_now,
+                "messages": [{"message_id": "m_ext1", "sender": "peer", "msg_type": "text", "text": "还在吗", "created_at": msg_now}],
+            }],
+        )
+        assert ar.process_conversation("seller_x", "xianyu", "xy_external_only", "cid_ext") == "unlinked_item"
+        assert len(sent_calls) == 2
+
+        # 8. 上游价格倒挂（涨价高于闲鱼价）或失效 -> 拦截
+        db.cols["products"].update_one({"platform": "pdd", "product_id": "p_100"}, {"$set": {"deal_info.deal_price": 40.0}})
+        repo.upsert_channel_item_conversations(
+            "seller_x",
+            "xianyu",
+            "xy_100",
+            conversations=[{
+                "cid": "cid_loss",
+                "peer_user_id": "buyer_loss",
+                "peer_nick": "买家L",
+                "unread_count": 1,
+                "last_message_at": msg_now,
+                "messages": [{"message_id": "m_loss1", "sender": "peer", "msg_type": "text", "text": "有货吗", "created_at": msg_now}],
+            }],
+        )
+        assert ar.process_conversation("seller_x", "xianyu", "xy_100", "cid_loss") == "price_inverted"
+        assert len(sent_calls) == 2
+
+        # 9. 商品已下架 -> 跳过
+        repo.mark_channel_downshelf("seller_x", "xianyu", "xy_100")
+        assert ar.process_conversation("seller_x", "xianyu", "xy_100", "cid_loss") == "item_not_online"
+
+        logs = repo.list_auto_reply_logs("seller_x", "xianyu", limit=20)
+        outcomes = [x["outcome"] for x in logs]
+        assert outcomes.count("sent") == 2
+        assert "blocked_guard" in outcomes
+    finally:
+        ar.shutdown()
+
+
+def test_auto_reply_presend_reverify_burst_and_human_takeover(tmp_path):
+    from xianyu_workbench.auto_reply import AutoReplyService
+
+    db = _MemoryDB()
+    repo = WorkbenchRepository(db)
+    repo.ensure_indexes()
+    repo.upsert_channel_account("seller_r", "xianyu", {"bound": True, "online": True, "im_state": "online", "account_id": "my_r"})
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db.cols["products"].insert_one({
+        "platform": "jd",
+        "product_id": "jd_1",
+        "name": "品牌抽纸20包",
+        "activity_price": 19.9,
+        "is_off_promotion": False,
+    })
+    repo.upsert_listing(
+        "seller_r",
+        "jd",
+        "jd_1",
+        set_fields={"updated_at": now},
+        set_on_insert={
+            "listing_id": "lst_r1",
+            "owner": "seller_r",
+            "platform": "jd",
+            "product_id": "jd_1",
+            "status": "ready",
+            "title": "品牌抽纸20包整箱",
+            "description": "整箱20包，全新未拆。",
+            "template_ids": ["direct_fast"],
+            "price": 25.0,
+            "images": [{"url": "https://img.example.com/p.jpg", "origin": "official"}],
+            "created_at": now,
+        },
+    )
+    repo.record_channel_publication(
+        "seller_r",
+        "xianyu",
+        listing_id="lst_r1",
+        external_item_id="xy_r1",
+        item_url="https://www.goofish.com/item?id=xy_r1",
+        title="品牌抽纸20包整箱",
+        price="25.00",
+    )
+
+    sent_calls = []
+    ai_calls = {"n": 0}
+    mode = {"scenario": "burst"}
+
+    def _ai_dynamic(prompt: str) -> Dict[str, Any]:
+        ai_calls["n"] += 1
+        call_no = ai_calls["n"]
+        if mode["scenario"] == "burst" and call_no == 1:
+            # 模拟生成期间买家紧接着发来第2句
+            t2 = datetime.datetime.now(datetime.timezone.utc)
+            repo.upsert_channel_item_conversations(
+                "seller_r",
+                "xianyu",
+                "xy_r1",
+                conversations=[{
+                    "cid": "cid_burst",
+                    "peer_user_id": "b_r",
+                    "peer_nick": "连发买家",
+                    "unread_count": 2,
+                    "last_message_at": t2,
+                    "messages": [
+                        {"message_id": "mr_1", "sender": "peer", "msg_type": "text", "text": "在吗", "created_at": now},
+                        {"message_id": "mr_2", "sender": "peer", "msg_type": "text", "text": "一箱几包？", "created_at": t2},
+                    ],
+                }],
+            )
+            return {"status": "✅ 成功", "content": json.dumps({"reply": "在的", "reason": "打招呼"}), "metrics": {"model_used": "m1"}}
+        if mode["scenario"] == "burst" and call_no == 2:
+            assert "一箱几包" in prompt
+            return {"status": "✅ 成功", "content": json.dumps({"reply": "在的，整箱20包，非偏远包邮", "reason": "合并回答规格和包邮"}), "metrics": {"model_used": "m1"}}
+        if mode["scenario"] == "human":
+            # 模拟生成期间卖家本人在手机端抢先回复
+            t_me = datetime.datetime.now(datetime.timezone.utc)
+            repo.append_channel_item_message(
+                "seller_r",
+                "xianyu",
+                "xy_r1",
+                "cid_takeover",
+                {
+                    "message_id": "me_phone_1",
+                    "sender": "me",
+                    "msg_type": "text",
+                    "text": "我手机回你了",
+                    "created_at": t_me,
+                    "delivery_status": "sent",
+                },
+            )
+            return {"status": "✅ 成功", "content": json.dumps({"reply": "整箱20包的", "reason": "常规规格"}), "metrics": {"model_used": "m1"}}
+        if mode["scenario"] == "abstain":
+            return {"status": "✅ 成功", "content": json.dumps({"reply": None, "reason": "背景未说明具体保质期"}), "metrics": {"model_used": "m1"}}
+        # compliance blocked test
+        return {"status": "✅ 成功", "content": json.dumps({"reply": "加我vx聊", "reason": "测试拦截"}), "metrics": {"model_used": "m1"}}
+
+    ar = AutoReplyService(
+        repo,
+        send_reply_fn=lambda o, c, e, cid, txt: (sent_calls.append(txt) or {"ok": True}),
+        ai_generator=_ai_dynamic,
+        min_reply_delay_sec=0.0,
+    )
+    try:
+        # 1. 买家连发：作废第1版"在的"，重生成合并回复
+        repo.upsert_channel_item_conversations(
+            "seller_r",
+            "xianyu",
+            "xy_r1",
+            conversations=[{
+                "cid": "cid_burst",
+                "peer_user_id": "b_r",
+                "peer_nick": "连发买家",
+                "unread_count": 1,
+                "last_message_at": now,
+                "messages": [{"message_id": "mr_1", "sender": "peer", "msg_type": "text", "text": "在吗", "created_at": now}],
+            }],
+        )
+        assert ar.process_conversation("seller_r", "xianyu", "xy_r1", "cid_burst") == "sent"
+        assert sent_calls == ["在的，整箱20包，非偏远包邮"]
+
+        # 2. 生成期间人工手机抢答 -> 中止发送
+        mode["scenario"] = "human"
+        repo.upsert_channel_item_conversations(
+            "seller_r",
+            "xianyu",
+            "xy_r1",
+            conversations=[{
+                "cid": "cid_takeover",
+                "peer_user_id": "b_t",
+                "peer_nick": "抢答买家",
+                "unread_count": 1,
+                "last_message_at": now,
+                "messages": [{"message_id": "mt_1", "sender": "peer", "msg_type": "text", "text": "几包", "created_at": now}],
+            }],
+        )
+        assert ar.process_conversation("seller_r", "xianyu", "xy_r1", "cid_takeover") == "aborted_last_not_peer"
+        assert sent_calls == ["在的，整箱20包，非偏远包邮"]
+
+        # 3. 模型主动放弃（reply=null）-> 不发送，记 abstained，同消息不重复触发
+        mode["scenario"] = "abstain"
+        repo.upsert_channel_item_conversations(
+            "seller_r",
+            "xianyu",
+            "xy_r1",
+            conversations=[{
+                "cid": "cid_abs",
+                "peer_user_id": "b_abs",
+                "peer_nick": "问日期买家",
+                "unread_count": 1,
+                "last_message_at": now,
+                "messages": [{"message_id": "ma_1", "sender": "peer", "msg_type": "text", "text": "哪天生产的？", "created_at": now}],
+            }],
+        )
+        assert ar.process_conversation("seller_r", "xianyu", "xy_r1", "cid_abs") == "abstained"
+        assert ar.process_conversation("seller_r", "xianyu", "xy_r1", "cid_abs") == "already_handled"
+        assert len(sent_calls) == 1
+
+        # 4. 合规拦截：模型返回违禁词 -> 不发送，记 blocked_guard + generated_reply
+        mode["scenario"] = "bad_compliance"
+        repo.upsert_channel_item_conversations(
+            "seller_r",
+            "xianyu",
+            "xy_r1",
+            conversations=[{
+                "cid": "cid_bad",
+                "peer_user_id": "b_bad",
+                "peer_nick": "拦截测试",
+                "unread_count": 1,
+                "last_message_at": now,
+                "messages": [{"message_id": "mb_1", "sender": "peer", "msg_type": "text", "text": "怎么联系", "created_at": now}],
+            }],
+        )
+        assert ar.process_conversation("seller_r", "xianyu", "xy_r1", "cid_bad") == "blocked_compliance"
+        assert len(sent_calls) == 1
+
+        logs = repo.list_auto_reply_logs("seller_r", "xianyu", limit=20)
+        outcomes = [x["outcome"] for x in logs]
+        assert "aborted_changed" in outcomes
+        assert "abstained" in outcomes
+        assert "blocked_guard" in outcomes
+        assert "sent" in outcomes
+    finally:
+        ar.shutdown()
+
+
+def test_auto_reply_e2e_ws_toggle_downtime_recovery_and_logs_api(tmp_path):
+    ai_calls = []
+
+    def _fake_ai(prompt: str) -> Dict[str, Any]:
+        ai_calls.append(prompt)
+        return {
+            "status": "✅ 成功",
+            "content": json.dumps({"reply": "在的，非偏远包邮，喜欢直接拍就行", "reason": "商品背景已标注包邮"}, ensure_ascii=False),
+            "metrics": {"model_used": "fake-medium"},
+        }
+
+    db, _cfg, repo, _svc, _reg, _ch_svc, _im_svc, _ar_svc, _hub, _ws_holder, app = _seed_auto_reply_env(tmp_path, _fake_ai)
+    db.cols["users"].docs.extend([
+        {"uid": "u_ar_a", "phone": "15310625037"},
+        {"uid": "u_ar_b", "phone": "15310625038"},
+    ])
+    cmd_create_user(repo, username="ar_a", password="password123", bind_phone="15310625037")
+    cmd_create_user(repo, username="ar_b", password="password456", bind_phone="15310625038")
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db.cols["products"].insert_one({
+        "platform": "pdd",
+        "product_id": "p_e2e",
+        "name": "无线机械键盘87键",
+        "activity_price": 75.0,
+        "is_off_promotion": False,
+    })
+    repo.upsert_listing(
+        "ar_a",
+        "pdd",
+        "p_e2e",
+        set_fields={"updated_at": now},
+        set_on_insert={
+            "listing_id": "lst_e2e",
+            "owner": "ar_a",
+            "platform": "pdd",
+            "product_id": "p_e2e",
+            "status": "ready",
+            "title": "全新无线键鼠",
+            "description": "全新未拆，87键。",
+            "template_ids": ["direct_fast"],
+            "price": 99.0,
+            "images": [{"url": "https://img.example.com/k.jpg", "origin": "official"}],
+            "created_at": now,
+        },
+    )
+    repo.record_channel_publication(
+        "ar_a",
+        "xianyu",
+        listing_id="lst_e2e",
+        external_item_id="ext_item_100",
+        item_url="https://www.goofish.com/item?id=ext_item_100",
+        title="全新无线键鼠",
+        price="99.00",
+    )
+    # 模拟重启前曾关闭自动回复（或测试先关后开）
+    repo.upsert_channel_account(
+        "ar_a",
+        "xianyu",
+        {"bound": True, "online": True, "account_id": "my_uid_1", "nickname": "掌柜测试", "auto_reply_enabled": False},
+    )
+
+    with TestClient(app) as client_a, TestClient(app) as client_b:
+        assert client_a.post("/api/auth/login", json={"username": "ar_a", "password": "password123"}).status_code == 200
+        assert client_b.post("/api/auth/login", json={"username": "ar_b", "password": "password456"}).status_code == 200
+
+        # 等待 WS 同步完成（1小时前消息落库），但此时自动回复关闭，不应发消息
+        dl = time.monotonic() + 3.0
+        while time.monotonic() < dl:
+            it = repo.get_channel_item("ar_a", "xianyu", "ext_item_100") or {}
+            if it.get("conversation_count", 0) > 0:
+                break
+            time.sleep(0.02)
+        time.sleep(0.1)
+        assert len(ai_calls) == 0
+
+        st0 = client_a.get("/api/channels/xianyu/auto-reply").json()["data"]
+        assert st0["enabled"] is False
+
+        # 打开自动回复开关 -> 自动扫描1天内待回复历史消息并完成自动回复
+        tog = client_a.patch("/api/channels/xianyu/auto-reply", json={"enabled": True})
+        assert tog.status_code == 200 and tog.json()["data"]["enabled"] is True
+
+        dl2 = time.monotonic() + 4.0
+        sent_ok = False
+        while time.monotonic() < dl2:
+            logs_res = client_a.get("/api/channels/xianyu/auto-reply/logs?outcome=sent").json()["data"]
+            if logs_res["logs"]:
+                sent_ok = True
+                break
+            time.sleep(0.03)
+        assert sent_ok is True
+        assert len(ai_calls) == 1
+
+        conv_res = client_a.get("/api/channels/xianyu/items/ext_item_100/conversations").json()["data"]
+        last_msg = conv_res["conversations"][0]["messages"][-1]
+        assert last_msg["sender"] == "me"
+        assert last_msg["reply_source"] == "auto"
+        assert "非偏远包邮" in last_msg["text"]
+
+        # 账号隔离：B 无法看 A 的日志（只看到自己的空日志）
+        b_logs = client_b.get("/api/channels/xianyu/auto-reply/logs").json()["data"]
+        assert b_logs["logs"] == []
+
+
+def test_per_item_auto_reply_toggle_isolation_sync_survival_and_item_logs_api(tmp_path):
+    ai_calls = []
+
+    def _fake_ai(prompt: str) -> Dict[str, Any]:
+        ai_calls.append(prompt)
+        return {
+            "status": "✅ 成功",
+            "content": json.dumps({"reply": "在的，正品全新包邮", "reason": "商品卡片明确包邮"}, ensure_ascii=False),
+            "metrics": {"model_used": "fake-flash"},
+        }
+
+    db, _cfg, repo, _svc, _reg, _ch_svc, im_svc, ar_svc, _hub, _ws_holder, app = _seed_auto_reply_env(tmp_path, _fake_ai)
+    db.cols["users"].docs.extend([
+        {"uid": "u_pi_x", "phone": "15310625039"},
+        {"uid": "u_pi_y", "phone": "15310625040"},
+    ])
+    cmd_create_user(repo, username="pi_x", password="password123", bind_phone="15310625039")
+    cmd_create_user(repo, username="pi_y", password="password456", bind_phone="15310625040")
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for pid, lid, ext_id, title in [
+        ("p_a", "lst_a", "ext_item_100", "商品A机械键盘"),
+        ("p_b", "lst_b", "ext_item_200", "商品B静音鼠标"),
+    ]:
+        db.cols["products"].insert_one({
+            "platform": "pdd",
+            "product_id": pid,
+            "name": title,
+            "activity_price": 40.0,
+            "is_off_promotion": False,
+        })
+        repo.upsert_listing(
+            "pi_x",
+            "pdd",
+            pid,
+            set_fields={"updated_at": now},
+            set_on_insert={
+                "listing_id": lid,
+                "owner": "pi_x",
+                "platform": "pdd",
+                "product_id": pid,
+                "status": "ready",
+                "title": title,
+                "description": "全新未拆，全国包邮。",
+                "template_ids": ["direct_fast"],
+                "price": 69.0,
+                "images": [{"url": "https://img.example.com/item.jpg", "origin": "official"}],
+                "created_at": now,
+            },
+        )
+        repo.record_channel_publication(
+            "pi_x",
+            "xianyu",
+            listing_id=lid,
+            external_item_id=ext_id,
+            item_url=f"https://www.goofish.com/item?id={ext_id}",
+            title=title,
+            price="69.00",
+        )
+
+    # 模拟历史存量商品文档缺少 auto_reply_enabled 字段 -> 默认应视为 True
+    repo.channel_items_col.update_one(
+        {"owner": "pi_x", "channel": "xianyu", "external_item_id": "ext_item_200"},
+        {"$set": {"auto_reply_enabled": None}},
+    )
+    assert repo.is_item_auto_reply_enabled(repo.get_channel_item("pi_x", "xianyu", "ext_item_200")) is True
+
+    # 先以 bound=False 启动 TestClient 避免测试夹具自带 WS 自动灌入默认消息；随后再置为在线受托账号
+    repo.upsert_channel_account(
+        "pi_x",
+        "xianyu",
+        {"bound": False, "online": True, "account_id": "my_uid_1", "nickname": "掌柜测试"},
+    )
+
+    with TestClient(app) as client_x, TestClient(app) as client_y:
+        repo.upsert_channel_account(
+            "pi_x",
+            "xianyu",
+            {"bound": True, "online": True, "im_state": "online", "account_id": "my_uid_1", "nickname": "掌柜测试"},
+        )
+        assert client_x.post("/api/auth/login", json={"username": "pi_x", "password": "password123"}).status_code == 200
+        assert client_y.post("/api/auth/login", json={"username": "pi_y", "password": "password456"}).status_code == 200
+
+        # 仅关闭 ext_item_100，保留 ext_item_200 开启
+        r_off = client_x.patch("/api/channels/xianyu/items/ext_item_100/auto-reply", json={"enabled": False})
+        assert r_off.status_code == 200
+        assert r_off.json()["data"]["enabled"] is False
+
+        # 同步在售刷新不可覆盖已保存的单品开关
+        repo.upsert_channel_selling(
+            "pi_x",
+            "xianyu",
+            online_items=[
+                {
+                    "item_id": "ext_item_100",
+                    "title": "商品A机械键盘",
+                    "price": "69.00",
+                    "pic_url": "",
+                    "item_url": "https://www.goofish.com/item?id=ext_item_100",
+                },
+                {
+                    "item_id": "ext_item_200",
+                    "title": "商品B静音鼠标",
+                    "price": "69.00",
+                    "pic_url": "",
+                    "item_url": "https://www.goofish.com/item?id=ext_item_200",
+                },
+            ],
+            abnormal_items=[],
+            group_counts={"在售": 2},
+            synced_at=now,
+        )
+        selling_0 = client_x.get("/api/channels/xianyu/selling").json()["data"]
+        map_0 = {it["item_id"]: it for it in selling_0["online_items"]}
+        assert map_0["ext_item_100"]["auto_reply_enabled"] is False
+        assert map_0["ext_item_200"]["auto_reply_enabled"] is True
+
+        # 跨账号隔离：Y 无权开关 X 的商品
+        r_cross = client_y.patch("/api/channels/xianyu/items/ext_item_100/auto-reply", json={"enabled": True})
+        assert r_cross.status_code == 404
+
+        # 写入两个商品的买家 1 天内纯文字首条消息（用 fake send 拦截真正 WS 发包）
+        sent_payloads = []
+        ar_svc._send_reply_fn = lambda o, ch, eid, cid, txt: (
+            sent_payloads.append((eid, cid, txt)) or {"ok": True, "message_id": f"auto_{eid}"}
+        )
+        msg_ts = now - datetime.timedelta(minutes=5)
+        for ext_id, cid, nick, text in [
+            ("ext_item_100", "cid_100", "买家甲", "键盘能便宜吗包邮吗"),
+            ("ext_item_200", "cid_200", "买家乙", "鼠标全新包邮吗"),
+        ]:
+            repo.upsert_channel_item_conversations(
+                "pi_x",
+                "xianyu",
+                ext_id,
+                conversations=[
+                    {
+                        "cid": cid,
+                        "peer_user_id": f"peer_{ext_id}",
+                        "peer_nick": nick,
+                        "unread_count": 1,
+                        "has_gap": False,
+                        "last_message_at": msg_ts,
+                        "last_message_preview": text,
+                        "messages": [
+                            {
+                                "message_id": f"m_{ext_id}",
+                                "sender": "peer",
+                                "msg_type": "text",
+                                "text": text,
+                                "created_at": msg_ts,
+                            }
+                        ],
+                    }
+                ],
+            )
+            ar_svc.notify_conversations("pi_x", "xianyu", ext_id, [cid])
+
+        dl = time.monotonic() + 3.0
+        while time.monotonic() < dl:
+            if any(eid == "ext_item_200" for eid, _, _ in sent_payloads):
+                break
+            time.sleep(0.02)
+        time.sleep(0.08)
+
+        # 只有 B 被自动回复；A 保持静默且未写入任何噪声日志
+        assert [x[0] for x in sent_payloads] == ["ext_item_200"]
+        logs_a0 = client_x.get("/api/channels/xianyu/auto-reply/logs?external_item_id=ext_item_100").json()["data"]["logs"]
+        logs_b0 = client_x.get("/api/channels/xianyu/auto-reply/logs?external_item_id=ext_item_200").json()["data"]["logs"]
+        assert logs_a0 == []
+        assert len(logs_b0) == 1 and logs_b0[0]["external_item_id"] == "ext_item_200" and logs_b0[0]["outcome"] == "sent"
+
+        # 重新打开 ext_item_100 的单品开关 -> 自动扫描该品待回复历史咨询并补发
+        r_on = client_x.patch("/api/channels/xianyu/items/ext_item_100/auto-reply", json={"enabled": True})
+        assert r_on.status_code == 200
+        assert r_on.json()["data"]["enabled"] is True
+        assert r_on.json()["data"]["scanned"] == 1
+
+        dl2 = time.monotonic() + 3.0
+        while time.monotonic() < dl2:
+            if any(eid == "ext_item_100" for eid, _, _ in sent_payloads):
+                break
+            time.sleep(0.02)
+        assert sorted(x[0] for x in sent_payloads) == ["ext_item_100", "ext_item_200"]
+
+        # 验证 /selling 与 /items 上的单品绑定 auto_reply_summary 字段结构完全对齐，以及按商品筛选日志隔离
+        selling_1 = client_x.get("/api/channels/xianyu/selling").json()["data"]
+        map_1 = {it["item_id"]: it for it in selling_1["online_items"]}
+        sum_a = map_1["ext_item_100"]["auto_reply_summary"]
+        assert map_1["ext_item_100"]["auto_reply_enabled"] is True
+        assert sum_a["total_count"] == 1 and sum_a["sent_count"] == 1
+        assert sum_a["last_log"]["outcome"] == "sent"
+        assert sum_a["last_log"]["peer_nick"] == "买家甲"
+        assert sum_a["last_log"]["last_buyer_text"] == "键盘能便宜吗包邮吗"
+        assert sum_a["last_log"]["final_reply_text"] == "在的，正品全新包邮"
+        assert sum_a["last_log"]["created_at"]
+
+        items_res = client_x.get("/api/channels/xianyu/items?status=online").json()["data"]["items"]
+        assert {it["item_id"]: it["auto_reply_summary"]["sent_count"] for it in items_res} == {
+            "ext_item_100": 1,
+            "ext_item_200": 1,
+        }
+
+        conv_a = client_x.get("/api/channels/xianyu/items/ext_item_100/conversations").json()["data"]
+        assert conv_a["auto_reply_enabled"] is True
+        assert conv_a["account_auto_reply_enabled"] is True
+
+        logs_a1 = client_x.get("/api/channels/xianyu/auto-reply/logs?external_item_id=ext_item_100").json()["data"]["logs"]
+        assert len(logs_a1) == 1 and logs_a1[0]["external_item_id"] == "ext_item_100"
+        assert client_y.get("/api/channels/xianyu/auto-reply/logs?external_item_id=ext_item_100").json()["data"]["logs"] == []
+
+
+def test_per_item_auto_reply_midflight_disable_aborts_presend(tmp_path):
+    from xianyu_workbench.auto_reply import AutoReplyService
+
+    db = _MemoryDB()
+    repo = WorkbenchRepository(db)
+    repo.ensure_indexes()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db.cols["products"].insert_one({
+        "platform": "taobao",
+        "product_id": "p_mid",
+        "name": "便携风扇",
+        "activity_price": 20.0,
+        "is_off_promotion": False,
+    })
+    repo.upsert_listing(
+        "u1",
+        "taobao",
+        "p_mid",
+        set_fields={"updated_at": now},
+        set_on_insert={
+            "listing_id": "lst_mid",
+            "owner": "u1",
+            "platform": "taobao",
+            "product_id": "p_mid",
+            "status": "ready",
+            "title": "便携小风扇",
+            "description": "静音三档调节，全新。",
+            "price": 39.0,
+            "images": [{"url": "https://img.example.com/f.jpg", "origin": "official"}],
+            "created_at": now,
+        },
+    )
+    repo.record_channel_publication(
+        "u1",
+        "xianyu",
+        listing_id="lst_mid",
+        external_item_id="ext_mid",
+        item_url="https://www.goofish.com/item?id=ext_mid",
+        title="便携小风扇",
+        price="39.00",
+    )
+    repo.upsert_channel_account(
+        "u1",
+        "xianyu",
+        {"bound": True, "online": True, "im_state": "online", "account_id": "acc_mid", "nickname": "掌柜mid"},
+    )
+    repo.upsert_channel_item_conversations(
+        "u1",
+        "xianyu",
+        "ext_mid",
+        conversations=[
+            {
+                "cid": "cid_mid",
+                "peer_user_id": "b_mid",
+                "peer_nick": "买家丙",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=2),
+                "last_message_preview": "风扇有几档",
+                "messages": [
+                    {
+                        "message_id": "m_mid_1",
+                        "sender": "peer",
+                        "msg_type": "text",
+                        "text": "风扇有几档",
+                        "created_at": now - datetime.timedelta(minutes=2),
+                    }
+                ],
+            }
+        ],
+    )
+
+    sent = []
+
+    def _ai_while_user_toggles_off(_prompt: str) -> Dict[str, Any]:
+        # 模拟生成期间用户在商品卡片上关掉该商品的自动回复开关
+        repo.set_channel_item_auto_reply("u1", "xianyu", "ext_mid", False)
+        return {
+            "status": "✅ 成功",
+            "content": json.dumps({"reply": "支持三档风速调节", "reason": "文案写明三档"}, ensure_ascii=False),
+            "metrics": {"model_used": "fake"},
+        }
+
+    ar = AutoReplyService(
+        repo,
+        send_reply_fn=lambda *a: sent.append(a) or {"ok": True},
+        ai_generator=_ai_while_user_toggles_off,
+        min_reply_delay_sec=0.0,
+    )
+    try:
+        res = ar.process_conversation("u1", "xianyu", "ext_mid", "cid_mid")
+        assert res == "aborted_item_auto_reply_disabled"
+        assert sent == []
+        logs = repo.list_auto_reply_logs("u1", "xianyu", external_item_id="ext_mid")
+        assert len(logs) == 1 and logs[0]["outcome"] == "aborted_changed"
+    finally:
+        ar.shutdown()
+
+
+def test_auto_reply_ai_retries_recovery_exhaustion_and_abort(tmp_path):
+    from xianyu_workbench.auto_reply import AutoReplyService
+
+    db = _MemoryDB()
+    repo = WorkbenchRepository(db)
+    repo.ensure_indexes()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db.cols["products"].insert_one({
+        "platform": "pdd",
+        "product_id": "p_retry",
+        "name": "便携保温杯",
+        "activity_price": 25.0,
+        "is_off_promotion": False,
+    })
+    repo.upsert_listing(
+        "u_retry",
+        "pdd",
+        "p_retry",
+        set_fields={"updated_at": now},
+        set_on_insert={
+            "listing_id": "lst_retry",
+            "owner": "u_retry",
+            "platform": "pdd",
+            "product_id": "p_retry",
+            "status": "ready",
+            "title": "便携保温杯500ml",
+            "description": "316不锈钢内胆，非偏远包邮。",
+            "price": 49.0,
+            "images": [{"url": "https://img.example.com/cup.jpg", "origin": "official"}],
+            "created_at": now,
+        },
+    )
+    repo.record_channel_publication(
+        "u_retry",
+        "xianyu",
+        listing_id="lst_retry",
+        external_item_id="ext_retry",
+        item_url="https://www.goofish.com/item?id=ext_retry",
+        title="便携保温杯500ml",
+        price="49.00",
+    )
+    repo.upsert_channel_account(
+        "u_retry",
+        "xianyu",
+        {"bound": True, "online": True, "im_state": "online", "account_id": "acc_r", "nickname": "掌柜R"},
+    )
+
+    scenario = {"mode": "succeed_on_4th"}
+    ai_calls = []
+    sent = []
+
+    def _flaky_ai(prompt: str) -> Dict[str, Any]:
+        ai_calls.append(prompt)
+        n = len(ai_calls)
+        if scenario["mode"] == "succeed_on_4th":
+            if n == 1:
+                raise RuntimeError("gateway 502")
+            if n == 2:
+                return {"status": "❌ 失败", "content": "", "metrics": {"model_used": "m1"}}
+            if n == 3:
+                return {"status": "✅ 成功", "content": "not-json-output", "metrics": {"model_used": "m2"}}
+            return {
+                "status": "✅ 成功",
+                "content": json.dumps({"reply": "316不锈钢内胆，非偏远包邮的", "reason": "商品文案写明材质与包邮"}, ensure_ascii=False),
+                "metrics": {"model_used": "m3"},
+            }
+        if scenario["mode"] == "always_fail":
+            if n % 2 == 1:
+                raise TimeoutError("upstream timeout")
+            return {"status": "❌ 失败", "content": "", "metrics": {"model_used": "m_fail"}}
+        if scenario["mode"] == "manual_during_retry":
+            repo.append_channel_item_message(
+                "u_retry",
+                "xianyu",
+                "ext_retry",
+                "cid_r3",
+                {
+                    "message_id": "me_manual_retry",
+                    "sender": "me",
+                    "msg_type": "text",
+                    "text": "我这边发你实拍",
+                    "created_at": datetime.datetime.now(datetime.timezone.utc),
+                    "delivery_status": "sent",
+                },
+            )
+            raise RuntimeError("transient error")
+        # new_msg_during_retry
+        if n == 1:
+            t_new = datetime.datetime.now(datetime.timezone.utc)
+            repo.upsert_channel_item_conversations(
+                "u_retry",
+                "xianyu",
+                "ext_retry",
+                conversations=[{
+                    "cid": "cid_r4",
+                    "peer_user_id": "b4",
+                    "peer_nick": "追问买家",
+                    "unread_count": 2,
+                    "has_gap": False,
+                    "last_message_at": t_new,
+                    "last_message_preview": "能刻字吗",
+                    "messages": [
+                        {"message_id": "mr4_1", "sender": "peer", "msg_type": "text", "text": "在吗", "created_at": now - datetime.timedelta(minutes=2)},
+                        {"message_id": "mr4_2", "sender": "peer", "msg_type": "text", "text": "能刻字吗", "created_at": t_new},
+                    ],
+                }],
+            )
+            return {"status": "❌ 失败", "content": "", "metrics": {"model_used": "m1"}}
+        assert "能刻字吗" in prompt
+        return {
+            "status": "✅ 成功",
+            "content": json.dumps({"reply": None, "reason": "商品背景未提及刻字服务"}, ensure_ascii=False),
+            "metrics": {"model_used": "m2"},
+        }
+
+    ar = AutoReplyService(
+        repo,
+        send_reply_fn=lambda o, c, e, cid, txt: (sent.append((cid, txt)) or {"ok": True}),
+        ai_generator=_flaky_ai,
+        min_reply_delay_sec=0.0,
+        ai_retry_delay_sec=0.0,
+    )
+    assert ar.max_ai_retries == 3
+    try:
+        # 1. 第1次抛异常、第2次返回失败、第3次返回非法JSON、第4次(第3次重试机会)成功恢复发送
+        repo.upsert_channel_item_conversations(
+            "u_retry",
+            "xianyu",
+            "ext_retry",
+            conversations=[{
+                "cid": "cid_r1",
+                "peer_user_id": "b1",
+                "peer_nick": "耐心买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=1),
+                "last_message_preview": "什么材质包邮吗",
+                "messages": [{"message_id": "mr1", "sender": "peer", "msg_type": "text", "text": "什么材质包邮吗", "created_at": now - datetime.timedelta(minutes=1)}],
+            }],
+        )
+        assert ar.process_conversation("u_retry", "xianyu", "ext_retry", "cid_r1") == "sent"
+        assert len(ai_calls) == 4
+        assert sent == [("cid_r1", "316不锈钢内胆，非偏远包邮的")]
+        logs_1 = repo.list_auto_reply_logs("u_retry", "xianyu", external_item_id="ext_retry")
+        assert logs_1[0]["outcome"] == "sent" and logs_1[0]["ai_attempts"] == 4
+
+        # 2. 连续失败耗尽 3 次重试机会（共调用 1+3=4 次）-> 放弃且不再循环重触发
+        ai_calls.clear()
+        scenario["mode"] = "always_fail"
+        repo.upsert_channel_item_conversations(
+            "u_retry",
+            "xianyu",
+            "ext_retry",
+            conversations=[{
+                "cid": "cid_r2",
+                "peer_user_id": "b2",
+                "peer_nick": "连续失败买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=1),
+                "last_message_preview": "有优惠吗",
+                "messages": [{"message_id": "mr2", "sender": "peer", "msg_type": "text", "text": "有优惠吗", "created_at": now - datetime.timedelta(minutes=1)}],
+            }],
+        )
+        assert ar.process_conversation("u_retry", "xianyu", "ext_retry", "cid_r2") == "abstained"
+        assert len(ai_calls) == 4
+        assert ar.process_conversation("u_retry", "xianyu", "ext_retry", "cid_r2") == "already_handled"
+        logs_2 = repo.list_auto_reply_logs("u_retry", "xianyu", external_item_id="ext_retry")
+        assert logs_2[0]["outcome"] == "abstained"
+        assert logs_2[0]["ai_attempts"] == 4
+        assert "重试 3 次" in logs_2[0]["outcome_reason"]
+
+        # 3. 首次调用失败期间卖家本人已人工回复 -> 立即中止重试，不浪费后续 3 次 AI 调用
+        ai_calls.clear()
+        scenario["mode"] = "manual_during_retry"
+        repo.upsert_channel_item_conversations(
+            "u_retry",
+            "xianyu",
+            "ext_retry",
+            conversations=[{
+                "cid": "cid_r3",
+                "peer_user_id": "b3",
+                "peer_nick": "人工接管买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=1),
+                "last_message_preview": "发实拍看看",
+                "messages": [{"message_id": "mr3", "sender": "peer", "msg_type": "text", "text": "发实拍看看", "created_at": now - datetime.timedelta(minutes=1)}],
+            }],
+        )
+        assert ar.process_conversation("u_retry", "xianyu", "ext_retry", "cid_r3") == "last_not_peer"
+        assert len(ai_calls) == 1
+
+        # 4. 首次调用失败期间买家发来新追问 -> 放弃旧重试，切到最新追问重新决策
+        ai_calls.clear()
+        scenario["mode"] = "new_msg_during_retry"
+        repo.upsert_channel_item_conversations(
+            "u_retry",
+            "xianyu",
+            "ext_retry",
+            conversations=[{
+                "cid": "cid_r4",
+                "peer_user_id": "b4",
+                "peer_nick": "追问买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=2),
+                "last_message_preview": "在吗",
+                "messages": [{"message_id": "mr4_1", "sender": "peer", "msg_type": "text", "text": "在吗", "created_at": now - datetime.timedelta(minutes=2)}],
+            }],
+        )
+        assert ar.process_conversation("u_retry", "xianyu", "ext_retry", "cid_r4") == "abstained"
+        assert len(ai_calls) == 2
+        assert len(sent) == 1
+    finally:
+        ar.shutdown()
+
+
+
+
+
 
 
 

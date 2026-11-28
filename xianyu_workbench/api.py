@@ -91,6 +91,10 @@ class ImReconnectRequest(BaseModel):
     force_refresh: bool = False
 
 
+class AutoReplyToggleRequest(BaseModel):
+    enabled: bool
+
+
 class ReplyRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=600)
 
@@ -478,6 +482,47 @@ def create_app(
         username = _uid(request)
         force = bool(req.force_refresh) if req is not None else False
         return {"status": "success", "data": _im_svc().reconnect_account(username, channel, force_refresh=force)}
+
+    @app.get("/api/channels/{channel}/auto-reply")
+    def get_channel_auto_reply(channel: str, request: Request):
+        username = _uid(request)
+        return {"status": "success", "data": _im_svc().get_auto_reply_settings(username, channel)}
+
+    @app.patch("/api/channels/{channel}/auto-reply")
+    def toggle_channel_auto_reply(channel: str, req: AutoReplyToggleRequest, request: Request):
+        username = _uid(request)
+        return {"status": "success", "data": _im_svc().set_auto_reply_enabled(username, channel, req.enabled)}
+
+    @app.patch("/api/channels/{channel}/items/{external_item_id}/auto-reply")
+    def toggle_item_auto_reply(
+        channel: str,
+        external_item_id: str,
+        req: AutoReplyToggleRequest,
+        request: Request,
+    ):
+        username = _uid(request)
+        return {
+            "status": "success",
+            "data": _im_svc().set_item_auto_reply_enabled(username, channel, external_item_id, req.enabled),
+        }
+
+    @app.get("/api/channels/{channel}/auto-reply/logs")
+    def list_channel_auto_reply_logs(
+        channel: str,
+        request: Request,
+        external_item_id: str = Query("", max_length=64),
+        outcome: str = Query("all", pattern="^(all|sent|abstained|blocked_guard|aborted_changed|send_failed)$"),
+        limit: int = Query(50, ge=1, le=200),
+    ):
+        username = _uid(request)
+        data = _im_svc().list_auto_reply_logs(
+            username,
+            channel,
+            external_item_id=external_item_id,
+            outcome=outcome,
+            limit=limit,
+        )
+        return {"status": "success", "data": data}
 
     @app.get("/api/channels/{channel}/items/{external_item_id}/conversations")
     def get_channel_item_conversations(channel: str, external_item_id: str, request: Request):
