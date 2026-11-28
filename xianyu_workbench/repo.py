@@ -639,6 +639,8 @@ class WorkbenchRepository:
             "im_error_code": "",
             "im_last_sync_at": None,
             "auto_reply_enabled": True,
+            "auto_republish_enabled": False,
+            "auto_republish_enabled_at": None,
             "group_counts": {},
             "synced_at": None,
             "created_at": now,
@@ -663,6 +665,51 @@ class WorkbenchRepository:
             channel,
             {"auto_reply_enabled": bool(enabled), "updated_at": datetime.now(timezone.utc)},
         )
+
+    def is_auto_republish_enabled(self, owner: str, channel: str) -> bool:
+        doc = self.get_channel_account(owner, channel)
+        if not isinstance(doc, dict):
+            return False
+        return bool(doc.get("auto_republish_enabled"))
+
+    def set_auto_republish_enabled(self, owner: str, channel: str, enabled: bool) -> Dict[str, Any]:
+        self.ensure_indexes()
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        now = datetime.now(timezone.utc)
+        is_on = bool(enabled)
+        fields: Dict[str, Any] = {
+            "auto_republish_enabled": is_on,
+            "updated_at": now,
+        }
+        if is_on:
+            fields["auto_republish_enabled_at"] = now
+            # 开启总开关时把历史上已处于 sold 的老商品标为不追溯，避免冷启动爆仓补架
+            self.channel_items_col.update_many(
+                {
+                    "owner": clean_owner,
+                    "channel": clean_ch,
+                    "status": "sold",
+                    "auto_republish_handled": {"$in": [False, None]},
+                },
+                {
+                    "$set": {
+                        "auto_republish_handled": True,
+                        "auto_republish_status": "skipped_historical",
+                        "auto_republish_reason": "开启自动补架前已售出的历史商品不追溯补架",
+                        "auto_republish_at": now,
+                        "updated_at": now,
+                    }
+                },
+            )
+        return self.upsert_channel_account(clean_owner, clean_ch, fields)
+
+    @staticmethod
+    def is_listing_auto_republish_enabled(listing_doc: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(listing_doc, dict):
+            return False
+        val = listing_doc.get("auto_republish_enabled")
+        return True if val is None else bool(val)
 
     # =========================================================================
     # 渠道商品实体仓储 (xy_channel_items: 每件渠道商品独立文档，下架改状态不删记录)
@@ -886,6 +933,14 @@ class WorkbenchRepository:
             },
         )
 
+        existing_states: Dict[str, Dict[str, Any]] = {}
+        for row in self.channel_items_col.find(
+            {"owner": clean_owner, "channel": clean_ch},
+            {"_id": 0, "external_item_id": 1, "status": 1, "sold_at": 1, "auto_republish_handled": 1},
+        ):
+            if isinstance(row, dict) and row.get("external_item_id"):
+                existing_states[str(row["external_item_id"])] = row
+
         seen_ids: List[str] = []
         seen_set = set()
         for raw_target, entries in (
@@ -902,6 +957,7 @@ class WorkbenchRepository:
                 seen_set.add(ext_id)
                 seen_ids.append(ext_id)
                 target_status, is_online, status_label = self._resolve_sync_entry_status(raw_target, raw_entry)
+                prev_doc = existing_states.get(ext_id)
                 set_fields: Dict[str, Any] = {
                     "status": target_status,
                     "is_online": is_online,
@@ -918,13 +974,34 @@ class WorkbenchRepository:
                     "sync_order": idx + 1,
                     "updated_at": now,
                 }
+                set_on_insert: Optional[Dict[str, Any]] = None
                 if is_online:
                     set_fields["downshelved_at"] = None
+                elif target_status == "sold":
+                    prev_status = str((prev_doc or {}).get("status") or "").strip().lower()
+                    if prev_doc is None:
+                        # 首次同步即发现的已售出记录视为历史成交，防止初次启用同步误触发批量补架
+                        set_fields["sold_at"] = synced_at
+                        set_on_insert = {
+                            "auto_republish_handled": True,
+                            "auto_republish_status": "skipped_historical",
+                            "auto_republish_reason": "首次同步发现的历史已售出商品，不追溯自动补架",
+                            "auto_republish_at": now,
+                        }
+                    elif prev_status == "online":
+                        set_fields["sold_at"] = synced_at
+                    elif prev_status != "sold" and not (prev_doc or {}).get("auto_republish_handled"):
+                        set_fields["sold_at"] = synced_at
+                        set_fields["auto_republish_handled"] = True
+                        set_fields["auto_republish_status"] = "skipped_historical"
+                        set_fields["auto_republish_reason"] = "历史非在售商品归档为已卖出，不追溯自动补架"
+                        set_fields["auto_republish_at"] = now
                 self._upsert_channel_item(
                     clean_owner,
                     clean_ch,
                     ext_id,
                     set_fields=set_fields,
+                    set_on_insert=set_on_insert,
                 )
 
         # 线上已看不到的旧记录仅转标为 downshelf，保留选品关联与未来每商品挂载数据，绝不删记录
@@ -1039,6 +1116,116 @@ class WorkbenchRepository:
                 "updated_at": now,
             },
         )
+
+    def mark_channel_item_sold_from_im(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+        *,
+        order_id: str = "",
+    ) -> bool:
+        """原子将当前 online 商品流转为 sold（仅由实时 IM 核实已付款订单触发，幂等）。"""
+        self.ensure_indexes()
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        if not (clean_owner and clean_ch and ext_id):
+            return False
+        now = datetime.now(timezone.utc)
+        set_fields: Dict[str, Any] = {
+            "status": "sold",
+            "is_online": False,
+            "item_status": 1,
+            "status_label": "已卖出",
+            "sold_at": now,
+            "updated_at": now,
+        }
+        if order_id:
+            set_fields["sold_order_id"] = str(order_id).strip()
+        res = self.channel_items_col.update_one(
+            {
+                "owner": clean_owner,
+                "channel": clean_ch,
+                "external_item_id": ext_id,
+                "status": "online",
+            },
+            {"$set": set_fields},
+        )
+        return int(getattr(res, "modified_count", 0) or 0) > 0
+
+    def claim_sold_item_auto_republish(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+    ) -> bool:
+        """原子抢占单个已售商品的自动补架执行权（至多执行一次，彻底防重放死循环）。"""
+        self.ensure_indexes()
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        if not (clean_owner and clean_ch and ext_id):
+            return False
+        now = datetime.now(timezone.utc)
+        res = self.channel_items_col.update_one(
+            {
+                "owner": clean_owner,
+                "channel": clean_ch,
+                "external_item_id": ext_id,
+                "status": "sold",
+                "auto_republish_handled": {"$in": [False, None]},
+            },
+            {
+                "$set": {
+                    "auto_republish_handled": True,
+                    "auto_republish_status": "checking",
+                    "auto_republish_reason": "正在核验上游实况与补架条件",
+                    "auto_republish_at": now,
+                    "updated_at": now,
+                }
+            },
+        )
+        return int(getattr(res, "modified_count", 0) or 0) > 0
+
+    def update_sold_item_auto_republish_outcome(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+        *,
+        status: str,
+        reason: str = "",
+        job_id: str = "",
+        new_item_id: str = "",
+    ) -> bool:
+        self.ensure_indexes()
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        if not (clean_owner and clean_ch and ext_id):
+            return False
+        now = datetime.now(timezone.utc)
+        set_fields: Dict[str, Any] = {
+            "auto_republish_handled": True,
+            "auto_republish_status": str(status or "").strip(),
+            "auto_republish_reason": str(reason or "").strip(),
+            "auto_republish_at": now,
+            "updated_at": now,
+        }
+        if job_id:
+            set_fields["auto_republish_job_id"] = str(job_id).strip()
+        if new_item_id:
+            set_fields["auto_republish_new_item_id"] = str(new_item_id).strip()
+        res = self.channel_items_col.update_one(
+            {
+                "owner": clean_owner,
+                "channel": clean_ch,
+                "external_item_id": ext_id,
+            },
+            {"$set": set_fields},
+        )
+        return int(getattr(res, "matched_count", 0) or 0) > 0
 
     def list_all_bound_channel_accounts(self, channel: str) -> List[Dict[str, Any]]:
         self.ensure_indexes()

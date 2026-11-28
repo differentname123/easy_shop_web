@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import io
 import logging
+import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import uuid
 
 from fastapi import HTTPException
@@ -138,7 +140,63 @@ class ChannelIMService:
                 fetch_trade_info_fn=self.query_conversation_trade_info,
             )
         )
+        self._auto_republish_trigger: Optional[Callable[[str, str, str], Any]] = None
+        self._order_probe_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="xy_order_probe")
+        self._order_probe_lock = threading.Lock()
+        self._inflight_order_probes: Set[Tuple[str, str, str, str]] = set()
+        self._shutting_down = False
         self._bind_adapter_hooks()
+
+    def set_auto_republish_trigger(self, fn: Optional[Callable[[str, str, str], Any]]) -> None:
+        self._auto_republish_trigger = fn
+
+    def _maybe_handle_paid_trade_info(
+        self,
+        owner: str,
+        channel: str,
+        ext_id: str,
+        trade_info: Optional[Dict[str, Any]],
+    ) -> None:
+        if not (
+            callable(self._auto_republish_trigger)
+            and self.repo.is_auto_republish_enabled(owner, channel)
+            and isinstance(trade_info, dict)
+            and trade_info.get("verified")
+            and trade_info.get("has_order")
+            and trade_info.get("is_paid")
+            and not trade_info.get("is_refunding")
+        ):
+            return
+        if self.repo.mark_channel_item_sold_from_im(
+            owner,
+            channel,
+            ext_id,
+            order_id=str(trade_info.get("order_id") or ""),
+        ):
+            try:
+                self._auto_republish_trigger(owner, channel, ext_id)
+            except Exception as exc:
+                logger.warning("[IM实付触发自动补架异常] item=%s: %s", ext_id, exc)
+
+    def _schedule_order_probe(self, owner: str, channel: str, ext_id: str, cid: str) -> None:
+        key = (owner, channel, ext_id, cid)
+        with self._order_probe_lock:
+            if self._shutting_down or key in self._inflight_order_probes:
+                return
+            self._inflight_order_probes.add(key)
+
+        def _worker() -> None:
+            try:
+                self.query_conversation_trade_info(owner, channel, ext_id, cid)
+            finally:
+                with self._order_probe_lock:
+                    self._inflight_order_probes.discard(key)
+
+        try:
+            self._order_probe_executor.submit(_worker)
+        except RuntimeError:
+            with self._order_probe_lock:
+                self._inflight_order_probes.discard(key)
 
     def _bind_adapter_hooks(self) -> None:
         for adapter in self.registry.list_all():
@@ -189,6 +247,20 @@ class ChannelIMService:
                 ext_id,
                 [str(c.get("cid") or "") for c in group_convs if isinstance(c, dict) and c.get("cid")],
             )
+            if callable(self._auto_republish_trigger) and self.repo.is_auto_republish_enabled(owner, channel):
+                item_doc = self.repo.get_channel_item(owner, channel, ext_id)
+                if item_doc and item_doc.get("status") == "online" and str(item_doc.get("listing_id") or "").strip():
+                    for c in group_convs:
+                        if not isinstance(c, dict):
+                            continue
+                        cid_val = str(c.get("cid") or "").strip()
+                        if isinstance(c.get("trade_info"), dict) and c["trade_info"].get("is_paid"):
+                            self._maybe_handle_paid_trade_info(owner, channel, ext_id, c["trade_info"])
+                        elif cid_val and any(
+                            isinstance(m, dict) and (m.get("sender") == "system" or m.get("msg_type") == "card")
+                            for m in (c.get("messages") or [])
+                        ):
+                            self._schedule_order_probe(owner, channel, ext_id, cid_val)
 
     def _on_im_state_change(self, key: str, info: Dict[str, Any]) -> None:
         owner, channel = _parse_account_key(key)
@@ -390,6 +462,7 @@ class ChannelIMService:
             if res.get("ok") and isinstance(res.get("trade_info"), dict):
                 info = dict(res["trade_info"])
                 self.repo.update_conv_trade_info(clean_owner, clean_ch, ext_id, clean_cid, info)
+                self._maybe_handle_paid_trade_info(clean_owner, clean_ch, ext_id, info)
                 return info
         except Exception as exc:
             logger.debug("[实时订单核验失败] item=%s cid=%s: %s", ext_id, clean_cid, exc)
@@ -609,5 +682,11 @@ class ChannelIMService:
         )
 
     def shutdown(self) -> None:
+        with self._order_probe_lock:
+            self._shutting_down = True
+        try:
+            self._order_probe_executor.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            self._order_probe_executor.shutdown(wait=False)
         self.auto_reply.shutdown()
         self.hub.shutdown()

@@ -157,6 +157,7 @@ createApp({
       abnormal_count: 0,
       downshelf_count: 0,
       off_promotion_alert_count: 0,
+      auto_republish_enabled: false,
       synced_at: '',
     });
 
@@ -172,6 +173,7 @@ createApp({
     const chatImageInputRef = ref(null);
     const imReconnecting = ref(false);
     const autoReplyBusy = ref(false);
+    const autoRepublishBusy = ref(false);
     const itemAutoReplyBusyMap = ref({});
     const itemActionSheet = ref({ visible: false, item: null });
     const chatDrawer = ref({
@@ -261,6 +263,12 @@ createApp({
         return activeChannel.value.auto_reply_enabled;
       }
       return true;
+    });
+    const autoRepublishEnabled = computed(() => {
+      if (typeof sellingData.value.auto_republish_enabled === 'boolean') {
+        return sellingData.value.auto_republish_enabled;
+      }
+      return !!activeChannel.value.auto_republish_enabled;
     });
 
     const onlineByListingId = computed(() => {
@@ -673,6 +681,7 @@ createApp({
         abnormal_count: 0,
         downshelf_count: 0,
         off_promotion_alert_count: 0,
+        auto_republish_enabled: false,
         synced_at: '',
       };
       editing.value = null;
@@ -1283,6 +1292,69 @@ createApp({
         showToast(e.message);
       } finally {
         autoReplyBusy.value = false;
+      }
+    }
+
+    async function toggleAutoRepublish(channelCode = activeChannelCode.value) {
+      if (autoRepublishBusy.value) return;
+      const code = channelCode || activeChannelCode.value;
+      const chObj = channels.value.find((c) => c.channel === code);
+      const currentOn = code === activeChannelCode.value
+        ? autoRepublishEnabled.value
+        : !!(chObj && chObj.auto_republish_enabled);
+      const next = !currentOn;
+      autoRepublishBusy.value = true;
+      try {
+        const res = await api(`/api/channels/${encodeURIComponent(code)}/auto-republish`, {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled: next }),
+        });
+        if (code === activeChannelCode.value) {
+          sellingData.value.auto_republish_enabled = !!res.enabled;
+        }
+        if (chObj) chObj.auto_republish_enabled = !!res.enabled;
+        await Promise.all([
+          refreshMeAndChannels().catch(() => {}),
+          loadChannelSelling(code, { silent: true }).catch(() => {}),
+        ]);
+        showToast(res.enabled ? '售罄自动补架已开启（将实时验价后补架新售出商品）' : '售罄自动补架已关闭');
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        autoRepublishBusy.value = false;
+      }
+    }
+
+    async function toggleListingAutoRepublish(sellingItem) {
+      const lid = sellingItem && (sellingItem.linked_listing_id || sellingItem.listing_id);
+      if (!lid) return;
+      const currentOn = sellingItem.linked_listing_id
+        ? (sellingItem.listing_auto_republish_enabled !== false)
+        : (sellingItem.auto_republish_enabled !== false);
+      const next = !currentOn;
+      try {
+        await api(`/api/items/${encodeURIComponent(lid)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ auto_republish_enabled: next }),
+        });
+        for (const bucket of ['online_items', 'sold_items', 'downshelf_items', 'abnormal_items']) {
+          for (const row of (sellingData.value[bucket] || [])) {
+            if (row && row.linked_listing_id === lid) {
+              row.listing_auto_republish_enabled = next;
+            }
+          }
+        }
+        if (itemActionSheet.value.item && itemActionSheet.value.item.linked_listing_id === lid) {
+          itemActionSheet.value.item.listing_auto_republish_enabled = next;
+        }
+        for (const it of (localItems.value || [])) {
+          if (it && it.listing_id === lid) {
+            it.auto_republish_enabled = next;
+          }
+        }
+        showToast(next ? '已恢复该商品售罄自动补架' : '已将该商品设为售出不自动补架');
+      } catch (e) {
+        showToast(e.message);
       }
     }
 
@@ -2181,10 +2253,14 @@ createApp({
       activeChannel,
       autoReplyEnabled,
       autoReplyBusy,
+      autoRepublishEnabled,
+      autoRepublishBusy,
       itemAutoReplyBusyMap,
       itemActionSheet,
       hasMsgSellingItems,
       toggleAutoReply,
+      toggleAutoRepublish,
+      toggleListingAutoRepublish,
       toggleItemAutoReply,
       openItemActionSheet,
       closeItemActionSheet,

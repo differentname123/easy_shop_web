@@ -641,6 +641,7 @@ class WorkbenchService:
             "live_status": live_status,
             "live_price": live_price,
             "off_promotion_alert": live_status == "off_promotion",
+            "auto_republish_enabled": self.repo.is_listing_auto_republish_enabled(doc),
             "is_deal_tip": is_active_deal,
             "deal_highlight": str(di.get("card_highlight") or "").strip(),
             "product_name": str((product_doc or {}).get("name") or doc.get("title") or "").strip(),
@@ -906,6 +907,8 @@ class WorkbenchService:
             if pr < 0:
                 raise HTTPException(status_code=400, detail="标价不能为负数")
             set_fields["price"] = pr
+        if "auto_republish_enabled" in updates and updates["auto_republish_enabled"] is not None:
+            set_fields["auto_republish_enabled"] = bool(updates["auto_republish_enabled"])
 
         cur_status = _normalize_status(existing.get("status"))
         target_status = _normalize_status(updates.get("status")) if updates.get("status") else cur_status

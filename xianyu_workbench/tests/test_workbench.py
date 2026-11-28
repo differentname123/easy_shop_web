@@ -5661,6 +5661,304 @@ def test_auto_reply_real_trade_headinfo_order_truth_and_refund_guard(tmp_path):
         im2.shutdown()
 
 
+def test_auto_republish_on_sold_guards_upstream_and_im_payment(tmp_path):
+    """验证售罄自动补架：默认关闭、防历史误触发、实时官方验价防倒挂/失效、防死循环与 IM 实付即时触发。"""
+    db = _MemoryDB()
+    repo = WorkbenchRepository(db)
+    repo.create_user("rep_u", hash_password("123456"), bound_shop_uid="shop_rep")
+
+    for prod_doc in (
+        {
+            "platform": "pdd",
+            "product_id": "p_rep_1",
+            "goods_sign": "gs_rep_1",
+            "name": "高性价比抽纸箱装",
+            "price": 19.90,
+            "activity_price": 11.50,
+            "is_off_promotion": False,
+        },
+        {
+            "platform": "jd",
+            "product_id": "j_rep_2",
+            "goods_sign": "gs_rep_2",
+            "name": "便携风扇",
+            "price": 39.90,
+            "activity_price": 22.00,
+            "is_off_promotion": False,
+        },
+    ):
+        db.cols["products"].insert_one(prod_doc)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for lid, plat, pid, title, price in (
+        ("xyl_rep_1", "pdd", "p_rep_1", "抽纸整箱24包 活动好价", 19.90),
+        ("xyl_rep_2", "jd", "j_rep_2", "便携小风扇 超长续航", 29.90),
+    ):
+        db.cols["xy_listings"].insert_one({
+            "listing_id": lid,
+            "owner": "rep_u",
+            "platform": plat,
+            "product_id": pid,
+            "status": "ready",
+            "title": title,
+            "description": "全新现货 24小时发出",
+            "price": price,
+            "images": [{"url": f"https://img.example.com/{lid}.jpg", "origin": "official"}],
+            "created_at": now,
+            "updated_at": now,
+        })
+
+    reg = ChannelRegistry()
+    adapter = _FakeChannelAdapter(tmp_path / "profiles", auto_publish=True, auto_downshelf=True)
+    adapter.capabilities = ChannelCapabilities(
+        qr_login=True,
+        status_check=True,
+        sync_selling=True,
+        auto_publish=True,
+        auto_downshelf=True,
+        im_messaging=True,
+    )
+    adapter.online_state = True
+    reg.register(adapter)
+
+    upstream_state = {
+        "mode": "ok",  # ok | inverted | off_promotion | error
+        "live_price": 11.50,
+        "calls": [],
+    }
+
+    def _fake_upstream_verifier(platform: str, product_id: str, goods_sign: str = "") -> Dict[str, Any]:
+        upstream_state["calls"].append((platform, product_id, goods_sign))
+        m = upstream_state["mode"]
+        if m == "inverted":
+            return {"ok": True, "live_price": 35.00}
+        if m == "off_promotion":
+            return {"ok": False, "off_promotion": True, "error_code": "PRODUCT_OFF_PROMOTION", "error_msg": "上游已下架"}
+        if m == "error":
+            return {"ok": False, "off_promotion": False, "error_code": "NETWORK_ERROR", "error_msg": "接口超时"}
+        return {"ok": True, "live_price": float(upstream_state["live_price"])}
+
+    class _FakeHeadHub(XianyuIMHub):
+        def __init__(self):
+            self.pay_state = "unpaid"
+            super().__init__()
+
+        def query_trade_headinfo(self, account_key: str, *, item_id: str, cid: str, timeout_sec: float = 15.0) -> Dict[str, Any]:
+            if self.pay_state == "paid":
+                return {
+                    "ok": True,
+                    "trade_info": {
+                        "verified": True,
+                        "has_order": True,
+                        "order_id": "ORD_PAID_888",
+                        "trade_state": "paid_to_ship",
+                        "status_name": "买家已付款",
+                        "is_paid": True,
+                        "is_shipped": False,
+                        "is_refunding": False,
+                        "is_closed": False,
+                    },
+                }
+            return {
+                "ok": True,
+                "trade_info": {
+                    "verified": True,
+                    "has_order": True,
+                    "order_id": "ORD_UNPAID_777",
+                    "trade_state": "unpaid",
+                    "status_name": "等待买家付款",
+                    "is_paid": False,
+                    "is_shipped": False,
+                    "is_refunding": False,
+                    "is_closed": False,
+                },
+            }
+
+        def ensure_started(self, *args, **kwargs):
+            return {"im_state": "online"}
+
+    hub = _FakeHeadHub()
+    cfg = WorkbenchConfig(
+        data_dir=tmp_path / "data",
+        upload_dir=tmp_path / "uploads",
+        screenshot_dir=tmp_path / "shots",
+        publish_fail_dir=tmp_path / "fail_shots",
+        channel_profiles_dir=tmp_path / "profiles",
+    )
+    csvc = ChannelService(repo, reg, inter_item_delay_range=(0.0, 0.0), upstream_verifier=_fake_upstream_verifier)
+    jr = ChannelJobRunner(repo, csvc)
+    im = ChannelIMService(repo, reg, hub=hub, auto_start=False)
+    app = create_app(cfg, db=db, channel_registry=reg, channel_service=csvc, job_runner=jr, im_service=im)
+
+    with TestClient(app) as client:
+        client.post("/api/auth/login", json={"username": "rep_u", "password": "123456"})
+
+        # 1. 默认严格关闭（Fail-Closed）
+        st0 = client.get("/api/channels/xianyu/auto-republish").json()["data"]
+        assert st0["enabled"] is False
+
+        # 先造一条历史已售出商品 + 一条当前在线商品，并做首次同步
+        adapter.online_items = [
+            {
+                "item_id": "xy_live_1",
+                "title": "抽纸整箱24包 活动好价",
+                "price": "19.90",
+                "item_status": 0,
+                "is_online": True,
+                "status_label": "在售(正常)",
+                "item_url": "https://www.goofish.com/item?id=xy_live_1",
+            }
+        ]
+        adapter.sold_items = [
+            {
+                "item_id": "xy_hist_sold_1",
+                "title": "历史早卖出的老品",
+                "price": "9.90",
+                "item_status": 1,
+                "is_online": False,
+                "status_label": "已卖出",
+                "item_url": "https://www.goofish.com/item?id=xy_hist_sold_1",
+            }
+        ]
+        repo.upsert_channel_account("rep_u", "xianyu", {"bound": True, "online": True})
+        _wait_job(client, "xianyu", client.post("/api/channels/xianyu/sync").json()["data"]["job"]["job_id"])
+
+        # 2. 开启开关时，历史已售出记录绝不触发追溯补架
+        toggled = client.patch("/api/channels/xianyu/auto-republish", json={"enabled": True}).json()["data"]
+        assert toggled["enabled"] is True
+        hist_doc = repo.get_channel_item("rep_u", "xianyu", "xy_hist_sold_1")
+        assert hist_doc["auto_republish_status"] == "skipped_historical"
+        assert len(adapter.published_calls) == 0
+
+        # 3. 原本在线的 xy_live_1 同步转为已卖出，且上游实时价 ¥11.50 <= ¥19.90 -> 自动核验并补架新链接
+        adapter.online_items = []
+        adapter.sold_items.append({
+            "item_id": "xy_live_1",
+            "title": "抽纸整箱24包 活动好价",
+            "price": "19.90",
+            "item_status": 1,
+            "is_online": False,
+            "status_label": "已卖出",
+            "item_url": "https://www.goofish.com/item?id=xy_live_1",
+        })
+        _wait_job(client, "xianyu", client.post("/api/channels/xianyu/sync").json()["data"]["job"]["job_id"])
+        deadline = time.time() + 4.0
+        repub_id = ""
+        while time.time() < deadline:
+            sold_now = repo.get_channel_item("rep_u", "xianyu", "xy_live_1")
+            if sold_now.get("auto_republish_status") == "published":
+                repub_id = sold_now.get("auto_republish_new_item_id") or ""
+                break
+            time.sleep(0.05)
+        assert repub_id != ""
+        assert len(adapter.published_calls) == 1
+        assert ("pdd", "p_rep_1", "gs_rep_1") in upstream_state["calls"]
+
+        # 4. 补架出的新品若后来被手动下架，再刷新同步时 old sold 记录绝不死循环重复补架！
+        _wait_job(client, "xianyu", client.post("/api/channels/xianyu/downshelf", json={"external_item_id": repub_id}).json()["data"]["job"]["job_id"])
+        _wait_job(client, "xianyu", client.post("/api/channels/xianyu/sync").json()["data"]["job"]["job_id"])
+        time.sleep(0.1)
+        assert len(adapter.published_calls) == 1
+
+        # 5. 上游价格倒挂 / 失效 / 异常时严格拦截，零浏览器发布调用！
+        for bad_mode, expected_status in (
+            ("inverted", "blocked_price_inverted"),
+            ("off_promotion", "blocked_off_promotion"),
+            ("error", "blocked_upstream_unverified"),
+        ):
+            ext_bad = f"xy_bad_{bad_mode}"
+            repo.record_channel_publication(
+                "rep_u",
+                "xianyu",
+                listing_id="xyl_rep_2",
+                external_item_id=ext_bad,
+                item_url=f"https://www.goofish.com/item?id={ext_bad}",
+                title="便携小风扇 超长续航",
+                price="29.90",
+            )
+            upstream_state["mode"] = bad_mode
+            adapter.online_items = [x for x in adapter.online_items if x["item_id"] != ext_bad]
+            adapter.sold_items.append({
+                "item_id": ext_bad,
+                "title": "便携小风扇 超长续航",
+                "price": "29.90",
+                "item_status": 1,
+                "is_online": False,
+                "status_label": "已卖出",
+                "item_url": f"https://www.goofish.com/item?id={ext_bad}",
+            })
+            _wait_job(client, "xianyu", client.post("/api/channels/xianyu/sync").json()["data"]["job"]["job_id"])
+            dl = time.time() + 4.0
+            got_st = ""
+            while time.time() < dl:
+                doc_bad = repo.get_channel_item("rep_u", "xianyu", ext_bad)
+                got_st = str((doc_bad or {}).get("auto_republish_status") or "")
+                if got_st == expected_status:
+                    break
+                time.sleep(0.05)
+            assert got_st == expected_status
+            assert len(adapter.published_calls) == 1
+
+        # 6. IM 实时订单付款触发：未付款(unpaid) 不补架；实付(paid) 秒级转 sold 并自动补架
+        upstream_state["mode"] = "ok"
+        upstream_state["live_price"] = 18.00
+        repo.record_channel_publication(
+            "rep_u",
+            "xianyu",
+            listing_id="xyl_rep_2",
+            external_item_id="xy_im_live_2",
+            item_url="https://www.goofish.com/item?id=xy_im_live_2",
+            title="便携小风扇 超长续航",
+            price="29.90",
+        )
+        hub.pay_state = "unpaid"
+        im.query_conversation_trade_info("rep_u", "xianyu", "xy_im_live_2", "cid_unpaid_1")
+        assert repo.get_channel_item("rep_u", "xianyu", "xy_im_live_2")["status"] == "online"
+        assert len(adapter.published_calls) == 1
+
+        # 确保对话记录存在，切到实付订单并触发 IM 查询
+        repo.upsert_channel_item_conversations(
+            "rep_u",
+            "xianyu",
+            "xy_im_live_2",
+            conversations=[{
+                "cid": "cid_paid_2",
+                "peer_user_id": "b_paid",
+                "peer_nick": "实付买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now,
+                "messages": [{"message_id": "m_sys_1", "sender": "system", "msg_type": "system", "text": "买家已付款", "created_at": now}],
+            }],
+        )
+        hub.pay_state = "paid"
+        im.query_conversation_trade_info("rep_u", "xianyu", "xy_im_live_2", "cid_paid_2")
+        dl2 = time.time() + 4.0
+        while time.time() < dl2:
+            d_im = repo.get_channel_item("rep_u", "xianyu", "xy_im_live_2")
+            if d_im and d_im.get("auto_republish_status") == "published":
+                break
+            time.sleep(0.05)
+        d_im_final = repo.get_channel_item("rep_u", "xianyu", "xy_im_live_2")
+        assert d_im_final["status"] == "sold"
+        assert d_im_final["auto_republish_status"] == "published"
+        assert len(adapter.published_calls) == 2
+
+        # 7. 单品排除开关：PATCH /api/items/{listing_id} 设为 False 后即使卖出也跳过自动补架
+        patch_res = client.patch("/api/items/xyl_rep_2", json={"auto_republish_enabled": False}).json()["data"]
+        assert patch_res["auto_republish_enabled"] is False
+        new_ext_id = d_im_final["auto_republish_new_item_id"]
+        im.query_conversation_trade_info("rep_u", "xianyu", new_ext_id, "cid_paid_3")
+        dl3 = time.time() + 4.0
+        while time.time() < dl3:
+            d_skip = repo.get_channel_item("rep_u", "xianyu", new_ext_id)
+            if d_skip and d_skip.get("auto_republish_status") == "skipped_listing_disabled":
+                break
+            time.sleep(0.05)
+        assert repo.get_channel_item("rep_u", "xianyu", new_ext_id)["auto_republish_status"] == "skipped_listing_disabled"
+        assert len(adapter.published_calls) == 2
+
+
+
 
 
 

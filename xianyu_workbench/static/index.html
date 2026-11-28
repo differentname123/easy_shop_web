@@ -1528,6 +1528,13 @@
                       <span v-else-if="dw.status === 'sold' && dw.last_synced_at"> · 同步于 {{ formatTime(dw.last_synced_at) }}</span>
                       <span v-if="dw.linked_listing_title"> · 选品：{{ dw.linked_listing_title.slice(0, 14) }}</span>
                     </div>
+                    <div
+                      v-if="dw.status === 'sold' && dw.auto_republish_reason"
+                      style="font-size: 11px; margin-top: 4px;"
+                      :style="{ color: dw.auto_republish_status === 'published' ? 'var(--green)' : (dw.auto_republish_status && dw.auto_republish_status.startsWith('blocked') ? 'var(--red)' : 'var(--sub)') }"
+                    >
+                      🔄 自动补架：{{ dw.auto_republish_reason }}
+                    </div>
                   </div>
                 </div>
                 <div
@@ -1733,6 +1740,26 @@
               @click="toggleAutoReply(ch.channel)"
             >
               <span class="ai-switch-label">{{ ch.auto_reply_enabled !== false ? '已开启' : '已暂停' }}</span>
+              <span class="ai-switch-track"><span class="ai-switch-knob"></span></span>
+            </button>
+          </div>
+
+          <div
+            v-if="ch.bound && ch.capabilities && ch.capabilities.auto_publish"
+            class="setting-switch-row"
+          >
+            <div style="min-width: 0;">
+              <div style="font-size: 13px; font-weight: 700;">🔄 售罄自动补架总开关</div>
+              <div style="font-size: 11px; color: var(--muted);">默认关闭；开启后新售出商品经实时验价未失效且未倒挂时自动补发</div>
+            </div>
+            <button
+              type="button"
+              class="ai-switch"
+              :class="{ on: !!ch.auto_republish_enabled }"
+              :disabled="autoRepublishBusy"
+              @click="toggleAutoRepublish(ch.channel)"
+            >
+              <span class="ai-switch-label">{{ ch.auto_republish_enabled ? '已开启' : '已关闭' }}</span>
               <span class="ai-switch-track"><span class="ai-switch-knob"></span></span>
             </button>
           </div>
@@ -2266,6 +2293,11 @@
           class="btn btn-soft action-sheet-btn"
           @click="closeItemActionSheet(); openLinkModal(itemActionSheet.item)"
         >🔗 {{ itemActionSheet.item.linked_listing_id ? '修改选品库关联' : '关联到选品库商品' }}</button>
+        <button
+          v-if="itemActionSheet.item.linked_listing_id && activeChannel.capabilities && activeChannel.capabilities.auto_publish"
+          class="btn btn-soft action-sheet-btn"
+          @click="toggleListingAutoRepublish(itemActionSheet.item)"
+        >🔄 售罄自动补架：{{ itemActionSheet.item.listing_auto_republish_enabled !== false ? '开启中（点此排除）' : '已暂停（点此恢复）' }}</button>
         <button
           v-if="itemActionSheet.item.status === 'online' && activeChannel.capabilities && activeChannel.capabilities.auto_downshelf"
           class="btn btn-danger-soft action-sheet-btn"

@@ -60,6 +60,7 @@ class ItemUpdateRequest(BaseModel):
     images: Optional[List[Any]] = None
     price: Optional[float] = None
     status: Optional[str] = Field(None, max_length=32)
+    auto_republish_enabled: Optional[bool] = None
 
 
 class LinkSellingRequest(BaseModel):
@@ -124,6 +125,15 @@ def create_app(
         "close_db": None,
     }
 
+    def _wire_runtime_links() -> None:
+        cs = state.get("channel_service")
+        jr = state.get("job_runner")
+        ims = state.get("im_service")
+        if cs is not None and jr is not None:
+            cs.set_auto_republish_trigger(jr.trigger_auto_republish)
+        if ims is not None and jr is not None:
+            ims.set_auto_republish_trigger(jr.trigger_auto_republish)
+
     if db is not None:
         repo = WorkbenchRepository(db)
         repo.ensure_indexes()
@@ -136,6 +146,7 @@ def create_app(
             state["job_runner"] = ChannelJobRunner(repo, state["channel_service"])
         if state["im_service"] is None:
             state["im_service"] = ChannelIMService(repo, registry)
+        _wire_runtime_links()
         state["job_runner"].recover_stale_jobs()
 
     @asynccontextmanager
@@ -161,6 +172,7 @@ def create_app(
                 state["job_runner"] = ChannelJobRunner(repo, state["channel_service"])
             if state["im_service"] is None:
                 state["im_service"] = ChannelIMService(repo, registry)
+            _wire_runtime_links()
             state["job_runner"].recover_stale_jobs()
         im_obj = state.get("im_service")
         if im_obj is not None:
@@ -492,6 +504,16 @@ def create_app(
     def toggle_channel_auto_reply(channel: str, req: AutoReplyToggleRequest, request: Request):
         username = _uid(request)
         return {"status": "success", "data": _im_svc().set_auto_reply_enabled(username, channel, req.enabled)}
+
+    @app.get("/api/channels/{channel}/auto-republish")
+    def get_channel_auto_republish(channel: str, request: Request):
+        username = _uid(request)
+        return {"status": "success", "data": _ch_svc().get_auto_republish_settings(username, channel)}
+
+    @app.patch("/api/channels/{channel}/auto-republish")
+    def toggle_channel_auto_republish(channel: str, req: AutoReplyToggleRequest, request: Request):
+        username = _uid(request)
+        return {"status": "success", "data": _ch_svc().set_auto_republish_enabled(username, channel, req.enabled)}
 
     @app.patch("/api/channels/{channel}/items/{external_item_id}/auto-reply")
     def toggle_item_auto_reply(

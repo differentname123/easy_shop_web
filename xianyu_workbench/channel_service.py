@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 import random
 import re
 import time
@@ -10,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import HTTPException
 
-from .bridge import encode_main_site_item_code
+from .bridge import encode_main_site_item_code, ensure_mobile_web_on_path
 from .channels import ChannelRegistry
 from .channels.base import SellingChannel
 from .copy_templates import (
@@ -166,6 +167,70 @@ def resolve_channel_item_context(
     }
 
 
+LOGGER = logging.getLogger("xianyu_workbench.channel_service")
+
+_OFF_PROMO_ERR_CODES = frozenset({
+    "PRODUCT_OFF_PROMOTION",
+    "GOODS_NOT_FOUND",
+    "ITEM_NOT_FOUND",
+    "ITEM_OFF_SHELF",
+    "PRODUCT_NOT_FOUND",
+})
+
+
+def _default_upstream_verifier(platform: str, product_id: str, goods_sign: str = "") -> Dict[str, Any]:
+    """只读调用官方商品详情接口，实证核验上游活动仍在推且拿到当前实时价（不动底层适配器）。"""
+    plat = normalize_platform(platform)
+    pid = clean_id(product_id)
+    gs = str(goods_sign or "").strip()
+    if not plat or not pid:
+        return {"ok": False, "off_promotion": False, "error_code": "NO_UPSTREAM", "error_msg": "缺少上游商品标识"}
+    try:
+        ensure_mobile_web_on_path()
+        from adapters import get_adapter
+        from infrastructure.api_governance import api_caller_context
+
+        adapter = get_adapter(plat)
+        with api_caller_context("background"):
+            res = adapter.get_goods_detail(
+                goods_id_or_sign=gs or pid,
+                goods_id=pid,
+                goods_sign=gs or None,
+            )
+    except Exception as exc:
+        return {"ok": False, "off_promotion": False, "error_code": "UPSTREAM_CALL_ERROR", "error_msg": str(exc)}
+
+    if not isinstance(res, dict):
+        return {"ok": False, "off_promotion": False, "error_code": "INVALID_RESPONSE", "error_msg": "上游返回格式异常"}
+    err_code = str(res.get("error_code") or "").strip().upper()
+    is_off = err_code in _OFF_PROMO_ERR_CODES or (
+        res.get("status") != "success" and "OFF_PROMOTION" in err_code
+    )
+    if is_off:
+        return {
+            "ok": False,
+            "off_promotion": True,
+            "error_code": err_code or "PRODUCT_OFF_PROMOTION",
+            "error_msg": str(res.get("error_msg") or "上游商品已下架或取消推广"),
+        }
+    if res.get("status") != "success" or not isinstance(res.get("data"), dict):
+        return {
+            "ok": False,
+            "off_promotion": False,
+            "error_code": err_code or "UPSTREAM_UNVERIFIED",
+            "error_msg": str(res.get("error_msg") or err_code or "上游实时核验未返回成功"),
+        }
+    data = res["data"]
+    raw_p = data.get("activity_price") or data.get("price")
+    try:
+        live_p = round(float(raw_p.to_decimal() if hasattr(raw_p, "to_decimal") else raw_p), 2)
+    except (TypeError, ValueError):
+        live_p = 0.0
+    if live_p <= 0:
+        return {"ok": False, "off_promotion": False, "error_code": "MISSING_LIVE_PRICE", "error_msg": "未获取到上游实时价格"}
+    return {"ok": True, "live_price": live_p, "data": data}
+
+
 class ChannelService:
     """隔离具体销售平台的账户绑定、状态检测、在售同步、手动上下架与选品库对齐。"""
 
@@ -175,11 +240,17 @@ class ChannelService:
         registry: ChannelRegistry,
         *,
         inter_item_delay_range: Tuple[float, float] = (2.0, 4.5),
+        upstream_verifier: Optional[Callable[[str, str, str], Dict[str, Any]]] = None,
     ) -> None:
         self.repo = repo
         self.registry = registry
         lo, hi = inter_item_delay_range
         self._inter_item_delay_range = (max(0.0, float(lo)), max(0.0, float(hi)))
+        self._upstream_verifier = upstream_verifier or _default_upstream_verifier
+        self._auto_republish_trigger: Optional[Callable[[str, str, str], Any]] = None
+
+    def set_auto_republish_trigger(self, fn: Optional[Callable[[str, str, str], Any]]) -> None:
+        self._auto_republish_trigger = fn
 
     def _adapter(self, channel_code: str) -> SellingChannel:
         try:
@@ -311,6 +382,11 @@ class ChannelService:
                 "last_message_preview": str((latest_conv or {}).get("last_message_preview") or ""),
                 "has_message_gap": any(bool(c.get("has_gap")) for c in raw_convs),
                 "auto_reply_enabled": self.repo.is_item_auto_reply_enabled(raw_entry),
+                "auto_republish_handled": bool(raw_entry.get("auto_republish_handled")),
+                "auto_republish_status": str(raw_entry.get("auto_republish_status") or ""),
+                "auto_republish_reason": str(raw_entry.get("auto_republish_reason") or ""),
+                "auto_republish_new_item_id": str(raw_entry.get("auto_republish_new_item_id") or ""),
+                "auto_republish_at": _iso_utc(raw_entry.get("auto_republish_at")),
                 "auto_reply_summary": ar_summaries.get(ext_id) or {
                     "total_count": 0,
                     "sent_count": 0,
@@ -333,6 +409,7 @@ class ChannelService:
                     "upstream_status": "unlinked",
                     "upstream_live_price": None,
                     "off_promotion_alert": False,
+                    "listing_auto_republish_enabled": False,
                 })
                 decorated.append(item)
                 continue
@@ -350,6 +427,7 @@ class ChannelService:
                     "upstream_status": "removed",
                     "upstream_live_price": None,
                     "off_promotion_alert": False,
+                    "listing_auto_republish_enabled": False,
                 })
                 decorated.append(item)
                 continue
@@ -371,6 +449,7 @@ class ChannelService:
                 "upstream_status": up_status,
                 "upstream_live_price": up_price,
                 "off_promotion_alert": is_off,
+                "listing_auto_republish_enabled": self.repo.is_listing_auto_republish_enabled(lst),
             })
             decorated.append(item)
         return decorated
@@ -476,6 +555,7 @@ class ChannelService:
                 if "auto_reply_enabled" not in doc or doc.get("auto_reply_enabled") is None
                 else bool(doc.get("auto_reply_enabled"))
             ),
+            "auto_republish_enabled": bool(doc.get("auto_republish_enabled")),
         }
 
     def _build_selling_payload(
@@ -666,6 +746,11 @@ class ChannelService:
             error_code="",
             message="在售同步成功",
         )
+        prev_online_ids = {
+            str(x.get("external_item_id") or "")
+            for x in self.repo.list_channel_items(owner, adapter.channel_code, status="online")
+            if isinstance(x, dict) and x.get("external_item_id")
+        }
         now = datetime.now(timezone.utc)
         saved = self.repo.upsert_channel_selling(
             owner,
@@ -688,7 +773,71 @@ class ChannelService:
                 lst = hist.get(lid)
                 if isinstance(lst, dict) and lst.get("publish_failure"):
                     self.repo.clear_listing_publish_failure(owner, lid)
+        if self.repo.is_auto_republish_enabled(owner, adapter.channel_code) and callable(self._auto_republish_trigger):
+            for sold_entry in payload.get("sold_items") or []:
+                ext_id = str((sold_entry or {}).get("item_id") or "").strip()
+                if ext_id and ext_id in prev_online_ids and not sold_entry.get("auto_republish_handled"):
+                    try:
+                        self._auto_republish_trigger(owner, adapter.channel_code, ext_id)
+                    except Exception as exc:
+                        LOGGER.warning("[同步触发自动补架异常] item=%s: %s", ext_id, exc)
         return payload
+
+    def get_auto_republish_settings(self, owner: str, channel_code: str) -> Dict[str, Any]:
+        adapter = self._adapter(channel_code)
+        return {
+            "channel": adapter.channel_code,
+            "enabled": self.repo.is_auto_republish_enabled(owner, adapter.channel_code),
+        }
+
+    def set_auto_republish_enabled(self, owner: str, channel_code: str, enabled: bool) -> Dict[str, Any]:
+        adapter = self._adapter(channel_code)
+        if enabled and not adapter.capabilities.auto_publish:
+            raise HTTPException(status_code=501, detail=f"{adapter.channel_name} 暂未开启自动上架能力")
+        doc = self.repo.set_auto_republish_enabled(owner, adapter.channel_code, bool(enabled))
+        return {
+            "channel": adapter.channel_code,
+            "enabled": bool(doc.get("auto_republish_enabled")),
+        }
+
+    def verify_live_upstream_for_listing(self, owner: str, lst: Dict[str, Any]) -> Dict[str, Any]:
+        """自动补架前强制官方实时验价与有效性检查（Fail-Closed：未明确通过绝不补架）。"""
+        plat = normalize_platform(lst.get("platform"))
+        pid = clean_id(lst.get("product_id"))
+        if not (plat and pid):
+            return {"ok": False, "status": "blocked_no_upstream", "reason": "未绑定上游电商商品，跳过自动补架"}
+        prod = self.repo.get_product_one(plat, pid)
+        if isinstance(prod, dict) and prod.get("is_off_promotion") is True:
+            return {"ok": False, "status": "blocked_off_promotion", "reason": "上游商品已在库中标记失效，停止自动补架"}
+
+        gs = str((prod or {}).get("goods_sign") or "").strip()
+        live = self._upstream_verifier(plat, pid, gs)
+        if not isinstance(live, dict) or not live.get("ok"):
+            is_off = bool(isinstance(live, dict) and live.get("off_promotion"))
+            err_msg = str((live or {}).get("error_msg") or "上游实时状态未确认")
+            return {
+                "ok": False,
+                "status": "blocked_off_promotion" if is_off else "blocked_upstream_unverified",
+                "reason": (
+                    f"上游活动已失效或下架（{err_msg}）"
+                    if is_off
+                    else f"上游实时核验未通过（{err_msg}），保守中止自动补架"
+                ),
+            }
+
+        live_price = float(live.get("live_price") or 0.0)
+        sell_price = _listing_price(lst)
+        if live_price <= 0:
+            return {"ok": False, "status": "blocked_upstream_unverified", "reason": "未取得有效上游实时价格，保守中止补架"}
+        if sell_price <= 0:
+            return {"ok": False, "status": "blocked_invalid_listing", "reason": "闲鱼商品售价无效，中止自动补架"}
+        if live_price > sell_price:
+            return {
+                "ok": False,
+                "status": "blocked_price_inverted",
+                "reason": f"上游实时价 ¥{live_price:.2f} 高于闲鱼售价 ¥{sell_price:.2f}，已拦截防亏损",
+            }
+        return {"ok": True, "live_price": live_price, "sell_price": sell_price}
 
     def get_selling_snapshot(self, owner: str, channel_code: str) -> Dict[str, Any]:
         adapter = self._adapter(channel_code)

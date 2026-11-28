@@ -12,7 +12,12 @@ import uuid
 
 from fastapi import HTTPException
 
-from .channel_service import ChannelService
+from .channel_service import (
+    ChannelService,
+    _listing_price,
+    _normalize_listing_status,
+    resolve_channel_item_context,
+)
 from .repo import WorkbenchRepository
 
 LOGGER = logging.getLogger("xianyu_workbench.jobs")
@@ -219,6 +224,113 @@ class ChannelJobRunner:
             payload={"external_item_id": ext_id},
         )
 
+    def trigger_auto_republish(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """响应单品售出事件：严格核验前置门禁后，为同一商品至多入队一次自动补架任务。"""
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        if not (clean_owner and clean_ch and ext_id):
+            return None
+        if not self.repo.is_auto_republish_enabled(clean_owner, clean_ch):
+            return None
+        try:
+            adapter = self.channel_service._adapter(clean_ch)
+        except HTTPException:
+            return None
+        if not adapter.capabilities.auto_publish:
+            return None
+
+        item_doc = self.repo.get_channel_item(clean_owner, adapter.channel_code, ext_id)
+        if not item_doc or item_doc.get("status") != "sold" or item_doc.get("auto_republish_handled"):
+            return None
+
+        for conv in item_doc.get("conversations") or []:
+            ti = conv.get("trade_info") if isinstance(conv, dict) else None
+            if isinstance(ti, dict) and ti.get("verified") and ti.get("trade_state") == "unpaid":
+                return None
+
+        def _claim_and_mark(status_val: str, reason_val: str) -> None:
+            if self.repo.claim_sold_item_auto_republish(clean_owner, adapter.channel_code, ext_id):
+                self.repo.update_sold_item_auto_republish_outcome(
+                    clean_owner,
+                    adapter.channel_code,
+                    ext_id,
+                    status=status_val,
+                    reason=reason_val,
+                )
+
+        acct = self.repo.get_channel_account(clean_owner, adapter.channel_code) or {}
+        if not (acct.get("bound") and acct.get("online")):
+            _claim_and_mark("blocked_account_offline", "渠道账号未在线，暂停自动补架")
+            return None
+
+        ctx = resolve_channel_item_context(self.repo, clean_owner, item_doc)
+        lst = ctx.get("listing")
+        if ctx.get("link_mode") not in ("manual", "auto_title") or not isinstance(lst, dict):
+            _claim_and_mark("skipped_unlinked", "未关联有效选品库商品，跳过自动补架")
+            return None
+        lid = str(lst.get("listing_id") or "").strip()
+        if not lid or _normalize_listing_status(lst.get("status")) != "ready":
+            _claim_and_mark("skipped_unlinked", "关联选品未处于待上架状态，跳过自动补架")
+            return None
+        if not self.repo.is_listing_auto_republish_enabled(lst):
+            _claim_and_mark("skipped_listing_disabled", "该选品已关闭自动补架")
+            return None
+
+        selling = self.channel_service.get_selling_snapshot(clean_owner, adapter.channel_code)
+        for on in selling.get("online_items") or []:
+            if str(on.get("linked_listing_id") or "").strip() == lid:
+                _claim_and_mark("skipped_already_online", "该选品已有在售商品，跳过重复补架")
+                return None
+
+        title = str(lst.get("title") or lid).strip()
+        images = lst.get("images") if isinstance(lst.get("images"), list) else []
+        if not title or _listing_price(lst) <= 0 or not images:
+            _claim_and_mark("blocked_invalid_listing", "选品缺少标题、图片或有效售价，无法自动补架")
+            return None
+
+        if not self.repo.claim_sold_item_auto_republish(clean_owner, adapter.channel_code, ext_id):
+            return None
+
+        short_title = title[:18]
+        try:
+            job = self._enqueue(
+                owner=clean_owner,
+                channel=adapter.channel_code,
+                kind="publish",
+                label=f"自动补架：{short_title}",
+                total=1,
+                target_listing_ids=[lid],
+                payload={
+                    "listing_id": lid,
+                    "title": short_title,
+                    "auto_republish_from_item_id": ext_id,
+                },
+            )
+        except HTTPException as exc:
+            self.repo.update_sold_item_auto_republish_outcome(
+                clean_owner,
+                adapter.channel_code,
+                ext_id,
+                status="failed",
+                reason=str(exc.detail or "自动补架入队失败"),
+            )
+            return None
+        self.repo.update_sold_item_auto_republish_outcome(
+            clean_owner,
+            adapter.channel_code,
+            ext_id,
+            status="queued",
+            reason="已加入后台自动补架队列",
+            job_id=str(job.get("job_id") or ""),
+        )
+        return job
+
     def submit_reconcile(
         self,
         owner: str,
@@ -369,12 +481,88 @@ class ChannelJobRunner:
     def _run_publish(self, task: _QueuedTask) -> None:
         lid = str(task.payload.get("listing_id") or "")
         title = str(task.payload.get("title") or lid)
+        from_sold_id = str(task.payload.get("auto_republish_from_item_id") or "").strip()
+        live_price_note = ""
+
+        def _abort_auto_republish(out_status: str, msg: str, *, job_status: str = "failed") -> None:
+            if from_sold_id:
+                self.repo.update_sold_item_auto_republish_outcome(
+                    task.owner,
+                    task.channel,
+                    from_sold_id,
+                    status=out_status,
+                    reason=msg,
+                    job_id=task.job_id,
+                )
+            fin = datetime.now(timezone.utc)
+            upd: Dict[str, Any] = {
+                "status": job_status,
+                "completed": 1,
+                "current_label": "",
+                "finished_at": fin,
+                "updated_at": fin,
+            }
+            if job_status == "cancelled":
+                upd["aborted_reason"] = msg
+            else:
+                upd["error_code"] = out_status.upper()
+                upd["error"] = msg
+                upd["failed"] = [
+                    {
+                        "action": "publish",
+                        "listing_id": lid,
+                        "error_code": out_status.upper(),
+                        "message": msg,
+                        "screenshot_url": "",
+                    }
+                ]
+            self.repo.update_channel_job(task.job_id, upd)
+
+        if from_sold_id:
+            if not self.repo.is_auto_republish_enabled(task.owner, task.channel):
+                _abort_auto_republish("skipped_disabled", "自动补架开关已关闭，取消本次补架", job_status="cancelled")
+                return
+            lst_chk = self.repo.get_listing_by_id(task.owner, lid)
+            if not lst_chk or _normalize_listing_status(lst_chk.get("status")) != "ready":
+                _abort_auto_republish("skipped_unlinked", "选品已移出待上架区，停止自动补架", job_status="cancelled")
+                return
+            if not self.repo.is_listing_auto_republish_enabled(lst_chk):
+                _abort_auto_republish("skipped_listing_disabled", "该选品已关闭自动补架，已取消", job_status="cancelled")
+                return
+            selling_chk = self.channel_service.get_selling_snapshot(task.owner, task.channel)
+            if any(str(on.get("linked_listing_id") or "").strip() == lid for on in (selling_chk.get("online_items") or [])):
+                _abort_auto_republish("skipped_already_online", "该选品已在售，跳过重复补架", job_status="cancelled")
+                return
+            self.repo.update_channel_job(
+                task.job_id,
+                {"current_label": f"正在核验上游实况：{title}", "updated_at": datetime.now(timezone.utc)},
+            )
+            live_chk = self.channel_service.verify_live_upstream_for_listing(task.owner, lst_chk)
+            if not live_chk.get("ok"):
+                _abort_auto_republish(
+                    str(live_chk.get("status") or "blocked_upstream_unverified"),
+                    str(live_chk.get("reason") or "上游实时校验未通过，中止自动补架"),
+                    job_status="failed",
+                )
+                return
+            live_price_note = f"上游实价 ¥{float(live_chk['live_price']):.2f} 正常"
+
         self.repo.update_channel_job(
             task.job_id,
             {"current_label": f"正在上架：{title}", "updated_at": datetime.now(timezone.utc)},
         )
         try:
             res = self.channel_service.publish_item(task.owner, task.channel, lid)
+            if from_sold_id:
+                self.repo.update_sold_item_auto_republish_outcome(
+                    task.owner,
+                    task.channel,
+                    from_sold_id,
+                    status="published",
+                    reason=f"{live_price_note}，已自动补架 {res['item_id']}",
+                    job_id=task.job_id,
+                    new_item_id=str(res.get("item_id") or ""),
+                )
             fin = datetime.now(timezone.utc)
             self.repo.update_channel_job(
                 task.job_id,
@@ -401,6 +589,15 @@ class ChannelJobRunner:
             pf = lst.get("publish_failure") if isinstance(lst.get("publish_failure"), dict) else {}
             err_code = str(pf.get("error_code") or ("ACCOUNT_OFFLINE" if exc.status_code == 409 else "PUBLISH_FAILED"))
             msg = str(exc.detail or pf.get("message") or "上架失败")
+            if from_sold_id:
+                self.repo.update_sold_item_auto_republish_outcome(
+                    task.owner,
+                    task.channel,
+                    from_sold_id,
+                    status="failed",
+                    reason=msg,
+                    job_id=task.job_id,
+                )
             self.repo.update_channel_job(
                 task.job_id,
                 {
