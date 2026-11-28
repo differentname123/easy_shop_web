@@ -4080,6 +4080,7 @@ def test_auto_reply_context_sanitization_and_eligibility_guards(tmp_path):
         assert ar.process_conversation("seller_x", "xianyu", "xy_100", "cid_ok") == "sent"
         assert len(sent_calls) == 1
         assert "12盒" in sent_calls[0][4]
+        assert "句句有回音" in captured_prompts[0] and "拉回不顺从" in captured_prompts[0] and "极简口语像真人" in captured_prompts[0]
 
         # 3. 同一条对话同步回流（无 reply_source）后，_merge_conv_messages 保留 reply_source="auto"；买家再追问仍可继续自动回复
         msg_now = datetime.datetime.now(datetime.timezone.utc)
@@ -4967,9 +4968,10 @@ def test_auto_reply_ai_retries_recovery_exhaustion_and_abort(tmp_path):
         logs_1 = repo.list_auto_reply_logs("u_retry", "xianyu", external_item_id="ext_retry")
         assert logs_1[0]["outcome"] == "sent" and logs_1[0]["ai_attempts"] == 4
 
-        # 2. 连续失败耗尽 3 次重试机会（共调用 1+3=4 次）-> 放弃且不再循环重触发
+        # 2. 连续失败耗尽本轮 3 次立即重试机会（关闭跨轮延迟重试）-> 记 ai_failed 且不混淆为 abstained
         ai_calls.clear()
         scenario["mode"] = "always_fail"
+        ar.max_deferred_retries = 0
         repo.upsert_channel_item_conversations(
             "u_retry",
             "xianyu",
@@ -4985,13 +4987,14 @@ def test_auto_reply_ai_retries_recovery_exhaustion_and_abort(tmp_path):
                 "messages": [{"message_id": "mr2", "sender": "peer", "msg_type": "text", "text": "有优惠吗", "created_at": now - datetime.timedelta(minutes=1)}],
             }],
         )
-        assert ar.process_conversation("u_retry", "xianyu", "ext_retry", "cid_r2") == "abstained"
+        assert ar.process_conversation("u_retry", "xianyu", "ext_retry", "cid_r2") == "ai_failed"
         assert len(ai_calls) == 4
         assert ar.process_conversation("u_retry", "xianyu", "ext_retry", "cid_r2") == "already_handled"
         logs_2 = repo.list_auto_reply_logs("u_retry", "xianyu", external_item_id="ext_retry")
-        assert logs_2[0]["outcome"] == "abstained"
+        assert logs_2[0]["outcome"] == "ai_failed"
         assert logs_2[0]["ai_attempts"] == 4
         assert "重试 3 次" in logs_2[0]["outcome_reason"]
+        ar.max_deferred_retries = 3
 
         # 3. 首次调用失败期间卖家本人已人工回复 -> 立即中止重试，不浪费后续 3 次 AI 调用
         ai_calls.clear()
@@ -5037,6 +5040,572 @@ def test_auto_reply_ai_retries_recovery_exhaustion_and_abort(tmp_path):
         assert len(sent) == 1
     finally:
         ar.shutdown()
+
+
+def test_auto_reply_deferred_5min_retries_and_business_abstain_separation(tmp_path):
+    state = {"mode": "outage"}
+    round_calls = []
+
+    def _ai_router(prompt: str) -> Dict[str, Any]:
+        round_calls.append(prompt)
+        if state["mode"] == "abstain":
+            return {
+                "status": "✅ 成功",
+                "content": json.dumps({"reply": None, "reason": "商品未标注具体生产日期"}, ensure_ascii=False),
+                "metrics": {"model_used": "m_biz"},
+            }
+        if state["mode"] == "outage":
+            return {"status": "❌ 失败", "content": "", "metrics": {"model_used": "m_down"}}
+        if state["mode"] == "recover_on_round_3":
+            # max_ai_retries=0 下每次延迟调度调用 1 次：第 1 次(初始)失败，第 2 次(重试1)失败，第 3 次(重试2)恢复
+            if len(round_calls) < 3:
+                return {"status": "❌ 失败", "content": "", "metrics": {"model_used": "m_down"}}
+            return {
+                "status": "✅ 成功",
+                "content": json.dumps({"reply": "在的，全新原装非偏远包邮", "reason": "恢复后正常回答"}, ensure_ascii=False),
+                "metrics": {"model_used": "m_ok"},
+            }
+        return {
+            "status": "✅ 成功",
+            "content": json.dumps({"reply": "在的，全新未拆包邮", "reason": "背景信息充分"}, ensure_ascii=False),
+            "metrics": {"model_used": "m_ok"},
+        }
+
+    db, _cfg, repo, _svc, _reg, _ch_svc, _im_svc, ar_default, _hub, _ws_holder, app = _seed_auto_reply_env(
+        tmp_path, _ai_router
+    )
+    # 校验生产默认延迟重试配置：5 分钟（300秒），最多延迟重试 3 次
+    assert ar_default.deferred_retry_delay_sec == 300.0
+    assert ar_default.max_deferred_retries == 3
+
+    db.cols["users"].docs.append({"uid": "u_sep", "phone": "15310625041"})
+    cmd_create_user(repo, username="sep_u", password="password123", bind_phone="15310625041")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db.cols["products"].insert_one({
+        "platform": "pdd",
+        "product_id": "p_sep",
+        "name": "蓝牙降噪耳机",
+        "activity_price": 80.0,
+        "is_off_promotion": False,
+    })
+    repo.upsert_listing(
+        "sep_u",
+        "pdd",
+        "p_sep",
+        set_fields={"updated_at": now},
+        set_on_insert={
+            "listing_id": "lst_sep",
+            "owner": "sep_u",
+            "platform": "pdd",
+            "product_id": "p_sep",
+            "status": "ready",
+            "title": "蓝牙降噪耳机全新",
+            "description": "全新未拆封，全国非偏远包邮。",
+            "price": 129.0,
+            "images": [{"url": "https://img.example.com/ear.jpg", "origin": "official"}],
+            "created_at": now,
+        },
+    )
+    repo.record_channel_publication(
+        "sep_u",
+        "xianyu",
+        listing_id="lst_sep",
+        external_item_id="ext_sep",
+        item_url="https://www.goofish.com/item?id=ext_sep",
+        title="蓝牙降噪耳机全新",
+        price="129.00",
+    )
+    repo.upsert_channel_account(
+        "sep_u",
+        "xianyu",
+        {"bound": False, "online": True, "account_id": "my_uid_1", "nickname": "掌柜测试"},
+    )
+
+    from xianyu_workbench.auto_reply import AutoReplyService
+
+    sent_msgs = []
+    # A. 测试默认 5 分钟冷却持久化、同步存活、3 次重试耗尽转人工、业务放弃完全分离、新消息打破冷却
+    ar_sync = AutoReplyService(
+        repo,
+        send_reply_fn=lambda o, c, e, cid, txt: (sent_msgs.append((cid, txt)) or {"ok": True}),
+        ai_generator=_ai_router,
+        min_reply_delay_sec=0.0,
+        max_ai_retries=0,  # 每次调用代表 1 轮，聚焦验证 5 分钟跨轮延迟重试逻辑
+        ai_retry_delay_sec=0.0,
+    )
+    try:
+        repo.upsert_channel_account(
+            "sep_u",
+            "xianyu",
+            {"bound": True, "online": True, "im_state": "online", "account_id": "my_uid_1", "nickname": "掌柜测试"},
+        )
+
+        # 1) 业务主动放弃（reply=null）-> outcome=abstained，立即永久标记已处理，绝不排 5 分钟重试
+        state["mode"] = "abstain"
+        repo.upsert_channel_item_conversations(
+            "sep_u",
+            "xianyu",
+            "ext_sep",
+            conversations=[{
+                "cid": "cid_biz",
+                "peer_user_id": "bp1",
+                "peer_nick": "问日期买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=1),
+                "messages": [{"message_id": "m_biz_1", "sender": "peer", "msg_type": "text", "text": "几月生产的", "created_at": now - datetime.timedelta(minutes=1)}],
+            }],
+        )
+        assert ar_sync.process_conversation("sep_u", "xianyu", "ext_sep", "cid_biz") == "abstained"
+        assert ar_sync.process_conversation("sep_u", "xianyu", "ext_sep", "cid_biz") == "already_handled"
+        item_doc = repo.get_channel_item("sep_u", "xianyu", "ext_sep")
+        c_biz = next(c for c in item_doc["conversations"] if c["cid"] == "cid_biz")
+        assert c_biz["auto_handled_msg_id"] == "m_biz_1"
+        assert c_biz.get("ai_retry_after") is None
+
+        # 2) 模型技术故障（初始失败 + 最多 3 次 5 分钟后重试 = 共 4 轮）
+        round_calls.clear()
+        state["mode"] = "outage"
+        repo.upsert_channel_item_conversations(
+            "sep_u",
+            "xianyu",
+            "ext_sep",
+            conversations=[{
+                "cid": "cid_tech",
+                "peer_user_id": "bp2",
+                "peer_nick": "故障重试买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=1),
+                "messages": [{"message_id": "m_tech_1", "sender": "peer", "msg_type": "text", "text": "全新包邮吗", "created_at": now - datetime.timedelta(minutes=1)}],
+            }],
+        )
+        # 初始轮失败 -> 排第 1/3 次 5 分钟后重试，不可标 auto_handled_msg_id
+        assert ar_sync.process_conversation("sep_u", "xianyu", "ext_sep", "cid_tech") == "ai_failed_retry_scheduled"
+        assert len(round_calls) == 1
+        assert ar_sync.process_conversation("sep_u", "xianyu", "ext_sep", "cid_tech") == "ai_retry_cooldown"
+        assert len(round_calls) == 1  # 5 分钟冷却期内绝不提前重调 AI
+
+        # 验证会商同步刷新保留 ai_fail_* 与 ai_retry_after，且约 300s 后重试
+        repo.upsert_channel_item_conversations(
+            "sep_u",
+            "xianyu",
+            "ext_sep",
+            conversations=[{
+                "cid": "cid_tech",
+                "peer_user_id": "bp2",
+                "peer_nick": "故障重试买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=1),
+                "messages": [{"message_id": "m_tech_1", "sender": "peer", "msg_type": "text", "text": "全新包邮吗", "created_at": now - datetime.timedelta(minutes=1)}],
+            }],
+        )
+        c_tech = next(c for c in repo.get_channel_item("sep_u", "xianyu", "ext_sep")["conversations"] if c["cid"] == "cid_tech")
+        assert c_tech["auto_handled_msg_id"] == ""
+        assert c_tech["ai_fail_msg_id"] == "m_tech_1" and c_tech["ai_fail_count"] == 1
+        retry_delta = (c_tech["ai_retry_after"] - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+        assert 280.0 <= retry_delta <= 305.0
+
+        # 模拟冷却到期执行第 1、2、3 次延迟重试并连续失败
+        for expected_round in (2, 3, 4):
+            doc = repo.get_channel_item("sep_u", "xianyu", "ext_sep")
+            for c in doc["conversations"]:
+                if c["cid"] == "cid_tech":
+                    c["ai_retry_after"] = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=1)
+            repo._upsert_channel_item("sep_u", "xianyu", "ext_sep", set_fields={"conversations": doc["conversations"]})
+            res = ar_sync.process_conversation("sep_u", "xianyu", "ext_sep", "cid_tech")
+            expected_status = "ai_failed_retry_scheduled" if expected_round <= 3 else "ai_failed"
+            assert res == expected_status
+
+        assert len(round_calls) == 4  # 1 初始轮 + 3 次 5 分钟重试
+        assert ar_sync.process_conversation("sep_u", "xianyu", "ext_sep", "cid_tech") == "already_handled"
+
+        # 3) 冷却期收到买家新追问 -> 立即无视旧冷却、使用最新消息恢复正常回复
+        repo.upsert_channel_item_conversations(
+            "sep_u",
+            "xianyu",
+            "ext_sep",
+            conversations=[{
+                "cid": "cid_new",
+                "peer_user_id": "bp3",
+                "peer_nick": "追问破冷却买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=1),
+                "messages": [{"message_id": "m_new_1", "sender": "peer", "msg_type": "text", "text": "在吗", "created_at": now - datetime.timedelta(minutes=1)}],
+            }],
+        )
+        assert ar_sync.process_conversation("sep_u", "xianyu", "ext_sep", "cid_new") == "ai_failed_retry_scheduled"
+        state["mode"] = "ok"
+        t_new = datetime.datetime.now(datetime.timezone.utc)
+        repo.upsert_channel_item_conversations(
+            "sep_u",
+            "xianyu",
+            "ext_sep",
+            conversations=[{
+                "cid": "cid_new",
+                "peer_user_id": "bp3",
+                "peer_nick": "追问破冷却买家",
+                "unread_count": 2,
+                "has_gap": False,
+                "last_message_at": t_new,
+                "messages": [
+                    {"message_id": "m_new_1", "sender": "peer", "msg_type": "text", "text": "在吗", "created_at": now - datetime.timedelta(minutes=1)},
+                    {"message_id": "m_new_2", "sender": "peer", "msg_type": "text", "text": "耳机包邮吗", "created_at": t_new},
+                ],
+            }],
+        )
+        assert ar_sync.process_conversation("sep_u", "xianyu", "ext_sep", "cid_new") == "sent"
+        assert sent_msgs == [("cid_new", "在的，全新未拆包邮")]
+    finally:
+        ar_sync.shutdown()
+
+    # B. 测试真实后台 Timer 自动唤醒并完成延迟重试恢复（用 0.05s 模拟 5 分钟定时器）
+    round_calls.clear()
+    state["mode"] = "recover_on_round_3"
+    ar_timer = AutoReplyService(
+        repo,
+        send_reply_fn=lambda o, c, e, cid, txt: (sent_msgs.append((cid, txt)) or {"ok": True}),
+        ai_generator=_ai_router,
+        min_reply_delay_sec=0.0,
+        max_ai_retries=0,
+        ai_retry_delay_sec=0.0,
+        max_deferred_retries=3,
+        deferred_retry_delay_sec=0.05,
+    )
+    try:
+        repo.upsert_channel_item_conversations(
+            "sep_u",
+            "xianyu",
+            "ext_sep",
+            conversations=[{
+                "cid": "cid_timer",
+                "peer_user_id": "bp4",
+                "peer_nick": "定时恢复买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=1),
+                "messages": [{"message_id": "m_tm_1", "sender": "peer", "msg_type": "text", "text": "全新原装吗", "created_at": now - datetime.timedelta(minutes=1)}],
+            }],
+        )
+        ar_timer.notify_conversations("sep_u", "xianyu", "ext_sep", ["cid_timer"])
+        dl = time.monotonic() + 3.0
+        while time.monotonic() < dl:
+            if any(cid == "cid_timer" for cid, _ in sent_msgs):
+                break
+            time.sleep(0.02)
+        assert ("cid_timer", "在的，全新原装非偏远包邮") in sent_msgs
+        assert len(round_calls) == 3  # 初始失败 -> Timer重试1失败 -> Timer重试2恢复成功
+        c_tm = next(c for c in repo.get_channel_item("sep_u", "xianyu", "ext_sep")["conversations"] if c["cid"] == "cid_timer")
+        assert c_tm["auto_handled_msg_id"] == "m_tm_1"
+        assert int(c_tm.get("ai_fail_count") or 0) == 0 and c_tm.get("ai_retry_after") is None
+    finally:
+        ar_timer.shutdown()
+
+    # C. 验证日志查询 API 与 /selling 摘要已将 ai_failed 与 abstained 彻底分离
+    repo.upsert_channel_account(
+        "sep_u",
+        "xianyu",
+        {"bound": False, "online": True, "account_id": "my_uid_1", "nickname": "掌柜测试"},
+    )
+    with TestClient(app) as client_sep:
+        assert client_sep.post("/api/auth/login", json={"username": "sep_u", "password": "password123"}).status_code == 200
+        logs_abs = client_sep.get("/api/channels/xianyu/auto-reply/logs?outcome=abstained&external_item_id=ext_sep").json()["data"]["logs"]
+        logs_fail = client_sep.get("/api/channels/xianyu/auto-reply/logs?outcome=ai_failed&external_item_id=ext_sep").json()["data"]["logs"]
+        assert len(logs_abs) == 1 and logs_abs[0]["cid"] == "cid_biz"
+        assert len(logs_fail) >= 4
+        assert all(x["outcome"] == "ai_failed" for x in logs_fail)
+
+        selling = client_sep.get("/api/channels/xianyu/selling").json()["data"]
+        sep_item = next(x for x in selling["online_items"] if x["item_id"] == "ext_sep")
+        assert sep_item["auto_reply_summary"]["abstained_count"] == 1
+        assert sep_item["auto_reply_summary"]["ai_failed_count"] >= 4
+        assert sep_item["auto_reply_summary"]["sent_count"] == 2
+
+
+def test_auto_reply_real_trade_headinfo_order_truth_and_refund_guard(tmp_path):
+    from unittest.mock import patch
+    from xianyu_workbench.auto_reply import AutoReplyService, build_reply_context
+    from xianyu_workbench.client.im_ws import fetch_im_trade_headinfo, parse_trade_headinfo
+
+    # 1. 验证 parse_trade_headinfo 对闲鱼真实返回的各类状态精确归类
+    no_order_info = parse_trade_headinfo({
+        "commonData": {"itemId": 1101842015798, "supportPCTrade": True},
+        "middle": {"data": {"price": "11.00", "tips": "四川·成都"}},
+    })
+    assert no_order_info["verified"] is True and no_order_info["has_order"] is False
+    assert no_order_info["trade_state"] == "no_order" and no_order_info["status_name"] == "未下单"
+
+    unpaid_info = parse_trade_headinfo({
+        "commonData": {
+            "itemId": "1101842015798",
+            "orderId": "3316609454076010001",
+            "utArgs": {"orderStatus": "1", "orderStatusName": "等待买家付款"},
+        },
+        "middle": {"data": {"tips": "等待付款"}},
+        "right": {"data": {"btnList": [{"name": "修改价格", "tradeAction": "MODIFY_PRICE"}]}},
+    })
+    assert unpaid_info["verified"] is True and unpaid_info["has_order"] is True
+    assert unpaid_info["trade_state"] == "unpaid" and unpaid_info["is_paid"] is False
+
+    paid_ship_info = parse_trade_headinfo({
+        "commonData": {
+            "itemId": "1101842015798",
+            "orderId": "3316609454076010002",
+            "utArgs": {"orderStatus": "2", "orderStatusName": "等待卖家发货"},
+        },
+        "middle": {"data": {"tips": "买家已付款"}},
+        "right": {"data": {"btnList": [{"name": "去发货", "tradeAction": "DELIVER"}]}},
+    })
+    assert paid_ship_info["trade_state"] == "paid_to_ship" and paid_ship_info["is_paid"] is True
+    assert paid_ship_info["is_shipped"] is False and paid_ship_info["is_refunding"] is False
+
+    refund_info = parse_trade_headinfo({
+        "commonData": {
+            "itemId": "1101842015798",
+            "orderId": "3316609454076010003",
+            "utArgs": {"orderStatus": "6", "orderStatusName": "退款中"},
+        },
+        "middle": {"data": {"tips": "买家申请退款"}},
+        "right": {"data": {"btnList": [{"name": "处理退款", "tradeAction": "VIEW_REFUND"}]}},
+    })
+    assert refund_info["trade_state"] == "refunding" and refund_info["is_refunding"] is True
+
+    # 2. 验证 fetch_im_trade_headinfo 纯 HTTP 签名、token 自动刷新及返回规范化
+    calls_http = []
+
+    class _FakeResp:
+        def __init__(self, body, ck=None):
+            self._body = body
+            self.cookies = ck or {}
+
+        def json(self):
+            return self._body
+
+    def _fake_requests_get(url, params=None, cookies=None, headers=None, timeout=8.0):
+        calls_http.append({"params": dict(params or {}), "cookies": dict(cookies or {})})
+        if len(calls_http) == 1:
+            return _FakeResp(
+                {"ret": ["FAIL_SYS_TOKEN_EXPIRED::令牌过期"], "data": {}},
+                ck={"_m_h5_tk": "fresh999_1799999999999", "_m_h5_tk_enc": "enc999"},
+            )
+        return _FakeResp({
+            "ret": ["SUCCESS::调用成功"],
+            "data": {"commonData": {"itemId": 1101842015798}, "middle": {"data": {"tips": "四川·成都"}}},
+        })
+
+    with patch("xianyu_workbench.client.im_ws.requests.get", side_effect=_fake_requests_get):
+        http_res = fetch_im_trade_headinfo(
+            "1101842015798",
+            "69790228630@goofish",
+            cookies={"_m_h5_tk": "oldtok_1700000000000", "cookie2": "c2"},
+        )
+    assert http_res["ok"] is True and len(calls_http) == 2
+    assert http_res["trade_info"]["trade_state"] == "no_order"
+    assert http_res["updated_cookies"]["_m_h5_tk"] == "fresh999_1799999999999"
+
+    # 3. 验证全链路：XianyuIMHub.query_trade_headinfo -> im_svc -> repo 落库存活 & /conversations 返回 -> AutoReplyService 强校验
+    trade_scenario = {"state": "no_order"}
+
+    def _mock_headinfo(item_id: str, cid: str, **_kw) -> Dict[str, Any]:
+        if trade_scenario["state"] == "no_order":
+            info = dict(no_order_info)
+        elif trade_scenario["state"] == "paid_to_ship":
+            info = dict(paid_ship_info)
+        elif trade_scenario["state"] == "refunding":
+            info = dict(refund_info)
+        else:
+            return {"ok": False, "auth_expired": False, "error_code": "ERR", "message": "down"}
+        return {"ok": True, "trade_info": info}
+
+    ai_seen_order_ctx = []
+    sent_texts = []
+
+    def _ai_inspect(prompt: str) -> Dict[str, Any]:
+        marker = "<reply_context>\n"
+        payload = json.loads(prompt.split(marker, 1)[1].rsplit("\n</reply_context>", 1)[0])
+        ai_seen_order_ctx.append(payload["order_status"])
+        if payload["order_status"].get("verified") and not payload["order_status"].get("has_order"):
+            return {"status": "✅ 成功", "content": json.dumps({"reply": "系统看着还没下单呢 拍下再发", "reason": "后台核实未下单"}, ensure_ascii=False), "metrics": {"model_used": "m1"}}
+        if payload["order_status"].get("trade_state") == "paid_to_ship":
+            # 在首次从 no_order 切换时模拟生成期间买家刚好付款，测试发送前二次核验重跑！
+            return {"status": "✅ 成功", "content": json.dumps({"reply": "看到了 这边按规则安排发出", "reason": "核实已付款待发货"}, ensure_ascii=False), "metrics": {"model_used": "m1"}}
+        return {"status": "✅ 成功", "content": json.dumps({"reply": None, "reason": "订单核验不可用"}, ensure_ascii=False), "metrics": {"model_used": "m1"}}
+
+    db, cfg, repo, _svc, registry, _ch_svc, _im_old, _ar_old, _hub_old, _ws_holder, _app_old = _seed_auto_reply_env(
+        tmp_path, _ai_inspect
+    )
+    _ar_old.shutdown()
+    _hub_old.shutdown()
+
+    async def _connect_tr(_headers):
+        return _FakeLwpWebSocket(my_uid="my_uid_1", send_mode="ok")
+
+    hub2 = XianyuIMHub(
+        mint_fn=lambda _d: {
+            "ok": True,
+            "user_id": "my_uid_1",
+            "nickname": "掌柜T",
+            "access_token": "tok_t",
+            "device_id": "dev_t",
+            "app_key": "444e9908a51d1cb236a27862abc769c9",
+            "cookies": {"_m_h5_tk": "t_1"},
+        },
+        ws_connect_fn=_connect_tr,
+        headinfo_fn=_mock_headinfo,
+        send_delay_range=(0.0, 0.0),
+        min_send_interval_sec=0.0,
+    )
+    im2 = ChannelIMService(repo, registry, hub=hub2, auto_start=False)
+    ar2 = AutoReplyService(
+        repo,
+        send_reply_fn=lambda o, c, e, cid, txt: (sent_texts.append((cid, txt)) or {"ok": True}),
+        fetch_trade_info_fn=im2.query_conversation_trade_info,
+        ai_generator=_ai_inspect,
+        min_reply_delay_sec=0.0,
+        ai_retry_delay_sec=0.0,
+    )
+    db.cols["users"].docs.append({"uid": "u_tr", "phone": "15310625042"})
+    cmd_create_user(repo, username="tr_u", password="password123", bind_phone="15310625042")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db.cols["products"].insert_one({
+        "platform": "pdd",
+        "product_id": "p_tr",
+        "name": "脆升升薯条",
+        "activity_price": 6.0,
+        "is_off_promotion": False,
+    })
+    repo.upsert_listing(
+        "tr_u",
+        "pdd",
+        "p_tr",
+        set_fields={"updated_at": now},
+        set_on_insert={
+            "listing_id": "lst_tr",
+            "owner": "tr_u",
+            "platform": "pdd",
+            "product_id": "p_tr",
+            "status": "ready",
+            "title": "脆升升薯条20g*15袋",
+            "description": "全新未拆，非偏远包邮。",
+            "price": 11.0,
+            "images": [{"url": "https://img.example.com/s.jpg", "origin": "official"}],
+            "created_at": now,
+        },
+    )
+    repo.record_channel_publication(
+        "tr_u",
+        "xianyu",
+        listing_id="lst_tr",
+        external_item_id="1101842015798",
+        item_url="https://www.goofish.com/item?id=1101842015798",
+        title="脆升升薯条20g*15袋",
+        price="11.00",
+    )
+    repo.upsert_channel_account(
+        "tr_u",
+        "xianyu",
+        {"bound": True, "online": True, "im_state": "online", "account_id": "my_uid_1", "nickname": "掌柜T"},
+    )
+    im2.ensure_account_monitoring("tr_u", "xianyu")
+    dl = time.monotonic() + 3.0
+    while time.monotonic() < dl:
+        if hub2.get_status("xianyu::tr_u").get("im_state") == "online":
+            break
+        time.sleep(0.02)
+
+    try:
+        # 场景A：买家假称“我已经拍了，请你发货”，后台实时核验为未下单 -> 绝不附和发货，准确拆穿未下单，并写入会话 trade_info
+        repo.upsert_channel_item_conversations(
+            "tr_u",
+            "xianyu",
+            "1101842015798",
+            conversations=[{
+                "cid": "69790228630@goofish",
+                "peer_user_id": "buyer_fake",
+                "peer_nick": "假拍买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=1),
+                "messages": [{"message_id": "mf_1", "sender": "peer", "msg_type": "text", "text": "我已经拍了，请你发货。", "created_at": now - datetime.timedelta(minutes=1)}],
+            }],
+        )
+        assert ar2.process_conversation("tr_u", "xianyu", "1101842015798", "69790228630@goofish") == "sent"
+        assert ai_seen_order_ctx[-1]["verified"] is True and ai_seen_order_ctx[-1]["has_order"] is False
+        assert sent_texts[-1] == ("69790228630@goofish", "系统看着还没下单呢 拍下再发")
+
+        # 会话增量合并后 trade_info 依然保留
+        repo.upsert_channel_item_conversations(
+            "tr_u",
+            "xianyu",
+            "1101842015798",
+            conversations=[{
+                "cid": "69790228630@goofish",
+                "peer_user_id": "buyer_fake",
+                "peer_nick": "假拍买家",
+                "unread_count": 0,
+                "last_message_at": now,
+                "messages": [{"message_id": "mf_1", "sender": "peer", "msg_type": "text", "text": "我已经拍了，请你发货。", "created_at": now - datetime.timedelta(minutes=1)}],
+            }],
+        )
+        conv_data = im2.get_item_conversations("tr_u", "xianyu", "1101842015798")
+        assert conv_data["conversations"][0]["trade_info"]["trade_state"] == "no_order"
+
+        # 场景B：实时处于退款中 -> 直接拦截并转人工，绝不调用 AI
+        trade_scenario["state"] = "refunding"
+        prev_ai_cnt = len(ai_seen_order_ctx)
+        repo.upsert_channel_item_conversations(
+            "tr_u",
+            "xianyu",
+            "1101842015798",
+            conversations=[{
+                "cid": "69790228631@goofish",
+                "peer_user_id": "buyer_ref",
+                "peer_nick": "退款买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=1),
+                "messages": [{"message_id": "mr_ref1", "sender": "peer", "msg_type": "text", "text": "同意一下退款", "created_at": now - datetime.timedelta(minutes=1)}],
+            }],
+        )
+        assert ar2.process_conversation("tr_u", "xianyu", "1101842015798", "69790228631@goofish") == "refund_in_progress"
+        assert len(ai_seen_order_ctx) == prev_ai_cnt
+
+        # 场景C：生成期间订单状态从“未下单”变为“已付款待发货” -> 发前二次核验拦截旧回复并按新状态重新生成
+        flip_calls = [0]
+
+        def _ai_midflight_paid(prompt: str) -> Dict[str, Any]:
+            flip_calls[0] += 1
+            if flip_calls[0] == 1:
+                # 首次 AI 生成时买家正好付款了！
+                trade_scenario["state"] = "paid_to_ship"
+                return {"status": "✅ 成功", "content": json.dumps({"reply": "系统看着还没下单呢 拍下再发", "reason": "生成前未下单"}, ensure_ascii=False), "metrics": {"model_used": "m1"}}
+            return _ai_inspect(prompt)
+
+        trade_scenario["state"] = "no_order"
+        ar2._ai_generator = _ai_midflight_paid
+        repo.upsert_channel_item_conversations(
+            "tr_u",
+            "xianyu",
+            "1101842015798",
+            conversations=[{
+                "cid": "69790228632@goofish",
+                "peer_user_id": "buyer_flip",
+                "peer_nick": "卡点付款买家",
+                "unread_count": 1,
+                "has_gap": False,
+                "last_message_at": now - datetime.timedelta(minutes=1),
+                "messages": [{"message_id": "mf_flip", "sender": "peer", "msg_type": "text", "text": "我拍了啥时候发", "created_at": now - datetime.timedelta(minutes=1)}],
+            }],
+        )
+        assert ar2.process_conversation("tr_u", "xianyu", "1101842015798", "69790228632@goofish") == "sent"
+        assert sent_texts[-1] == ("69790228632@goofish", "看到了 这边按规则安排发出")
+    finally:
+        ar2.shutdown()
+        im2.shutdown()
+
+
 
 
 

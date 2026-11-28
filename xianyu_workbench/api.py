@@ -511,7 +511,7 @@ def create_app(
         channel: str,
         request: Request,
         external_item_id: str = Query("", max_length=64),
-        outcome: str = Query("all", pattern="^(all|sent|abstained|blocked_guard|aborted_changed|send_failed)$"),
+        outcome: str = Query("all", pattern="^(all|sent|abstained|ai_failed|blocked_guard|aborted_changed|send_failed)$"),
         limit: int = Query(50, ge=1, le=200),
     ):
         username = _uid(request)

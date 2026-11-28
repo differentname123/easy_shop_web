@@ -56,6 +56,15 @@ def _serialize_message(m: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _serialize_trade_info(t: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(t, dict) or not t:
+        return None
+    out = dict(t)
+    if "checked_at" in out:
+        out["checked_at"] = _iso_utc(out.get("checked_at"))
+    return out
+
+
 def _serialize_conversation(c: Dict[str, Any]) -> Dict[str, Any]:
     peer_uid = str(c.get("peer_user_id") or "")
     return {
@@ -66,6 +75,7 @@ def _serialize_conversation(c: Dict[str, Any]) -> Dict[str, Any]:
         "has_gap": bool(c.get("has_gap", False)),
         "last_message_preview": str(c.get("last_message_preview") or ""),
         "last_message_at": _iso_utc(c.get("last_message_at")),
+        "trade_info": _serialize_trade_info(c.get("trade_info")),
         "messages": [_serialize_message(m) for m in (c.get("messages") or []) if isinstance(m, dict)],
     }
 
@@ -125,6 +135,7 @@ class ChannelIMService:
                     owner, ch, ext_id, cid, text, reply_source="auto"
                 ),
                 sync_now_fn=lambda owner, ch: self.hub.sync_now(_account_key(owner, ch)),
+                fetch_trade_info_fn=self.query_conversation_trade_info,
             )
         )
         self._bind_adapter_hooks()
@@ -356,6 +367,34 @@ class ChannelIMService:
             "logs": logs,
         }
 
+    def query_conversation_trade_info(
+        self,
+        owner: str,
+        channel_code: str,
+        external_item_id: str,
+        cid: str,
+    ) -> Dict[str, Any]:
+        """实时核验单个买家会话的闲鱼订单与退款状态并落库，绝不因失败阻断主流程。"""
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel_code or "").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        clean_cid = str(cid or "").strip()
+        if not (clean_owner and clean_ch and ext_id and clean_cid):
+            return {"verified": False}
+        try:
+            res = self.hub.query_trade_headinfo(
+                _account_key(clean_owner, clean_ch),
+                item_id=ext_id,
+                cid=clean_cid,
+            )
+            if res.get("ok") and isinstance(res.get("trade_info"), dict):
+                info = dict(res["trade_info"])
+                self.repo.update_conv_trade_info(clean_owner, clean_ch, ext_id, clean_cid, info)
+                return info
+        except Exception as exc:
+            logger.debug("[实时订单核验失败] item=%s cid=%s: %s", ext_id, clean_cid, exc)
+        return {"verified": False}
+
     def get_item_conversations(
         self,
         owner: str,
@@ -370,8 +409,18 @@ class ChannelIMService:
         if not doc or doc.get("status") == "pending":
             raise HTTPException(status_code=404, detail="未找到该渠道商品")
 
-        convs = [_serialize_conversation(c) for c in (doc.get("conversations") or []) if isinstance(c, dict)]
         im_st = self.get_im_status(owner, adapter.channel_code)
+        raw_convs = [c for c in (doc.get("conversations") or []) if isinstance(c, dict)]
+        if im_st.get("im_state") == "online":
+            for c in raw_convs[:5]:
+                cid_val = str(c.get("cid") or "").strip()
+                if cid_val and not isinstance(c.get("trade_info"), dict):
+                    self.query_conversation_trade_info(owner, adapter.channel_code, ext_id, cid_val)
+            refreshed_doc = self.repo.get_channel_item(owner, adapter.channel_code, ext_id)
+            if refreshed_doc:
+                raw_convs = [c for c in (refreshed_doc.get("conversations") or []) if isinstance(c, dict)]
+
+        convs = [_serialize_conversation(c) for c in raw_convs]
         return {
             "channel": adapter.channel_code,
             "external_item_id": ext_id,

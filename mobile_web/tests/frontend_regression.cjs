@@ -84,14 +84,13 @@ function harness({ url = 'https://shop.test/', saved = {}, sessionSaved = {}, cl
     const feed = context.EasyShop.createFeeds({ ref, api, getUid: () => '', getScope: session.scope, showToast: message => toasts.push(message) });
     // Direct controller tests have already loaded these explicit API fixtures. Composition tests exercise loading itself.
     feed.platforms.value = [...platformFixtures];
-    feed.homeChannels.value = [...channelFixtures];
-    feed.boomPlatforms.value = [{ code: 'all', name: '全部', active: true }, ...platformFixtures];
+    feed.filterPlatforms.value = [{ code: 'all', name: '全部', active: true }, ...platformFixtures];
     return feed;
   };
   const makeAccount = (platforms = platformFixtures) => context.EasyShop.createAccount({ ref, api, session,
     getPlatforms: () => platforms, copyText: text => copied.push(text), showToast: message => toasts.push(message) });
   const summaryKey = goods => `current_goods_summary:${session.scope()}:${context.EasyShop.goodsKey(goods)}`;
-  const feedKey = (kind, platform = 'pdd') => `easy_shop_${kind}:${session.scope()}:${platform}`;
+  const feedKey = kind => `easy_shop_${kind}:${session.scope()}`;
   const finish = async (index, data, { status = 200 } = {}) => {
     assert.ok(requests[index], `Request ${index} exists`);
     requests[index].resolve({ ok: status >= 200 && status < 300, status, json: async () => data });
@@ -130,116 +129,169 @@ test('format and product identity helpers reject empty-key and duplicate item_co
   assert.equal(shop.buildDetailUrl({ item_code: '' }), '');
 });
 
-test('home reset fetches the new channel during loading and ignores the older response', async () => {
+test('platform switch resets feed during loading and ignores older responses', async () => {
   const h = harness(), feed = h.makeFeeds();
-  const old = feed.loadHomeGoods(true);
-  const latest = feed.switchChannel(1);
+  const old = feed.loadGoods(true);
+  const latest = feed.switchPlatform('taobao');
   assert.equal(h.requests.length, 2);
-  assert.equal(new URL(h.requests[1].url, 'https://shop.test').searchParams.get('channel_type'), '1');
-  await h.finish(1, goodsResponse('channel-1'));
+  assert.equal(new URL(h.requests[1].url, 'https://shop.test').searchParams.get('platform'), 'taobao');
+  await h.finish(1, goodsResponse('tb-1'));
   await latest;
-  await h.finish(0, goodsResponse('channel-5'));
+  await h.finish(0, goodsResponse('all-stale'));
   await old;
-  assert.equal(feed.currentChannel.value, 1);
-  assert.equal(feed.homeGoodsList.value[0].item_code, 'channel-1');
-  const uncached = feed.switchChannel(5);
-  assert.equal(h.requests.length, 3, 'stale response did not populate channel 5 cache');
-  await h.finish(2, goodsResponse('fresh-5'));
-  await uncached;
+  assert.equal(feed.platform.value, 'taobao');
+  assert.equal(feed.goodsList.value[0].item_code, 'tb-1');
 });
 
-test('cached channel switching also invalidates an in-flight page append', async () => {
+test('platform switch also invalidates an in-flight page append', async () => {
   const h = harness(), feed = h.makeFeeds();
-  feed.loadHomeGoods(true); await h.finish(0, goodsResponse('A'));
-  feed.switchChannel(1); await h.finish(1, goodsResponse('B'));
-  feed.switchChannel(5);
-  const oldPage = feed.loadHomeGoods(false);
-  feed.switchChannel(1);
-  assert.equal(feed.homeLoading.value, false);
-  await h.finish(2, goodsResponse('late-A2'));
+  feed.loadGoods(true); await h.finish(0, goodsResponse('A'));
+  const oldPage = feed.loadGoods(false);
+  const sw = feed.switchPlatform('pdd');
+  await h.finish(2, goodsResponse('B'));
+  await sw;
+  await h.finish(1, goodsResponse('late-A2'));
   await oldPage;
-  assert.equal(feed.homeGoodsList.value.length, 1);
-  assert.equal(feed.homeGoodsList.value[0].item_code, 'B');
-  feed.switchChannel(5);
-  assert.equal(feed.homeGoodsList.value.length, 1);
+  assert.equal(feed.goodsList.value.length, 1);
+  assert.equal(feed.goodsList.value[0].item_code, 'B');
 });
 
 test('a stale completion cannot hide the current loading state; append requests are deduplicated', async () => {
   const h = harness(), feed = h.makeFeeds();
-  feed.loadHomeGoods(true);
-  feed.switchChannel(1);
+  feed.loadGoods(true);
+  feed.switchPlatform('taobao');
   await h.finish(0, goodsResponse('old'));
-  assert.equal(feed.homeLoading.value, true);
-  await feed.loadHomeGoods(false);
+  assert.equal(feed.loading.value, true);
+  await feed.loadGoods(false);
   assert.equal(h.requests.length, 2);
   await h.finish(1, goodsResponse('new'));
-  assert.equal(feed.homeLoading.value, false);
+  assert.equal(feed.loading.value, false);
 });
 
 test('search commits a separate query so draft edits cannot corrupt pagination or snapshots', async () => {
   const h = harness(), feed = h.makeFeeds();
-  feed.homeSearchKeyword.value = 'A'; feed.onSearchHome();
+  feed.searchKeyword.value = 'A'; feed.onSearch();
+  assert.equal(new URL(h.requests[0].url, 'https://shop.test').searchParams.get('sort_by'), 'cost_performance');
   await h.finish(0, goodsResponse('A1'));
-  feed.homeSearchKeyword.value = 'unsubmitted B'; feed.loadHomeGoods(false);
+  feed.searchKeyword.value = 'unsubmitted B'; feed.loadGoods(false);
   const query = new URL(h.requests[1].url, 'https://shop.test').searchParams;
   assert.equal(query.get('keyword'), 'A');
   assert.equal(query.get('page'), '2');
+  assert.equal(query.get('sort_by'), 'cost_performance');
   await h.finish(1, goodsResponse('A2'));
-  feed.saveSearchState();
-  const saved = JSON.parse(h.context.sessionStorage.getItem(h.feedKey('home_search_state')));
+  feed.saveState();
+  const saved = JSON.parse(h.context.sessionStorage.getItem(h.feedKey('search_state')));
   assert.equal(saved.keyword, 'A');
   assert.equal(saved.list.length, 2);
-  feed.onSearchHome();
+  feed.onSearch();
   assert.equal(new URL(h.requests[2].url, 'https://shop.test').searchParams.get('page'), '1');
+  assert.equal(new URL(h.requests[2].url, 'https://shop.test').searchParams.get('keyword'), 'unsubmitted B');
   await h.finish(2, goodsResponse('B1'));
 });
 
-test('business-error pagination retry requests the failed offset instead of ending the feed', async () => {
+test('business-error pagination retry requests the failed page instead of ending the feed', async () => {
   const h = harness(), feed = h.makeFeeds();
-  feed.loadHomeGoods(true); await h.finish(0, goodsResponse('A'));
-  feed.loadHomeGoods(false); await h.finish(1, { status: 'error' });
-  assert.equal(feed.homeError.value, true);
-  const retry = feed.retryLoadHomeGoods();
+  feed.loadGoods(true); await h.finish(0, goodsResponse('A'));
+  feed.loadGoods(false); await h.finish(1, { status: 'error' });
+  assert.equal(feed.error.value, true);
+  const retry = feed.retryLoad();
   assert.equal(h.requests.length, 3);
   assert.equal(h.requests[2].url, h.requests[1].url);
   await h.finish(2, goodsResponse('A2', false)); await retry;
-  assert.equal(feed.homeGoodsList.value.length, 2);
-  await feed.loadHomeGoods(false);
+  assert.equal(feed.goodsList.value.length, 2);
+  await feed.loadGoods(false);
   assert.equal(h.requests.length, 3);
 });
 
-test('returning from detail restores the committed list, page and terminal state', () => {
+test('returning from detail restores committed list, page, terminal state and expanded network results', () => {
   const h = harness(), feed = h.makeFeeds();
-  h.context.sessionStorage.setItem(h.feedKey('home_search_state'), JSON.stringify({ scope: h.session.scope(), platform: 'pdd', keyword: 'A', list: [{ item_code: 'p1_A' }], page: 3, offset: 40, hasMore: false, scrollTop: 100 }));
-  feed.initializeHome(new URLSearchParams('keyword=A'));
+  h.context.sessionStorage.setItem(h.feedKey('search_state'), JSON.stringify({
+    scope: h.session.scope(),
+    platform: 'all',
+    keyword: 'A',
+    list: [{ item_code: 'p1_A' }],
+    page: 3,
+    hasMore: false,
+    networkExpanded: true,
+    networkPlatform: 'pdd',
+    networkList: [{ item_code: 'p1_NET_1' }],
+    networkPage: 2,
+    networkHasMore: true,
+    scrollTop: 100,
+  }));
+  feed.initializeFeed(new URLSearchParams('keyword=A'));
   assert.equal(h.requests.length, 0);
-  assert.equal(feed.homeSearchKeyword.value, 'A');
-  assert.equal(feed.homeHasMore.value, false);
+  assert.equal(feed.searchKeyword.value, 'A');
+  assert.equal(feed.sortBy.value, 'cost_performance');
+  assert.equal(feed.hasMore.value, false);
+  assert.equal(feed.networkExpanded.value, true);
+  assert.equal(feed.networkPlatform.value, 'pdd');
+  assert.equal(feed.networkGoodsList.value[0].item_code, 'p1_NET_1');
 });
 
-test('boom platform and sort resets supersede pending requests', async () => {
+test('local-first search expands to full-network search at bottom, deduplicates, switches platform, paginates and guards stale responses', async () => {
   const h = harness(), feed = h.makeFeeds();
-  feed.loadBoomGoods(true);
-  feed.switchBoomPlatform('pdd');
-  feed.switchBoomSort('price_asc');
-  assert.equal(h.requests.length, 3);
-  await h.finish(2, goodsResponse('latest'));
-  await h.finish(1, goodsResponse('older'));
-  await h.finish(0, goodsResponse('oldest'));
-  assert.equal(feed.boomGoodsList.value[0].item_code, 'latest');
-  const query = new URL(h.requests[2].url, 'https://shop.test').searchParams;
-  assert.equal(query.get('platform'), 'pdd');
-  assert.equal(query.get('sort_by'), 'price_asc');
-  assert.equal(query.get('page'), '1');
+  feed.searchKeyword.value = '抽纸';
+  const localP = feed.onSearch();
+  const localReq = new URL(h.requests[0].url, 'https://shop.test');
+  assert.equal(localReq.pathname, '/api/goods/list');
+  assert.equal(localReq.searchParams.get('platform'), 'all');
+  assert.equal(localReq.searchParams.get('sort_by'), 'cost_performance');
+  await h.finish(0, { status: 'success', data: [{ item_code: 'p1_LOCAL_1', platform: 'pdd' }], has_more: false });
+  await localP;
+  assert.equal(feed.networkExpanded.value, false);
+  assert.equal(feed.canExpandNetworkSearch(), true);
+
+  // 点击查看更多全网商品 -> 在 all 下默认选中首个可搜平台 pdd，自动去重已在好价库的 p1_LOCAL_1
+  const expandP = feed.expandNetworkSearch();
+  const netUrl1 = new URL(h.requests[1].url, 'https://shop.test');
+  assert.equal(netUrl1.pathname, '/api/home/search');
+  assert.equal(netUrl1.searchParams.get('platform'), 'pdd');
+  assert.equal(netUrl1.searchParams.get('keyword'), '抽纸');
+  await h.finish(1, {
+    status: 'success',
+    data: [{ item_code: 'p1_LOCAL_1', platform: 'pdd' }, { item_code: 'p1_NET_PDD_1', platform: 'pdd' }],
+    has_more: true,
+  });
+  await expandP;
+  assert.equal(feed.networkExpanded.value, true);
+  assert.deepEqual([...feed.networkGoodsList.value.map(i => i.item_code)], ['p1_NET_PDD_1']);
+
+  // 加载第 2 页全网结果失败后可单独重试
+  const page2Err = feed.loadNetworkGoods(false);
+  await h.finish(2, { status: 'error' }, { status: 500 });
+  await page2Err;
+  assert.equal(feed.networkError.value, true);
+  const retryNet = feed.retryLoadNetworkGoods();
+  assert.equal(h.requests[3].url, h.requests[2].url);
+  await h.finish(3, { status: 'success', data: [{ item_code: 'p1_NET_PDD_2', platform: 'pdd' }], has_more: false });
+  await retryNet;
+  assert.equal(feed.networkError.value, false);
+  assert.equal(feed.networkHasMore.value, false);
+  assert.deepEqual([...feed.networkGoodsList.value.map(i => i.item_code)], ['p1_NET_PDD_1', 'p1_NET_PDD_2']);
+
+  // 全网区切换平台至淘宝；若旧请求尚未返回后清空搜索，旧全网响应必须被丢弃
+  const switchTb = feed.switchNetworkPlatform('taobao');
+  assert.equal(new URL(h.requests[4].url, 'https://shop.test').searchParams.get('platform'), 'taobao');
+  const clearP = feed.clearSearch();
+  assert.equal(feed.networkExpanded.value, false);
+  assert.equal(feed.sortBy.value, 'score');
+  await h.finish(4, { status: 'success', data: [{ item_code: 'p1_STALE_TB', platform: 'taobao' }], has_more: false });
+  await switchTb;
+  await h.finish(5, goodsResponse('SCORE-1', false));
+  await clearP;
+  assert.equal(feed.networkExpanded.value, false);
+  assert.equal(feed.networkGoodsList.value.length, 0);
+  assert.deepEqual([...feed.goodsList.value.map(i => i.item_code)], ['SCORE-1']);
 });
 
 test('platform metadata keeps unavailable platforms as non-querying placeholders', async () => {
   const h = harness(), feed = h.makeFeeds();
   feed.loadPlatforms();
   await h.finish(0, { status: 'success', data: [{ code: 'pdd', name: '拼多多', active: true }, { code: 'taobao', name: '淘宝', active: false }, { code: 'jd', name: '京东', active: false }] });
-  feed.switchBoomPlatform('jd');
+  feed.switchPlatform('jd');
   assert.equal(h.requests.length, 1);
-  assert.equal(feed.boomPlatform.value, 'all');
+  assert.equal(feed.platform.value, 'all');
   assert.equal(h.toasts.length, 1);
 });
 
@@ -300,8 +352,7 @@ test('opening the account with a saved session queries orders after authenticati
   assert.equal(h.requests.filter(request => request.url.startsWith('/api/order/')).length, 0);
   await h.finish(infoIndex, { status: 'success', user: user() });
   await h.finish(h.requests.findIndex(request => request.url === '/api/home/platforms'), { status: 'success', data: platformFixtures });
-  await h.finish(h.requests.findIndex(request => request.url.startsWith('/api/home/channels')), { status: 'success', data: channelFixtures });
-  await h.finish(h.requests.findIndex(request => request.url.startsWith('/api/home/recommend')), goodsResponse('A'));
+  await h.finish(h.requests.findIndex(request => request.url.startsWith('/api/goods/list')), goodsResponse('A'));
   const orderIndex = h.requests.findIndex(request => request.url.startsWith('/api/order/'));
   assert.ok(orderIndex >= 0);
   assert.equal(h.requests[orderIndex].options.headers.Authorization, 'Bearer token-A');
@@ -410,13 +461,13 @@ test('sign-only goods retain distinct encrypted keys and deduplicate without cha
   assert.notEqual(shop.goodsKey(first), shop.goodsKey(second));
   assert.equal(shop.matchesGoodsSummary(first, { item_code: 'p1_pdd_sign_A' }), true);
   assert.equal(shop.matchesGoodsSummary(first, { item_code: '' }), false);
-  feed.loadHomeGoods(true);
+  feed.loadGoods(true);
   await h.finish(0, { status: 'success', data: [first, second], has_more: true });
-  feed.loadHomeGoods(false);
+  feed.loadGoods(false);
   await h.finish(1, { status: 'success', data: [first, { item_code: 'p1_pdd_sign_C', platform: 'pdd' }], has_more: true });
-  assert.equal(feed.homeGoodsList.value.length, 3);
-  feed.loadHomeGoods(false);
-  assert.equal(new URL(h.requests[2].url, 'https://shop.test').searchParams.get('offset'), '4');
+  assert.equal(feed.goodsList.value.length, 3);
+  feed.loadGoods(false);
+  assert.equal(new URL(h.requests[2].url, 'https://shop.test').searchParams.get('page'), '3');
   await h.finish(2, { status: 'success', data: [], has_more: false });
   const source = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
   assert.equal((source.match(/:key="goodsKey\(item\)"/g) || []).length, 2);
@@ -498,8 +549,8 @@ test('platform metadata can add a test platform without changing the list contro
     { code: 'fixture', name: '测试替身', active: true },
   ] });
   await loading;
-  assert.equal(feed.boomPlatforms.value.find(item => item.code === 'fixture').active, true);
-  const query = feed.switchBoomPlatform('fixture');
+  assert.equal(feed.filterPlatforms.value.find(item => item.code === 'fixture').active, true);
+  const query = feed.switchPlatform('fixture');
   assert.equal(new URL(h.requests[1].url, 'https://shop.test').searchParams.get('platform'), 'fixture');
   await h.finish(1, { status: 'success', data: [], has_more: false });
   await query;
@@ -528,54 +579,50 @@ test('summary identity uses opaque item_code and preserves known zero coupon val
 test('scroll anchoring is disabled in CSS and app.js enforces sentinel tab-isolation', () => {
   const css = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
   assert.ok(css.includes('overflow-anchor: none'), 'CSS disables scroll anchoring');
-  assert.ok(css.includes('#homeBottomSentinel'), 'CSS includes sentinel selector for overflow-anchor');
+  assert.ok(css.includes('#feedBottomSentinel'), 'CSS includes sentinel selector for overflow-anchor');
 
   const appSource = fs.readFileSync(path.join(scripts, 'app.js'), 'utf8');
-  assert.ok(appSource.includes("entry.target.id === 'homeBottomSentinel' && currentTab.value === 'home'"),
-    'app.js isolates home sentinel to home tab');
-  assert.ok(appSource.includes("entry.target.id === 'boomBottomSentinel' && currentTab.value === 'boom'"),
-    'app.js isolates boom sentinel to boom tab');
+  assert.ok(appSource.includes("entry.target.id === 'feedBottomSentinel' && currentTab.value === 'home'"),
+    'app.js isolates feed sentinel to main home tab');
   assert.ok(appSource.includes('lastFeedFetchTime'),
     'app.js enforces cooldown on automatic bottom feed fetches');
 });
 
-test('visual fixes: search input does not abruptly collapse channel bar, safe top transitions exist', () => {
+test('visual fixes: single unified feed header removes channel scroller and sort bar', () => {
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
   const css = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
 
-  // Channel scroller is guarded by activeHomeKeyword instead of homeSearchKeyword
-  assert.ok(indexHtml.includes('v-if="!activeHomeKeyword"'), 'Channel bar visibility depends on committed search keyword');
-  assert.ok(indexHtml.includes(":class=\"{ 'is-searching': Boolean(activeHomeKeyword) }\""), 'Home tab page applies is-searching dynamically');
+  assert.equal(indexHtml.includes('channel-scroller'), false, 'leaderboard channel bar removed from UI');
+  assert.equal(indexHtml.includes('sort-bar'), false, 'extra sort bar removed from UI');
+  assert.ok(indexHtml.includes('v-if="showValueGuide && !activeKeyword"'), 'guide strip hides cleanly during search');
 
-  // CSS transitions
-  assert.ok(css.includes('.tab-page.tab-home.is-searching'), 'CSS provides dedicated padding for is-searching');
+  assert.ok(css.includes('.tab-page.tab-home'), 'CSS defines single feed padding');
   assert.ok(css.includes('var(--safe-top)'), 'CSS uses safe-top for top header');
 });
 
-test('visual fixes: boom tab has flame icon, clear search button, and disabled platform badges', () => {
+test('visual fixes: unified tab has flame icon, clear search button, and disabled platform badges', () => {
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
   const css = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
 
-  // Flame icon on boom tab
-  assert.ok(indexHtml.includes('d="M13.5.67s.74 2.65.74 4.8'), 'Boom tab bar uses flame SVG icon');
-  // Clear button for boom search
-  assert.ok(indexHtml.includes('clearBoomSearch'), 'Boom tab includes clear search button');
-  // Disabled chip badge
+  assert.ok(indexHtml.includes('d="M13.5.67s.74 2.65.74 4.8'), 'Main deal tab bar uses flame SVG icon');
+  assert.ok(indexHtml.includes('clearSearch'), 'Unified feed includes clear search button');
   assert.ok(indexHtml.includes('plat-chip-badge'), 'Platform chip includes badge');
   assert.ok(css.includes('.plat-chip[aria-disabled="true"]'), 'CSS defines disabled state styling for unavailable platform');
 });
 
-test('clearBoomSearch clears keyword and reloads default boom feed', async () => {
+test('clearSearch clears keyword and reloads default curated feed sorted by score', async () => {
   const h = harness(), feed = h.makeFeeds();
-  feed.boomSearchKeyword.value = '蓝牙耳机';
-  const searchPromise = feed.onSearchBoom();
+  feed.searchKeyword.value = '蓝牙耳机';
+  const searchPromise = feed.onSearch();
   assert.equal(new URL(h.requests[0].url, 'https://shop.test').searchParams.get('keyword'), '蓝牙耳机');
+  assert.equal(new URL(h.requests[0].url, 'https://shop.test').searchParams.get('sort_by'), 'cost_performance');
   await h.finish(0, { status: 'success', data: [], has_more: false });
   await searchPromise;
 
-  const resetPromise = feed.clearBoomSearch();
-  assert.equal(feed.boomSearchKeyword.value, '');
+  const resetPromise = feed.clearSearch();
+  assert.equal(feed.searchKeyword.value, '');
   assert.equal(new URL(h.requests[1].url, 'https://shop.test').searchParams.get('keyword'), '');
+  assert.equal(new URL(h.requests[1].url, 'https://shop.test').searchParams.get('sort_by'), 'score');
   await h.finish(1, { status: 'success', data: [], has_more: false });
   await resetPromise;
 });
@@ -1014,129 +1061,101 @@ test('both platforms use exactly the existing detail modal with two choices, wit
   assert.equal(/isFetchingAuth|authOpened|我已完成授权，重新校验/.test(source), false);
 });
 
-test('home loads only adapter-declared ranks and unconfigured Taobao does not block PDD', async () => {
+test('unified feed loads only adapter-declared platforms and unconfigured Taobao does not block PDD', async () => {
   const h = harness();
   const feed = h.context.EasyShop.createFeeds({ ref: h.context.Vue.ref, api: h.api, getUid: () => '', getScope: h.session.scope, showToast() {} });
-  assert.equal(feed.homeChannels.value.length, 0, 'there are no built-in fallback ranks');
   assert.equal(feed.platforms.value.length, 0, 'there is no independent platform registry in the frontend');
+  assert.deepEqual([...feed.filterPlatforms.value.map(p => p.code)], ['all']);
   const init = feed.initialize(new URLSearchParams('platform=taobao'));
   await h.finish(0, { status: 'success', data: platformFixtures.map(item => ({ ...item, active: item.code === 'pdd' })) });
-  assert.equal(new URL(h.requests[1].url, 'https://shop.test').searchParams.get('platform'), 'pdd');
-  await h.finish(1, { status: 'success', data: channelFixtures });
-  assert.equal(feed.homeChannels.value.length, 2);
-  assert.equal(feed.homeChannels.value[0].name, '适配器实时榜');
-  assert.equal(new URL(h.requests[2].url, 'https://shop.test').searchParams.get('platform'), 'pdd');
-  await h.finish(2, goodsResponse('PDD')); await init;
-  await feed.switchHomePlatform('jd'); await feed.switchHomePlatform('taobao');
-  assert.equal(h.requests.length, 3, 'disabled platforms never generate catalog requests');
+  // taobao inactive -> falls back to all
+  assert.equal(feed.platform.value, 'all');
+  const firstUrl = new URL(h.requests[1].url, 'https://shop.test');
+  assert.equal(firstUrl.pathname, '/api/goods/list');
+  assert.equal(firstUrl.searchParams.get('platform'), 'all');
+  assert.equal(firstUrl.searchParams.get('sort_by'), 'score');
+  await h.finish(1, goodsResponse('PDD')); await init;
+  await feed.switchPlatform('jd'); await feed.switchPlatform('taobao');
+  assert.equal(h.requests.length, 2, 'disabled platforms never generate catalog requests');
   const source = fs.readFileSync(path.join(scripts, 'feeds.js'), 'utf8');
   assert.equal(/百亿补贴|高佣优选|秒杀抢购/.test(source), false);
 });
 
-test('platform switching isolates channel caches, cursor state and late page appends', async () => {
+test('platform switching isolates late page appends and preserves search keyword', async () => {
   const h = harness(), feed = h.makeFeeds();
-  feed.loadHomeGoods(true);
-  await h.finish(0, { ...goodsResponse('PDD'), next_offset: 20, next_cursor: 'pdd-page-2' });
-  const old = feed.loadHomeGoods(false);
-  const taobao = feed.switchHomePlatform('taobao');
-  assert.equal(feed.homeGoodsList.value.length, 0);
-  assert.equal(new URL(h.requests[2].url, 'https://shop.test').searchParams.get('platform'), 'taobao');
-  await h.finish(2, { status: 'success', data: [{ channel_type: 5, name: '淘宝适配器实时榜' }, { channel_type: 1, name: '淘宝适配器今日榜' }] });
-  const query = new URL(h.requests[3].url, 'https://shop.test').searchParams;
-  assert.equal(query.get('platform'), 'taobao'); assert.equal(query.get('offset'), '0'); assert.equal(query.has('cursor'), false);
-  await h.finish(3, { status: 'success', data: [{ item_code: 'p1_TB', platform: 'taobao' }], has_more: false, next_offset: 20 }); await taobao;
-  await h.finish(1, goodsResponse('late-PDD')); await old;
-  assert.equal(feed.homeGoodsList.value[0].item_code, 'p1_TB');
-  const pdd = feed.switchHomePlatform('pdd');
-  await h.finish(4, { status: 'success', data: channelFixtures }); await pdd;
-  assert.equal(h.requests.length, 5, 'switching back uses only the matching platform cache');
-  assert.equal(feed.homeGoodsList.value[0].item_code, 'PDD');
-  feed.loadHomeGoods(false);
-  const resumed = new URL(h.requests[5].url, 'https://shop.test').searchParams;
-  assert.equal(resumed.get('offset'), '20'); assert.equal(resumed.get('cursor'), 'pdd-page-2');
-  await h.finish(5, goodsResponse('PDD2', false));
+  feed.loadGoods(true);
+  await h.finish(0, { status: 'success', data: [{ item_code: 'p1_ALL_1', platform: 'pdd' }], has_more: true });
+  const old = feed.loadGoods(false);
+  const taobao = feed.switchPlatform('taobao');
+  assert.equal(feed.goodsList.value.length, 0);
+  const query = new URL(h.requests[2].url, 'https://shop.test').searchParams;
+  assert.equal(query.get('platform'), 'taobao');
+  assert.equal(query.get('page'), '1');
+  await h.finish(2, { status: 'success', data: [{ item_code: 'p1_TB', platform: 'taobao' }], has_more: false });
+  await taobao;
+  await h.finish(1, goodsResponse('late-ALL')); await old;
+  assert.equal(feed.goodsList.value[0].item_code, 'p1_TB');
 });
 
-test('recommendation pagination consumes source offsets and opaque cursors across empty approval pages', async () => {
+test('feed pagination continues when a page is empty with has_more=true and exposes manual load button', async () => {
   const h = harness(), feed = h.makeFeeds();
-  feed.homePlatform.value = 'taobao';
-  feed.loadHomeGoods(true);
-  await h.finish(0, { status: 'success', data: [{ goods_sign: 'approved', platform: 'taobao' }], has_more: true,
-    next_offset: 20, next_cursor: { page: 2, position: 'opaque+/?=' } });
-  feed.loadHomeGoods(false);
-  let params = new URL(h.requests[1].url, 'https://shop.test').searchParams;
-  assert.equal(params.get('offset'), '20');
-  assert.deepEqual(JSON.parse(params.get('cursor')), { page: 2, position: 'opaque+/?=' });
-  await h.finish(1, { status: 'success', data: [], has_more: true, next_offset: 40, next_cursor: 'opaque-next' });
-  assert.equal(feed.homeHasMore.value, true, 'an empty approved page is not the end of the source');
-  assert.equal(feed.homeGoodsList.value.length, 1);
-  feed.loadHomeGoods(false);
-  params = new URL(h.requests[2].url, 'https://shop.test').searchParams;
-  assert.equal(params.get('offset'), '40'); assert.equal(params.get('cursor'), 'opaque-next');
-  await h.finish(2, { status: 'success', data: [], has_more: false, next_offset: 60 });
-  assert.equal(feed.homeHasMore.value, false);
-});
-
-test('a completely empty first approval page still allows loading the next source page', async () => {
-  const h = harness(), feed = h.makeFeeds();
-  feed.loadHomeGoods(true);
-  await h.finish(0, { status: 'success', data: [], has_more: true, next_offset: 20 });
-  assert.equal(feed.homeHasMore.value, true);
-  feed.loadHomeGoods(false);
-  assert.equal(new URL(h.requests[1].url, 'https://shop.test').searchParams.get('offset'), '20');
+  feed.loadGoods(true);
+  await h.finish(0, { status: 'success', data: [], has_more: true });
+  assert.equal(feed.hasMore.value, true);
+  feed.loadGoods(false);
+  assert.equal(new URL(h.requests[1].url, 'https://shop.test').searchParams.get('page'), '2');
   await h.finish(1, goodsResponse('approved-next', false));
-  assert.equal(feed.homeGoodsList.value.length, 1);
+  assert.equal(feed.goodsList.value.length, 1);
   const html = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
-  assert.ok(html.includes('!homeLoading && !homeError && homeHasMore'), 'manual continuation remains available if the sentinel stays visible');
+  assert.ok(html.includes('!loading && !error && hasMore'), 'manual continuation remains available if the sentinel stays visible');
 });
 
 test('catalog and stored search snapshots cannot cross session or platform scopes', async () => {
   const h = harness(), feed = h.makeFeeds();
   h.session.saveUser(user());
-  feed.homeSearchKeyword.value = 'A'; feed.onSearchHome();
-  await h.finish(0, goodsResponse('A-private', false)); feed.saveSearchState();
-  const oldKey = h.feedKey('home_search_state');
+  feed.searchKeyword.value = 'A'; feed.onSearch();
+  await h.finish(0, goodsResponse('A-private', false)); feed.saveState();
+  const oldKey = h.feedKey('search_state');
   assert.ok(h.context.sessionStorage.getItem(oldKey));
   h.session.saveUser(user('B', 'token-B'));
-  const restored = h.makeFeeds(); restored.initializeHome(new URLSearchParams('keyword=A'));
+  const restored = h.makeFeeds(); restored.initializeFeed(new URLSearchParams('keyword=A'));
   assert.equal(h.requests.length, 2, 'a different session does not restore A search results');
   await h.finish(1, goodsResponse('B-result', false));
-  feed.switchChannel(5);
-  assert.equal(h.requests.length, 3, 'stale displayed state cannot be stamped into the new session cache');
-  await h.finish(2, goodsResponse('B-rank', false));
-  assert.equal(feed.homeGoodsList.value[0].item_code, 'B-rank');
-  restored.homePlatform.value = 'taobao'; restored.initializeHome(new URLSearchParams('keyword=A'));
-  assert.equal(h.requests.length, 4, 'a different platform does not restore PDD search results');
-  assert.equal(new URL(h.requests[3].url, 'https://shop.test').searchParams.get('platform'), 'taobao');
+  feed.switchPlatform('taobao');
+  assert.equal(h.requests.length, 3, 'different platform requests fresh results');
+  await h.finish(2, goodsResponse('B-tb', false));
+  assert.equal(feed.goodsList.value[0].item_code, 'B-tb');
+  restored.initializeFeed(new URLSearchParams('platform=pdd&keyword=A'));
+  assert.equal(h.requests.length, 4, 'requested platform mismatch does not restore wrong cache');
+  assert.equal(new URL(h.requests[3].url, 'https://shop.test').searchParams.get('platform'), 'pdd');
   await h.finish(3, { status: 'success', data: [], has_more: false });
-  assert.notEqual(h.feedKey('home_search_state'), oldKey);
+  assert.notEqual(h.feedKey('search_state'), oldKey);
   assert.equal(h.context.sessionStorage.getItem(oldKey).includes('token-A'), false, 'cache payloads do not contain credentials');
 });
 
 test('late catalog results and delayed scroll restore are ignored after a session switch', async () => {
   const h = harness(), feed = h.makeFeeds();
-  const pending = feed.loadHomeGoods(true);
+  const pending = feed.loadGoods(true);
   h.session.saveUser(user());
   await h.finish(0, goodsResponse('old-guest')); await pending;
-  assert.equal(feed.homeGoodsList.value.length, 0);
-  h.context.sessionStorage.setItem(h.feedKey('home_search_state'), JSON.stringify({ scope: h.session.scope(), platform: 'pdd',
-    keyword: 'A', list: [{ goods_id: 'A', platform: 'pdd' }], page: 2, offset: 20, hasMore: false, scrollTop: 350 }));
-  const restored = h.makeFeeds(); restored.initializeHome(new URLSearchParams('keyword=A'));
+  assert.equal(feed.goodsList.value.length, 0);
+  h.context.sessionStorage.setItem(h.feedKey('search_state'), JSON.stringify({ scope: h.session.scope(), platform: 'all',
+    keyword: 'A', list: [{ goods_id: 'A', platform: 'pdd' }], page: 2, hasMore: false, scrollTop: 350 }));
+  const restored = h.makeFeeds(); restored.initializeFeed(new URLSearchParams('keyword=A'));
   const timer = [...h.timers.values()].find(item => item.delay === 60);
   h.session.clear(); timer.callback();
   assert.deepEqual(h.scrolled, [], 'old account return navigation cannot move the new session viewport');
 });
 
-test('channels sessionStorage and metadata loading reject a superseded platform response', async () => {
+test('platforms loading rejects a superseded response', async () => {
   const h = harness(), feed = h.makeFeeds();
-  const old = feed.loadHomeChannels();
-  const next = feed.switchHomePlatform('taobao');
-  await h.finish(1, { status: 'success', data: [{ channel_type: 5, name: 'TB实时' }, { channel_type: 1, name: 'TB今日' }] });
-  await h.finish(2, { status: 'success', data: [], has_more: false }); await next;
-  await h.finish(0, { status: 'success', data: channelFixtures }); await old;
-  assert.equal(feed.homeChannels.value[0].name, 'TB实时');
-  assert.equal(h.context.sessionStorage.getItem(h.feedKey('home_channels', 'pdd')), null);
-  assert.equal(JSON.parse(h.context.sessionStorage.getItem(h.feedKey('home_channels', 'taobao')))[0].name, 'TB实时');
+  const old = feed.loadPlatforms();
+  const next = feed.loadPlatforms();
+  await h.finish(1, { status: 'success', data: [{ code: 'taobao', name: '淘宝', active: true }] });
+  await next;
+  await h.finish(0, { status: 'success', data: platformFixtures });
+  await old;
+  assert.deepEqual(feed.platforms.value.map(p => p.code), ['taobao']);
 });
 
 test('a personalized promotion carries its verified bearer token and copies the server real-token text verbatim', async () => {
@@ -1378,8 +1397,7 @@ test('full-page authorization return consumes only its same-session platform aft
   await h.finish(h.requests.findIndex(request => request.url === '/api/user/info'), { status: 'success', user: user() });
   assert.equal(h.requests.filter(request => request.url.startsWith('/api/user/auth?')).length, 0, 'platform support is loaded before resuming');
   await h.finish(h.requests.findIndex(request => request.url === '/api/home/platforms'), { status: 'success', data: platformFixtures });
-  await h.finish(h.requests.findIndex(request => request.url.startsWith('/api/home/channels')), { status: 'success', data: channelFixtures });
-  await h.finish(h.requests.findIndex(request => request.url.startsWith('/api/home/recommend')), { status: 'success', data: [], has_more: false }); await boot;
+  await h.finish(h.requests.findIndex(request => request.url.startsWith('/api/goods/list')), { status: 'success', data: [], has_more: false }); await boot;
   const authRequests = h.requests.filter(request => request.url.startsWith('/api/user/auth?'));
   assert.equal(authRequests.length, 1, 'return does not enumerate all platform authorization endpoints');
   assert.equal(new URL(authRequests[0].url, 'https://shop.test').searchParams.get('platform'), 'taobao');
@@ -1497,40 +1515,28 @@ for (const invalidation of ['logout', 'switch-token', 'dispose']) {
   });
 }
 
-test('feeds pull-to-refresh invalidates channelCache and refreshes page 1 without wiping existing list', async () => {
+test('feeds pull-to-refresh refreshes page 1 without wiping existing list and resets network expansion', async () => {
   const h = harness(), feed = h.makeFeeds();
-  // 初始加载第一页
-  const init = feed.loadHomeGoods(true);
+  const init = feed.loadGoods(true);
   assert.equal(h.requests.length, 1);
   await h.finish(0, goodsResponse('initial-item'));
   await init;
-  assert.equal(feed.homeGoodsList.value.length, 1);
-  assert.equal(feed.homeGoodsList.value[0].item_code, 'initial-item');
+  assert.equal(feed.goodsList.value.length, 1);
+  assert.equal(feed.goodsList.value[0].item_code, 'initial-item');
 
-  // 下拉刷新当前频道
-  const refreshPromise = feed.refreshHomeGoods();
+  const refreshPromise = feed.refreshGoods();
   assert.equal(h.requests.length, 2);
   const reqUrl = new URL(h.requests[1].url, 'https://shop.test');
-  assert.equal(reqUrl.searchParams.get('offset'), '0');
-  // 刷新过程中原有商品不被提前清空成空白骨架
-  assert.equal(feed.homeGoodsList.value.length, 1);
-  assert.equal(feed.homeLoading.value, false, 'pull-to-refresh does not trigger bottom loading spinner');
+  assert.equal(reqUrl.pathname, '/api/goods/list');
+  assert.equal(reqUrl.searchParams.get('page'), '1');
+  assert.equal(feed.goodsList.value.length, 1);
+  assert.equal(feed.loading.value, false, 'pull-to-refresh does not trigger bottom loading spinner');
 
-  // 返回新数据
   await h.finish(1, goodsResponse('refreshed-item-1'));
   const success = await refreshPromise;
   assert.equal(success, true);
-  assert.equal(feed.homeGoodsList.value.length, 1);
-  assert.equal(feed.homeGoodsList.value[0].item_code, 'refreshed-item-1');
-
-  // 验证爆单库下拉刷新第一页
-  const boomRefresh = feed.refreshBoomGoods();
-  assert.equal(h.requests.length, 3);
-  const boomUrl = new URL(h.requests[2].url, 'https://shop.test');
-  assert.equal(boomUrl.searchParams.get('page'), '1');
-  await h.finish(2, goodsResponse('boom-refreshed'));
-  await boomRefresh;
-  assert.equal(feed.boomGoodsList.value[0].item_code, 'boom-refreshed');
+  assert.equal(feed.goodsList.value.length, 1);
+  assert.equal(feed.goodsList.value[0].item_code, 'refreshed-item-1');
 });
 
 test('app.js and DOM templates support pull-to-refresh indicator and gesture binding', () => {
@@ -1570,19 +1576,27 @@ test('testJD no-auth account never opens or calls authorization and does not inv
   assert.ok(index.includes('class="auth-actions" v-if="requiresAuthorization(p.code)"'), 'no JD authorization button is rendered');
 });
 
-test('testJD catalog-only deployment loads shared ranks and search without PDD or TB', async () => {
+test('testJD catalog-only deployment loads curated deals and local-first + network search without PDD or TB', async () => {
   const h = harness(), feed = h.context.EasyShop.createFeeds({ ref: h.context.Vue.ref, api: h.api,
     getUid: () => '', getScope: h.session.scope, showToast: message => h.toasts.push(message) });
   const init = feed.initialize(new URLSearchParams('platform=jd'));
   await h.finish(0, { status: 'success', data: [activeJD] });
-  await h.finish(1, { status: 'success', data: channelFixtures });
-  assert.equal(new URL(h.requests[2].url, 'https://shop.test').searchParams.get('platform'), 'jd');
-  await h.finish(2, { status: 'success', data: [{ goods_id: 'JD_OPAQUE', platform: 'jd' }], has_more: false }); await init;
-  feed.homeSearchKeyword.value = '京东'; const search = feed.onSearchHome();
-  const params = new URL(h.requests[3].url, 'https://shop.test').searchParams;
-  assert.equal(params.get('platform'), 'jd'); assert.equal(params.get('keyword'), '京东');
-  await h.finish(3, { status: 'success', data: [], has_more: false }); await search;
-  assert.equal(feed.homePlatform.value, 'jd'); assert.equal(h.requests.length, 4);
+  assert.equal(new URL(h.requests[1].url, 'https://shop.test').pathname, '/api/goods/list');
+  assert.equal(new URL(h.requests[1].url, 'https://shop.test').searchParams.get('platform'), 'jd');
+  await h.finish(1, { status: 'success', data: [{ goods_id: 'JD_OPAQUE', platform: 'jd' }], has_more: false }); await init;
+  feed.searchKeyword.value = '京东纸巾'; const search = feed.onSearch();
+  const params = new URL(h.requests[2].url, 'https://shop.test').searchParams;
+  assert.equal(params.get('platform'), 'jd'); assert.equal(params.get('keyword'), '京东纸巾');
+  assert.equal(params.get('sort_by'), 'cost_performance');
+  await h.finish(2, { status: 'success', data: [], has_more: false }); await search;
+  assert.equal(feed.platform.value, 'jd'); assert.equal(h.requests.length, 3);
+  const expand = feed.expandNetworkSearch();
+  const netUrl = new URL(h.requests[3].url, 'https://shop.test');
+  assert.equal(netUrl.pathname, '/api/home/search');
+  assert.equal(netUrl.searchParams.get('platform'), 'jd');
+  await h.finish(3, { status: 'success', data: [{ goods_id: 'JD_NET', platform: 'jd' }], has_more: false });
+  await expand;
+  assert.equal(feed.networkGoodsList.value[0].goods_id, 'JD_NET');
 });
 
 for (const goodsId of ['10001', 'JD_OPAQUE_MATERIAL_2']) {
@@ -1650,46 +1664,39 @@ test('testJD missing order credentials do not issue a request or alter no-auth c
   assert.equal(account.requiresAuthorization('jd'), false); assert.equal(account.supportsPlatform('jd', 'detail'), true);
 });
 
-test('boom feed error sets boomError without permanently locking boomHasMore, and retryLoadBoomGoods recovers', async () => {
+test('feed error sets error without permanently locking hasMore, and retryLoad recovers', async () => {
   const h = harness(), feed = h.makeFeeds();
-  const first = feed.loadBoomGoods(true);
+  const first = feed.loadGoods(true);
   await h.finish(0, { status: 'error', error_msg: '加载失败' }, { status: 500 });
   await first;
-  assert.equal(feed.boomError.value, true);
-  assert.equal(feed.boomHasMore.value, true, 'transient error does not mark feed as permanently exhausted');
+  assert.equal(feed.error.value, true);
+  assert.equal(feed.hasMore.value, true, 'transient error does not mark feed as permanently exhausted');
 
-  const retry = feed.retryLoadBoomGoods();
+  const retry = feed.retryLoad();
   await h.finish(1, { status: 'success', data: [{ goods_id: 'BOOM_1', platform: 'pdd' }], has_more: false });
   await retry;
-  assert.equal(feed.boomError.value, false);
-  assert.equal(feed.boomGoodsList.value.length, 1);
-  assert.equal(feed.boomGoodsList.value[0].goods_id, 'BOOM_1');
+  assert.equal(feed.error.value, false);
+  assert.equal(feed.goodsList.value.length, 1);
+  assert.equal(feed.goodsList.value[0].goods_id, 'BOOM_1');
 });
 
-test('boom state snapshot is scoped to session and restores platform, sort, keyword and list on return', async () => {
+test('feed state snapshot is scoped to session and restores platform, sort, keyword and list on return', async () => {
   const h = harness(), feed = h.makeFeeds();
-  feed.boomPlatform.value = 'pdd';
-  feed.boomSortBy.value = 'price_desc';
-  feed.boomSearchKeyword.value = '纸巾';
-  const load = feed. onSearchBoom();
+  feed.platform.value = 'pdd';
+  feed.searchKeyword.value = '纸巾';
+  const load = feed.onSearch();
   await h.finish(0, { status: 'success', data: [{ goods_id: 'B1', platform: 'pdd' }], has_more: true });
   await load;
-  feed.saveBoomState();
+  feed.saveState();
 
   const restored = h.makeFeeds();
-  assert.equal(restored.restoreBoomState(), true);
-  assert.equal(restored.boomPlatform.value, 'pdd');
-  assert.equal(restored.boomSortBy.value, 'cost_performance');
-  assert.equal(restored.boomSearchKeyword.value, '纸巾');
-  assert.equal(restored.boomGoodsList.value.length, 1);
-  assert.equal(restored.boomGoodsList.value[0].goods_id, 'B1');
-
-  // 旧版缓存的 latest 无词快照不再阻断 score 默认排序
-  h.context.sessionStorage.setItem(
-    h.feedKey('boom_return_state', 'all'),
-    JSON.stringify({ scope: h.session.scope(), platform: 'all', keyword: '', sortBy: 'latest', list: [{ goods_id: 'STALE' }], page: 1 }),
-  );
-  assert.equal(h.makeFeeds().restoreBoomState(), false);
+  restored.initializeFeed(new URLSearchParams('platform=pdd&keyword=纸巾'));
+  assert.equal(h.requests.length, 1, 'restores from sessionStorage without issuing a new request');
+  assert.equal(restored.platform.value, 'pdd');
+  assert.equal(restored.sortBy.value, 'cost_performance');
+  assert.equal(restored.searchKeyword.value, '纸巾');
+  assert.equal(restored.goodsList.value.length, 1);
+  assert.equal(restored.goodsList.value[0].goods_id, 'B1');
 });
 
 test('syncAndQueryOrders schedules bounded follow-up polling when sync_status is running and stops on completion or logout', async () => {
@@ -1748,24 +1755,24 @@ test('detail commandModal stores latest copied promotion command and clears on s
   assert.equal(h.page.commandModal.value.text, '');
 });
 
-test('switching platforms on Tab 1 while searching preserves activeHomeKeyword and searches the new platform', async () => {
+test('switching platforms while searching preserves activeKeyword and queries curated good-deal feed for new platform', async () => {
   const h = harness(), feeds = h.makeFeeds();
-  feeds.homeSearchKeyword.value = '维达纸巾';
-  const searchPdd = feeds.onSearchHome();
+  feeds.searchKeyword.value = '维达纸巾';
+  const searchAll = feeds.onSearch();
   await h.finish(0, { status: 'success', data: [{ goods_id: 'P-SEARCH', platform: 'pdd', name: '拼多多纸巾' }], has_more: false });
-  await searchPdd;
-  assert.equal(feeds.activeHomeKeyword.value, '维达纸巾');
+  await searchAll;
+  assert.equal(feeds.activeKeyword.value, '维达纸巾');
 
-  const switchTb = feeds.switchHomePlatform('taobao');
-  await h.finish(1, { status: 'success', data: [{ channel_type: 5, name: '实时热销榜' }] });
-  assert.ok(h.requests[2].url.startsWith('/api/home/search?'));
-  assert.ok(h.requests[2].url.includes('platform=taobao'));
-  assert.ok(h.requests[2].url.includes(encodeURIComponent('维达纸巾')));
-  await h.finish(2, { status: 'success', data: [{ goods_id: 'TB-SEARCH', platform: 'taobao', name: '淘宝纸巾' }], has_more: false });
+  const switchTb = feeds.switchPlatform('taobao');
+  assert.ok(h.requests[1].url.startsWith('/api/goods/list?'));
+  assert.ok(h.requests[1].url.includes('platform=taobao'));
+  assert.ok(h.requests[1].url.includes('sort_by=cost_performance'));
+  assert.ok(h.requests[1].url.includes(encodeURIComponent('维达纸巾')));
+  await h.finish(1, { status: 'success', data: [{ goods_id: 'TB-SEARCH', platform: 'taobao', name: '淘宝纸巾' }], has_more: false });
   await switchTb;
-  assert.equal(feeds.homePlatform.value, 'taobao');
-  assert.equal(feeds.activeHomeKeyword.value, '维达纸巾');
-  assert.equal(feeds.homeGoodsList.value[0].goods_id, 'TB-SEARCH');
+  assert.equal(feeds.platform.value, 'taobao');
+  assert.equal(feeds.activeKeyword.value, '维达纸巾');
+  assert.equal(feeds.goodsList.value[0].goods_id, 'TB-SEARCH');
 });
 
 test('universal converter on My tab converts command/link, resolves product card, copies command and clears state', async () => {
@@ -1858,46 +1865,34 @@ test('handleRegisterOrLogin sends explicit mode=login vs mode=register and unive
   assert.equal(account.isLoggedIn.value, true);
 });
 
-test('boom tab uses latest sort without search and automatically switches to cost_performance sort on search', async () => {
+test('unified feed removes extra sort tabs, shows 4 platform chips only, and auto-switches score <-> cost_performance on search', async () => {
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
-  assert.ok(indexHtml.includes("switchBoomSort('latest')"), 'index.html includes latest sort tab');
-  assert.ok(indexHtml.includes("switchBoomSort('cost_performance')"), 'index.html includes cost_performance sort tab');
-  assert.ok(!indexHtml.includes("switchBoomSort('save_desc')"), 'index.html removes save_desc sort tab');
-  assert.ok(!indexHtml.includes("switchBoomSort('price_asc')"), 'index.html removes price_asc sort tab');
-  assert.ok(!indexHtml.includes("switchBoomSort('price_desc')"), 'index.html removes price_desc sort tab');
-  assert.ok(
-    indexHtml.indexOf("switchBoomSort('latest')") < indexHtml.indexOf("switchBoomSort('cost_performance')"),
-    'latest tab appears before cost_performance tab'
-  );
+  assert.equal(indexHtml.includes('sort-bar'), false, 'index.html removes extra sort tabs');
+  assert.equal(indexHtml.includes('switchBoomSort'), false, 'index.html removes sort-tab click handlers');
+  assert.equal(indexHtml.includes('channel-scroller'), false, 'index.html removes duplicate channel leaderboard');
+  assert.ok(indexHtml.includes('v-for="p in filterPlatforms"'), 'index.html renders 全部 + 3 platform filter chips');
+  assert.ok(indexHtml.includes('expandNetworkSearch'), 'index.html provides bottom expand full-network action');
 
   const h = harness(), feed = h.makeFeeds();
-  // 1. 无搜索时默认使用 score 排序
-  assert.equal(feed.boomSortBy.value, 'score');
-  const initialLoad = feed.loadBoomGoods(true);
+  assert.equal(feed.sortBy.value, 'score');
+  const initialLoad = feed.loadGoods(true);
   assert.equal(new URL(h.requests[0].url, 'https://shop.test').searchParams.get('sort_by'), 'score');
-  await h.finish(0, goodsResponse('boom-score-1', false));
+  await h.finish(0, goodsResponse('score-1', false));
   await initialLoad;
 
-  // 未搜索时点击性价比排序会提示先搜索，保持 score
-  assert.equal(feed.switchBoomSort('cost_performance'), false);
-  assert.equal(feed.boomSortBy.value, 'score');
-  assert.equal(h.toasts.at(-1), '请先搜索商品后再按性价比排序');
-
-  // 2. 搜索时自动切换为 cost_performance 排序
-  feed.boomSearchKeyword.value = '抽纸';
-  const searchLoad = feed.onSearchBoom();
-  assert.equal(feed.boomSortBy.value, 'cost_performance');
+  feed.searchKeyword.value = '抽纸';
+  const searchLoad = feed.onSearch();
+  assert.equal(feed.sortBy.value, 'cost_performance');
   const searchQuery = new URL(h.requests[1].url, 'https://shop.test').searchParams;
   assert.equal(searchQuery.get('keyword'), '抽纸');
   assert.equal(searchQuery.get('sort_by'), 'cost_performance');
-  await h.finish(1, goodsResponse('boom-cp-1', false));
+  await h.finish(1, goodsResponse('cp-1', false));
   await searchLoad;
 
-  // 3. 清空搜索时自动切回 score 排序
-  const clearLoad = feed.clearBoomSearch();
-  assert.equal(feed.boomSortBy.value, 'score');
+  const clearLoad = feed.clearSearch();
+  assert.equal(feed.sortBy.value, 'score');
   assert.equal(new URL(h.requests[2].url, 'https://shop.test').searchParams.get('sort_by'), 'score');
-  await h.finish(2, goodsResponse('boom-score-2', false));
+  await h.finish(2, goodsResponse('score-2', false));
   await clearLoad;
 });
 
@@ -1953,25 +1948,25 @@ test('desktop icon tags, manifest and add-to-home-screen guide work without logi
   browser3.dispose();
 });
 
-test('concept unification: activeBoomKeyword reactivity, first-screen universal convert, clean order sync query and group_help reversible expiry', async () => {
+test('concept unification: activeKeyword reactivity, first-screen universal convert, clean order sync query and group_help reversible expiry', async () => {
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
   const groupHelpHtml = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
   const groupHelpJs = fs.readFileSync(path.join(root, 'static', 'js', 'group_help.js'), 'utf8');
   const appJs = fs.readFileSync(path.join(root, 'static', 'js', 'app.js'), 'utf8');
 
-  // 1. 实时爆品排序栏仅在 activeBoomKeyword 激活时渲染，并提供一键返回全部爆品
-  assert.ok(indexHtml.includes('v-if="activeBoomKeyword"'), 'boom sort bar renders conditionally on activeBoomKeyword');
-  assert.ok(indexHtml.includes('@click="clearBoomSearch"'), 'boom sort bar provides clearBoomSearch back button');
+  // 1. 搜索态隐藏价值导购提示条，有搜索词时支持在底部展开全网搜索与清空返回
+  assert.ok(indexHtml.includes('v-if="showValueGuide && !activeKeyword"'), 'guide strip hides when activeKeyword is committed');
+  assert.ok(indexHtml.includes('@click="clearSearch"'), 'search input exposes clearSearch button');
 
   const h = harness(), feed = h.makeFeeds();
-  assert.equal(feed.activeBoomKeyword.value, '');
-  feed.boomSearchKeyword.value = '牛奶';
-  const searchP = feed.onSearchBoom();
-  assert.equal(feed.activeBoomKeyword.value, '牛奶');
+  assert.equal(feed.activeKeyword.value, '');
+  feed.searchKeyword.value = '牛奶';
+  const searchP = feed.onSearch();
+  assert.equal(feed.activeKeyword.value, '牛奶');
   await h.finish(0, goodsResponse('milk-1', false));
   await searchP;
-  const clearP = feed.clearBoomSearch();
-  assert.equal(feed.activeBoomKeyword.value, '');
+  const clearP = feed.clearSearch();
+  assert.equal(feed.activeKeyword.value, '');
   await h.finish(1, goodsResponse('boom-1', false));
   await clearP;
 
@@ -2016,15 +2011,14 @@ test('smart search auto-routes links/tokens to universal converter, extracts e.t
   const boot = h.mounted[0]();
   await flush();
   await h.finish(0, { status: 'success', data: platformFixtures });
-  await h.finish(1, { status: 'success', data: channelFixtures });
-  await h.finish(2, goodsResponse('PDD-1', false));
+  await h.finish(1, goodsResponse('GOODS-1', false));
   await boot;
 
-  // 1. 首页搜索框粘贴京东分享短链 -> 自动切到「我的」页并触发链接解析，无需用户区分入口
-  h.page.homeSearchKeyword.value = 'https://u.jd.com/e6UTD49';
-  const convertPromise = h.page.onSearchHome();
+  // 1. 好价搜索框粘贴京东分享短链 -> 自动切到「我的」页并触发链接解析，无需用户区分入口
+  h.page.searchKeyword.value = 'https://u.jd.com/e6UTD49';
+  const convertPromise = h.page.onSearchGoods();
   assert.equal(h.page.currentTab.value, 'user');
-  assert.equal(h.page.homeSearchKeyword.value, '');
+  assert.equal(h.page.searchKeyword.value, '');
   assert.equal(h.page.universalInput.value, 'https://u.jd.com/e6UTD49');
   assert.equal(h.requests.at(-1).url, '/api/promote/universal');
   await h.finish(h.requests.length - 1, {
@@ -2037,19 +2031,19 @@ test('smart search auto-routes links/tokens to universal converter, extracts e.t
   await convertPromise;
   assert.equal(h.page.universalResult.value.final_link, 'https://u.jd.com/e6UTD49');
 
-  // 2. 首页搜索框粘贴带商品标题的 e.tb.cn 手淘短链 -> 自动提取商品标题并在淘宝频道搜索同款
+  // 2. 搜索框粘贴带商品标题的 e.tb.cn 手淘短链 -> 自动提取商品标题并在淘宝筛选下检索好价库同款
   h.page.currentTab.value = 'home';
-  h.page.homeSearchKeyword.value = '【淘宝】https://e.tb.cn/h.6AbCdEf 「心相印茶语抽纸整箱」点击链接直接打开';
-  const etbSearch = h.page.onSearchHome();
-  await h.finish(h.requests.length - 1, { status: 'success', data: channelFixtures });
+  h.page.searchKeyword.value = '【淘宝】https://e.tb.cn/h.6AbCdEf 「心相印茶语抽纸整箱」点击链接直接打开';
+  const etbSearch = h.page.onSearchGoods();
   const searchReq = h.requests.at(-1);
-  assert.ok(searchReq.url.startsWith('/api/home/search?'));
+  assert.ok(searchReq.url.startsWith('/api/goods/list?'));
   assert.equal(new URL(searchReq.url, 'https://shop.test').searchParams.get('platform'), 'taobao');
   assert.equal(new URL(searchReq.url, 'https://shop.test').searchParams.get('keyword'), '心相印茶语抽纸整箱');
+  assert.equal(new URL(searchReq.url, 'https://shop.test').searchParams.get('sort_by'), 'cost_performance');
   await h.finish(h.requests.length - 1, { status: 'success', data: [{ goods_sign: 'TB-PAPER', platform: 'taobao' }], has_more: false });
   await etbSearch;
 
-  // 3. 在链接解析框误输纯商品名 -> 返回 suggested_keyword 并支持一键跳回首页搜索
+  // 3. 在链接解析框误输纯商品名 -> 返回 suggested_keyword 并支持一键跳回好价页搜索
   h.page.currentTab.value = 'user';
   h.page.universalPlatform.value = 'pdd';
   h.page.universalInput.value = '蓝牙耳机';
@@ -2057,16 +2051,16 @@ test('smart search auto-routes links/tokens to universal converter, extracts e.t
   await h.finish(h.requests.length - 1, {
     status: 'error',
     error_code: 'KEYWORD_NOT_LINK',
-    error_msg: '这里用于解析商品分享链接或口令哦～搜索「蓝牙耳机」请点击下方按钮前往首页搜索。',
+    error_msg: '这里用于解析商品分享链接或口令哦～搜索「蓝牙耳机」请点击下方按钮前往好价页搜索。',
     suggested_keyword: '蓝牙耳机',
     suggested_platform: 'pdd',
   });
   await wrongInput;
   assert.equal(h.page.universalSuggestedKeyword.value, '蓝牙耳机');
   const recoverSearch = h.page.searchUniversalKeyword();
-  await h.finish(h.requests.length - 1, { status: 'success', data: channelFixtures });
   const recUrl = new URL(h.requests.at(-1).url, 'https://shop.test');
   assert.equal(h.page.currentTab.value, 'home');
+  assert.equal(recUrl.pathname, '/api/goods/list');
   assert.equal(recUrl.searchParams.get('platform'), 'pdd');
   assert.equal(recUrl.searchParams.get('keyword'), '蓝牙耳机');
   await h.finish(h.requests.length - 1, goodsResponse('EARPHONE-1', false));
@@ -2111,7 +2105,7 @@ test('WeChat browser intercepts Taobao jump into command modal while detail disa
   assert.equal([...hWx.timers.values()].some(t => t.delay === 400), false, 'WeChat Taobao buy does not navigate into blocked white screen');
   assert.ok(hWx.copied.at(-1).includes('￥TB123456￥'));
 
-  // 3. 导航命名统一为「严选好价」且全量前端静态资源零敏感词
+  // 3. 底部导航统一精简为「好价 / 多人团互助 / 我的」且全量前端静态资源零敏感词
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
   const detailHtml = fs.readFileSync(path.join(root, 'static', 'detail.html'), 'utf8');
   const groupHelpHtml = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
@@ -2119,8 +2113,9 @@ test('WeChat browser intercepts Taobao jump into command modal while detail disa
   const groupHelpCss = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
   const detailCss = fs.readFileSync(path.join(root, 'static', 'css', 'detail.css'), 'utf8');
   const styleCss = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
-  assert.ok(indexHtml.includes('<span>严选好价</span>'));
-  assert.ok(groupHelpHtml.includes('<span>严选好价</span>'));
+  assert.ok(indexHtml.includes('<span>好价</span>'));
+  assert.ok(groupHelpHtml.includes('<span>好价</span>'));
+  assert.equal(indexHtml.includes('<span>首页</span>'), false);
   assert.equal(indexHtml.includes('<span>爆单推广</span>'), false);
   const forbidden = /返利|返现|打钱|提现红包|购物补贴|折合到手|自动存入钱包|随时提现/;
   for (const [name, content] of [
@@ -2351,8 +2346,7 @@ test('viral sharing & deep-linking: ?gid= auto-open and full-group retention, de
   const bootApp = hApp.mounted[0]();
   await flush();
   await hApp.finish(0, { status: 'success', data: platformFixtures });
-  await hApp.finish(1, { status: 'success', data: channelFixtures });
-  await hApp.finish(2, goodsResponse('HOME-1', false));
+  await hApp.finish(1, goodsResponse('HOME-1', false));
   await bootApp;
   assert.equal(hApp.page.formInviteCode.value, 'INV_URL_INIT');
   assert.equal(hApp.page.isRegisterMode.value, true);
@@ -2366,10 +2360,10 @@ test('viral sharing & deep-linking: ?gid= auto-open and full-group retention, de
   hApp.page.shareSiteInvite();
   assert.ok(hApp.copied.at(-1).includes('https://shop.test/?invite_code=INV_VIP88'));
 
-  // 首页搜索框或万能解析框粘贴站内多人团/商品详情分享文案 -> 直接站内跳转，绝不发往 /api/promote/universal
+  // 搜索框或万能解析框粘贴站内多人团/商品详情分享文案 -> 直接站内跳转，绝不发往 /api/promote/universal
   const reqCountBeforeRoute = hApp.requests.length;
-  hApp.page.homeSearchKeyword.value = '🔥 拼多多多人团【还差1人】👉 https://shop.test/group_help?gid=3495229659187300088';
-  await hApp.page.onSearchHome();
+  hApp.page.searchKeyword.value = '🔥 拼多多多人团【还差1人】👉 https://shop.test/group_help?gid=3495229659187300088';
+  await hApp.page.onSearchGoods();
   assert.equal(hApp.context.location.href, '/group_help?gid=3495229659187300088');
   assert.equal(hApp.requests.length, reqCountBeforeRoute);
 
@@ -2612,8 +2606,8 @@ test('detail latest price and off-promotion sync back to Home/Boom outer list ca
   const dumpSession = storageObj => {
     const out = {};
     for (const k of [
-      'easy_shop_home_return_state:guest:pdd',
-      'easy_shop_boom_return_state:guest:all',
+      'easy_shop_return_state:guest',
+      'easy_shop_search_state:guest',
       'easy_shop_bfcache_sync:guest',
       'current_goods_summary:guest:p1_G_SYNC',
       'easy_shop_last_active_tab:guest',
@@ -2624,14 +2618,13 @@ test('detail latest price and off-promotion sync back to Home/Boom outer list ca
     return out;
   };
 
-  // 1. 首页与严选好价均加载了旧价格 ¥10.0 的商品 p1_G_SYNC
-  const hApp = harness({ url: 'https://shop.test/' });
+  // 1. 好价库与全网扩展结果均包含商品（p1_G_SYNC 旧价格 ¥10.0，以及扩展结果 p1_NET_SYNC 旧价格 ¥10.0）
+  const hApp = harness({ url: 'https://shop.test/?keyword=%E6%8A%BD%E7%BA%B8' });
   hApp.load('app');
   const boot = hApp.mounted[0]();
   await flush();
   await hApp.finish(0, { status: 'success', data: platformFixtures });
-  await hApp.finish(1, { status: 'success', data: channelFixtures });
-  await hApp.finish(2, {
+  await hApp.finish(1, {
     status: 'success',
     data: [
       { item_code: 'p1_G_SYNC', platform: 'pdd', name: '心相印抽纸', price: 10.0, original_price: 12.0, coupon_amount: 0, has_coupon: false, image_url: 'https://img.test/old.jpg' },
@@ -2641,20 +2634,18 @@ test('detail latest price and off-promotion sync back to Home/Boom outer list ca
   });
   await boot;
 
-  const boomLoad = hApp.page.loadBoomGoods(true);
+  const netExpand = hApp.page.expandNetworkSearch();
   await hApp.finish(hApp.requests.length - 1, {
     status: 'success',
     data: [
-      { item_code: 'p1_G_SYNC', platform: 'pdd', name: '心相印抽纸', price: 10.0, original_price: 12.0, coupon_amount: 0, has_coupon: false, image_url: 'https://img.test/old.jpg' },
-      { item_code: 'p1_G_KEEP', platform: 'pdd', name: '维达湿巾', price: 15.0, original_price: 18.0, coupon_amount: 0, has_coupon: false, image_url: 'https://img.test/keep.jpg' },
+      { item_code: 'p1_NET_KEEP', platform: 'pdd', name: '全网备选抽纸', price: 19.9, coupon_amount: 0, has_coupon: false, image_url: 'https://img.test/net.jpg' },
     ],
     has_more: false,
   });
-  await boomLoad;
-  hApp.page.saveBoomState();
+  await netExpand;
 
   // 点击进入详情页
-  hApp.page.openGoodsDetail(hApp.page.homeGoodsList.value[0]);
+  hApp.page.openGoodsDetail(hApp.page.goodsList.value[0]);
   const sharedSession1 = dumpSession(hApp.context.sessionStorage);
 
   // 2. 详情页拉取到最新真实价格 ¥8.0（含 ¥2.0 优惠券），直接原地更新返回快照并写入一次性 bfcache 同步信标
@@ -2685,25 +2676,24 @@ test('detail latest price and off-promotion sync back to Home/Boom outer list ca
   const sharedSession2 = dumpSession(hDetail.context.sessionStorage);
   Object.entries(sharedSession2).forEach(([k, v]) => hApp.context.sessionStorage.setItem(k, v));
 
-  // 3A. 常规历史回退重新挂载读取 sessionStorage 快照：快照已原地更新为 ¥8.0
-  const hReturn = harness({ url: 'https://shop.test/', sessionSaved: sharedSession2 });
+  // 3A. 常规历史回退重新挂载读取 sessionStorage 快照：快照已原地更新为 ¥8.0，且保留全网扩展结果
+  const hReturn = harness({ url: 'https://shop.test/?keyword=%E6%8A%BD%E7%BA%B8', sessionSaved: sharedSession2 });
   const returnFeed = hReturn.makeFeeds();
-  returnFeed.initializeHome(new URLSearchParams());
-  assert.equal(returnFeed.homeGoodsList.value[0].price, 8.0);
-  assert.equal(returnFeed.restoreBoomState(), true);
-  assert.equal(returnFeed.boomGoodsList.value[0].price, 8.0);
+  returnFeed.initializeFeed(new URLSearchParams('keyword=%E6%8A%BD%E7%BA%B8'));
+  assert.equal(returnFeed.goodsList.value[0].price, 8.0);
+  assert.equal(returnFeed.networkExpanded.value, true);
+  assert.equal(returnFeed.networkGoodsList.value[0].item_code, 'p1_NET_KEEP');
 
   // 3B. 浏览器 bfcache 返回触发 pageshow：消费一次性信标同步 ¥8.0，并立即销毁信标
   hApp.fire('pageshow', { persisted: true });
-  assert.equal(hApp.page.homeGoodsList.value[0].price, 8.0);
-  assert.equal(hApp.page.homeGoodsList.value[0].has_coupon, true);
-  assert.equal(hApp.page.homeGoodsList.value[0].coupon_amount, 2.0);
-  assert.equal(hApp.page.homeGoodsList.value[0].image_url, 'https://img.test/new8.jpg');
-  assert.equal(hApp.page.boomGoodsList.value[0].price, 8.0);
+  assert.equal(hApp.page.goodsList.value[0].price, 8.0);
+  assert.equal(hApp.page.goodsList.value[0].has_coupon, true);
+  assert.equal(hApp.page.goodsList.value[0].coupon_amount, 2.0);
+  assert.equal(hApp.page.goodsList.value[0].image_url, 'https://img.test/new8.jpg');
   assert.equal(hApp.context.sessionStorage.getItem('easy_shop_bfcache_sync:guest'), null, 'one-shot bfcache sync key removed immediately');
 
   // 3C. 零副作用验证：后续用户下拉刷新列表、券过期恢复为 ¥12.0 时，绝不会被旧的 ¥8.0 客户端状态反向覆盖！
-  const refreshPromise = hApp.page.refreshHomeGoods();
+  const refreshPromise = hApp.page.refreshGoods();
   await hApp.finish(hApp.requests.length - 1, {
     status: 'success',
     data: [
@@ -2713,7 +2703,7 @@ test('detail latest price and off-promotion sync back to Home/Boom outer list ca
     has_more: false,
   });
   await refreshPromise;
-  assert.equal(hApp.page.homeGoodsList.value[0].price, 12.0, 'fresh server network response is never overwritten by old client patch');
+  assert.equal(hApp.page.goodsList.value[0].price, 12.0, 'fresh server network response is never overwritten by old client patch');
 
   // 4. 若详情页发现商品已下架 (PRODUCT_OFF_PROMOTION)，返回外层列表后自动剔除下架卡片
   const hOff = harness({
@@ -2726,8 +2716,7 @@ test('detail latest price and off-promotion sync back to Home/Boom outer list ca
   await initOff;
   hApp.context.sessionStorage.setItem('easy_shop_bfcache_sync:guest', hOff.context.sessionStorage.getItem('easy_shop_bfcache_sync:guest'));
   hApp.fire('pageshow', { persisted: true });
-  assert.deepEqual([...hApp.page.homeGoodsList.value].map(i => i.item_code), ['p1_G_KEEP']);
-  assert.deepEqual([...hApp.page.boomGoodsList.value].map(i => i.item_code), ['p1_G_KEEP']);
+  assert.deepEqual([...hApp.page.goodsList.value].map(i => i.item_code), ['p1_G_KEEP']);
 });
 
 test('detail broken/missing images never stick across visits: filters 404 slides, exposes retry placeholder, and recovers cleanly on 2nd entry', async () => {
@@ -2812,75 +2801,68 @@ test('Chinese IME composition + Enter never wipes or drops Chinese search keywor
   const boot = h.mounted[0]();
   await flush();
   await h.finish(0, { status: 'success', data: platformFixtures });
-  await h.finish(1, { status: 'success', data: channelFixtures });
-  await h.finish(2, goodsResponse('INIT-1'));
+  await h.finish(1, goodsResponse('INIT-1'));
   await boot;
 
-  const homeEl = { value: '', composing: false };
-  const boomEl = { value: '', composing: false };
-  h.page.homeSearchInputRef.value = homeEl;
-  h.page.boomSearchInputRef.value = boomEl;
+  const searchEl = { value: '', composing: false };
+  h.page.searchInputRef.value = searchEl;
   const baseReqCount = h.requests.length;
 
-  // 1. 首页中文输入法正在拼音组词时按回车（isComposing=true 或 keyCode=229+target.composing）：绝不提前触发空搜索
-  homeEl.value = 'hao you';
-  homeEl.composing = true;
+  // 1. 中文输入法正在拼音组词时按回车（isComposing=true 或 keyCode=229+target.composing）：绝不提前触发空搜索
+  searchEl.value = 'hao you';
+  searchEl.composing = true;
   let enterPrevented = false;
-  h.page.onSearchKeydownEnter('home', {
-    target: homeEl,
+  h.page.onSearchKeydownEnter({
+    target: searchEl,
     isComposing: true,
     keyCode: 229,
     preventDefault() { enterPrevented = true; },
   });
-  h.page.onSearchKeydownEnter('home', {
-    target: homeEl,
+  h.page.onSearchKeydownEnter({
+    target: searchEl,
     isComposing: false,
     keyCode: 229,
     preventDefault() { enterPrevented = true; },
   });
   assert.equal(enterPrevented, false);
   assert.equal(h.requests.length, baseReqCount, 'pressing Enter during IME composition never fires premature search');
-  assert.equal(homeEl.value, 'hao you');
+  assert.equal(searchEl.value, 'hao you');
 
   // 候选词上屏「蚝油」后按回车执行搜索，关键词与输入框均完整保留「蚝油」
-  homeEl.composing = false;
-  homeEl.value = '蚝油';
-  h.page.onSearchKeydownEnter('home', {
-    target: homeEl,
+  searchEl.composing = false;
+  searchEl.value = '蚝油';
+  h.page.onSearchKeydownEnter({
+    target: searchEl,
     isComposing: false,
     keyCode: 13,
     preventDefault() { enterPrevented = true; },
   });
   assert.equal(enterPrevented, true);
   assert.equal(h.requests.length, baseReqCount + 1);
-  const homeSearchUrl = new URL(h.requests.at(-1).url, 'https://shop.test');
-  assert.equal(homeSearchUrl.searchParams.get('keyword'), '蚝油');
+  const searchUrl = new URL(h.requests.at(-1).url, 'https://shop.test');
+  assert.equal(searchUrl.searchParams.get('keyword'), '蚝油');
   await h.finish(h.requests.length - 1, goodsResponse('OYSTER-1', false));
-  assert.equal(h.page.homeSearchKeyword.value, '蚝油');
-  assert.equal(h.page.activeHomeKeyword.value, '蚝油');
-  assert.equal(homeEl.value, '蚝油');
+  assert.equal(h.page.searchKeyword.value, '蚝油');
+  assert.equal(h.page.activeKeyword.value, '蚝油');
+  assert.equal(searchEl.value, '蚝油');
 
-  // 2. 严选好价 (Boom)：el.composing 卡死时直接点「搜索」按钮，仍能从真实 DOM 读取中文提交并清卡状态
-  h.page.currentTab.value = 'boom';
-  await flush();
-  await h.finish(h.requests.length - 1, { status: 'success', data: [{ goods_id: 'BOOM-INIT', platform: 'pdd' }], has_more: false });
-
-  h.page.boomSearchKeyword.value = '';
-  boomEl.composing = true;
-  boomEl.value = '海天薄盐上等蚝油';
-  const boomSearchReq = h.page.onSearchBoom({ target: boomEl, type: 'click' });
-  const boomUrl = new URL(h.requests.at(-1).url, 'https://shop.test');
-  assert.equal(boomUrl.searchParams.get('keyword'), '海天薄盐上等蚝油');
-  assert.equal(boomEl.composing, false);
+  // 2. el.composing 卡死时直接点「搜索」按钮，仍能从真实 DOM 读取中文提交并清卡状态
+  h.page.searchKeyword.value = '';
+  searchEl.composing = true;
+  searchEl.value = '海天薄盐上等蚝油';
+  const btnSearchReq = h.page.onSearchGoods({ target: searchEl, type: 'click' });
+  const btnUrl = new URL(h.requests.at(-1).url, 'https://shop.test');
+  assert.equal(btnUrl.searchParams.get('keyword'), '海天薄盐上等蚝油');
+  assert.equal(searchEl.composing, false);
   await h.finish(h.requests.length - 1, { status: 'success', data: [], has_more: false });
-  await boomSearchReq;
-  assert.equal(h.page.boomSearchKeyword.value, '海天薄盐上等蚝油');
-  assert.equal(boomEl.value, '海天薄盐上等蚝油');
+  await btnSearchReq;
+  assert.equal(h.page.searchKeyword.value, '海天薄盐上等蚝油');
+  assert.equal(searchEl.value, '海天薄盐上等蚝油');
 
   // 清空搜索同时重置 DOM 与 ref
-  const clearReq = h.page.clearBoomSearch();
-  assert.equal(h.page.boomSearchKeyword.value, '');
-  assert.equal(boomEl.value, '');
+  const clearReq = h.page.clearSearch();
+  assert.equal(h.page.searchKeyword.value, '');
+  assert.equal(searchEl.value, '');
   await h.finish(h.requests.length - 1, { status: 'success', data: [], has_more: false });
   await clearReq;
 
@@ -2930,12 +2912,11 @@ test('group_help Chinese IME guard, slow boot draft preservation, and uniform as
   const hSlow = harness({ url: 'https://shop.test/' });
   const feed = hSlow.makeFeeds();
   const initPromise = feed.initialize(new URLSearchParams(''));
-  feed.homeSearchKeyword.value = '蚝油';
+  feed.searchKeyword.value = '蚝油';
   await hSlow.finish(0, { status: 'success', data: platformFixtures });
-  await hSlow.finish(1, { status: 'success', data: channelFixtures });
-  await hSlow.finish(2, goodsResponse('RECOMMEND-1'));
+  await hSlow.finish(1, goodsResponse('RECOMMEND-1'));
   await initPromise;
-  assert.equal(feed.homeSearchKeyword.value, '蚝油', 'slow initial feed boot preserves user-typed Chinese draft');
+  assert.equal(feed.searchKeyword.value, '蚝油', 'slow initial feed boot preserves user-typed Chinese draft');
 
   // 3. 静态模板 JS/CSS 版本与图标版本全站 100% 统一（含 detail.css 与 manifest.json）
   const versions = new Set();
@@ -2958,11 +2939,10 @@ test('group_help Chinese IME guard, slow boot draft preservation, and uniform as
 
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
   const groupHelpHtml = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
-  assert.equal(indexHtml.includes('@keyup.enter="onSearchHome"'), false);
+  assert.equal(indexHtml.includes('@keyup.enter="onSearchGoods"'), false);
   assert.equal(indexHtml.includes('@keyup.enter="onSearchBoom"'), false);
   assert.equal(groupHelpHtml.includes('@keyup.enter="onSearch"'), false);
-  assert.ok(indexHtml.includes('@keydown.enter="onSearchKeydownEnter(\'home\', $event)"'));
-  assert.ok(indexHtml.includes('@keydown.enter="onSearchKeydownEnter(\'boom\', $event)"'));
+  assert.ok(indexHtml.includes('@keydown.enter="onSearchKeydownEnter($event)"'));
   assert.ok(groupHelpHtml.includes('@keydown.enter="onSearchKeydownEnter($event)"'));
 });
 
@@ -3085,32 +3065,31 @@ test('simplified search routing, goHome reset, single detail retry, honest degra
     url: 'https://shop.test/?tab=home&reset=1',
     sessionSaved: {
       'easy_shop_last_active_tab:guest': 'boom',
-      'easy_shop_home_search_keyword:guest:pdd': JSON.stringify('旧搜索词'),
+      'easy_shop_search_keyword:guest': JSON.stringify('旧搜索词'),
     },
   });
   hApp.load('app');
   const boot = hApp.mounted[0]();
   await flush();
   await hApp.finish(0, { status: 'success', data: platformFixtures });
-  await hApp.finish(1, { status: 'success', data: channelFixtures });
-  await hApp.finish(2, goodsResponse('FRESH-HOME', false));
+  await hApp.finish(1, goodsResponse('FRESH-HOME', false));
   await boot;
   assert.equal(hApp.page.currentTab.value, 'home');
-  assert.equal(hApp.page.homeSearchKeyword.value, '');
-  assert.ok(hApp.requests[2].url.startsWith('/api/home/recommend?'));
+  assert.equal(hApp.page.searchKeyword.value, '');
+  assert.ok(hApp.requests[1].url.startsWith('/api/goods/list?'));
 
-  // JD INVALID_ARGUMENT guidance renders clean message without fake homeError retry
-  hApp.page.homeSearchKeyword.value = '纸巾';
-  const shortSearch = hApp.page.onSearchHome();
+  // INVALID_ARGUMENT guidance renders clean message without fake error retry
+  hApp.page.searchKeyword.value = '纸巾';
+  const shortSearch = hApp.page.onSearchGoods();
   await hApp.finish(hApp.requests.length - 1, {
     status: 'error',
     error_code: 'INVALID_ARGUMENT',
     error_msg: '京东搜索关键词至少需要4个字符（可加品牌或品类词，如「维达抽纸」）',
   });
   await shortSearch;
-  assert.equal(hApp.page.homeError.value, false);
-  assert.equal(hApp.page.homeHasMore.value, false);
-  assert.ok(hApp.page.homeEmptyMessage.value.includes('4个字符'));
+  assert.equal(hApp.page.error.value, false);
+  assert.equal(hApp.page.hasMore.value, false);
+  assert.ok(hApp.page.emptyMessage.value.includes('4个字符'));
 
   // Degraded universal conversion shows honest toast instead of success toast
   hApp.page.universalInput.value = 'https://u.jd.com/deg1';
@@ -3149,8 +3128,7 @@ test('mobile search IME resilience: native form submit support, zero el.composin
   const groupHelpHtml = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
 
   // 1. 标准语义化移动端搜索表单：使用 <form action="javascript:void(0);"> 包裹，软键盘“搜索”按键 100% 触发且不刷新
-  assert.ok(indexHtml.includes('<form action="javascript:void(0);" class="search-box" @submit.prevent="onSearchHome($event)">'));
-  assert.ok(indexHtml.includes('<form action="javascript:void(0);" class="search-box" @submit.prevent="onSearchBoom($event)">'));
+  assert.ok(indexHtml.includes('<form action="javascript:void(0);" class="search-box" @submit.prevent="onSearchGoods($event)">'));
   assert.ok(groupHelpHtml.includes('<form action="javascript:void(0);" class="gh-search-row" v-if="filterMode !== \'mine\'" @submit.prevent="onSearch($event)">'));
 
   // 2. 彻底移除破坏 Vue 3 原生 vModelText 的多余监听器，将文字输入与选词上屏 100% 交由浏览器和 Vue 3 处理
@@ -3166,24 +3144,23 @@ test('mobile search IME resilience: native form submit support, zero el.composin
   const boot = h.mounted[0]();
   await flush();
   await h.finish(0, { status: 'success', data: platformFixtures });
-  await h.finish(1, { status: 'success', data: channelFixtures });
-  await h.finish(2, goodsResponse('INIT-IME'));
+  await h.finish(1, goodsResponse('INIT-IME'));
   await boot;
 
   let blurred = false;
-  const mockHomeEl = {
+  const mockSearchEl = {
     value: '充电宝',
     composing: false,
     blur() { blurred = true; },
   };
-  h.page.homeSearchInputRef.value = mockHomeEl;
-  h.page.homeSearchKeyword.value = '充电宝';
+  h.page.searchInputRef.value = mockSearchEl;
+  h.page.searchKeyword.value = '充电宝';
 
   const reqCountBefore = h.requests.length;
   // 模拟 Android 软键盘点击搜索键（keyCode 229 但不在合成态）
   let prevented = false;
-  h.page.onSearchKeydownEnter('home', {
-    target: mockHomeEl,
+  h.page.onSearchKeydownEnter({
+    target: mockSearchEl,
     isComposing: false,
     keyCode: 229,
     which: 229,
@@ -3213,7 +3190,7 @@ test('Wave 4B frontend fixes: poster_url badge & CSS, cross-origin tok_ routing,
   }
 
   // 2. index.html empty vs error mutually exclusive; detail.html uses external detail.css
-  assert.ok(indexHtml.includes('v-if="!homeLoading && homeError && homeGoodsList.length === 0"'));
+  assert.ok(indexHtml.includes('v-if="!loading && error && goodsList.length === 0"'));
   assert.equal(detailHtml.includes('<style>'), false);
   assert.ok(detailHtml.includes('/static/css/detail.css?v='));
   assert.ok(fs.existsSync(path.join(root, 'static', 'css', 'detail.css')));
@@ -3280,8 +3257,7 @@ test('converged QA fixes: logout cleanup, missing detail guard, group_help token
   const accBoot = hAcc.mounted[0]();
   await flush();
   await hAcc.finish(0, { status: 'success', data: platformFixtures });
-  await hAcc.finish(1, { status: 'success', data: channelFixtures });
-  await hAcc.finish(2, goodsResponse('H1', false));
+  await hAcc.finish(1, goodsResponse('H1', false));
   await accBoot;
   assert.equal(hAcc.page.formInviteCode.value, 'INV_999');
   assert.equal(hAcc.page.isRegisterMode.value, true);
@@ -3350,10 +3326,9 @@ test('converged QA fixes: logout cleanup, missing detail guard, group_help token
   const bootApp = hApp.mounted[0]();
   await flush();
   await hApp.finish(0, { status: 'success', data: platformFixtures });
-  await hApp.finish(1, { status: 'success', data: channelFixtures });
-  await hApp.finish(2, goodsResponse('MILK-1', false));
+  await hApp.finish(1, goodsResponse('MILK-1', false));
   await bootApp;
-  assert.equal(hApp.page.activeHomeKeyword.value, '牛奶');
+  assert.equal(hApp.page.activeKeyword.value, '牛奶');
 
   hApp.page.currentTab.value = 'user';
   await flush();
@@ -3365,11 +3340,11 @@ test('converged QA fixes: logout cleanup, missing detail guard, group_help token
   assert.equal(hApp.page.currentTab.value, 'home');
   assert.equal(new URL(hApp.context.location.href).searchParams.get('keyword'), '牛奶');
 
-  // Clicking home tab again while searching clears search and loads hot feed
+  // Clicking deal tab again while searching clears search and reloads default score feed
   hApp.page.onClickHomeTab();
   await flush();
   await hApp.finish(hApp.requests.length - 1, goodsResponse('HOT-1', false));
-  assert.equal(hApp.page.activeHomeKeyword.value, '');
+  assert.equal(hApp.page.activeKeyword.value, '');
   assert.equal(new URL(hApp.context.location.href).searchParams.get('keyword'), null);
 
   // 5. Static HTML & CSS contracts for overlays, scroll sheets, stats-card spacing, and group_help navigation
@@ -3550,8 +3525,7 @@ test('QA surgical fixes: group_help copyShareText/firstPosterExampleUrl/smartPar
   const bootApp = hApp.mounted[0]();
   await flush();
   await hApp.finish(0, { status: 'success', data: platformFixtures });
-  await hApp.finish(1, { status: 'success', data: channelFixtures });
-  await hApp.finish(2, goodsResponse('H-1', false));
+  await hApp.finish(1, goodsResponse('H-1', false));
   await bootApp;
   hApp.scrolled.length = 0;
   hApp.page.currentTab.value = 'user';
@@ -3911,15 +3885,14 @@ test('E2E audit fixes: safe return redirect, detail error layout, PDD sign-only 
   const bootLogin = hAppLogin.mounted[0]();
   await flush();
   await hAppLogin.finish(0, { status: 'success', data: platformFixtures });
-  await hAppLogin.finish(1, { status: 'success', data: channelFixtures });
-  await hAppLogin.finish(2, goodsResponse('H1', false));
+  await hAppLogin.finish(1, goodsResponse('H1', false));
   await bootLogin;
 
   hAppLogin.page.formPhone.value = '13800138000';
   hAppLogin.page.formPassword.value = 'secret123';
   const loginReq = hAppLogin.page.handleRegisterOrLogin();
   await flush();
-  await hAppLogin.finish(3, { status: 'success', user: user('A', 'tok-ret') });
+  await hAppLogin.finish(2, { status: 'success', user: user('A', 'tok-ret') });
   await loginReq;
   const retTimer = [...hAppLogin.timers.values()].find(t => t.delay === 350);
   assert.ok(retTimer, 'login schedules return redirect timer');
@@ -3998,20 +3971,21 @@ test('E2E audit fixes: safe return redirect, detail error layout, PDD sign-only 
   assert.equal(deskOpened.length, 0);
   assert.equal(hDesk.context.location.href, 'https://mobile.yangkeduo.com/duo_coupon_landing.html?goods_id=100');
 
-  // 6. feeds.js: non-back-forward visit to clean "/" drops stale home_search_keyword and loads hot list
+  // 6. feeds.js: non-back-forward visit to clean "/" drops stale search_keyword and loads curated score feed; legacy ?tab=boom resolves to main home tab
   const hCleanHome = harness({
-    url: 'https://shop.test/',
-    sessionSaved: { 'easy_shop_home_search_keyword:guest:pdd': JSON.stringify('耳机') },
+    url: 'https://shop.test/?tab=boom',
+    sessionSaved: { 'easy_shop_search_keyword:guest': JSON.stringify('耳机') },
   });
   hCleanHome.load('app');
   const bootClean = hCleanHome.mounted[0]();
   await flush();
   await hCleanHome.finish(0, { status: 'success', data: platformFixtures });
-  await hCleanHome.finish(1, { status: 'success', data: channelFixtures });
-  await hCleanHome.finish(2, goodsResponse('HOT-1', false));
+  await hCleanHome.finish(1, goodsResponse('CURATED-1', false));
   await bootClean;
-  assert.equal(hCleanHome.page.homeSearchKeyword.value, '');
-  assert.ok(hCleanHome.requests[2].url.startsWith('/api/home/recommend?'));
+  assert.equal(hCleanHome.page.currentTab.value, 'home');
+  assert.equal(hCleanHome.page.searchKeyword.value, '');
+  assert.ok(hCleanHome.requests[1].url.startsWith('/api/goods/list?'));
+  assert.equal(new URL(hCleanHome.requests[1].url, 'https://shop.test').searchParams.get('sort_by'), 'score');
 
   // 7. HTML / CSS / Nginx contracts
   const detailHtml = fs.readFileSync(path.join(root, 'static', 'detail.html'), 'utf8');
@@ -4034,8 +4008,8 @@ test('E2E audit fixes: safe return redirect, detail error layout, PDD sign-only 
 
   for (const htmlName of ['index.html', 'detail.html', 'favorites.html', 'submit_deal.html', 'group_help.html']) {
     const content = fs.readFileSync(path.join(root, 'static', htmlName), 'utf8');
-    assert.ok(content.includes('?v=ux-20261127-1'), `${htmlName} bumped asset version`);
-    assert.ok(!content.includes('?v=ux-20261126-6'), `${htmlName} has no stale asset version`);
+    assert.ok(content.includes('?v=ux-20261129-1'), `${htmlName} bumped asset version`);
+    assert.ok(!content.includes('?v=ux-20261127-1'), `${htmlName} has no stale asset version`);
   }
 });
 

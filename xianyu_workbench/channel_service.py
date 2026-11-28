@@ -315,6 +315,7 @@ class ChannelService:
                     "total_count": 0,
                     "sent_count": 0,
                     "abstained_count": 0,
+                    "ai_failed_count": 0,
                     "blocked_count": 0,
                     "last_log": None,
                 },

@@ -1329,6 +1329,7 @@ createApp({
       const map = {
         sent: '已自动回复',
         abstained: '主动放弃',
+        ai_failed: '模型故障',
         blocked_guard: '规则拦截',
         aborted_changed: '发前变化',
         send_failed: '发送失败',
@@ -1341,6 +1342,29 @@ createApp({
       if (outcome === 'abstained') return 'pill-gray';
       if (outcome === 'aborted_changed') return 'pill-amber';
       return 'pill-red';
+    }
+
+    function tradeStatusLabel(tradeInfo) {
+      if (!tradeInfo || !tradeInfo.verified) return '';
+      if (!tradeInfo.has_order) return '未下单';
+      if (tradeInfo.is_refunding) return tradeInfo.status_name || '退款/售后中';
+      const st = tradeInfo.trade_state;
+      if (st === 'unpaid') return '已拍待付款';
+      if (st === 'paid_to_ship') return '已付款待发货';
+      if (st === 'shipped') return '已发货';
+      if (st === 'completed') return '已成交';
+      if (st === 'closed') return '交易关闭';
+      return tradeInfo.status_name || '已有订单';
+    }
+
+    function tradeStatusClass(tradeInfo) {
+      if (!tradeInfo || !tradeInfo.verified || !tradeInfo.has_order) return 'pill-gray';
+      if (tradeInfo.is_refunding) return 'pill-red';
+      const st = tradeInfo.trade_state;
+      if (st === 'unpaid') return 'pill-amber';
+      if (st === 'paid_to_ship' || st === 'shipped') return 'pill-blue';
+      if (st === 'completed') return 'pill-green';
+      return 'pill-gray';
     }
 
     function itemAutoReplySkipHint(item) {
@@ -2166,6 +2190,8 @@ createApp({
       lastLogBrief,
       autoReplyOutcomeLabel,
       autoReplyOutcomeClass,
+      tradeStatusLabel,
+      tradeStatusClass,
       channelBusy,
       isChannelSyncing,
       reconcilePreviewLoading,

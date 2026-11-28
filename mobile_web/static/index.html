@@ -13,205 +13,52 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261127-1">
+  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261129-1">
   <!-- 离线本地 Vue 3，彻底消除境外 CDN 延迟阻塞，实现 0ms 瞬间加载 -->
-  <script src="/static/js/vue.global.prod.js?v=ux-20261127-1"></script>
+  <script src="/static/js/vue.global.prod.js?v=ux-20261129-1"></script>
 </head>
 <body>
 <div id="app" v-cloak>
 
-  <!-- ==================== TAB 1: 平台推荐与搜索 ==================== -->
-  <div v-show="currentTab === 'home'" class="tab-page tab-home" :class="{ 'is-searching': Boolean(activeHomeKeyword) }">
+  <!-- ==================== TAB 1: 全网精选好价与搜索 ==================== -->
+  <div v-show="currentTab === 'home'" class="tab-page tab-home">
     <header class="top-header" :class="{ 'header-hidden': isHeaderHidden }">
-      <form action="javascript:void(0);" class="search-box" @submit.prevent="onSearchHome($event)">
+      <form action="javascript:void(0);" class="search-box" @submit.prevent="onSearchGoods($event)">
         <div class="search-input-wrap">
           <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
           <input 
-            ref="homeSearchInputRef"
+            ref="searchInputRef"
             type="search" 
             enterkeyhint="search"
             autocomplete="off"
             class="search-input" 
-            :placeholder="'搜' + homePlatformName() + '商品，或粘贴商品分享链接...'"
-            v-model="homeSearchKeyword"
-            @keydown.enter="onSearchKeydownEnter('home', $event)"
+            placeholder="搜全网真好价（如：抽纸），或粘贴商品分享链接..." 
+            v-model="searchKeyword"
+            @keydown.enter="onSearchKeydownEnter($event)"
           />
-          <button v-if="homeSearchKeyword" type="button" class="search-clear-btn" @click="clearHomeSearch" title="清空搜索">✕</button>
+          <button v-if="searchKeyword" type="button" class="search-clear-btn" @click="clearSearch" title="清空搜索">✕</button>
         </div>
         <button type="submit" class="search-btn">搜索</button>
       </form>
 
-      <nav class="platform-bar home-platform-bar" aria-label="推荐平台">
-        <button v-for="p in platforms" :key="p.code" class="plat-chip"
-          :class="{ active: homePlatform === p.code }" :aria-disabled="!p.active"
-          @click="switchHomePlatform(p.code)">
-          {{ p.name }}<span v-if="!p.active" class="plat-chip-badge">未接入</span>
-        </button>
-      </nav>
-      <!-- 推荐频道滑动栏：名称与白名单由平台适配器提供 -->
-      <nav class="channel-scroller" v-if="!activeHomeKeyword">
-        <div 
-          v-for="ch in homeChannels" 
-          :key="ch.channel_type"
-          class="channel-item"
-          :class="{ active: currentChannel === ch.channel_type }"
-          @click="switchChannel(ch.channel_type)"
-        >
-          {{ ch.name }}
-        </div>
-      </nav>
-      <nav class="search-status-bar" v-else>
-        <span class="search-status-text"><b>{{ homePlatformName() }}</b>搜「{{ activeHomeKeyword }}」· 点上方可切平台</span>
-        <button type="button" class="search-back-btn" @click="clearHomeSearch">返回热销榜单</button>
-      </nav>
-    </header>
-
-    <!-- 首页下拉刷新指示区 -->
-    <div class="pull-refresh-indicator" :class="{ transitioning: isTransitioning, visible: pullDistance > 0 || isRefreshing }" :style="{ height: pullDistance + 'px' }">
-      <div class="pull-refresh-content">
-        <span v-if="pullStatus === 'refreshing'" class="pull-refresh-spinner"></span>
-        <span v-else-if="pullStatus === 'success'" class="pull-refresh-success">✓</span>
-        <span v-else class="pull-refresh-arrow" :class="{ 'arrow-up': pullStatus === 'ready' }">↓</span>
-        <span class="pull-refresh-text">{{ pullText }}</span>
-      </div>
-    </div>
-
-    <!-- 新用户价值主张轻引导条（可一键关闭记忆） -->
-    <div class="value-guide-strip" v-if="showValueGuide && !activeHomeKeyword">
-      <span class="value-guide-text">🔥 <b>全网真实销量热榜</b> · 跟着大家买不踩雷 · 直达官方 App 领券下单</span>
-      <button type="button" class="value-guide-close" @click="dismissValueGuide" title="关闭提示" aria-label="关闭提示">✕</button>
-    </div>
-
-    <!-- 首页商品双列网格 -->
-    <main class="goods-grid" v-if="homeGoodsList.length > 0">
-      <div 
-        v-for="item in homeGoodsList" 
-        :key="goodsKey(item)"
-        class="goods-card"
-        @click="openGoodsDetail(item)"
-      >
-        <div class="goods-thumb-wrap">
-          <img :src="item.image_url || defaultOrderThumb" :alt="item.name" class="goods-thumb" referrerpolicy="no-referrer" loading="lazy" @error="handleOrderThumbError" />
-          <span class="plat-badge" :class="item.platform">{{ item.platform_name || homePlatformName() }}</span>
-          <span v-if="item.is_reliable === true" class="verified-badge" title="价格与优惠路径已核验，可按指引放心下单">✓ 价格核验</span>
-        </div>
-        <div class="goods-body">
-          <h4 class="goods-title">{{ item.name }}</h4>
-          <div v-if="item.deal_highlight" class="deal-highlight-bar" :title="item.deal_highlight">
-            <span class="deal-highlight-badge">{{ item.is_deal_tip ? '线报' : '好价' }}</span>
-            <span class="deal-highlight-text">{{ item.deal_highlight }}</span>
-          </div>
-          <div v-else-if="item.has_coupon && item.coupon_amount > 0" class="goods-tags">
-            <span class="coupon-tag">
-              <span class="tag-badge">券</span>
-              <span class="tag-val">减¥{{ formatMoney(item.coupon_amount) }}</span>
-            </span>
-          </div>
-          <div class="goods-footer">
-            <div class="goods-price-box">
-              <div class="price-row">
-                <span class="price-label">价格</span>
-                <span class="price-unit">¥</span>
-                <span class="price-value">{{ formatMoney(item.price) }}</span>
-              </div>
-            </div>
-            <span v-if="Number(item.commission_amount) > 0" class="card-commission-pill" title="平台参考佣金，以最终成交结算为准">佣金 ¥{{ formatMoney(item.commission_amount) }}</span>
-          </div>
-        </div>
-      </div>
-    </main>
-
-    <!-- 首页首屏与搜索骨架屏 -->
-    <div v-if="homeLoading && homeGoodsList.length === 0" class="goods-grid skeleton-grid">
-      <div v-for="n in 6" :key="n" class="goods-card skeleton-card">
-        <div class="skeleton-thumb"></div>
-        <div class="skeleton-body">
-          <div class="skeleton-line line-title"></div>
-          <div class="skeleton-line line-tags"></div>
-          <div class="skeleton-footer">
-            <div class="skeleton-line line-price"></div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 加载中指示器 (底部分页加载) -->
-    <div v-if="homeLoading && homeGoodsList.length > 0" class="loading-wrap">
-      <span class="loading-spinner"></span>
-      <span>正在为您加载更多好物...</span>
-    </div>
-
-    <!-- 触底无更多数据提示 -->
-    <div v-if="!homeLoading && !homeHasMore && homeGoodsList.length > 0" class="loading-wrap end-wrap">
-      <span>已到底部，无更多商品</span>
-    </div>
-
-    <!-- 加载失败，点击重试 -->
-    <div v-if="!homeLoading && homeError && homeGoodsList.length > 0" class="loading-wrap retry-wrap" @click="retryLoadHomeGoods">
-      <span class="retry-btn">加载失败，点击重试 ↻</span>
-    </div>
-
-    <!-- 首屏或搜索加载中提示 -->
-    <div v-if="homeLoading && homeGoodsList.length === 0" class="loading-wrap" style="padding-top: 4px;">
-      <span class="loading-spinner"></span>
-      <span>{{ homeSearchKeyword ? '正在搜索商品与实在好价...' : '正在为您获取实时热销榜单...' }}</span>
-    </div>
-
-    <div v-if="!homeLoading && homeError && homeGoodsList.length === 0" class="empty-wrap" @click="retryLoadHomeGoods">{{ platformsError ? '平台信息暂不可用，请刷新页面重试' : '加载失败，点击重试' }}</div>
-    <div v-if="!homeLoading && !homeError && !homeHasMore && homeGoodsList.length === 0" class="empty-wrap">{{ homeEmptyMessage || '暂无符合条件的商品，换个关键词或切换上方平台试试' }}</div>
-    <div v-if="!homeLoading && !homeError && homeHasMore" class="loading-wrap continue-load-wrap" :class="{ 'is-subtle': homeGoodsList.length > 0 }" @click="loadHomeGoods(false)">
-      <button type="button" class="continue-load-btn">下滑自动加载 · 点击加载下一页</button>
-    </div>
-    <div id="homeBottomSentinel" style="height: 10px;"></div>
-  </div>
-
-  <!-- ==================== TAB 2: 严选好价 (人工与算法精选高性价比库) ==================== -->
-  <div v-show="currentTab === 'boom'" class="tab-page tab-boom" :class="{ 'is-searching': Boolean(activeBoomKeyword) }">
-    <header class="top-header" :class="{ 'header-hidden': isHeaderHidden }">
-      <!-- 严选好价搜索栏 -->
-      <form action="javascript:void(0);" class="search-box" @submit.prevent="onSearchBoom($event)">
-        <div class="search-input-wrap">
-          <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-          <input 
-            ref="boomSearchInputRef"
-            type="search" 
-            enterkeyhint="search"
-            autocomplete="off"
-            class="search-input" 
-            placeholder="在严选好价库中搜高性价比商品..." 
-            v-model="boomSearchKeyword"
-            @keydown.enter="onSearchKeydownEnter('boom', $event)"
-          />
-          <button v-if="boomSearchKeyword" type="button" class="search-clear-btn" @click="clearBoomSearch" title="清空搜索">✕</button>
-        </div>
-        <button type="submit" class="search-btn">搜索</button>
-      </form>
-
-      <!-- 平台筛选芯片 (第一行) -->
-      <div class="platform-bar">
+      <!-- 平台筛选标签：全部 + 拼多多 / 淘宝 / 京东 -->
+      <nav class="platform-bar" aria-label="平台筛选">
         <button 
           type="button"
-          v-for="p in boomPlatforms" 
+          v-for="p in filterPlatforms" 
           :key="p.code"
           class="plat-chip"
-          :class="{ active: boomPlatform === p.code }"
+          :class="{ active: platform === p.code }"
           :aria-disabled="!p.active"
           :title="p.active ? p.name : p.name + '暂未开放'"
-          @click="switchBoomPlatform(p.code)"
+          @click="switchPlatform(p.code)"
         >
           {{ p.name }}<span v-if="!p.active" class="plat-chip-badge">待开放</span>
         </button>
-      </div>
-
-      <!-- 排序栏（搜索同品类商品时展示智能性价比排序与返回入口） -->
-      <div class="sort-bar" v-if="activeBoomKeyword">
-        <span class="sort-item" :class="{ active: boomSortBy === 'latest' }" @click="switchBoomSort('latest')">最新上架</span>
-        <span class="sort-item" :class="{ active: boomSortBy === 'cost_performance' }" @click="switchBoomSort('cost_performance')">性价比最高</span>
-        <button type="button" class="search-back-btn" @click="clearBoomSearch">返回严选好价</button>
-      </div>
+      </nav>
     </header>
 
-    <!-- 严选好价下拉刷新指示区 -->
+    <!-- 下拉刷新指示区 -->
     <div class="pull-refresh-indicator" :class="{ transitioning: isTransitioning, visible: pullDistance > 0 || isRefreshing }" :style="{ height: pullDistance + 'px' }">
       <div class="pull-refresh-content">
         <span v-if="pullStatus === 'refreshing'" class="pull-refresh-spinner"></span>
@@ -221,22 +68,23 @@
       </div>
     </div>
 
-    <!-- 严选好价核心价值提示条 -->
-    <div class="value-guide-strip curated-strip" v-if="!activeBoomKeyword">
-      <span class="value-guide-text">✨ <b>人工与算法双重严选</b> · 精挑细选高性价比好物 · 到手皆为实在好价</span>
+    <!-- 核心价值提示条（可一键关闭记忆） -->
+    <div class="value-guide-strip curated-strip" v-if="showValueGuide && !activeKeyword">
+      <span class="value-guide-text">✨ <b>全网真实好价</b> · 自动算清真实单价 · 附领券购买攻略</span>
+      <button type="button" class="value-guide-close" @click="dismissValueGuide" title="关闭提示" aria-label="关闭提示">✕</button>
     </div>
 
-    <!-- 严选商品列表 (格式与首页保持100%完全一致) -->
-    <main class="goods-grid" v-if="boomGoodsList.length > 0">
+    <!-- 精选好价双列网格 -->
+    <main class="goods-grid" v-if="goodsList.length > 0">
       <div 
-        v-for="item in boomGoodsList" 
+        v-for="item in goodsList" 
         :key="goodsKey(item)"
         class="goods-card"
         @click="openGoodsDetail(item)"
       >
         <div class="goods-thumb-wrap">
           <img :src="item.image_url || defaultOrderThumb" :alt="item.name" class="goods-thumb" referrerpolicy="no-referrer" loading="lazy" @error="handleOrderThumbError" />
-          <span class="plat-badge" :class="item.platform">{{ item.platform_name }}</span>
+          <span class="plat-badge" :class="item.platform">{{ item.platform_name || platformName(item.platform) }}</span>
           <span v-if="item.is_reliable === true" class="verified-badge" title="价格与优惠路径已核验，可按指引放心下单">✓ 价格核验</span>
         </div>
         <div class="goods-body">
@@ -265,8 +113,8 @@
       </div>
     </main>
 
-    <!-- 严选首屏骨架屏 -->
-    <div v-if="boomLoading && boomGoodsList.length === 0" class="goods-grid skeleton-grid">
+    <!-- 首屏与搜索骨架屏 -->
+    <div v-if="loading && goodsList.length === 0" class="goods-grid skeleton-grid">
       <div v-for="n in 6" :key="n" class="goods-card skeleton-card">
         <div class="skeleton-thumb"></div>
         <div class="skeleton-body">
@@ -279,26 +127,132 @@
       </div>
     </div>
 
-    <!-- 严选加载状态提示 -->
-    <div v-if="boomLoading && boomGoodsList.length === 0" class="loading-wrap" style="padding-top: 4px;">
+    <!-- 首屏加载状态 -->
+    <div v-if="loading && goodsList.length === 0" class="loading-wrap" style="padding-top: 4px;">
       <span class="loading-spinner"></span>
-      <span>正在从严选好价库检索高性价比好物...</span>
+      <span>{{ activeKeyword ? '正在好价库按性价比检索与比价...' : '正在为您挑选全网真实好价...' }}</span>
     </div>
 
-    <div v-if="boomLoading && boomGoodsList.length > 0" class="loading-wrap">
+    <!-- 分页加载状态 -->
+    <div v-if="loading && goodsList.length > 0" class="loading-wrap">
       <span class="loading-spinner"></span>
-      <span>正在加载更多严选好物...</span>
+      <span>正在加载更多好价...</span>
     </div>
-    <div v-if="!boomLoading && boomError && boomGoodsList.length > 0" class="loading-wrap retry-wrap" @click="retryLoadBoomGoods">
+    <div v-if="!loading && error && goodsList.length > 0" class="loading-wrap retry-wrap" @click="retryLoad">
       <span class="retry-btn">加载失败，点击重试 ↻</span>
     </div>
-    <div v-if="!boomLoading && boomError && boomGoodsList.length === 0" class="empty-wrap" @click="retryLoadBoomGoods">加载严选好物失败，点击重试 ↻</div>
-    <div v-if="!boomLoading && !boomError && boomGoodsList.length === 0" class="empty-wrap">暂未检索到符合条件的严选好物</div>
-    <div v-if="!boomLoading && !boomError && !boomHasMore && boomGoodsList.length > 0" class="loading-wrap" style="color:var(--text-muted)">已到底部，无更多商品</div>
-    <div v-if="!boomLoading && !boomError && boomHasMore" class="loading-wrap continue-load-wrap" :class="{ 'is-subtle': boomGoodsList.length > 0 }" @click="loadBoomGoods(false)">
+    <div v-if="!loading && error && goodsList.length === 0" class="empty-wrap" @click="retryLoad">{{ platformsError ? '平台信息暂不可用，请点击重试 ↻' : '加载好价商品失败，点击重试 ↻' }}</div>
+    <div v-if="!loading && !error && hasMore" class="loading-wrap continue-load-wrap" :class="{ 'is-subtle': goodsList.length > 0 }" @click="loadGoods(false)">
       <button type="button" class="continue-load-btn">下滑自动加载 · 点击加载下一页</button>
     </div>
-    <div id="boomBottomSentinel" style="height: 10px;"></div>
+
+    <!-- 无搜索关键词时的底部状态 -->
+    <template v-if="!loading && !error && !hasMore && !activeKeyword">
+      <div v-if="goodsList.length === 0" class="empty-wrap">暂未检索到符合条件的精选好价，切换上方平台试试</div>
+      <div v-else class="loading-wrap end-wrap">已展示当前精选好价</div>
+    </template>
+
+    <!-- 有搜索关键词且好价库已全部展示：提供一键「查看更多全网商品」扩展入口 -->
+    <template v-if="!loading && !error && !hasMore && activeKeyword">
+      <div v-if="emptyMessage && goodsList.length === 0" class="empty-wrap">{{ emptyMessage }}</div>
+      <div v-else-if="goodsList.length === 0 && !networkExpanded" class="network-empty-card">
+        <div class="network-empty-title">好价库暂未收录「{{ activeKeyword }}」</div>
+        <div class="network-empty-sub">点击下方直接检索三平台全网实时商品与优惠券</div>
+        <button v-if="canExpandNetworkSearch()" type="button" class="network-expand-btn primary" @click="expandNetworkSearch">
+          🔍 查看全网「{{ activeKeyword }}」商品
+        </button>
+        <div v-else class="network-expand-disabled">当前所选平台暂不支持全网实时搜索</div>
+      </div>
+
+      <div v-if="goodsList.length > 0 && !networkExpanded" class="network-expand-bar">
+        <div class="network-expand-hint">好价库相关商品已全部展示 · 没找到想要的？</div>
+        <button v-if="canExpandNetworkSearch()" type="button" class="network-expand-btn" @click="expandNetworkSearch">
+          🔍 查看{{ platform !== 'all' ? platformName() : '' }}全网更多商品 ▾
+        </button>
+        <div v-else class="network-expand-disabled">当前所选平台暂不支持全网实时搜索</div>
+      </div>
+
+      <!-- 展开后的全网搜索结果区 -->
+      <section v-if="networkExpanded" class="network-results-section">
+        <div class="network-section-header">
+          <div class="network-section-title">
+            <span>🌐 {{ platform === 'all' ? '全网更多商品' : platformName() + '全网商品' }}</span>
+            <span class="network-section-tag">实时直搜</span>
+          </div>
+          <div v-if="platform === 'all' && searchablePlatforms().length > 1" class="network-plat-tabs" role="tablist" aria-label="全网搜索平台切换">
+            <button
+              v-for="np in searchablePlatforms()"
+              :key="np.code"
+              type="button"
+              class="network-plat-chip"
+              :class="{ active: networkPlatform === np.code }"
+              @click="switchNetworkPlatform(np.code)"
+            >{{ np.name }}</button>
+          </div>
+        </div>
+
+        <main class="goods-grid" v-if="networkGoodsList.length > 0">
+          <div
+            v-for="item in networkGoodsList"
+            :key="goodsKey(item)"
+            class="goods-card"
+            @click="openGoodsDetail(item)"
+          >
+            <div class="goods-thumb-wrap">
+              <img :src="item.image_url || defaultOrderThumb" :alt="item.name" class="goods-thumb" referrerpolicy="no-referrer" loading="lazy" @error="handleOrderThumbError" />
+              <span class="plat-badge" :class="item.platform">{{ item.platform_name || networkPlatformName() }}</span>
+              <span v-if="item.is_reliable === true" class="verified-badge" title="价格与优惠路径已核验，可按指引放心下单">✓ 价格核验</span>
+            </div>
+            <div class="goods-body">
+              <h4 class="goods-title">{{ item.name }}</h4>
+              <div v-if="item.deal_highlight" class="deal-highlight-bar" :title="item.deal_highlight">
+                <span class="deal-highlight-badge">{{ item.is_deal_tip ? '线报' : '好价' }}</span>
+                <span class="deal-highlight-text">{{ item.deal_highlight }}</span>
+              </div>
+              <div v-else-if="item.has_coupon && item.coupon_amount > 0" class="goods-tags">
+                <span class="coupon-tag">
+                  <span class="tag-badge">券</span>
+                  <span class="tag-val">减¥{{ formatMoney(item.coupon_amount) }}</span>
+                </span>
+              </div>
+              <div class="goods-footer">
+                <div class="goods-price-box">
+                  <div class="price-row">
+                    <span class="price-label">价格</span>
+                    <span class="price-unit">¥</span>
+                    <span class="price-value">{{ formatMoney(item.price) }}</span>
+                  </div>
+                </div>
+                <span v-if="Number(item.commission_amount) > 0" class="card-commission-pill" title="平台参考佣金，以最终成交结算为准">佣金 ¥{{ formatMoney(item.commission_amount) }}</span>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <div v-if="networkLoading && networkGoodsList.length === 0" class="loading-wrap">
+          <span class="loading-spinner"></span>
+          <span>正在搜索{{ networkPlatformName() }}全网实时商品...</span>
+        </div>
+        <div v-else-if="networkLoading && networkGoodsList.length > 0" class="loading-wrap">
+          <span class="loading-spinner"></span>
+          <span>正在加载更多{{ networkPlatformName() }}全网商品...</span>
+        </div>
+        <div v-if="!networkLoading && networkError" class="loading-wrap retry-wrap" @click="retryLoadNetworkGoods">
+          <span class="retry-btn">全网搜索加载失败，点击重试 ↻</span>
+        </div>
+        <div v-if="!networkLoading && !networkError && !networkHasMore && networkGoodsList.length === 0" class="empty-wrap">
+          {{ networkEmptyMessage || '该平台暂未搜到更多全网商品' }}
+        </div>
+        <div v-if="!networkLoading && !networkError && networkHasMore" class="loading-wrap continue-load-wrap" @click="loadNetworkGoods(false)">
+          <button type="button" class="continue-load-btn">加载更多{{ networkPlatformName() }}全网商品</button>
+        </div>
+        <div v-if="!networkLoading && !networkError && !networkHasMore && networkGoodsList.length > 0" class="loading-wrap end-wrap">
+          已展示{{ networkPlatformName() }}全部搜索结果
+        </div>
+      </section>
+    </template>
+
+    <div id="feedBottomSentinel" style="height: 10px;"></div>
   </div>
 
   <!-- ==================== TAB 3: 我的 (推手中心、订单收益与注册登录) ==================== -->
@@ -364,7 +318,7 @@
         </button>
       </div>
       <p class="universal-desc">
-        在<strong>淘宝、京东、拼多多</strong> App 点击「分享 → 复制链接/口令」粘贴到下方，即可一键查询实在好价并生成专属下单口令与链接（搜商品名称请用「首页」搜索）。
+        在<strong>淘宝、京东、拼多多</strong> App 点击「分享 → 复制链接/口令」粘贴到下方，即可自动查优惠券与实在到手价，并生成专属下单口令与链接（搜商品名称请去「好价」页）。
       </p>
 
       <div class="universal-plat-tabs" role="tablist" aria-label="转链平台选择">
@@ -392,7 +346,7 @@
       <div v-if="universalError" class="universal-error-box" role="alert">
         <div>{{ universalError }}</div>
         <button v-if="universalSuggestedKeyword" type="button" class="universal-search-fallback-btn" @click="searchUniversalKeyword">
-          🔍 去首页搜索「{{ universalSuggestedKeyword }}」
+          🔍 去好价页搜索「{{ universalSuggestedKeyword }}」
         </button>
       </div>
 
@@ -711,7 +665,7 @@
       <img src="/static/icons/icon-192.png?v=20261111-1" alt="查券省钱" class="a2hs-banner-icon" />
       <div class="a2hs-banner-texts">
         <div class="a2hs-banner-title">把「查券省钱」放到手机桌面</div>
-        <div class="a2hs-banner-sub">买前点我查优惠券，像 App 一样方便</div>
+        <div class="a2hs-banner-sub">买前查券算单价，全网真好价不错过</div>
       </div>
     </div>
     <div class="a2hs-banner-actions">
@@ -722,7 +676,7 @@
 
   <!-- 悬浮回到顶部按钮 -->
   <button
-    v-if="showBackToTop && (currentTab === 'home' || currentTab === 'boom')"
+    v-if="showBackToTop && currentTab === 'home'"
     class="back-to-top-btn"
     @click="scrollToTop"
     title="回到顶部"
@@ -734,12 +688,8 @@
   <!-- ==================== 底部固定导航栏 (TabBar) ==================== -->
   <footer class="bottom-tab-bar">
     <div class="tab-item" :class="{ active: currentTab === 'home' }" @click="onClickHomeTab">
-      <svg viewBox="0 0 24 24"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>
-      <span>首页</span>
-    </div>
-    <div class="tab-item" :class="{ active: currentTab === 'boom' }" @click="currentTab = 'boom'">
       <svg viewBox="0 0 24 24"><path d="M13.5.67s.74 2.65.74 4.8c0 2.06-1.35 3.73-3.41 3.73-2.07 0-3.63-1.67-3.63-3.73l.03-.36C5.21 7.51 4 10.61 4 14c0 4.42 3.58 8 8 8s8-3.58 8-8C20 8.61 17.41 3.8 13.5.67zM11.71 19c-1.78 0-3.22-1.4-3.22-3.14 0-1.62 1.05-2.76 2.81-3.12 1.77-.36 3.6-1.21 4.62-2.58.39 1.29.59 2.65.59 4.04 0 2.65-2.15 4.8-4.8 4.8z"/></svg>
-      <span>严选好价</span>
+      <span>好价</span>
     </div>
     <a class="tab-item" href="/group_help" style="text-decoration:none">
       <svg viewBox="0 0 24 24"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>
@@ -886,12 +836,12 @@
 </div>
 
 <!-- 引入前端核心驱动脚本 -->
-<script src="/static/js/api.js?v=ux-20261127-1"></script>
-<script src="/static/js/session.js?v=ux-20261127-1"></script>
-<script src="/static/js/format.js?v=ux-20261127-1"></script>
-<script src="/static/js/browser.js?v=ux-20261127-1"></script>
-<script src="/static/js/feeds.js?v=ux-20261127-1"></script>
-<script src="/static/js/account.js?v=ux-20261127-1"></script>
-<script src="/static/js/app.js?v=ux-20261127-1"></script>
+<script src="/static/js/api.js?v=ux-20261129-1"></script>
+<script src="/static/js/session.js?v=ux-20261129-1"></script>
+<script src="/static/js/format.js?v=ux-20261129-1"></script>
+<script src="/static/js/browser.js?v=ux-20261129-1"></script>
+<script src="/static/js/feeds.js?v=ux-20261129-1"></script>
+<script src="/static/js/account.js?v=ux-20261129-1"></script>
+<script src="/static/js/app.js?v=ux-20261129-1"></script>
 </body>
 </html>

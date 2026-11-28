@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import math
@@ -76,11 +76,48 @@ def _extract_core_entities(prod: Optional[Dict[str, Any]]) -> List[Dict[str, Any
     return out
 
 
+def _build_order_status_block(trade_info: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if isinstance(trade_info, dict) and trade_info.get("verified"):
+        if not trade_info.get("has_order"):
+            return {
+                "verified": True,
+                "has_order": False,
+                "trade_state": "no_order",
+                "status_label": "未下单",
+                "fact": "平台交易后台实时核验：该买家名下暂无该商品的任何订单记录",
+            }
+        actions = [
+            str(a.get("name") or "").strip()
+            for a in (trade_info.get("actions") or [])
+            if isinstance(a, dict) and str(a.get("name") or "").strip()
+        ]
+        return {
+            "verified": True,
+            "has_order": True,
+            "order_id": str(trade_info.get("order_id") or ""),
+            "trade_state": str(trade_info.get("trade_state") or "ordered"),
+            "status_label": str(trade_info.get("status_name") or "已有订单"),
+            "is_paid": bool(trade_info.get("is_paid")),
+            "is_shipped": bool(trade_info.get("is_shipped")),
+            "is_refunding": bool(trade_info.get("is_refunding")),
+            "is_closed": bool(trade_info.get("is_closed")),
+            "available_actions": actions,
+        }
+    return {
+        "verified": False,
+        "has_order": None,
+        "status_label": "实时订单核验暂不可用",
+        "fact": "当前未获取到平台交易接口的实时订单状态，严禁附和或确认买家自称已拍、已付款或答应发货",
+    }
+
+
 def build_reply_context(
     item_doc: Dict[str, Any],
     listing_doc: Dict[str, Any],
     product_doc: Optional[Dict[str, Any]],
     conv_doc: Dict[str, Any],
+    *,
+    trade_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """装配脱敏、客观、结构化的商品与对话背景，供大模型决策使用。"""
     tids = resolve_listing_template_ids(listing_doc)
@@ -143,10 +180,12 @@ def build_reply_context(
         if str(m.get("text") or "").strip()
     ]
 
+    eff_trade = trade_info if isinstance(trade_info, dict) else conv_doc.get("trade_info")
     return {
         "xianyu_item": xianyu_info,
         "listing": listing_info,
         "product": product_info,
+        "order_status": _build_order_status_block(eff_trade),
         "conversation": conv_lines,
     }
 
@@ -170,6 +209,7 @@ class AutoReplyService:
         *,
         send_reply_fn: Callable[[str, str, str, str, str], Dict[str, Any]],
         sync_now_fn: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+        fetch_trade_info_fn: Optional[Callable[[str, str, str, str], Dict[str, Any]]] = None,
         ai_generator: Optional[Callable[[str], Dict[str, Any]]] = None,
         json_parser: Optional[Callable[[str], Any]] = None,
         max_message_age_sec: float = DEFAULT_MAX_MESSAGE_AGE_SEC,
@@ -177,10 +217,13 @@ class AutoReplyService:
         max_burst_reruns: int = 3,
         max_ai_retries: int = 3,
         ai_retry_delay_sec: float = 1.0,
+        max_deferred_retries: int = 3,
+        deferred_retry_delay_sec: float = 300.0,
     ) -> None:
         self.repo = repo
         self._send_reply_fn = send_reply_fn
         self._sync_now_fn = sync_now_fn
+        self._fetch_trade_info_fn = fetch_trade_info_fn
         self._ai_generator = ai_generator or _default_ai_caller
         self._json_parser = json_parser or parse_ai_json
         self.max_message_age_sec = max(60.0, float(max_message_age_sec))
@@ -188,17 +231,57 @@ class AutoReplyService:
         self.max_burst_reruns = max(1, int(max_burst_reruns))
         self.max_ai_retries = max(0, int(max_ai_retries))
         self.ai_retry_delay_sec = max(0.0, float(ai_retry_delay_sec))
+        self.max_deferred_retries = max(0, int(max_deferred_retries))
+        self.deferred_retry_delay_sec = max(0.0, float(deferred_retry_delay_sec))
 
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="xy_auto_reply")
         self._lock = threading.Lock()
         self._inflight: Set[Tuple[str, str, str, str]] = set()
         self._pending_rerun: Set[Tuple[str, str, str, str]] = set()
+        self._retry_timers: Dict[Tuple[str, str, str, str], threading.Timer] = {}
         self._shutting_down = False
+
+    def _cancel_retry_timer_locked(self, key: Tuple[str, str, str, str]) -> None:
+        existing = self._retry_timers.pop(key, None)
+        if existing is not None:
+            try:
+                existing.cancel()
+            except Exception:
+                pass
+
+    def _schedule_retry_timer(self, key: Tuple[str, str, str, str], delay_sec: float) -> None:
+        safe_delay = float(delay_sec or 0.0)
+        if safe_delay <= 0.0:
+            return
+        owner, channel, ext_id, cid = key
+        with self._lock:
+            if self._shutting_down:
+                return
+            self._cancel_retry_timer_locked(key)
+
+            def _on_fire() -> None:
+                with self._lock:
+                    if self._retry_timers.get(key) is timer:
+                        self._retry_timers.pop(key, None)
+                    if self._shutting_down:
+                        return
+                self.notify_conversations(owner, channel, ext_id, [cid])
+
+            timer = threading.Timer(safe_delay, _on_fire)
+            timer.daemon = True
+            self._retry_timers[key] = timer
+            timer.start()
 
     def shutdown(self, wait: bool = True) -> None:
         with self._lock:
             self._shutting_down = True
             self._pending_rerun.clear()
+            for timer in list(self._retry_timers.values()):
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+            self._retry_timers.clear()
         try:
             self._executor.shutdown(wait=wait, cancel_futures=True)
         except TypeError:
@@ -229,6 +312,7 @@ class AutoReplyService:
             with self._lock:
                 if self._shutting_down:
                     return
+                self._cancel_retry_timer_locked(key)
                 if key in self._inflight:
                     self._pending_rerun.add(key)
                     continue
@@ -242,14 +326,18 @@ class AutoReplyService:
     def _pending_cids_for_item(self, item: Optional[Dict[str, Any]]) -> List[str]:
         if not item or not self.repo.is_item_auto_reply_enabled(item):
             return []
-        return [
-            str(c.get("cid") or "").strip()
-            for c in (item.get("conversations") or [])
-            if isinstance(c, dict)
-            and c.get("cid")
-            and (c.get("messages") or [])
-            and c["messages"][-1].get("sender") == "peer"
-        ]
+        out: List[str] = []
+        for c in item.get("conversations") or []:
+            if not isinstance(c, dict) or not c.get("cid"):
+                continue
+            msgs = c.get("messages") or []
+            if not msgs or msgs[-1].get("sender") != "peer":
+                continue
+            mid = str(msgs[-1].get("message_id") or msgs[-1].get("client_uuid") or "").strip()
+            if mid and mid == str(c.get("auto_handled_msg_id") or "").strip():
+                continue
+            out.append(str(c["cid"]).strip())
+        return out
 
     def scan_item_pending(self, owner: str, channel: str, external_item_id: str) -> int:
         """重新打开单品自动回复开关时，扫描该商品一天内待回复会话。"""
@@ -344,6 +432,16 @@ class AutoReplyService:
             return False, "missing_msg_id", {}
         if target_msg_id == str(conv.get("auto_handled_msg_id") or "").strip():
             return False, "already_handled", {}
+
+        if str(conv.get("ai_fail_msg_id") or "").strip() == target_msg_id:
+            fail_count = int(conv.get("ai_fail_count") or 0)
+            if self.max_deferred_retries > 0 and fail_count > self.max_deferred_retries:
+                return False, "ai_retry_exhausted", {}
+            retry_after = _parse_utc_dt(conv.get("ai_retry_after"))
+            if retry_after is not None:
+                remaining = (retry_after - datetime.now(timezone.utc)).total_seconds()
+                if remaining > 0.0:
+                    return False, "ai_retry_cooldown", {"retry_after": retry_after, "retry_in_sec": remaining}
 
         msg_dt = _parse_utc_dt(last_msg.get("created_at"))
         if msg_dt is None:
@@ -531,6 +629,27 @@ class AutoReplyService:
             last_err = f"AI 重试 {retries_used} 次后仍失败: {last_err}"
         return {**last_res, "error": last_err, "attempts": total_budget}
 
+    def _resolve_trade_info(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+        cid: str,
+        *,
+        fallback: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        if callable(self._fetch_trade_info_fn):
+            try:
+                res = self._fetch_trade_info_fn(owner, channel, external_item_id, cid)
+                if isinstance(res, dict) and res.get("verified"):
+                    return res
+            except Exception as exc:
+                LOGGER.debug("[自动回复订单状态核验异常] cid=%s: %s", cid, exc)
+            return {"verified": False}
+        if isinstance(fallback, dict) and fallback.get("verified"):
+            return dict(fallback)
+        return {"verified": False}
+
     def process_conversation(self, owner: str, channel: str, external_item_id: str, cid: str) -> str:
         """执行单次会话的完整自动回复周期，返回最终处理状态码。"""
         _BLOCK_REASONS = {
@@ -546,6 +665,11 @@ class AutoReplyService:
             started_mono = time.monotonic()
             eligible, reason, snap = self._check_eligibility(owner, channel, external_item_id, cid)
             if not eligible:
+                if reason == "ai_retry_cooldown":
+                    self._schedule_retry_timer(
+                        (owner, channel, external_item_id, cid),
+                        float(snap.get("retry_in_sec") or 0.0),
+                    )
                 if reason in _BLOCK_REASONS and snap.get("target_msg_id"):
                     self.repo.mark_conv_auto_handled(owner, channel, external_item_id, cid, snap["target_msg_id"])
                     self._record_log(
@@ -562,12 +686,34 @@ class AutoReplyService:
                 return reason
 
             target_msg_id = snap["target_msg_id"]
+            trade_info = self._resolve_trade_info(
+                owner,
+                channel,
+                external_item_id,
+                cid,
+                fallback=(snap.get("conv") or {}).get("trade_info"),
+            )
             prompt_context = build_reply_context(
                 snap["item_doc"],
                 snap["listing"],
                 snap["product"],
                 snap["conv"],
+                trade_info=trade_info,
             )
+            if trade_info.get("verified") and trade_info.get("is_refunding"):
+                self.repo.mark_conv_auto_handled(owner, channel, external_item_id, cid, target_msg_id)
+                self._record_log(
+                    owner=owner,
+                    channel=channel,
+                    external_item_id=external_item_id,
+                    cid=cid,
+                    snap=snap,
+                    prompt_context=prompt_context,
+                    outcome="blocked_guard",
+                    outcome_reason=f"买家存在退款/售后处理状态({trade_info.get('status_name') or '退款中'})，已转人工处理",
+                    started_mono=started_mono,
+                )
+                return "refund_in_progress"
 
             def _check_before_ai_retry() -> Optional[str]:
                 still_ok, r_chk, snap_chk = self._check_eligibility(owner, channel, external_item_id, cid)
@@ -599,7 +745,56 @@ class AutoReplyService:
 
             ai_attempts = int(llm_res.get("attempts") or 1)
             if not llm_res.get("ok"):
+                conv_now = snap.get("conv") or {}
+                prev_fails = (
+                    int(conv_now.get("ai_fail_count") or 0)
+                    if str(conv_now.get("ai_fail_msg_id") or "").strip() == target_msg_id
+                    else 0
+                )
+                next_fails = prev_fails + 1
+                err_text = str(llm_res.get("error") or "AI 生成失败")
+                if self.max_deferred_retries > 0 and next_fails <= self.max_deferred_retries:
+                    retry_at = datetime.now(timezone.utc) + timedelta(seconds=self.deferred_retry_delay_sec)
+                    self.repo.mark_conv_ai_failed_retry(
+                        owner,
+                        channel,
+                        external_item_id,
+                        cid,
+                        target_msg_id,
+                        fail_count=next_fails,
+                        retry_after=retry_at,
+                    )
+                    self._schedule_retry_timer(
+                        (owner, channel, external_item_id, cid),
+                        self.deferred_retry_delay_sec,
+                    )
+                    wait_desc = (
+                        f"{int(round(self.deferred_retry_delay_sec / 60))} 分钟"
+                        if self.deferred_retry_delay_sec >= 60
+                        else f"{self.deferred_retry_delay_sec:g} 秒"
+                    )
+                    self._record_log(
+                        owner=owner,
+                        channel=channel,
+                        external_item_id=external_item_id,
+                        cid=cid,
+                        snap=snap,
+                        prompt_context=prompt_context,
+                        outcome="ai_failed",
+                        outcome_reason=f"{err_text}（将在 {wait_desc}后第 {next_fails}/{self.max_deferred_retries} 次自动重试）",
+                        llm_raw_output=str(llm_res.get("raw") or ""),
+                        llm_model_used=str(llm_res.get("model_used") or ""),
+                        ai_attempts=ai_attempts,
+                        started_mono=started_mono,
+                    )
+                    return "ai_failed_retry_scheduled"
+
                 self.repo.mark_conv_auto_handled(owner, channel, external_item_id, cid, target_msg_id)
+                exhaust_note = (
+                    f"（已达 {self.max_deferred_retries} 次延迟重试上限，转人工处理）"
+                    if self.max_deferred_retries > 0
+                    else ""
+                )
                 self._record_log(
                     owner=owner,
                     channel=channel,
@@ -607,14 +802,14 @@ class AutoReplyService:
                     cid=cid,
                     snap=snap,
                     prompt_context=prompt_context,
-                    outcome="abstained",
-                    outcome_reason=str(llm_res.get("error") or "AI 生成失败"),
+                    outcome="ai_failed",
+                    outcome_reason=f"{err_text}{exhaust_note}",
                     llm_raw_output=str(llm_res.get("raw") or ""),
                     llm_model_used=str(llm_res.get("model_used") or ""),
                     ai_attempts=ai_attempts,
                     started_mono=started_mono,
                 )
-                return "abstained"
+                return "ai_failed"
 
             raw_reply = llm_res.get("reply")
             llm_reason = str(llm_res.get("reason") or "")
@@ -674,6 +869,51 @@ class AutoReplyService:
 
             still_ok, reason2, snap2 = self._check_eligibility(owner, channel, external_item_id, cid)
             if still_ok and snap2.get("target_msg_id") == target_msg_id:
+                if callable(self._fetch_trade_info_fn):
+                    trade_info2 = self._resolve_trade_info(owner, channel, external_item_id, cid)
+                    if trade_info2.get("verified") and trade_info2.get("is_refunding"):
+                        self.repo.mark_conv_auto_handled(owner, channel, external_item_id, cid, target_msg_id)
+                        self._record_log(
+                            owner=owner,
+                            channel=channel,
+                            external_item_id=external_item_id,
+                            cid=cid,
+                            snap=snap2,
+                            prompt_context=prompt_context,
+                            outcome="aborted_changed",
+                            outcome_reason=f"发送前检测到买家存在退款/售后状态({trade_info2.get('status_name') or '退款中'})，已中止发送",
+                            llm_raw_output=str(llm_res.get("raw") or ""),
+                            llm_model_used=str(llm_res.get("model_used") or ""),
+                            llm_reason=llm_reason,
+                            generated_reply=clean_or_err,
+                            ai_attempts=ai_attempts,
+                            started_mono=started_mono,
+                        )
+                        return "aborted_refund_in_progress"
+                    if trade_info2.get("verified") and trade_info.get("verified") and (
+                        bool(trade_info2.get("has_order")) != bool(trade_info.get("has_order"))
+                        or str(trade_info2.get("trade_state") or "") != str(trade_info.get("trade_state") or "")
+                    ):
+                        self._record_log(
+                            owner=owner,
+                            channel=channel,
+                            external_item_id=external_item_id,
+                            cid=cid,
+                            snap=snap2,
+                            prompt_context=prompt_context,
+                            outcome="aborted_changed",
+                            outcome_reason=(
+                                f"生成期间订单状态变更({trade_info.get('status_name') or '未知'} -> "
+                                f"{trade_info2.get('status_name') or '未知'})，重新生成"
+                            ),
+                            llm_raw_output=str(llm_res.get("raw") or ""),
+                            llm_model_used=str(llm_res.get("model_used") or ""),
+                            llm_reason=llm_reason,
+                            generated_reply=clean_or_err,
+                            ai_attempts=ai_attempts,
+                            started_mono=started_mono,
+                        )
+                        continue
                 try:
                     send_res = self._send_reply_fn(owner, channel, external_item_id, cid, clean_or_err)
                     sent_ok = bool(isinstance(send_res, dict) and send_res.get("ok"))

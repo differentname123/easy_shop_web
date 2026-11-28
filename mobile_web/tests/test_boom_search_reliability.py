@@ -276,7 +276,7 @@ def test_frontend_positive_verified_badge_and_prompt_calibration():
     style_css = (mobile_web_dir / "static" / "css" / "style.css").read_text(encoding="utf-8")
     prompt_txt = Path(PROMPT_STAGE2_PATH).read_text(encoding="utf-8")
 
-    # 首页与严选好价两个缩略图区域都渲染正向徽章，且无任何负面描述
+    # 精选好价区与全网扩展结果区均渲染正向核验标识，且无任何负面描述
     assert index_html.count('v-if="item.is_reliable === true" class="verified-badge"') == 2
     assert "不可靠" not in index_html
     assert ".verified-badge" in style_css

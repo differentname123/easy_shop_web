@@ -19,17 +19,17 @@
         lastScrollTop = 0;
         global.scrollTo(0, 0);
       };
-      const jumpToHomeKeywordSearch = async (keyword, suggestedPlatform) => {
+      const jumpToKeywordSearch = async (keyword, suggestedPlatform) => {
         const cleanKw = String(keyword || '').trim();
         if (!cleanKw || !feeds) return;
         currentTab.value = 'home';
         scrollToTop();
-        feeds.homeSearchKeyword.value = cleanKw;
-        feeds.activeHomeKeyword.value = cleanKw;
-        if (suggestedPlatform && feeds.platforms.value.some(p => p.code === suggestedPlatform && p.active) && feeds.homePlatform.value !== suggestedPlatform) {
-          return feeds.switchHomePlatform(suggestedPlatform);
+        feeds.searchKeyword.value = cleanKw;
+        feeds.activeKeyword.value = cleanKw;
+        if (suggestedPlatform && feeds.platforms.value.some(p => p.code === suggestedPlatform && p.active) && feeds.platform.value !== suggestedPlatform) {
+          return feeds.switchPlatform(suggestedPlatform);
         }
-        return feeds.onSearchHome();
+        return feeds.onSearch();
       };
       let pendingReturnPath = '';
       let pendingAuthPlatform = '';
@@ -53,7 +53,7 @@
       const account = shop.createAccount({
         ref, api, session, getPlatforms: () => feeds ? feeds.platforms.value : [],
         copyText: browser.copyText, showToast: browser.showToast,
-        onSearchKeyword: jumpToHomeKeywordSearch,
+        onSearchKeyword: jumpToKeywordSearch,
         shouldBlockDirectJump: browser.shouldBlockDirectJump,
         onLoginSuccess: () => {
           if (pendingAuthPlatform && pendingReturnPath) return false;
@@ -78,7 +78,7 @@
       const isTransitioning = ref(false);
       const pullText = computed(() => {
         if (pullStatus.value === 'ready') return '释放立即刷新';
-        if (pullStatus.value === 'refreshing') return '正在刷新第一页...';
+        if (pullStatus.value === 'refreshing') return '正在刷新好价...';
         if (pullStatus.value === 'success') return '刷新成功';
         return '下拉即可刷新';
       });
@@ -89,15 +89,15 @@
       let observerTimer = null;
       let walletRestore = null;
       const ime = shop.createImeGuard();
-      const homeSearchInputRef = ref(null);
-      const boomSearchInputRef = ref(null);
-      feeds = shop.createFeeds({ ref, api,
-        getScope: session.scope, showToast: browser.showToast });
-      const resolveImeModelRef = key => (key === 'nickname' ? account.formNickname : feeds.homeSearchKeyword);
+      const searchInputRef = ref(null);
+      feeds = shop.createFeeds({
+        ref, api, getScope: session.scope, showToast: browser.showToast,
+      });
+      const resolveImeModelRef = key => (key === 'nickname' ? account.formNickname : feeds.searchKeyword);
       const isUiEvent = ev => Boolean(ev && typeof ev === 'object' && ('target' in ev || 'type' in ev || 'preventDefault' in ev));
-      const smartSearch = async (sourceTab, fromUiEvent = false) => {
-        const inputRef = sourceTab === 'boom' ? feeds.boomSearchKeyword : feeds.homeSearchKeyword;
-        const inputEl = sourceTab === 'boom' ? boomSearchInputRef.value : homeSearchInputRef.value;
+      const smartSearch = async (fromUiEvent = false) => {
+        const inputRef = feeds.searchKeyword;
+        const inputEl = searchInputRef.value;
         ime.syncElementToRef(inputRef, inputEl, fromUiEvent);
         if (inputEl && typeof inputEl.blur === 'function') {
           try { inputEl.blur(); } catch (_) {}
@@ -115,8 +115,8 @@
           const detected = shop.detectLinkOrToken(raw);
           if (detected.isEtbShareWithTitle && detected.keyword) {
             ime.clearElementAndRef(inputRef, inputEl);
-            browser.showToast('已提取分享文案中的商品名称，正在为您搜索好价...');
-            return jumpToHomeKeywordSearch(detected.keyword, 'taobao');
+            browser.showToast('已提取分享文案中的商品名称，正在按性价比为您查找好价...');
+            return jumpToKeywordSearch(detected.keyword, 'taobao');
           }
           if (detected.isLinkOrToken) {
             ime.clearElementAndRef(inputRef, inputEl);
@@ -124,27 +124,19 @@
             account.universalPlatform.value = 'auto';
             account.universalInput.value = raw;
             scrollToTop();
-            browser.showToast('已识别分享链接，正在为您解析专属通道...');
+            browser.showToast('已识别分享链接，正在为您查询好价并生成专属口令...');
             return account.handleUniversalConvert();
           }
         }
-        return sourceTab === 'boom' ? feeds.onSearchBoom() : feeds.onSearchHome();
+        return feeds.onSearch();
       };
-      const onSearchHome = ev => smartSearch('home', isUiEvent(ev));
-      const onSearchBoom = ev => smartSearch('boom', isUiEvent(ev));
-      const clearHomeSearch = () => {
-        ime.clearElementAndRef(feeds.homeSearchKeyword, homeSearchInputRef.value);
-        return feeds.clearHomeSearch();
+      const onSearchGoods = ev => smartSearch(isUiEvent(ev));
+      const clearSearch = () => {
+        ime.clearElementAndRef(feeds.searchKeyword, searchInputRef.value);
+        return feeds.clearSearch();
       };
-      const clearBoomSearch = () => {
-        ime.clearElementAndRef(feeds.boomSearchKeyword, boomSearchInputRef.value);
-        return feeds.clearBoomSearch();
-      };
-      const onSearchKeydownEnter = (sourceTab, event) => {
-        const inputRef = sourceTab === 'boom' ? feeds.boomSearchKeyword : feeds.homeSearchKeyword;
-        const inputEl = sourceTab === 'boom' ? boomSearchInputRef.value : homeSearchInputRef.value;
-        return ime.onEnterKeydown(inputRef, inputEl, () => smartSearch(sourceTab, false), event);
-      };
+      const onSearchKeydownEnter = event =>
+        ime.onEnterKeydown(feeds.searchKeyword, searchInputRef.value, () => smartSearch(false), event);
       const onAuthInputEnter = (key, event) =>
         ime.onEnterKeydown(resolveImeModelRef(key), event && event.target, () => account.handleRegisterOrLogin(), event);
       const restoreAccount = () => {
@@ -164,16 +156,13 @@
           global.sessionStorage.setItem(`current_goods_summary:${session.scope()}:${code}`, JSON.stringify(item));
           global.sessionStorage.setItem(`easy_shop_last_active_tab:${session.scope()}`, currentTab.value);
         } catch (_) {}
-        if (currentTab.value === 'boom') feeds.saveBoomState();
-        else feeds.saveSearchState();
+        feeds.saveState();
         global.location.href = shop.buildDetailUrl(code);
       };
       const executeRefresh = async () => {
         try {
           if (currentTab.value === 'home') {
-            await feeds.refreshHomeGoods();
-          } else if (currentTab.value === 'boom') {
-            await feeds.refreshBoomGoods();
+            await feeds.refreshGoods();
           } else if (currentTab.value === 'user') {
             await restoreAccount();
             if (account.isLoggedIn.value) await account.syncAndQueryOrders(false);
@@ -247,20 +236,13 @@
         }
       };
       let lastFeedFetchTime = 0;
-      const triggerLoadFeed = tab => {
-        if (!initialized || tab !== currentTab.value) return;
-        if (tab === 'home') {
-          if (feeds.homeLoading.value || !feeds.homeHasMore.value || feeds.homeError.value) return;
-        } else if (tab === 'boom') {
-          if (feeds.boomLoading.value || !feeds.boomHasMore.value || feeds.boomError.value) return;
-        } else {
-          return;
-        }
+      const triggerLoadFeed = () => {
+        if (!initialized || currentTab.value !== 'home') return;
+        if (feeds.loading.value || !feeds.hasMore.value || feeds.error.value) return;
         const now = Date.now();
         if (now - lastFeedFetchTime < 350) return;
         lastFeedFetchTime = now;
-        if (tab === 'home') feeds.loadHomeGoods(false);
-        else if (tab === 'boom') feeds.loadBoomGoods(false);
+        feeds.loadGoods(false);
       };
       const handleGlobalScroll = () => {
         const document = global.document;
@@ -274,27 +256,21 @@
         else if (top - lastScrollTop < -5) isHeaderHidden.value = false;
         lastScrollTop = Math.max(0, top);
         if (isScrollingDown && height - top - viewport < 300) {
-          triggerLoadFeed(currentTab.value);
+          triggerLoadFeed();
         }
       };
       const setupBottomObserver = () => {
         if (typeof global.IntersectionObserver === 'undefined') return;
         bottomObserver = new global.IntersectionObserver(entries => {
           for (const entry of entries) {
-            if (entry.isIntersecting && entry.target) {
-              if (entry.target.id === 'homeBottomSentinel' && currentTab.value === 'home') {
-                triggerLoadFeed('home');
-              } else if (entry.target.id === 'boomBottomSentinel' && currentTab.value === 'boom') {
-                triggerLoadFeed('boom');
-              }
+            if (entry.isIntersecting && entry.target && entry.target.id === 'feedBottomSentinel' && currentTab.value === 'home') {
+              triggerLoadFeed();
             }
           }
         }, { rootMargin: '250px' });
         observerTimer = global.setTimeout(() => {
-          ['homeBottomSentinel', 'boomBottomSentinel'].forEach(id => {
-            const sentinel = global.document.getElementById(id);
-            if (sentinel) bottomObserver.observe(sentinel);
-          });
+          const sentinel = global.document.getElementById('feedBottomSentinel');
+          if (sentinel) bottomObserver.observe(sentinel);
         }, 300);
       };
       const refreshAuthorization = () => { if (!global.document.hidden) account.refreshAuthorization(); };
@@ -310,17 +286,12 @@
         if (urlInvite && session.savePendingInvite) session.savePendingInvite(urlInvite);
         account.formInviteCode.value = urlInvite || (session.pendingInvite ? session.pendingInvite() : '') || '';
         if (account.formInviteCode.value) account.isRegisterMode.value = true;
-        if (['home', 'boom', 'user'].includes(params.get('tab'))) {
-          currentTab.value = params.get('tab');
+        if (params.get('tab') === 'user') {
+          currentTab.value = 'user';
           try { global.sessionStorage.removeItem(`easy_shop_last_active_tab:${session.scope()}`); } catch (_) {}
         } else {
-          try {
-            const savedTab = global.sessionStorage.getItem(`easy_shop_last_active_tab:${session.scope()}`);
-            if (savedTab === 'boom' && !params.get('keyword') && !params.get('q')) {
-              currentTab.value = 'boom';
-              global.sessionStorage.removeItem(`easy_shop_last_active_tab:${session.scope()}`);
-            }
-          } catch (_) {}
+          currentTab.value = 'home';
+          try { global.sessionStorage.removeItem(`easy_shop_last_active_tab:${session.scope()}`); } catch (_) {}
         }
         const boot = (async () => {
           await restoreAccount();
@@ -328,9 +299,7 @@
           account.initializeOrderPlatform(params.get('platform'));
           initialized = true;
           account.resumePendingAuthorization();
-          if (currentTab.value === 'boom' && feeds.boomGoodsList.value.length === 0 && !feeds.boomLoading.value && !feeds.activeBoomKeyword.value) {
-            if (!feeds.restoreBoomState()) feeds.loadBoomGoods(true);
-          } else if (currentTab.value === 'user' && account.isLoggedIn.value) {
+          if (currentTab.value === 'user' && account.isLoggedIn.value) {
             account.syncAndQueryOrders(false);
           }
         })();
@@ -363,7 +332,7 @@
       watch(account.uid, () => {
         if (initialized) feeds.resetSession();
       });
-      watch(feeds.homePlatform, () => {
+      watch(feeds.platform, () => {
         isHeaderHidden.value = false; showBackToTop.value = false; lastScrollTop = 0;
         pullDistance.value = 0; pullStatus.value = 'idle'; isRefreshing.value = false;
       });
@@ -372,8 +341,8 @@
           currentTab.value = 'home';
           return;
         }
-        if (feeds.activeHomeKeyword.value) {
-          clearHomeSearch();
+        if (feeds.activeKeyword.value) {
+          clearSearch();
         } else {
           scrollToTop();
         }
@@ -390,7 +359,9 @@
             pendingAuthPlatform = '';
             url.searchParams.delete('tab');
             url.searchParams.delete('redirect');
-            if (feeds.activeHomeKeyword.value) url.searchParams.set('keyword', feeds.activeHomeKeyword.value);
+            if (feeds.platform.value && feeds.platform.value !== 'all') url.searchParams.set('platform', feeds.platform.value);
+            else url.searchParams.delete('platform');
+            if (feeds.activeKeyword.value) url.searchParams.set('keyword', feeds.activeKeyword.value);
             else { url.searchParams.delete('keyword'); url.searchParams.delete('q'); }
           } else {
             url.searchParams.set('tab', newTab);
@@ -405,15 +376,13 @@
           }
           global.history.replaceState({ tab: newTab, scope: session.scope() }, '', url.toString());
         } catch (_) {}
-        if (newTab === 'boom' && feeds.boomGoodsList.value.length === 0 && !feeds.boomLoading.value && !feeds.activeBoomKeyword.value) {
-          if (!feeds.restoreBoomState()) feeds.loadBoomGoods(true);
-        } else if (newTab === 'user') restoreAccount();
+        if (newTab === 'user') restoreAccount();
       });
       return {
         ...browser, ...account, ...feeds,
-        homeSearchInputRef, boomSearchInputRef,
+        searchInputRef,
         onSearchKeydownEnter, onAuthInputEnter,
-        onSearchHome, onSearchBoom, clearHomeSearch, clearBoomSearch,
+        onSearchGoods, clearSearch,
         currentTab, onClickHomeTab, isHeaderHidden, showBackToTop, scrollToTop,
         pullDistance, pullStatus, isRefreshing, isTransitioning, pullText, executeRefresh,
         formatPhone: shop.formatPhone, formatMoney: shop.formatMoney,

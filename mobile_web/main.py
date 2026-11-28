@@ -208,8 +208,8 @@ def _html_page(filename: str, fallback: str):
 def create_app() -> FastAPI:
     enable_docs = str(getattr(settings, "log_level", "INFO") or "INFO").strip().upper() == "DEBUG"
     application = FastAPI(
-        title="查券省钱 · 严选好价导购服务",
-        description="官方推荐、爆单库、推手授权与带 UID 佣金转链",
+        title="查券省钱 · 全网好价与单价攻略导购",
+        description="全网真好价筛选、真实单价对比、手把手领券攻略与推手转链",
         version="2.0.0",
         lifespan=lifespan,
         docs_url="/docs" if enable_docs else None,

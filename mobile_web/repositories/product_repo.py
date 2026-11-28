@@ -1336,8 +1336,8 @@ class ProductRepository(BaseRepository):
         channel_type: Optional[int] = None
     ) -> int:
         """
-        批量更新/插入首页官方推荐流商品到 MongoDB products 集合
-        隔绝大模型开销标记 (need_reformat: False, format_status: 'success')
+        批量更新/插入榜单与推荐商品到 MongoDB products 集合
+        保留未格式化状态，由 goods_formatter 统一抽取单价规格并纳入好价对比池
         """
         if not goods_list or not isinstance(goods_list, list):
             return 0

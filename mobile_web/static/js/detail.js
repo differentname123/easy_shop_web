@@ -129,19 +129,30 @@
         if (validImg) patch.image_url = validImg;
       }
       const matchesItem = item => Boolean(item && codes.includes(shop.itemCode(item)));
-      const storageKeys = [`easy_shop_boom_return_state:${scope}:all`];
-      if (plat) {
-        storageKeys.push(`easy_shop_home_return_state:${scope}:${plat}`, `easy_shop_home_search_state:${scope}:${plat}`);
-      }
+      const patchArray = arr => {
+        if (!Array.isArray(arr) || !arr.length) return { changed: false, next: arr };
+        let changed = false;
+        const next = offPromotion
+          ? arr.filter(it => { const m = matchesItem(it); if (m) changed = true; return !m; })
+          : arr.map(it => { if (!matchesItem(it)) return it; changed = true; return { ...it, ...patch }; });
+        return { changed, next };
+      };
+      const storageKeys = [
+        `easy_shop_return_state:${scope}`,
+        `easy_shop_search_state:${scope}`,
+      ];
       for (const sKey of storageKeys) {
         try {
           const snap = JSON.parse(global.sessionStorage.getItem(sKey) || 'null');
-          if (snap && Array.isArray(snap.list)) {
-            let changed = false;
-            const nextList = offPromotion
-              ? snap.list.filter(it => { const m = matchesItem(it); if (m) changed = true; return !m; })
-              : snap.list.map(it => { if (!matchesItem(it)) return it; changed = true; return { ...it, ...patch }; });
-            if (changed) global.sessionStorage.setItem(sKey, JSON.stringify({ ...snap, list: nextList }));
+          if (!snap) continue;
+          const mainRes = patchArray(snap.list);
+          const netRes = patchArray(snap.networkList);
+          if (mainRes.changed || netRes.changed) {
+            global.sessionStorage.setItem(sKey, JSON.stringify({
+              ...snap,
+              ...(Array.isArray(snap.list) ? { list: mainRes.next } : {}),
+              ...(Array.isArray(snap.networkList) ? { networkList: netRes.next } : {}),
+            }));
           }
         } catch (_) {}
       }
@@ -452,19 +463,14 @@
     };
     const goBack = () => {
       if (global.history.length > 1) return global.history.back();
-      try {
-        const savedTab = global.sessionStorage.getItem(`easy_shop_last_active_tab:${session.scope()}`);
-        if (savedTab === 'boom') {
-          global.location.href = '/?tab=boom';
-          return;
-        }
-      } catch (_) {}
-      const platform = goods.value?.platform || 'pdd';
+      const platform = goods.value?.platform || '';
       let keyword = '';
-      try { keyword = JSON.parse(global.sessionStorage.getItem(`easy_shop_home_search_keyword:${session.scope()}:${platform}`) || 'null') || ''; } catch (_) {}
-      const params = new URLSearchParams({ platform });
+      try { keyword = JSON.parse(global.sessionStorage.getItem(`easy_shop_search_keyword:${session.scope()}`) || 'null') || ''; } catch (_) {}
+      const params = new URLSearchParams();
+      if (platform) params.set('platform', platform);
       if (keyword) params.set('keyword', keyword);
-      global.location.href = `/?${params}`;
+      const qs = params.toString();
+      global.location.href = qs ? `/?${qs}` : '/';
     };
     const restoreIdentity = () => {
       if (identityRestore && identitySnapshot && session.isCurrent(identitySnapshot)) return identityRestore;
@@ -555,7 +561,7 @@
             browser.showToast(detailErrorMsg.value);
           } else if (data?.error_code === 'missing_product_identity' || data?.error_code === 'INVALID_ARGUMENT' || status === 400 || status === 422) {
             isOffPromotion.value = true;
-            if (!detailErrorMsg.value) detailErrorMsg.value = '商品编号无效，请返回首页挑选好物';
+            if (!detailErrorMsg.value) detailErrorMsg.value = '商品编号无效，请返回好价页挑选';
           }
           detailError.value = true;
         }
@@ -735,7 +741,7 @@
         isDeepLoading.value = false;
         detailError.value = true;
         isOffPromotion.value = true;
-        detailErrorMsg.value = '缺少商品参数，请返回首页挑选好物';
+        detailErrorMsg.value = '缺少商品参数，请返回好价页挑选';
         syncDocumentTitle();
         global.addEventListener('focus', refreshAuthorization);
         global.document.addEventListener('visibilitychange', refreshAuthorization);

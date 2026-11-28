@@ -66,8 +66,7 @@ body {
 .goods-grid,
 .loading-wrap,
 .empty-wrap,
-#homeBottomSentinel,
-#boomBottomSentinel {
+#feedBottomSentinel {
   overflow-anchor: none;
 }
 
@@ -170,21 +169,8 @@ body {
 }
 
 .tab-page.tab-home {
-  padding-top: calc(132px + var(--safe-top));
-  transition: padding-top 0.2s ease;
-}
-
-.tab-page.tab-home.is-searching {
-  padding-top: calc(132px + var(--safe-top));
-}
-
-.tab-page.tab-boom {
   padding-top: calc(92px + var(--safe-top));
   transition: padding-top 0.2s ease;
-}
-
-.tab-page.tab-boom.is-searching {
-  padding-top: calc(132px + var(--safe-top));
 }
 
 .tab-page.tab-user {
@@ -257,46 +243,7 @@ body {
   flex-shrink: 0;
 }
 
-/* 横向频道滑动栏 */
-.channel-scroller {
-  display: flex;
-  overflow-x: auto;
-  padding: 4px 12px 8px;
-  gap: 16px;
-  scrollbar-width: none;
-}
-.channel-scroller::-webkit-scrollbar {
-  display: none;
-}
-
-.channel-item {
-  white-space: nowrap;
-  font-size: 13px;
-  color: var(--text-sub);
-  padding: 4px 0;
-  position: relative;
-  cursor: pointer;
-}
-
-.channel-item.active {
-  color: var(--primary-color);
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.channel-item.active::after {
-  content: "";
-  position: absolute;
-  bottom: 0;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 18px;
-  height: 3px;
-  background-color: var(--primary-color);
-  border-radius: 2px;
-}
-
-/* ================== 爆单推广：平台与排序栏 ================== */
+/* ================== 平台筛选芯片栏 ================== */
 .platform-bar {
   display: flex;
   overflow-x: auto;
@@ -344,26 +291,6 @@ body {
   padding: 1px 4px;
   border-radius: 6px;
   vertical-align: middle;
-}
-
-.sort-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-around;
-  background: #fff;
-  padding: 6px 12px;
-  font-size: 12px;
-  color: var(--text-sub);
-  border-bottom: 1px solid var(--border-light);
-}
-
-.sort-item {
-  cursor: pointer;
-}
-
-.sort-item.active {
-  color: var(--primary-color);
-  font-weight: 600;
 }
 
 /* ================== 商品网格 (双列移动端瀑布流) ================== */
@@ -2245,6 +2172,126 @@ body {
 
 .continue-load-btn:active {
   background: #f0f2f5;
+}
+
+/* ================== 全网搜索扩展区 ================== */
+.network-expand-bar,
+.network-empty-card {
+  margin: 8px 12px 14px;
+  padding: 16px 14px;
+  background: #ffffff;
+  border-radius: 12px;
+  border: 1px solid var(--border-light);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.network-expand-hint,
+.network-empty-sub {
+  font-size: 12px;
+  color: var(--text-sub);
+  line-height: 1.45;
+}
+
+.network-empty-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.network-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px 18px;
+  border-radius: 999px;
+  border: 1px solid #ffa39e;
+  background: #fff1f0;
+  color: var(--primary-color);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.network-expand-btn.primary {
+  border: none;
+  background: var(--accent-gradient);
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(224, 46, 36, 0.22);
+}
+
+.network-expand-btn:active {
+  transform: scale(0.98);
+}
+
+.network-expand-disabled {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.network-results-section {
+  margin-top: 6px;
+}
+
+.network-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 10px 2px;
+  padding: 8px 12px;
+  background: #ffffff;
+  border-radius: 10px;
+  border: 1px solid var(--border-light);
+}
+
+.network-section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.network-section-tag {
+  font-size: 10px;
+  font-weight: 600;
+  color: #096dd9;
+  background: #e6f7ff;
+  border: 1px solid #91d5ff;
+  border-radius: 4px;
+  padding: 1px 6px;
+}
+
+.network-plat-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.network-plat-chip {
+  border: 1px solid transparent;
+  background: #f0f2f5;
+  color: var(--text-sub);
+  border-radius: 12px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.network-plat-chip.active {
+  background: var(--primary-light);
+  color: var(--primary-color);
+  border-color: rgba(224, 46, 36, 0.3);
+  font-weight: 600;
 }
 
 /* 链接解析错填关键词一键搜同款恢复按钮 & 短链无图文预览提示 */

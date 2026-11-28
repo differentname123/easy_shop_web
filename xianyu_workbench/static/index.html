@@ -2378,6 +2378,23 @@
         </button>
       </div>
 
+      <div
+        v-if="activeChatConv && activeChatConv.trade_info && activeChatConv.trade_info.verified"
+        class="chat-warning"
+        style="background: #f8fafc; border-bottom-color: var(--border); color: var(--sub);"
+      >
+        <div style="display: flex; align-items: center; gap: 6px; min-width: 0;">
+          <span>实时订单：</span>
+          <span class="pill" :class="tradeStatusClass(activeChatConv.trade_info)">{{ tradeStatusLabel(activeChatConv.trade_info) }}</span>
+          <span v-if="activeChatConv.trade_info.order_id" style="font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+            单号 {{ activeChatConv.trade_info.order_id }}
+          </span>
+        </div>
+        <span v-if="activeChatConv.trade_info.checked_at" style="font-size: 11px; color: var(--muted); flex-shrink: 0;">
+          {{ formatTime(activeChatConv.trade_info.checked_at) }}
+        </span>
+      </div>
+
       <div ref="chatMessagesRef" class="chat-messages">
         <div v-if="chatDrawer.loading && chatDrawer.conversations.length === 0" class="empty-state" style="margin-top: 24px;">
           <p>正在同步买家对话记录...</p>
@@ -2470,6 +2487,7 @@
             { k: 'all', label: '全部' },
             { k: 'sent', label: '已回复' },
             { k: 'abstained', label: '主动放弃' },
+            { k: 'ai_failed', label: '模型故障' },
             { k: 'blocked_guard', label: '规则拦截' },
             { k: 'aborted_changed', label: '发前变化' },
             { k: 'send_failed', label: '发送失败' }

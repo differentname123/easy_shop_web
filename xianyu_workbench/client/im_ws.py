@@ -15,6 +15,7 @@ import asyncio
 import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import inspect
 import io
 import json
@@ -57,6 +58,8 @@ GOOFISH_IM_IMAGE_UPLOAD_URL = (
     "https://stream-upload.goofish.com/api/upload.api"
     "?floderId=0&appkey=xy_chat&_input_charset=utf-8"
 )
+GOOFISH_HEADINFO_MTOP_URL = "https://h5api.m.goofish.com/h5/mtop.idle.trade.pc.message.headinfo/1.0/"
+GOOFISH_H5_APP_KEY = "34839810"
 DEFAULT_IM_APP_KEY = "444e9908a51d1cb236a27862abc769c9"
 DEFAULT_MAX_UINT64_CURSOR = 9007199254740991
 
@@ -523,6 +526,201 @@ def upload_im_image(
     return {"ok": True, "url": img_url, "width": width, "height": height}
 
 
+def parse_trade_headinfo(data: Any) -> Dict[str, Any]:
+    """解析 `mtop.idle.trade.pc.message.headinfo` 返回的真实会话订单与售后状态。"""
+    if not isinstance(data, dict):
+        return {
+            "verified": False,
+            "has_order": None,
+            "order_id": "",
+            "order_status_code": "",
+            "trade_state": "unknown",
+            "status_name": "订单状态未知",
+            "tips": "",
+            "is_paid": False,
+            "is_shipped": False,
+            "is_refunding": False,
+            "is_closed": False,
+            "actions": [],
+        }
+    common = data.get("commonData") if isinstance(data.get("commonData"), dict) else {}
+    ut_args = common.get("utArgs") if isinstance(common.get("utArgs"), dict) else {}
+    middle_data = ((data.get("middle") or {}).get("data")) if isinstance(data.get("middle"), dict) else {}
+    if not isinstance(middle_data, dict):
+        middle_data = {}
+    right_data = ((data.get("right") or {}).get("data")) if isinstance(data.get("right"), dict) else {}
+    if not isinstance(right_data, dict):
+        right_data = {}
+
+    order_id = str(common.get("orderId") or ut_args.get("orderId") or "").strip()
+    if order_id in ("0", "None", "null"):
+        order_id = ""
+    order_status_code = str(ut_args.get("orderStatus") or "").strip()
+    order_status_name = str(ut_args.get("orderStatusName") or "").strip()
+    actions: List[Dict[str, str]] = []
+    for btn in right_data.get("btnList") or []:
+        if not isinstance(btn, dict):
+            continue
+        name = str(btn.get("name") or "").strip()
+        action = str(btn.get("tradeAction") or "").strip()
+        if name or action:
+            actions.append({"name": name, "action": action})
+
+    if not order_id:
+        return {
+            "verified": True,
+            "has_order": False,
+            "order_id": "",
+            "order_status_code": "",
+            "trade_state": "no_order",
+            "status_name": "未下单",
+            "tips": "",
+            "is_paid": False,
+            "is_shipped": False,
+            "is_refunding": False,
+            "is_closed": False,
+            "actions": [],
+        }
+
+    middle_tips = str(middle_data.get("tips") or "").strip()
+    status_label = order_status_name or middle_tips or "已有订单"
+    action_names = " ".join(a["name"] for a in actions)
+    combined = f"{order_status_name} {middle_tips} {action_names}"
+
+    is_refunding = any(k in combined for k in ("退款", "退货", "售后", "维权", "介入")) or any(
+        "REFUND" in a["action"].upper() or "DISPUTE" in a["action"].upper() for a in actions
+    )
+    is_closed = any(k in f"{order_status_name} {middle_tips}" for k in ("交易关闭", "已关闭", "已取消"))
+    is_completed = any(k in f"{order_status_name} {middle_tips}" for k in ("交易成功", "已确认收货"))
+    is_unpaid = any(k in f"{order_status_name} {middle_tips}" for k in ("等待买家付款", "待付款", "未付款"))
+    is_shipped = is_completed or any(
+        k in f"{order_status_name} {middle_tips}" for k in ("已发货", "等待买家确认收货", "待收货", "已揽收")
+    )
+    is_paid_to_ship = (not is_unpaid and not is_closed and not is_shipped) and (
+        any(k in combined for k in ("等待卖家发货", "待发货", "买家已付款", "去发货"))
+        or any("DELIVER" in a["action"].upper() or "SHIP" in a["action"].upper() for a in actions)
+    )
+
+    if is_refunding:
+        trade_state = "refunding"
+    elif is_closed:
+        trade_state = "closed"
+    elif is_unpaid:
+        trade_state = "unpaid"
+    elif is_completed:
+        trade_state = "completed"
+    elif is_shipped:
+        trade_state = "shipped"
+    elif is_paid_to_ship:
+        trade_state = "paid_to_ship"
+    else:
+        trade_state = "ordered"
+
+    is_paid = (not is_unpaid) and (is_paid_to_ship or is_shipped or is_completed or (is_refunding and not is_closed))
+    return {
+        "verified": True,
+        "has_order": True,
+        "order_id": order_id,
+        "order_status_code": order_status_code,
+        "trade_state": trade_state,
+        "status_name": status_label,
+        "tips": middle_tips,
+        "is_paid": bool(is_paid),
+        "is_shipped": bool(is_shipped),
+        "is_refunding": bool(is_refunding),
+        "is_closed": bool(is_closed),
+        "actions": actions,
+    }
+
+
+def fetch_im_trade_headinfo(
+    item_id: str,
+    cid: str,
+    *,
+    cookies: Optional[Dict[str, str]] = None,
+    desktop_ua: str = "",
+    timeout_sec: float = 8.0,
+) -> Dict[str, Any]:
+    """直连闲鱼官方 `mtop.idle.trade.pc.message.headinfo` 实时核验该会话真实订单与退款状态（零浏览器启动）。"""
+    clean_item = str(item_id or "").strip()
+    clean_sid = _strip_domain(cid)
+    if not clean_item or not clean_sid:
+        return {"ok": False, "error_code": "INVALID_TRADE_QUERY", "message": "缺少商品或会话 ID"}
+    if not cookies:
+        return {"ok": False, "auth_expired": True, "error_code": "NO_MTOP_COOKIE", "message": "查询凭证未就绪"}
+
+    cookie_jar = dict(cookies)
+    ua = desktop_ua or _resolve_desktop_user_agent()
+    req_data: Dict[str, Any] = {
+        "itemId": int(clean_item) if clean_item.isdigit() else clean_item,
+        "sessionId": int(clean_sid) if clean_sid.isdigit() else clean_sid,
+        "sessionType": 1,
+    }
+    data_str = json.dumps(req_data, separators=(",", ":"), ensure_ascii=False)
+    headers = {
+        "Accept": "application/json",
+        "Origin": "https://www.goofish.com",
+        "Referer": "https://www.goofish.com/im",
+        "User-Agent": ua,
+    }
+
+    for attempt in range(2):
+        h5_tk = str(cookie_jar.get("_m_h5_tk") or "").strip()
+        token = h5_tk.split("_", 1)[0] if h5_tk else ""
+        t_ms = str(int(time.time() * 1000))
+        sign = hashlib.md5(f"{token}&{t_ms}&{GOOFISH_H5_APP_KEY}&{data_str}".encode("utf-8")).hexdigest()
+        params = {
+            "jsv": "2.7.2",
+            "appKey": GOOFISH_H5_APP_KEY,
+            "t": t_ms,
+            "sign": sign,
+            "v": "1.0",
+            "type": "originaljson",
+            "dataType": "json",
+            "timeout": "15000",
+            "api": "mtop.idle.trade.pc.message.headinfo",
+            "sessionOption": "AutoLoginOnly",
+            "data": data_str,
+        }
+        try:
+            resp = requests.get(
+                GOOFISH_HEADINFO_MTOP_URL,
+                params=params,
+                cookies=cookie_jar,
+                headers=headers,
+                timeout=timeout_sec,
+            )
+            for ck_name in ("_m_h5_tk", "_m_h5_tk_enc"):
+                ck_val = resp.cookies.get(ck_name)
+                if ck_val:
+                    cookie_jar[ck_name] = ck_val
+            body = resp.json()
+        except Exception as exc:
+            return {"ok": False, "error_code": "HEADINFO_NETWORK_ERROR", "message": f"订单状态核验请求异常: {exc}"}
+
+        if not isinstance(body, dict):
+            return {"ok": False, "error_code": "HEADINFO_INVALID_BODY", "message": "订单接口响应格式异常"}
+
+        ret_str = " | ".join(str(x) for x in (body.get("ret") or []))
+        if "SUCCESS" in ret_str and isinstance(body.get("data"), dict):
+            parsed = parse_trade_headinfo(body["data"])
+            parsed["checked_at"] = _now_utc()
+            return {"ok": True, "trade_info": parsed, "updated_cookies": cookie_jar}
+
+        if attempt == 0 and any(k in ret_str for k in ("TOKEN_EXPIRED", "TOKEN_EMPTY")) and resp.cookies.get("_m_h5_tk"):
+            continue
+
+        auth_exp = any(k in ret_str for k in ("SESSION_EXPIRED", "FAIL_SYS_USER_VALIDATE", "RGV587", "TOKEN_EXPIRED", "TOKEN_EMPTY"))
+        return {
+            "ok": False,
+            "auth_expired": auth_exp,
+            "error_code": "HEADINFO_API_ERROR",
+            "message": ret_str or "订单核验返回失败",
+        }
+
+    return {"ok": False, "auth_expired": True, "error_code": "HEADINFO_TOKEN_RETRY_FAILED", "message": "订单核验令牌重试失败"}
+
+
 def mint_im_credentials(
     user_data_dir: str,
     *,
@@ -580,7 +778,11 @@ def mint_im_credentials(
             nick = str(auth_tracker.get("display_name") or "").strip()
             cookie_map: Dict[str, str] = {}
             try:
-                raw_cookies = context.cookies(["https://www.goofish.com", "https://stream-upload.goofish.com"])
+                raw_cookies = context.cookies([
+                    "https://www.goofish.com",
+                    "https://h5api.m.goofish.com",
+                    "https://stream-upload.goofish.com",
+                ])
                 for ck in raw_cookies or []:
                     if isinstance(ck, dict) and ck.get("name"):
                         cookie_map[str(ck["name"])] = str(ck.get("value") or "")
@@ -677,6 +879,7 @@ class XianyuIMHub:
         mint_fn: Callable[[str], Dict[str, Any]] = mint_im_credentials,
         ws_connect_fn: Callable[[Dict[str, str]], Any] = _connect_goofish_ws,
         upload_image_fn: Callable[..., Dict[str, Any]] = upload_im_image,
+        headinfo_fn: Callable[..., Dict[str, Any]] = fetch_im_trade_headinfo,
         heartbeat_interval_sec: float = 20.0,
         heartbeat_timeout_sec: float = 10.0,
         delta_sync_interval_sec: float = 120.0,
@@ -689,6 +892,7 @@ class XianyuIMHub:
         self._mint_fn = mint_fn
         self._ws_connect_fn = ws_connect_fn
         self._upload_image_fn = upload_image_fn
+        self._headinfo_fn = headinfo_fn
         self._heartbeat_interval_sec = max(1.0, float(heartbeat_interval_sec))
         self._heartbeat_timeout_sec = max(1.0, float(heartbeat_timeout_sec))
         self._delta_sync_interval_sec = max(5.0, float(delta_sync_interval_sec))
@@ -865,6 +1069,63 @@ class XianyuIMHub:
             loop,
         )
         return fut.result(timeout=timeout_sec)
+
+    def query_trade_headinfo(
+        self,
+        account_key: str,
+        *,
+        item_id: str,
+        cid: str,
+        timeout_sec: float = 15.0,
+    ) -> Dict[str, Any]:
+        with self._guard:
+            loop = self._loop
+            rt = self._accounts.get(account_key)
+        if loop is None or rt is None or loop.is_closed():
+            return {"ok": False, "error_code": "IM_NOT_RUNNING", "message": "消息监控尚未启动"}
+        fut = asyncio.run_coroutine_threadsafe(
+            self._async_query_trade_headinfo(rt, item_id=item_id, cid=cid),
+            loop,
+        )
+        return fut.result(timeout=timeout_sec)
+
+    async def _async_query_trade_headinfo(
+        self,
+        rt: _AccountRuntime,
+        *,
+        item_id: str,
+        cid: str,
+    ) -> Dict[str, Any]:
+        if rt.state in ("offline", "paused_risk"):
+            return {"ok": False, "error_code": rt.error_code or "IM_NOT_ONLINE", "message": rt.message or "账号未在线"}
+        creds = rt.credentials or {}
+        if not creds:
+            ensured = await self._ensure_credentials(rt, force=False)
+            if not ensured.get("ok"):
+                return {"ok": False, "error_code": str(ensured.get("error_code") or "CREDS_MISSING"), "message": str(ensured.get("message") or "凭证未就绪")}
+            creds = rt.credentials or {}
+        cookies = dict(creds.get("cookies") or {})
+        desktop_ua = str(creds.get("desktop_ua") or "")
+        res = await asyncio.to_thread(
+            self._headinfo_fn,
+            item_id,
+            cid,
+            cookies=cookies,
+            desktop_ua=desktop_ua,
+        )
+        if not res.get("ok") and res.get("auth_expired"):
+            refreshed = await self._ensure_credentials(rt, force=True)
+            if refreshed.get("ok"):
+                res = await asyncio.to_thread(
+                    self._headinfo_fn,
+                    item_id,
+                    cid,
+                    cookies=dict(refreshed.get("cookies") or {}),
+                    desktop_ua=str(refreshed.get("desktop_ua") or ""),
+                )
+        if res.get("ok") and isinstance(res.get("updated_cookies"), dict) and isinstance(rt.credentials, dict):
+            rt.credentials["cookies"] = dict(res["updated_cookies"])
+        return res
 
     def get_status(self, account_key: str) -> Dict[str, Any]:
         with self._guard:

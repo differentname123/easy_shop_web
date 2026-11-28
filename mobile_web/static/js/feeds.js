@@ -1,208 +1,354 @@
-// List controllers own platform/session-scoped snapshots and reject superseded responses.
+// Unified curated deal feed controller with local-first search and on-demand full-network expansion.
 (function (global) {
   'use strict';
   const shop = global.EasyShop = global.EasyShop || {};
+
   shop.createFeeds = function ({ ref, api, getScope = () => 'guest', showToast }) {
     const platforms = ref([]);
     const platformsError = ref(false);
-    const homePlatform = ref('pdd');
-    const homeChannels = ref([]);
-    const currentChannel = ref(5);
-    const homeSearchKeyword = ref('');
-    const activeHomeKeyword = ref('');
-    const homeGoodsList = ref([]);
-    const homeLoading = ref(false);
-    const homeHasMore = ref(true);
-    const homeError = ref(false);
-    const homeEmptyMessage = ref('');
-    let homeOffset = 0, homeCursor = '', homeSearchPage = 1;
-    let homeGeneration = 0, channelGeneration = 0, platformGeneration = 0;
-    let disposed = false, stateScope = getScope();
-    const channelCache = new Map();
-    const key = (kind, platform = homePlatform.value) => `easy_shop_${kind}:${getScope()}:${platform}`;
-    const cacheKey = (channel = currentChannel.value) => `${getScope()}:${homePlatform.value}:${channel}`;
-    const current = (generation, scope) => !disposed && generation === homeGeneration && scope === getScope();
+    const filterPlatforms = ref([{ code: 'all', name: '全部', active: true }]);
+    const platform = ref('all');
+
+    const searchKeyword = ref('');
+    const activeKeyword = ref('');
+    const sortBy = ref('score');
+
+    const goodsList = ref([]);
+    const loading = ref(false);
+    const hasMore = ref(true);
+    const error = ref(false);
+    const emptyMessage = ref('');
+
+    const networkExpanded = ref(false);
+    const networkPlatform = ref('');
+    const networkGoodsList = ref([]);
+    const networkLoading = ref(false);
+    const networkHasMore = ref(false);
+    const networkError = ref(false);
+    const networkEmptyMessage = ref('');
+
+    let page = 1;
+    let networkPage = 1;
+    let generation = 0;
+    let platformGeneration = 0;
+    let networkGeneration = 0;
+    let disposed = false;
+    let stateScope = getScope();
+
+    const key = kind => `easy_shop_${kind}:${getScope()}`;
+    const current = (gen, scope) => !disposed && gen === generation && scope === getScope();
     const store = (kind, value) => {
       try { global.sessionStorage.setItem(key(kind), JSON.stringify(value)); } catch (_) {}
     };
     const read = kind => {
       try { return JSON.parse(global.sessionStorage.getItem(key(kind)) || 'null'); } catch (_) { return null; }
     };
-    const homePlatformName = () => platforms.value.find(item => item.code === homePlatform.value)?.name || homePlatform.value;
+    const removeStored = kind => {
+      try { global.sessionStorage.removeItem(key(kind)); } catch (_) {}
+    };
 
-    const boomPlatforms = ref([{ code: 'all', name: '全部', active: true }]);
-    const boomPlatform = ref('all');
-    const boomSearchKeyword = ref('');
-    const activeBoomKeyword = ref('');
-    const boomSortBy = ref('score');
-    const boomGoodsList = ref([]);
-    const boomLoading = ref(false);
-    const boomHasMore = ref(true);
-    const boomError = ref(false);
-    let boomPage = 1, boomGeneration = 0;
+    const platformName = (code = platform.value) => {
+      if (!code || code === 'all') return '全平台';
+      return platforms.value.find(item => item.code === code)?.name || code;
+    };
+    const networkPlatformName = () => platformName(networkPlatform.value || '');
+    const isSearchablePlatform = item => Boolean(item && item.active && item.capabilities?.search !== false);
+    const searchablePlatforms = () => platforms.value.filter(isSearchablePlatform);
+
+    const resolveTargetNetworkPlatform = preferred => {
+      const available = searchablePlatforms();
+      if (!available.length) return '';
+      if (preferred && available.some(item => item.code === preferred)) return preferred;
+      if (platform.value !== 'all') {
+        return available.some(item => item.code === platform.value) ? platform.value : '';
+      }
+      return available[0].code;
+    };
+    const canExpandNetworkSearch = () => Boolean(activeKeyword.value && resolveTargetNetworkPlatform(networkPlatform.value));
+
+    const resetNetworkState = () => {
+      networkGeneration += 1;
+      networkExpanded.value = false;
+      networkPlatform.value = '';
+      networkGoodsList.value = [];
+      networkLoading.value = false;
+      networkHasMore.value = false;
+      networkError.value = false;
+      networkEmptyMessage.value = '';
+      networkPage = 1;
+    };
+
     const loadPlatforms = async () => {
       if (disposed) return false;
-      const generation = ++platformGeneration;
+      const gen = ++platformGeneration;
       try {
         const { ok, data } = await api.get('/api/home/platforms');
-        if (disposed || generation !== platformGeneration) return false;
+        if (disposed || gen !== platformGeneration) return false;
         if (!ok || data.status !== 'success' || !Array.isArray(data.data)) throw new Error('Invalid platforms');
-        platforms.value = data.data.filter(item => item.code && item.code !== 'all').map(item => ({ ...item, active: item.active === true }));
-        boomPlatforms.value = [{ code: 'all', name: '全部', active: true }, ...platforms.value];
+        platforms.value = data.data
+          .filter(item => item.code && item.code !== 'all')
+          .map(item => ({ ...item, active: item.active === true }));
+        filterPlatforms.value = [{ code: 'all', name: '全部', active: true }, ...platforms.value];
         platformsError.value = false;
         return true;
       } catch (_) {
-        if (!disposed && generation === platformGeneration) platformsError.value = true;
+        if (!disposed && gen === platformGeneration) platformsError.value = true;
         return false;
       }
     };
-    const loadHomeChannels = async () => {
-      if (disposed) return false;
-      const generation = ++channelGeneration, scope = getScope(), platform = homePlatform.value;
-      homeChannels.value = [];
-      const cached = read('home_channels');
-      if (Array.isArray(cached)) homeChannels.value = cached;
-      try {
-        const { ok, data } = await api.get(`/api/home/channels?${new URLSearchParams({ platform })}`);
-        if (disposed || generation !== channelGeneration || scope !== getScope() || platform !== homePlatform.value) return false;
-        if (!ok || data.status !== 'success' || !Array.isArray(data.data)) throw new Error('Invalid channels');
-        // Names and the whitelist are adapter-owned; never synthesize another rank.
-        homeChannels.value = data.data;
-        store('home_channels', data.data);
-        if (!data.data.some(item => item.channel_type === currentChannel.value)) currentChannel.value = data.data[0]?.channel_type ?? null;
-        return data.data.length > 0;
-      } catch (_) {
-        if (generation === channelGeneration && scope === getScope()) homeError.value = true;
-        return false;
-      }
-    };
-    const syncHomeSearchToUrl = keyword => {
+
+    const syncSearchToUrl = keyword => {
       try {
         const url = new URL(global.location.href);
-        url.searchParams.set('platform', homePlatform.value);
+        if (platform.value && platform.value !== 'all') url.searchParams.set('platform', platform.value);
+        else url.searchParams.delete('platform');
         if (keyword) url.searchParams.set('keyword', keyword);
         else { url.searchParams.delete('keyword'); url.searchParams.delete('q'); }
-        store('home_search_keyword', keyword);
-        if (!keyword) global.sessionStorage.removeItem(key('home_search_state'));
-        global.history.replaceState({ keyword, platform: homePlatform.value, scope: getScope(), tab: 'home' }, '', url.toString());
+        store('search_keyword', keyword);
+        if (!keyword) removeStored('search_state');
+        global.history.replaceState({ keyword, platform: platform.value, scope: getScope(), tab: 'home' }, '', url.toString());
       } catch (_) {}
     };
+
     const snapshotList = () => ({
-      platform: homePlatform.value, scope: stateScope, keyword: activeHomeKeyword.value,
-      channel: currentChannel.value, list: [...homeGoodsList.value], page: homeSearchPage,
-      offset: homeOffset, cursor: homeCursor, hasMore: homeHasMore.value,
-      scrollTop: global.pageYOffset || global.document.documentElement.scrollTop || 0,
+      scope: stateScope,
+      platform: platform.value,
+      keyword: activeKeyword.value,
+      sortBy: sortBy.value,
+      list: [...goodsList.value],
+      page,
+      hasMore: hasMore.value,
+      networkExpanded: networkExpanded.value,
+      networkPlatform: networkPlatform.value,
+      networkList: [...networkGoodsList.value],
+      networkPage,
+      networkHasMore: networkHasMore.value,
+      networkEmptyMessage: networkEmptyMessage.value,
+      scrollTop: global.pageYOffset || (global.document && global.document.documentElement ? global.document.documentElement.scrollTop : 0) || 0,
     });
-    const saveSearchState = () => {
+
+    const saveState = () => {
       if (stateScope !== getScope() || disposed) return;
       const snapshot = snapshotList();
-      store('home_return_state', snapshot);
-      if (activeHomeKeyword.value) store('home_search_state', snapshot);
+      store('return_state', snapshot);
+      if (activeKeyword.value) store('search_state', snapshot);
     };
-    const loadHomeGoods = async (isReset = false, isPullRefresh = false) => {
-      if (!homePlatform.value || !homeChannels.value.some(item => item.channel_type === currentChannel.value)) return false;
+
+    const applySnapshot = cached => {
+      stateScope = getScope();
+      platform.value = cached.platform || 'all';
+      activeKeyword.value = cached.keyword || '';
+      sortBy.value = activeKeyword.value ? 'cost_performance' : 'score';
+      goodsList.value = [...cached.list];
+      page = cached.page || 1;
+      hasMore.value = cached.hasMore !== false;
+      loading.value = false;
+      error.value = false;
+      emptyMessage.value = '';
+      networkExpanded.value = Boolean(activeKeyword.value && cached.networkExpanded);
+      networkPlatform.value = networkExpanded.value ? (cached.networkPlatform || '') : '';
+      networkGoodsList.value = networkExpanded.value && Array.isArray(cached.networkList) ? [...cached.networkList] : [];
+      networkPage = networkExpanded.value ? (cached.networkPage || 1) : 1;
+      networkHasMore.value = networkExpanded.value ? Boolean(cached.networkHasMore) : false;
+      networkLoading.value = false;
+      networkError.value = false;
+      networkEmptyMessage.value = networkExpanded.value ? (cached.networkEmptyMessage || '') : '';
+    };
+
+    const loadGoods = async (isReset = false, isPullRefresh = false) => {
       if (stateScope !== getScope()) isReset = true;
-      if (disposed || (!isReset && (homeLoading.value || !homeHasMore.value || homeError.value))) return false;
-      const generation = ++homeGeneration, scope = getScope();
+      if (disposed || (!isReset && (loading.value || !hasMore.value || error.value))) return false;
+      const gen = ++generation, scope = getScope();
       stateScope = scope;
       if (isReset) {
-        homeOffset = 0; homeCursor = ''; homeSearchPage = 1;
-        if (!isPullRefresh) homeGoodsList.value = [];
-        homeHasMore.value = true; homeError.value = false; homeEmptyMessage.value = '';
+        page = 1;
+        if (!isPullRefresh) goodsList.value = [];
+        hasMore.value = true;
+        error.value = false;
+        emptyMessage.value = '';
       }
+      sortBy.value = activeKeyword.value ? 'cost_performance' : 'score';
       const query = {
-        platform: homePlatform.value, keyword: activeHomeKeyword.value, channel: currentChannel.value,
-        page: homeSearchPage, offset: homeOffset, cursor: homeCursor,
+        platform: platform.value,
+        keyword: activeKeyword.value,
+        sort_by: sortBy.value,
+        page,
+        page_size: 20,
       };
-      if (!isPullRefresh) homeLoading.value = true;
+      if (!isPullRefresh) loading.value = true;
       try {
-        const params = new URLSearchParams(query.keyword ? {
-          platform: query.platform, keyword: query.keyword, page: query.page, page_size: 20,
-        } : { platform: query.platform, channel_type: query.channel, offset: query.offset, limit: 20 });
-        if (query.cursor) params.set('cursor', query.cursor);
-        const response = await api.get(`/api/home/${query.keyword ? 'search' : 'recommend'}?${params}`);
-        if (!current(generation, scope)) return false;
+        const response = await api.get(`/api/goods/list?${new URLSearchParams(query)}`);
+        if (!current(gen, scope)) return false;
         const data = response.data;
         if (!response.ok || data.status !== 'success' || !Array.isArray(data.data)) {
           if (data && data.error_code === 'INVALID_ARGUMENT') {
-            homeError.value = false;
-            homeHasMore.value = false;
-            homeEmptyMessage.value = data.error_msg || '搜索关键词格式有误，请调整后重试';
-            showToast(homeEmptyMessage.value);
+            error.value = false;
+            hasMore.value = false;
+            emptyMessage.value = data.error_msg || '搜索关键词格式有误，请调整后重试';
+            showToast(emptyMessage.value);
             return false;
           }
-          homeError.value = true; showToast('商品加载中断，点击重试'); return false;
+          error.value = true;
+          showToast('加载好价商品失败，点击重试');
+          return false;
         }
-        homeError.value = false;
-        homeEmptyMessage.value = '';
-        homeGoodsList.value = shop.mergeGoods(isReset ? [] : homeGoodsList.value, data.data);
-        const suppliedOffset = typeof data.next_offset === 'number' && Number.isFinite(data.next_offset) && data.next_offset >= 0;
-        homeOffset = suppliedOffset ? data.next_offset : query.offset + data.data.length;
-        homeCursor = typeof data.next_cursor === 'string' ? data.next_cursor :
-          (data.next_cursor && typeof data.next_cursor === 'object' ? JSON.stringify(data.next_cursor) : '');
-        // Official approval can filter a complete source page: has_more remains authoritative even with zero visible items.
-        homeHasMore.value = data.has_more !== undefined ? Boolean(data.has_more) : data.data.length >= 20;
-        if (query.keyword) { homeSearchPage = query.page + 1; saveSearchState(); }
-        else channelCache.set(cacheKey(query.channel), snapshotList());
+        error.value = false;
+        emptyMessage.value = '';
+        goodsList.value = shop.mergeGoods(isReset ? [] : goodsList.value, data.data);
+        hasMore.value = Boolean(data.has_more);
+        page = query.page + 1;
+        saveState();
         return true;
       } catch (_) {
-        if (current(generation, scope)) { homeError.value = true; showToast('网络连接异常，请重试'); }
+        if (current(gen, scope)) {
+          error.value = true;
+          showToast('网络连接异常，请重试');
+        }
         return false;
-      } finally { if (current(generation, scope) && !isPullRefresh) homeLoading.value = false; }
-    };
-    const refreshHomeGoods = async () => {
-      if (disposed) return false;
-      if (!activeHomeKeyword.value) {
-        channelCache.delete(cacheKey(currentChannel.value));
+      } finally {
+        if (current(gen, scope) && !isPullRefresh) loading.value = false;
       }
-      return loadHomeGoods(true, true);
     };
-    const retryLoadHomeGoods = () => {
-      if (platformsError.value || !homeChannels.value.length) return initialize(new URLSearchParams(global.location.search));
-      homeError.value = false; return loadHomeGoods(false);
+
+    const loadNetworkGoods = async (isReset = false) => {
+      const targetPlat = resolveTargetNetworkPlatform(networkPlatform.value);
+      if (!activeKeyword.value || !targetPlat || disposed) return false;
+      if (!isReset && (networkLoading.value || !networkHasMore.value || networkError.value)) return false;
+      networkPlatform.value = targetPlat;
+      networkExpanded.value = true;
+      const gen = ++networkGeneration, scope = getScope();
+      if (isReset) {
+        networkPage = 1;
+        networkGoodsList.value = [];
+        networkHasMore.value = true;
+        networkError.value = false;
+        networkEmptyMessage.value = '';
+      }
+      const query = {
+        platform: targetPlat,
+        keyword: activeKeyword.value,
+        page: networkPage,
+        page_size: 20,
+      };
+      networkLoading.value = true;
+      try {
+        const response = await api.get(`/api/home/search?${new URLSearchParams(query)}`);
+        if (disposed || gen !== networkGeneration || scope !== getScope() || !networkExpanded.value) return false;
+        const data = response.data;
+        if (!response.ok || data.status !== 'success' || !Array.isArray(data.data)) {
+          if (data && data.error_code === 'INVALID_ARGUMENT') {
+            networkError.value = false;
+            networkHasMore.value = false;
+            networkEmptyMessage.value = data.error_msg || '搜索关键词格式有误，请调整后重试';
+            showToast(networkEmptyMessage.value);
+            return false;
+          }
+          networkError.value = true;
+          showToast('加载全网商品失败，点击重试');
+          return false;
+        }
+        networkError.value = false;
+        const existingCodes = new Set(goodsList.value.map(shop.itemCode).filter(Boolean));
+        const incoming = data.data.filter(item => {
+          const code = shop.itemCode(item);
+          return !code || !existingCodes.has(code);
+        });
+        networkGoodsList.value = shop.mergeGoods(isReset ? [] : networkGoodsList.value, incoming);
+        networkHasMore.value = data.has_more !== undefined ? Boolean(data.has_more) : data.data.length >= 20;
+        networkPage = query.page + 1;
+        if (networkGoodsList.value.length === 0 && !networkHasMore.value) {
+          networkEmptyMessage.value = data.data.length > 0
+            ? '该平台相关商品均已在上方好价库展示'
+            : '该平台暂未搜到更多全网商品';
+        } else {
+          networkEmptyMessage.value = '';
+        }
+        saveState();
+        return true;
+      } catch (_) {
+        if (!disposed && gen === networkGeneration && scope === getScope()) {
+          networkError.value = true;
+          showToast('全网搜索连接异常，请重试');
+        }
+        return false;
+      } finally {
+        if (gen === networkGeneration && scope === getScope()) networkLoading.value = false;
+      }
     };
-    const onSearchHome = () => {
-      activeHomeKeyword.value = homeSearchKeyword.value.trim();
-      syncHomeSearchToUrl(activeHomeKeyword.value);
+
+    const expandNetworkSearch = () => {
+      if (!activeKeyword.value) return false;
+      const target = resolveTargetNetworkPlatform(platform.value !== 'all' ? platform.value : networkPlatform.value);
+      if (!target) {
+        showToast('当前所选平台暂不支持全网搜索');
+        return false;
+      }
+      networkPlatform.value = target;
+      networkExpanded.value = true;
+      return loadNetworkGoods(true);
+    };
+
+    const switchNetworkPlatform = code => {
+      const target = platforms.value.find(item => item.code === code);
+      if (!isSearchablePlatform(target)) {
+        showToast('该平台暂不支持全网搜索');
+        return false;
+      }
+      if (code === networkPlatform.value && networkExpanded.value) return false;
+      networkPlatform.value = code;
+      networkExpanded.value = true;
+      return loadNetworkGoods(true);
+    };
+
+    const retryLoadNetworkGoods = () => {
+      networkError.value = false;
+      return loadNetworkGoods(networkGoodsList.value.length === 0);
+    };
+
+    const refreshGoods = async () => {
+      if (disposed) return false;
+      resetNetworkState();
+      return loadGoods(true, true);
+    };
+
+    const retryLoad = () => {
+      if (platformsError.value) return initialize(new URLSearchParams(global.location.search));
+      error.value = false;
+      return loadGoods(false);
+    };
+
+    const onSearch = () => {
+      activeKeyword.value = searchKeyword.value.trim();
+      sortBy.value = activeKeyword.value ? 'cost_performance' : 'score';
+      resetNetworkState();
+      syncSearchToUrl(activeKeyword.value);
       global.scrollTo(0, 0);
-      return loadHomeGoods(true);
+      return loadGoods(true);
     };
-    const clearHomeSearch = () => { homeSearchKeyword.value = ''; return onSearchHome(); };
-    const applySnapshot = cached => {
-      stateScope = getScope(); homeGoodsList.value = [...cached.list]; homeOffset = cached.offset ?? 0;
-      homeCursor = cached.cursor || ''; homeSearchPage = cached.page || 1;
-      homeHasMore.value = cached.hasMore !== false; homeLoading.value = false; homeEmptyMessage.value = '';
+
+    const clearSearch = () => {
+      searchKeyword.value = '';
+      return onSearch();
     };
-    const switchChannel = type => {
-      if (disposed) return;
-      if (homeChannels.value.length && !homeChannels.value.some(item => item.channel_type === type)) return;
-      if (stateScope === getScope() && !activeHomeKeyword.value && (!homeLoading.value || homeGoodsList.value.length)) channelCache.set(cacheKey(), snapshotList());
-      homeGeneration += 1; currentChannel.value = type;
-      homeSearchKeyword.value = ''; activeHomeKeyword.value = ''; homeError.value = false; homeEmptyMessage.value = '';
-      syncHomeSearchToUrl(''); global.scrollTo(0, 0);
-      const cached = channelCache.get(cacheKey(type));
-      if (cached) { applySnapshot(cached); return; }
-      return loadHomeGoods(true);
+
+    const switchPlatform = code => {
+      if (code !== 'all' && !platforms.value.find(item => item.code === code)?.active) {
+        showToast('该平台暂未接入或未配置');
+        return false;
+      }
+      if (code === platform.value) return false;
+      const preservedKeyword = (activeKeyword.value || searchKeyword.value || '').trim();
+      generation += 1;
+      platform.value = code;
+      searchKeyword.value = preservedKeyword;
+      activeKeyword.value = preservedKeyword;
+      sortBy.value = preservedKeyword ? 'cost_performance' : 'score';
+      resetNetworkState();
+      syncSearchToUrl(preservedKeyword);
+      global.scrollTo(0, 0);
+      return loadGoods(true);
     };
-    const switchHomePlatform = async code => {
-      const platform = platforms.value.find(item => item.code === code);
-      if (!platform?.active) { showToast('该平台暂未接入或未配置'); return; }
-      if (code === homePlatform.value) return;
-      const preservedKeyword = (activeHomeKeyword.value || homeSearchKeyword.value || '').trim();
-      homeGeneration += 1; channelGeneration += 1;
-      homePlatform.value = code; currentChannel.value = 5;
-      homeSearchKeyword.value = preservedKeyword; activeHomeKeyword.value = preservedKeyword; homeGoodsList.value = [];
-      homeLoading.value = true; homeError.value = false; homeHasMore.value = true; homeEmptyMessage.value = '';
-      homeOffset = 0; homeCursor = ''; homeSearchPage = 1;
-      syncHomeSearchToUrl(preservedKeyword); global.scrollTo(0, 0);
-      const generation = homeGeneration, scope = getScope();
-      if (await loadHomeChannels() && current(generation, scope)) {
-        if (preservedKeyword) return loadHomeGoods(true);
-        const cached = channelCache.get(cacheKey());
-        if (cached) applySnapshot(cached);
-        else return loadHomeGoods(true);
-      } else if (current(generation, scope)) homeLoading.value = false;
-    };
+
     const isBackForwardNavigation = () => {
       try {
         const navEntries = global.performance && typeof global.performance.getEntriesByType === 'function'
@@ -216,132 +362,96 @@
         return false;
       }
     };
-    const initializeHome = params => {
+
+    const initializeFeed = params => {
       const isExplicitReset = params.get('reset') === '1';
+      const requestedPlat = (params.get('platform') || '').trim().toLowerCase();
+      const validRequestedPlat = requestedPlat && requestedPlat !== 'all'
+        ? (platforms.value.find(item => item.code === requestedPlat && item.active)?.code || 'all')
+        : 'all';
+      const tabParam = params.get('tab');
+      const isMainTab = !tabParam || tabParam === 'home' || tabParam === 'boom';
       const urlKeyword = (params.get('keyword') || params.get('q') || '').trim();
-      const canRestoreStoredSearch = !isExplicitReset && !params.get('tab') && isBackForwardNavigation();
-      let keyword = isExplicitReset ? '' : (urlKeyword || (canRestoreStoredSearch ? (read('home_search_keyword') || '') : '')).trim();
-      if (params.get('tab') && params.get('tab') !== 'home') keyword = '';
+      const canRestoreStoredSearch = !isExplicitReset && isMainTab && isBackForwardNavigation();
+      let keyword = isExplicitReset
+        ? ''
+        : (urlKeyword || (canRestoreStoredSearch ? (read('search_keyword') || '') : '')).trim();
+      if (!isMainTab) keyword = '';
+
       if (isExplicitReset || (!keyword && !isBackForwardNavigation())) {
-        try {
-          global.sessionStorage.removeItem(key('home_search_keyword'));
-          global.sessionStorage.removeItem(key('home_search_state'));
-        } catch (_) {}
+        removeStored('search_keyword');
+        removeStored('search_state');
       }
       if (isExplicitReset) {
+        removeStored('return_state');
+        platform.value = 'all';
         try {
           const url = new URL(global.location.href);
           url.searchParams.delete('reset');
           url.searchParams.delete('tab');
           url.searchParams.delete('keyword');
           url.searchParams.delete('q');
+          url.searchParams.delete('platform');
           global.history.replaceState({ tab: 'home', scope: getScope() }, '', url.toString());
         } catch (_) {}
+      } else {
+        platform.value = validRequestedPlat;
       }
-      if (keyword || !homeSearchKeyword.value || activeHomeKeyword.value) {
-        homeSearchKeyword.value = keyword;
+
+      if (keyword || !searchKeyword.value || activeKeyword.value) {
+        searchKeyword.value = keyword;
       }
-      activeHomeKeyword.value = keyword;
-      const cached = read(keyword ? 'home_search_state' : 'home_return_state');
-      if (cached && cached.scope === getScope() && cached.platform === homePlatform.value && cached.keyword === keyword && Array.isArray(cached.list)) {
-        if (!keyword && homeChannels.value.some(item => item.channel_type === cached.channel)) currentChannel.value = cached.channel;
+      activeKeyword.value = keyword;
+      sortBy.value = keyword ? 'cost_performance' : 'score';
+      resetNetworkState();
+
+      const cached = isExplicitReset ? null : read(keyword ? 'search_state' : 'return_state');
+      const platMatchesCache = !requestedPlat || (cached && cached.platform === validRequestedPlat);
+      if (
+        cached &&
+        cached.scope === getScope() &&
+        cached.keyword === keyword &&
+        platMatchesCache &&
+        Array.isArray(cached.list) &&
+        (keyword || cached.list.length > 0)
+      ) {
         applySnapshot(cached);
-        const generation = ++homeGeneration, scope = getScope();
-        global.setTimeout(() => { if (current(generation, scope)) global.scrollTo(0, cached.scrollTop || 0); }, 60);
+        const gen = ++generation, scope = getScope();
+        global.setTimeout(() => {
+          if (current(gen, scope)) global.scrollTo(0, cached.scrollTop || 0);
+        }, 60);
         return;
       }
-      return loadHomeGoods(true);
+      return loadGoods(true);
     };
+
     const initialize = async params => {
       if (disposed) return;
-      const scope = getScope(), generation = ++homeGeneration; homeLoading.value = true;
+      const scope = getScope(), gen = ++generation;
+      loading.value = true;
       const loaded = await loadPlatforms();
-      if (!current(generation, scope)) return;
-      if (!loaded) { homeLoading.value = false; homeError.value = true; return; }
-      const requested = params.get('platform');
-      homePlatform.value = platforms.value.find(item => item.code === requested && item.active)?.code ||
-        platforms.value.find(item => item.active)?.code || '';
-      if (!homePlatform.value) { homeLoading.value = false; homeHasMore.value = false; return; }
-      const channelsLoaded = await loadHomeChannels();
-      if (!current(generation, scope)) return;
-      if (channelsLoaded) return initializeHome(params);
-      homeLoading.value = false;
+      if (!current(gen, scope)) return;
+      if (!loaded) {
+        loading.value = false;
+        error.value = true;
+        return;
+      }
+      return initializeFeed(params);
     };
+
     const resetSession = () => {
-      homeGeneration += 1; channelGeneration += 1; boomGeneration += 1;
-      channelCache.clear(); homeGoodsList.value = []; boomGoodsList.value = [];
-      homeLoading.value = false; boomLoading.value = false; boomError.value = false;
-      homeSearchKeyword.value = ''; activeHomeKeyword.value = '';
-      boomSearchKeyword.value = ''; activeBoomKeyword.value = '';
+      generation += 1;
+      resetNetworkState();
+      goodsList.value = [];
+      loading.value = false;
+      error.value = false;
+      searchKeyword.value = '';
+      activeKeyword.value = '';
+      sortBy.value = 'score';
+      platform.value = 'all';
       return initialize(new URLSearchParams(global.location.search));
     };
-    const saveBoomState = () => {
-      if (disposed) return;
-      try {
-        global.sessionStorage.setItem(key('boom_return_state', 'all'), JSON.stringify({
-          scope: getScope(), platform: boomPlatform.value, keyword: activeBoomKeyword.value,
-          sortBy: boomSortBy.value, list: [...boomGoodsList.value], page: boomPage,
-          hasMore: boomHasMore.value, scrollTop: global.pageYOffset || global.document.documentElement.scrollTop || 0,
-        }));
-      } catch (_) {}
-    };
-    const restoreBoomState = () => {
-      if (disposed) return false;
-      try {
-        const cached = JSON.parse(global.sessionStorage.getItem(key('boom_return_state', 'all')) || 'null');
-        if (cached && cached.scope === getScope() && Array.isArray(cached.list) && cached.list.length > 0) {
-          const restoredKeyword = cached.keyword || '';
-          if (!restoredKeyword && cached.sortBy === 'latest') return false;
-          boomPlatform.value = cached.platform || 'all';
-          activeBoomKeyword.value = restoredKeyword;
-          if (restoredKeyword || !boomSearchKeyword.value) {
-            boomSearchKeyword.value = restoredKeyword;
-          }
-          boomSortBy.value = activeBoomKeyword.value ? (cached.sortBy || 'cost_performance') : 'score';
-          boomGoodsList.value = [...cached.list];
-          boomPage = cached.page || 1;
-          boomHasMore.value = cached.hasMore !== false;
-          boomLoading.value = false;
-          boomError.value = false;
-          const generation = ++boomGeneration, scope = getScope();
-          global.setTimeout(() => { if (!disposed && generation === boomGeneration && scope === getScope()) global.scrollTo(0, cached.scrollTop || 0); }, 60);
-          return true;
-        }
-      } catch (_) {}
-      return false;
-    };
-    const loadBoomGoods = async (isReset = false, isPullRefresh = false) => {
-      if (disposed || (!isReset && (boomLoading.value || !boomHasMore.value || boomError.value))) return false;
-      const generation = ++boomGeneration, scope = getScope();
-      if (isReset) {
-        boomPage = 1;
-        if (!isPullRefresh) boomGoodsList.value = [];
-        boomHasMore.value = true;
-        boomError.value = false;
-      }
-      const query = { platform: boomPlatform.value, keyword: activeBoomKeyword.value, sort_by: boomSortBy.value, page: boomPage, page_size: 20 };
-      if (!isPullRefresh) boomLoading.value = true;
-      try {
-        const { ok, data } = await api.get(`/api/goods/list?${new URLSearchParams(query)}`);
-        if (disposed || generation !== boomGeneration || scope !== getScope()) return false;
-        if (ok && data.status === 'success' && Array.isArray(data.data)) {
-          boomError.value = false;
-          boomGoodsList.value = shop.mergeGoods(isReset ? [] : boomGoodsList.value, data.data);
-          boomHasMore.value = Boolean(data.has_more); boomPage = query.page + 1;
-          return true;
-        } else {
-          boomError.value = true;
-          showToast('加载严选好价失败，点击重试');
-          return false;
-        }
-      } catch (_) {
-        if (!disposed && generation === boomGeneration && scope === getScope()) {
-          boomError.value = true;
-          showToast('加载严选好价失败');
-        }
-        return false;
-      } finally { if (generation === boomGeneration && scope === getScope() && !isPullRefresh) boomLoading.value = false; }
-    };
+
     const syncGoodsPatches = () => {
       if (disposed) return;
       const syncKey = `easy_shop_bfcache_sync:${getScope()}`;
@@ -369,53 +479,22 @@
             });
         return changed ? next : list;
       };
-      const nextHome = applyList(homeGoodsList.value);
-      if (nextHome !== homeGoodsList.value) homeGoodsList.value = nextHome;
-      const nextBoom = applyList(boomGoodsList.value);
-      if (nextBoom !== boomGoodsList.value) boomGoodsList.value = nextBoom;
-      for (const [cKey, snap] of channelCache.entries()) {
-        if (snap && Array.isArray(snap.list)) {
-          const nextSnap = applyList(snap.list);
-          if (nextSnap !== snap.list) channelCache.set(cKey, { ...snap, list: nextSnap });
-        }
-      }
+      const nextMain = applyList(goodsList.value);
+      if (nextMain !== goodsList.value) goodsList.value = nextMain;
+      const nextNet = applyList(networkGoodsList.value);
+      if (nextNet !== networkGoodsList.value) networkGoodsList.value = nextNet;
     };
-    const refreshBoomGoods = async () => {
-      if (disposed) return false;
-      return loadBoomGoods(true, true);
-    };
-    const retryLoadBoomGoods = () => {
-      if (disposed) return false;
-      boomError.value = false;
-      return loadBoomGoods(false);
-    };
-    const onSearchBoom = () => {
-      activeBoomKeyword.value = boomSearchKeyword.value.trim();
-      boomSortBy.value = activeBoomKeyword.value ? 'cost_performance' : 'score';
-      global.scrollTo(0, 0);
-      return loadBoomGoods(true);
-    };
-    const clearBoomSearch = () => { boomSearchKeyword.value = ''; return onSearchBoom(); };
-    const switchBoomPlatform = code => {
-      if (!boomPlatforms.value.find(item => item.code === code)?.active) { showToast('该平台暂未开放，敬请期待'); return; }
-      boomPlatform.value = code; global.scrollTo(0, 0); return loadBoomGoods(true);
-    };
-    const switchBoomSort = sort => {
-      if (sort === 'cost_performance' && !activeBoomKeyword.value) {
-        showToast('请先搜索商品后再按性价比排序');
-        return false;
-      }
-      boomSortBy.value = sort; global.scrollTo(0, 0); return loadBoomGoods(true);
-    };
+
     return {
-      platforms, platformsError, homePlatform, homePlatformName, homeChannels, currentChannel, homeSearchKeyword,
-      activeHomeKeyword, homeGoodsList, homeLoading, homeHasMore, homeError, homeEmptyMessage, loadHomeChannels, loadPlatforms,
-      loadHomeGoods, refreshHomeGoods, retryLoadHomeGoods, onSearchHome, clearHomeSearch, switchChannel, switchHomePlatform,
-      initializeHome, initialize, resetSession, saveSearchState, syncGoodsPatches,
-      boomPlatforms, boomPlatform, boomSearchKeyword, activeBoomKeyword, boomSortBy, boomGoodsList, boomLoading, boomHasMore, boomError,
-      loadBoomGoods, refreshBoomGoods, retryLoadBoomGoods, saveBoomState, restoreBoomState,
-      onSearchBoom, clearBoomSearch, switchBoomPlatform, switchBoomSort,
-      dispose: () => { disposed = true; homeGeneration += 1; channelGeneration += 1; platformGeneration += 1; boomGeneration += 1; },
+      platforms, platformsError, filterPlatforms, platform, platformName, searchablePlatforms,
+      searchKeyword, activeKeyword, sortBy,
+      goodsList, loading, hasMore, error, emptyMessage,
+      networkExpanded, networkPlatform, networkPlatformName, networkGoodsList,
+      networkLoading, networkHasMore, networkError, networkEmptyMessage, canExpandNetworkSearch,
+      loadPlatforms, loadGoods, refreshGoods, retryLoad, onSearch, clearSearch, switchPlatform,
+      expandNetworkSearch, switchNetworkPlatform, loadNetworkGoods, retryLoadNetworkGoods,
+      initializeFeed, initialize, resetSession, saveState, syncGoodsPatches,
+      dispose: () => { disposed = true; generation += 1; platformGeneration += 1; networkGeneration += 1; },
     };
   };
 })(globalThis);

@@ -1225,6 +1225,10 @@ class WorkbenchRepository:
                     "last_message_preview": preview[:120],
                     "last_message_at": eff_dt,
                     "auto_handled_msg_id": str(prev.get("auto_handled_msg_id") or ""),
+                    "ai_fail_msg_id": str(prev.get("ai_fail_msg_id") or ""),
+                    "ai_fail_count": int(prev.get("ai_fail_count") or 0),
+                    "ai_retry_after": prev.get("ai_retry_after"),
+                    "trade_info": deepcopy(inc.get("trade_info")) if isinstance(inc.get("trade_info"), dict) else deepcopy(prev.get("trade_info")),
                     "messages": merged_msgs,
                     "updated_at": now,
                 }
@@ -1354,6 +1358,79 @@ class WorkbenchRepository:
             if target is None:
                 return False
             target["auto_handled_msg_id"] = clean_mid
+            target["ai_fail_msg_id"] = ""
+            target["ai_fail_count"] = 0
+            target["ai_retry_after"] = None
+            now = datetime.now(timezone.utc)
+            self._upsert_channel_item(
+                clean_owner,
+                clean_ch,
+                ext_id,
+                set_fields={"conversations": convs, "updated_at": now},
+            )
+            return True
+
+    def mark_conv_ai_failed_retry(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+        cid: str,
+        message_id: str,
+        *,
+        fail_count: int,
+        retry_after: Optional[datetime],
+    ) -> bool:
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        clean_cid = str(cid or "").strip()
+        clean_mid = str(message_id or "").strip()
+        if not (clean_owner and clean_ch and ext_id and clean_cid and clean_mid):
+            return False
+        with self._conv_lock:
+            existing_doc = self.get_channel_item(clean_owner, clean_ch, ext_id)
+            if not existing_doc:
+                return False
+            convs = [deepcopy(c) for c in (existing_doc.get("conversations") or []) if isinstance(c, dict)]
+            target = next((c for c in convs if str(c.get("cid") or "") == clean_cid), None)
+            if target is None:
+                return False
+            target["ai_fail_msg_id"] = clean_mid
+            target["ai_fail_count"] = max(1, int(fail_count))
+            target["ai_retry_after"] = retry_after
+            now = datetime.now(timezone.utc)
+            self._upsert_channel_item(
+                clean_owner,
+                clean_ch,
+                ext_id,
+                set_fields={"conversations": convs, "updated_at": now},
+            )
+            return True
+
+    def update_conv_trade_info(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+        cid: str,
+        trade_info: Dict[str, Any],
+    ) -> bool:
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        clean_cid = str(cid or "").strip()
+        if not (clean_owner and clean_ch and ext_id and clean_cid and isinstance(trade_info, dict)):
+            return False
+        with self._conv_lock:
+            existing_doc = self.get_channel_item(clean_owner, clean_ch, ext_id)
+            if not existing_doc:
+                return False
+            convs = [deepcopy(c) for c in (existing_doc.get("conversations") or []) if isinstance(c, dict)]
+            target = next((c for c in convs if str(c.get("cid") or "") == clean_cid), None)
+            if target is None:
+                return False
+            target["trade_info"] = deepcopy(trade_info)
             now = datetime.now(timezone.utc)
             self._upsert_channel_item(
                 clean_owner,
@@ -1481,6 +1558,7 @@ class WorkbenchRepository:
                     "total_count": 0,
                     "sent_count": 0,
                     "abstained_count": 0,
+                    "ai_failed_count": 0,
                     "blocked_count": 0,
                     "last_log": {
                         "outcome": str(doc.get("outcome") or ""),
@@ -1499,6 +1577,8 @@ class WorkbenchRepository:
                 entry["sent_count"] += 1
             elif outcome == "abstained":
                 entry["abstained_count"] += 1
+            elif outcome == "ai_failed":
+                entry["ai_failed_count"] += 1
             elif outcome in ("blocked_guard", "aborted_changed", "send_failed"):
                 entry["blocked_count"] += 1
         return summaries
