@@ -704,7 +704,7 @@ class TestProductRepository(unittest.TestCase):
                 "activity_price", "price", "original_price", "saved_price", "coupon_amount", "has_coupon",
                 "commission_rate", "commission_amount", "sales_tip", "image_url", "mall_name", "updated_at",
                 "product_url", "coupon_url",
-                "deal_source", "deal_source_name", "user_stats_score",
+                "deal_source", "deal_source_name", "user_stats_score", "user_stats.unbuyable",
                 "format_status", "need_reformat", "format_activity_price", "format_info",
                 "deal_info.is_deal_tip", "deal_info.card_highlight",
                 "deal_info.deal_price", "deal_info.format_deal_price",
@@ -2320,6 +2320,99 @@ class TestProductRepository(unittest.TestCase):
         self.assertEqual(self.col.docs[0]["activity_price"], 15.9)
         self.assertEqual(self.col.docs[0]["source"], "deal_pool")
         self.assertGreater(self.col.docs[0]["updated_at"], ts_initial)
+
+    def test_card_value_enrichment_strips_fluff_preserves_unit_and_guards_fake_orig(self):
+        """验证卡片价值字段收敛规则：保留直观单价、清掉到手复读、防4倍虚标、落盘100法则及unbuyable叠加。"""
+        import cache
+        from services.product_service import ProductService
+
+        cache.clear_all_caches()
+        now = datetime.datetime(2026, 11, 29, 4, 0, 0)
+        self.col.docs = [
+            {
+                # 1. 有直观单位单价 + 大券 -> 完整保留单价并轻量融合券额
+                "platform": "pdd", "product_id": "CARD_UNIT_CPN", "name": "脆升升15袋",
+                "activity_price": 13.0, "original_price": 18.0, "coupon_amount": 5.0,
+                "sales_tip": "54.8万+", "channel_type": 5, "updated_at": now,
+                "deal_info": {"is_deal_tip": True, "deal_price": 11.0, "card_highlight": "0.67元/包", "publish_ts": 1795800000.0},
+            },
+            {
+                # 2. 原亮点为“到手41.9元”废话 -> 剔除废话后自动展示4.6折与50元隐藏券
+                "platform": "pdd", "product_id": "CARD_REPEAT_CPN", "name": "欧莱雅小蜜罐",
+                "activity_price": 41.9, "original_price": 91.9, "coupon_amount": 50.0,
+                "mall_name": "欧莱雅", "sales_tip": "2.4万+", "channel_type": 5, "updated_at": now,
+                "format_status": "success", "format_activity_price": 41.9,
+                "format_info": {"CARD_REPEAT_CPN_0": {"sku_id": "CARD_REPEAT_CPN_0", "price": 41.9, "card_highlight": "到手41.9元"}},
+            },
+            {
+                # 3. 高客单 >=100 大件 -> 100法则突出绝对直降金额
+                "platform": "jd", "product_id": "CARD_BIG_TICKET", "name": "大疆相机",
+                "activity_price": 1898.0, "original_price": 2198.0, "coupon_amount": 300.0,
+                "mall_name": "DJI大疆智选官方旗舰店", "sales_tip": "20000", "channel_type": 5, "updated_at": now,
+                "format_status": "success", "format_activity_price": 1898.0,
+                "format_info": {"CARD_BIG_TICKET_0": {"sku_id": "CARD_BIG_TICKET_0", "price": 1898.0, "card_highlight": "到手1898元"}},
+            },
+            {
+                # 4. 超4倍畸形原价（如 129.9 vs 29.9）有真实券 -> 安全回退至 price+coupon=56.9
+                "platform": "taobao", "product_id": "CARD_BLOATED_WITH_CPN", "name": "安睡裤",
+                "activity_price": 29.9, "original_price": 129.9, "coupon_amount": 27.0,
+                "mall_name": "妇炎洁洗护旗舰店", "sales_tip": "3万+", "channel_type": 5, "updated_at": now,
+            },
+            {
+                # 5. 超4倍畸形原价无券 + 到手99元矛盾线报 + 元/张微观单位 -> 均拦截干净
+                "platform": "taobao", "product_id": "CARD_CONTRADICT", "name": "浴巾",
+                "activity_price": 13.5, "original_price": 99.0, "coupon_amount": 0.0,
+                "sales_tip": "500", "channel_type": 5, "updated_at": now,
+                "deal_info": {"is_deal_tip": True, "deal_price": 99.0, "card_highlight": "到手99元", "publish_ts": 1795800000.0},
+            },
+            {
+                # 6. 元/张微观单位 + 仅省1元微弱优惠 -> 不留0.04元/张，也不虚标只减1元
+                "platform": "jd", "product_id": "CARD_MICRO_TRIVIAL", "name": "手帕纸",
+                "activity_price": 78.5, "original_price": 79.5, "coupon_amount": 1.0,
+                "sales_tip": "200", "channel_type": 5, "updated_at": now,
+                "format_status": "success", "format_activity_price": 78.5,
+                "format_info": {"CARD_MICRO_TRIVIAL_0": {"sku_id": "CARD_MICRO_TRIVIAL_0", "price": 78.5, "card_highlight": "0.04元/张"}},
+                "user_stats": {"unbuyable": 1},
+            },
+        ]
+        res = self.repo.query_boom_products(page=1, page_size=10)
+        by_id = {d["product_id"]: d for d in res["data"]}
+
+        self.assertEqual(by_id["CARD_UNIT_CPN"]["deal_highlight"], "0.67元/包 · 券减¥5")
+        self.assertEqual(by_id["CARD_UNIT_CPN"]["highlight_badge"], "线报")
+        self.assertEqual(by_id["CARD_UNIT_CPN"]["compare_price"], 18.0)
+        self.assertEqual(by_id["CARD_UNIT_CPN"]["price_label"], "券后")
+        self.assertEqual(by_id["CARD_UNIT_CPN"]["trust_note"], "已售 54.8万+")
+
+        self.assertEqual(by_id["CARD_REPEAT_CPN"]["deal_highlight"], "4.6折 · 领¥50券")
+        self.assertEqual(by_id["CARD_REPEAT_CPN"]["highlight_badge"], "隐藏券")
+        self.assertEqual(by_id["CARD_REPEAT_CPN"]["compare_price"], 91.9)
+        self.assertEqual(by_id["CARD_REPEAT_CPN"]["trust_note"], "已售 2.4万+")
+
+        self.assertEqual(by_id["CARD_BIG_TICKET"]["deal_highlight"], "领券直降 ¥300")
+        self.assertEqual(by_id["CARD_BIG_TICKET"]["compare_price"], 2198.0)
+        self.assertEqual(by_id["CARD_BIG_TICKET"]["trust_note"], "官方旗舰")
+
+        self.assertEqual(by_id["CARD_BLOATED_WITH_CPN"]["compare_price"], 56.9)
+        self.assertEqual(by_id["CARD_BLOATED_WITH_CPN"]["deal_highlight"], "5.3折 · 领¥27券")
+
+        self.assertEqual(by_id["CARD_CONTRADICT"]["deal_highlight"], "")
+        self.assertEqual(by_id["CARD_CONTRADICT"]["compare_price"], 0.0)
+        self.assertEqual(by_id["CARD_CONTRADICT"]["price_label"], "特惠")
+        self.assertEqual(by_id["CARD_CONTRADICT"]["trust_note"], "")
+
+        self.assertEqual(by_id["CARD_MICRO_TRIVIAL"]["deal_highlight"], "")
+        self.assertEqual(by_id["CARD_MICRO_TRIVIAL"]["compare_price"], 0.0)
+        self.assertFalse(by_id["CARD_MICRO_TRIVIAL"]["is_reliable"])
+
+        # 实时搜索叠加路径共用同一规则：无线报仅带 unbuyable 的纯官方品也会覆盖为 is_reliable=False
+        svc = ProductService(product_repo=self.repo)
+        overlaid = svc._overlay_deal_card_info("jd", [{
+            "platform": "jd", "goods_id": "CARD_MICRO_TRIVIAL", "name": "手帕纸",
+            "price": 78.5, "original_price": 79.5, "coupon_amount": 1.0,
+        }])
+        self.assertFalse(overlaid[0]["is_reliable"])
+        self.assertEqual(overlaid[0]["compare_price"], 0.0)
 
 
 if __name__ == "__main__":

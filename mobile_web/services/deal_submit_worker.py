@@ -220,7 +220,7 @@ def _build_official_baseline_snapshot(
         "source_item_id": "",
         "deal_price": off_price,
         "price_logic": "商品官方当前在售价",
-        "card_highlight": f"到手{off_price:g}元",
+        "card_highlight": "",
         "tutorial_steps": [],
         "original_copywriting": "",
         "coupon_labels": [],
@@ -969,8 +969,6 @@ class DealSubmitWorker:
         )
         price_logic = normalize_inline_spaces(str(audit_res.get("price_logic") or "")).strip() or None
         card_highlight = sanitize_card_highlight(audit_res.get("card_highlight"))
-        if not card_highlight and deal_price is not None:
-            card_highlight = f"到手{deal_price:g}元"
         original_copywriting = (
             sanitized_copy
             or normalize_inline_spaces(str(doc.get("tutorial_text") or "")).strip()

@@ -115,14 +115,14 @@
       if (!codes.length) return;
       const patch = {};
       if (!offPromotion && detailItem) {
-        for (const k of ['price', 'original_price', 'coupon_amount', 'saved_price', 'commission_rate', 'commission_amount']) {
+        for (const k of ['price', 'original_price', 'compare_price', 'coupon_amount', 'saved_price', 'commission_rate', 'commission_amount']) {
           const n = Number(detailItem[k]);
           if (detailItem[k] !== undefined && detailItem[k] !== null && Number.isFinite(n)) patch[k] = Number(n.toFixed(2));
         }
         if (patch.coupon_amount !== undefined && patch.saved_price === undefined) patch.saved_price = patch.coupon_amount;
         if (detailItem.has_coupon !== undefined) patch.has_coupon = Boolean(detailItem.has_coupon);
         else if (patch.coupon_amount !== undefined) patch.has_coupon = patch.coupon_amount > 0;
-        for (const k of ['name', 'sales_tip', 'mall_name']) {
+        for (const k of ['name', 'sales_tip', 'mall_name', 'price_label', 'trust_note', 'highlight_badge']) {
           if (typeof detailItem[k] === 'string' && detailItem[k].trim()) patch[k] = detailItem[k].trim();
         }
         const validImg = carouselList.value[0] || normalizeImg(detailItem.image_url);

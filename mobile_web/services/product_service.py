@@ -14,6 +14,7 @@ from models.product import (
     ProductRef,
     DetailSnapshot,
     DetailPrefetchResult,
+    enrich_product_summary_value,
     is_jd_image_key,
     normalize_platform,
     utc_millis,
@@ -220,7 +221,7 @@ class ProductService:
                 else items
             )
             return [
-                (
+                enrich_product_summary_value(
                     {**it, "is_reliable": it.get("is_deal_tip") is not True}
                     if isinstance(it, dict) and "is_reliable" not in it
                     else it
@@ -228,7 +229,7 @@ class ProductService:
                 for it in overlaid
             ]
         except Exception:
-            return items
+            return [enrich_product_summary_value(it) for it in items]
 
     def get_home_recommendations(self, channel_type=5, offset=0, limit=20, uid=None,
                                  platform="pdd", force_refresh=False, cursor=None) -> Dict[str, Any]:

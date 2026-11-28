@@ -47,6 +47,10 @@ def test_is_product_reliable_truth_table_and_mongo_filter_equivalence():
         ({"platform": "jd", "product_id": "TIP_BOTH_F", "deal_info": {"is_deal_tip": True, "reliability_score": 10, "price_is_reliable": False}}, False),
         ({"platform": "jd", "product_id": "TIP_NONE", "deal_info": {"is_deal_tip": True, "reliability_score": 10, "price_is_reliable": None}}, False),
         ({"platform": "jd", "product_id": "TIP_MISSING", "deal_info": {"is_deal_tip": True}}, False),
+        ({"platform": "jd", "product_id": "PLAIN_UNBUYABLE", "channel_type": 5, "user_stats": {"buyable": 3, "unbuyable": 1}}, False),
+        ({"platform": "jd", "product_id": "TIP_UNBUYABLE", "deal_info": {"is_deal_tip": True, "reliability_score": 30, "price_is_reliable": True}, "user_stats": {"unbuyable": 2}}, False),
+        ({"platform": "jd", "product_id": "TIP_UNBUYABLE_ZERO", "deal_info": {"is_deal_tip": True, "reliability_score": 20, "price_is_reliable": False}, "user_stats": {"buyable": 2, "unbuyable": 0}}, True),
+        ({"platform": "jd", "product_id": "PLAIN_UNBUYABLE_NONE", "channel_type": 5, "user_stats": {"unbuyable": None}}, True),
     ]
     rel_flt = reliable_product_mongo_filter()
     unrel_flt = unreliable_product_mongo_filter()
@@ -222,12 +226,18 @@ def test_product_service_resolve_boom_sort_consistency():
             "updated_at": t0, "user_stats_score": 30.0,
             "deal_info": {"is_deal_tip": True, "reliability_score": 10, "price_is_reliable": False},
         },
+        {
+            "platform": "pdd", "product_id": "UNBUYABLE_HOT", "name": "有买不到反馈高分品", "activity_price": 10.0,
+            "channel_type": 5, "updated_at": t0, "user_stats_score": 25.0,
+            "user_stats": {"unbuyable": 1, "valid_orders": 2},
+        },
     ])
     svc2 = ProductService(product_repo=repo2)
     default_res = svc2.get_boom_products(page=1, page_size=10)
     assert [x["product_id"] for x in default_res["data"]] == [
-        "HOT_HIGH", "HOT_LOW", "ZERO_NEW", "ZERO_OLD", "UNREL_HOT"
+        "HOT_HIGH", "HOT_LOW", "ZERO_NEW", "ZERO_OLD", "UNREL_HOT", "UNBUYABLE_HOT"
     ]
+    assert default_res["data"][-1]["is_reliable"] is False
 
 
 def test_home_overlay_exposes_is_reliable_consistently():
@@ -267,7 +277,7 @@ def test_home_overlay_exposes_is_reliable_consistently():
 
 
 def test_frontend_positive_verified_badge_and_prompt_calibration():
-    """验证缩略图仅展示正向核验标识且不出现负面字样，以及 AI-2 提示词防高于官价误杀条款到位。"""
+    """验证卡片去除了泛滥的价格核验角标且不出现负面字样，以及 AI-2 提示词防高于官价误杀条款到位。"""
     from pathlib import Path
     from models.deal_constants import PROMPT_STAGE2_PATH
 
@@ -276,8 +286,9 @@ def test_frontend_positive_verified_badge_and_prompt_calibration():
     style_css = (mobile_web_dir / "static" / "css" / "style.css").read_text(encoding="utf-8")
     prompt_txt = Path(PROMPT_STAGE2_PATH).read_text(encoding="utf-8")
 
-    # 精选好价区与全网扩展结果区均渲染正向核验标识，且无任何负面描述
-    assert index_html.count('v-if="item.is_reliable === true" class="verified-badge"') == 2
+    # 卡片已清理掉“✓ 价格核验”视觉噪音，同时页面不含负面措辞
+    assert "verified-badge" not in index_html
+    assert "价格核验" not in index_html
     assert "不可靠" not in index_html
-    assert ".verified-badge" in style_css
+    assert ".verified-badge" not in style_css
     assert "高于或接近官价" in prompt_txt

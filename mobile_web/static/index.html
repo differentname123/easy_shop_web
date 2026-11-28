@@ -32,7 +32,7 @@
             enterkeyhint="search"
             autocomplete="off"
             class="search-input" 
-            placeholder="搜全网真好价（如：抽纸），或粘贴商品分享链接..." 
+            placeholder="买前搜一下查隐藏大券（如：抽纸），或粘淘宝/京东/拼多多链接查底价" 
             v-model="searchKeyword"
             @keydown.enter="onSearchKeydownEnter($event)"
           />
@@ -70,7 +70,7 @@
 
     <!-- 核心价值提示条（可一键关闭记忆） -->
     <div class="value-guide-strip curated-strip" v-if="showValueGuide && !activeKeyword">
-      <span class="value-guide-text">✨ <b>全网真实好价</b> · 自动算清真实单价 · 附领券购买攻略</span>
+      <span class="value-guide-text">🔥 <b>专挖三平台隐藏大额券</b> · 算清真实单价 · 普通页面难刷到的真低价</span>
       <button type="button" class="value-guide-close" @click="dismissValueGuide" title="关闭提示" aria-label="关闭提示">✕</button>
     </div>
 
@@ -85,12 +85,11 @@
         <div class="goods-thumb-wrap">
           <img :src="item.image_url || defaultOrderThumb" :alt="item.name" class="goods-thumb" referrerpolicy="no-referrer" loading="lazy" @error="handleOrderThumbError" />
           <span class="plat-badge" :class="item.platform">{{ item.platform_name || platformName(item.platform) }}</span>
-          <span v-if="item.is_reliable === true" class="verified-badge" title="价格与优惠路径已核验，可按指引放心下单">✓ 价格核验</span>
         </div>
         <div class="goods-body">
           <h4 class="goods-title">{{ item.name }}</h4>
           <div v-if="item.deal_highlight" class="deal-highlight-bar" :title="item.deal_highlight">
-            <span class="deal-highlight-badge">{{ item.is_deal_tip ? '线报' : '好价' }}</span>
+            <span class="deal-highlight-badge">{{ item.highlight_badge || (item.is_deal_tip ? '线报' : '单价省') }}</span>
             <span class="deal-highlight-text">{{ item.deal_highlight }}</span>
           </div>
           <div v-else-if="item.has_coupon && item.coupon_amount > 0" class="goods-tags">
@@ -101,13 +100,17 @@
           </div>
           <div class="goods-footer">
             <div class="goods-price-box">
+              <div v-if="Number(item.compare_price) > Number(item.price)" class="price-original-row">
+                <span class="price-original">¥{{ formatMoney(item.compare_price) }}</span>
+              </div>
               <div class="price-row">
-                <span class="price-label">价格</span>
+                <span class="price-label">{{ item.price_label || (item.has_coupon && item.coupon_amount > 0 ? '券后' : '特惠') }}</span>
                 <span class="price-unit">¥</span>
                 <span class="price-value">{{ formatMoney(item.price) }}</span>
               </div>
             </div>
-            <span v-if="Number(item.commission_amount) > 0" class="card-commission-pill" title="平台参考佣金，以最终成交结算为准">佣金 ¥{{ formatMoney(item.commission_amount) }}</span>
+            <span v-if="isLoggedIn && Number(item.commission_amount) > 0" class="card-commission-pill" title="平台参考佣金，以最终成交结算为准">佣金 ¥{{ formatMoney(item.commission_amount) }}</span>
+            <span v-else-if="item.trust_note" class="card-trust-pill">{{ item.trust_note }}</span>
           </div>
         </div>
       </div>
@@ -130,44 +133,44 @@
     <!-- 首屏加载状态 -->
     <div v-if="loading && goodsList.length === 0" class="loading-wrap" style="padding-top: 4px;">
       <span class="loading-spinner"></span>
-      <span>{{ activeKeyword ? '正在好价库按性价比检索与比价...' : '正在为您挑选全网真实好价...' }}</span>
+      <span>{{ activeKeyword ? '正在深挖三平台隐藏券与低价好物...' : '正在汇聚各渠道高性价比隐藏好价...' }}</span>
     </div>
 
     <!-- 分页加载状态 -->
     <div v-if="loading && goodsList.length > 0" class="loading-wrap">
       <span class="loading-spinner"></span>
-      <span>正在加载更多好价...</span>
+      <span>正在挖掘更多隐藏好价...</span>
     </div>
     <div v-if="!loading && error && goodsList.length > 0" class="loading-wrap retry-wrap" @click="retryLoad">
       <span class="retry-btn">加载失败，点击重试 ↻</span>
     </div>
     <div v-if="!loading && error && goodsList.length === 0" class="empty-wrap" @click="retryLoad">{{ platformsError ? '平台信息暂不可用，请点击重试 ↻' : '加载好价商品失败，点击重试 ↻' }}</div>
     <div v-if="!loading && !error && hasMore" class="loading-wrap continue-load-wrap" :class="{ 'is-subtle': goodsList.length > 0 }" @click="loadGoods(false)">
-      <button type="button" class="continue-load-btn">下滑自动加载 · 点击加载下一页</button>
+      <button type="button" class="continue-load-btn">下滑继续挖好价 · 点击加载更多</button>
     </div>
 
     <!-- 无搜索关键词时的底部状态 -->
     <template v-if="!loading && !error && !hasMore && !activeKeyword">
-      <div v-if="goodsList.length === 0" class="empty-wrap">暂未检索到符合条件的精选好价，切换上方平台试试</div>
-      <div v-else class="loading-wrap end-wrap">已展示当前精选好价</div>
+      <div v-if="goodsList.length === 0" class="empty-wrap">当前平台新一波优惠正在同步中 · 可切换「全部」或上方直接搜想买商品</div>
+      <div v-else class="loading-wrap end-wrap">更多隐藏大券好价持续上新中 · 上方搜品牌或粘链接可深挖专属渠道价</div>
     </template>
 
-    <!-- 有搜索关键词且好价库已全部展示：提供一键「查看更多全网商品」扩展入口 -->
+    <!-- 有搜索关键词且高匹配严选呈现后：提供一键直连三平台深挖全网隐藏好价入口 -->
     <template v-if="!loading && !error && !hasMore && activeKeyword">
       <div v-if="emptyMessage && goodsList.length === 0" class="empty-wrap">{{ emptyMessage }}</div>
       <div v-else-if="goodsList.length === 0 && !networkExpanded" class="network-empty-card">
-        <div class="network-empty-title">好价库暂未收录「{{ activeKeyword }}」</div>
-        <div class="network-empty-sub">点击下方直接检索三平台全网实时商品与优惠券</div>
+        <div class="network-empty-title">精选榜单暂未直接命中「{{ activeKeyword }}」</div>
+        <div class="network-empty-sub">未入日常榜单同样藏有神券，点击立即直连三平台实时深挖低价</div>
         <button v-if="canExpandNetworkSearch()" type="button" class="network-expand-btn primary" @click="expandNetworkSearch">
-          🔍 查看全网「{{ activeKeyword }}」商品
+          🔍 立即全网深挖「{{ activeKeyword }}」隐藏券
         </button>
         <div v-else class="network-expand-disabled">当前所选平台暂不支持全网实时搜索</div>
       </div>
 
       <div v-if="goodsList.length > 0 && !networkExpanded" class="network-expand-bar">
-        <div class="network-expand-hint">好价库相关商品已全部展示 · 没找到想要的？</div>
+        <div class="network-expand-hint">已呈现高匹配严选 · 想进一步掘金全网渠道价与隐藏券？</div>
         <button v-if="canExpandNetworkSearch()" type="button" class="network-expand-btn" @click="expandNetworkSearch">
-          🔍 查看{{ platform !== 'all' ? platformName() : '' }}全网更多商品 ▾
+          🔍 继续深挖{{ platform !== 'all' ? platformName() : '三平台' }}全网隐藏好价 ▾
         </button>
         <div v-else class="network-expand-disabled">当前所选平台暂不支持全网实时搜索</div>
       </div>
@@ -176,7 +179,7 @@
       <section v-if="networkExpanded" class="network-results-section">
         <div class="network-section-header">
           <div class="network-section-title">
-            <span>🌐 {{ platform === 'all' ? '全网更多商品' : platformName() + '全网商品' }}</span>
+            <span>🌐 {{ platform === 'all' ? '全网更多隐藏好价' : platformName() + '全网隐藏好价' }}</span>
             <span class="network-section-tag">实时直搜</span>
           </div>
           <div v-if="platform === 'all' && searchablePlatforms().length > 1" class="network-plat-tabs" role="tablist" aria-label="全网搜索平台切换">
@@ -201,12 +204,11 @@
             <div class="goods-thumb-wrap">
               <img :src="item.image_url || defaultOrderThumb" :alt="item.name" class="goods-thumb" referrerpolicy="no-referrer" loading="lazy" @error="handleOrderThumbError" />
               <span class="plat-badge" :class="item.platform">{{ item.platform_name || networkPlatformName() }}</span>
-              <span v-if="item.is_reliable === true" class="verified-badge" title="价格与优惠路径已核验，可按指引放心下单">✓ 价格核验</span>
             </div>
             <div class="goods-body">
               <h4 class="goods-title">{{ item.name }}</h4>
               <div v-if="item.deal_highlight" class="deal-highlight-bar" :title="item.deal_highlight">
-                <span class="deal-highlight-badge">{{ item.is_deal_tip ? '线报' : '好价' }}</span>
+                <span class="deal-highlight-badge">{{ item.highlight_badge || (item.is_deal_tip ? '线报' : '单价省') }}</span>
                 <span class="deal-highlight-text">{{ item.deal_highlight }}</span>
               </div>
               <div v-else-if="item.has_coupon && item.coupon_amount > 0" class="goods-tags">
@@ -217,13 +219,17 @@
               </div>
               <div class="goods-footer">
                 <div class="goods-price-box">
+                  <div v-if="Number(item.compare_price) > Number(item.price)" class="price-original-row">
+                    <span class="price-original">¥{{ formatMoney(item.compare_price) }}</span>
+                  </div>
                   <div class="price-row">
-                    <span class="price-label">价格</span>
+                    <span class="price-label">{{ item.price_label || (item.has_coupon && item.coupon_amount > 0 ? '券后' : '特惠') }}</span>
                     <span class="price-unit">¥</span>
                     <span class="price-value">{{ formatMoney(item.price) }}</span>
                   </div>
                 </div>
-                <span v-if="Number(item.commission_amount) > 0" class="card-commission-pill" title="平台参考佣金，以最终成交结算为准">佣金 ¥{{ formatMoney(item.commission_amount) }}</span>
+                <span v-if="isLoggedIn && Number(item.commission_amount) > 0" class="card-commission-pill" title="平台参考佣金，以最终成交结算为准">佣金 ¥{{ formatMoney(item.commission_amount) }}</span>
+                <span v-else-if="item.trust_note" class="card-trust-pill">{{ item.trust_note }}</span>
               </div>
             </div>
           </div>
@@ -231,23 +237,23 @@
 
         <div v-if="networkLoading && networkGoodsList.length === 0" class="loading-wrap">
           <span class="loading-spinner"></span>
-          <span>正在搜索{{ networkPlatformName() }}全网实时商品...</span>
+          <span>正在直连{{ networkPlatformName() }}深挖全网实时好价与隐藏券...</span>
         </div>
         <div v-else-if="networkLoading && networkGoodsList.length > 0" class="loading-wrap">
           <span class="loading-spinner"></span>
-          <span>正在加载更多{{ networkPlatformName() }}全网商品...</span>
+          <span>正在挖掘更多{{ networkPlatformName() }}全网好货...</span>
         </div>
         <div v-if="!networkLoading && networkError" class="loading-wrap retry-wrap" @click="retryLoadNetworkGoods">
           <span class="retry-btn">全网搜索加载失败，点击重试 ↻</span>
         </div>
         <div v-if="!networkLoading && !networkError && !networkHasMore && networkGoodsList.length === 0" class="empty-wrap">
-          {{ networkEmptyMessage || '该平台暂未搜到更多全网商品' }}
+          {{ networkEmptyMessage || '当前平台暂无更高匹配优惠 · 可切换上方平台或精简关键词深挖更多隐藏券' }}
         </div>
         <div v-if="!networkLoading && !networkError && networkHasMore" class="loading-wrap continue-load-wrap" @click="loadNetworkGoods(false)">
-          <button type="button" class="continue-load-btn">加载更多{{ networkPlatformName() }}全网商品</button>
+          <button type="button" class="continue-load-btn">继续挖掘{{ networkPlatformName() }}全网更多好价</button>
         </div>
         <div v-if="!networkLoading && !networkError && !networkHasMore && networkGoodsList.length > 0" class="loading-wrap end-wrap">
-          已展示{{ networkPlatformName() }}全部搜索结果
+          已筛选当前高关联渠道结果 · 换个品牌词可继续查更多隐藏大券
         </div>
       </section>
     </template>

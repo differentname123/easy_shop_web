@@ -684,37 +684,46 @@ test('formatSales produces universal sales text across multi-platform formats', 
   assert.equal(shop.formatSales(null), '');
 });
 
-test('goods card layout focuses on platform badge, prominent highlight/coupon, and final price without clutter', () => {
+test('goods card layout removes verification noise, gates guest commission, showcases real value savings, and avoids weak copy', () => {
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
   const detailHtml = fs.readFileSync(path.join(root, 'static', 'detail.html'), 'utf8');
   const css = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
 
-  // No hardcoded "已拼" in index.html or detail.html; detail keeps formatSales while thumbnail cards focus solely on image/title/highlight/price
+  // No hardcoded "已拼" in index.html or detail.html; detail keeps formatSales while thumbnail cards focus on clear savings & value
   assert.ok(!indexHtml.includes("'已拼 '"), 'index.html no longer hardcodes 已拼');
   assert.ok(!detailHtml.includes('已拼 {{'), 'detail.html no longer hardcodes 已拼');
   assert.ok(detailHtml.includes('formatSales(goods.sales_tip)'), 'detail.html still uses formatSales');
   assert.equal(indexHtml.includes('meta-row'), false, 'index.html removes .meta-row from thumbnail cards');
-  assert.equal(indexHtml.includes('sales_tip'), false, 'index.html removes sales_tip from thumbnail cards');
-  assert.equal(indexHtml.includes('item.original_price'), false, 'index.html removes original_price from thumbnail cards');
+  assert.equal(indexHtml.includes('verified-badge'), false, 'index.html removes泛滥的价格核验角标');
+  assert.equal(indexHtml.includes('价格核验'), false, 'index.html removes 价格核验 label');
+  assert.equal(indexHtml.includes('好价库已全部展示'), false, 'index.html avoids self-diminishing exhausted-pool copy');
+  assert.equal(indexHtml.includes('好价库暂未收录'), false, 'index.html avoids weak missing-library phrasing');
 
-  // Platform badges preserved on Home & Boom grids, with unified price label and card commission pills
+  // Platform badges preserved on Home & Boom grids, with clean value labels, compare anchor, and login-gated commission pills
   assert.equal((indexHtml.match(/<div class="goods-thumb-wrap">[\s\S]*?class="plat-badge"/g) || []).length, 2,
     'both Home and Boom product cards preserve platform badge');
   assert.equal((indexHtml.match(/v-else-if="item\.has_coupon && item\.coupon_amount > 0"/g) || []).length, 2,
     'both Home and Boom product cards render exclusive deal-highlight or coupon tag');
-  assert.equal((indexHtml.match(/<span class="price-label">价格<\/span>/g) || []).length, 2,
-    'both Home and Boom product cards display unified 价格 label');
-  assert.equal((indexHtml.match(/class="card-commission-pill"/g) || []).length, 2,
-    'both Home and Boom product cards render commission pill');
+  assert.equal((indexHtml.match(/<span class="price-label">\{\{ item\.price_label/g) || []).length, 2,
+    'both Home and Boom product cards display semantic price label (券后/特惠)');
+  assert.equal((indexHtml.match(/v-if="isLoggedIn && Number\(item\.commission_amount\) > 0" class="card-commission-pill"/g) || []).length, 2,
+    'both Home and Boom product cards show commission pill only when logged in');
+  assert.equal((indexHtml.match(/v-else-if="item\.trust_note" class="card-trust-pill"/g) || []).length, 2,
+    'both Home and Boom product cards show subtle trust note for guests');
+  assert.equal((indexHtml.match(/Number\(item\.compare_price\) > Number\(item\.price\)/g) || []).length, 2,
+    'both Home and Boom product cards support controlled compare anchor');
   assert.ok(!indexHtml.includes('单件券后') && !indexHtml.includes('预估佣 '), 'index.html removes legacy 券后/预估佣 labels');
   assert.equal(indexHtml.includes('goods-action-btn'), false, 'index.html removes redundant goods-action-btn');
   assert.equal(indexHtml.includes('deal-time-badge'), false, 'index.html removes deal-time-badge');
   assert.equal(indexHtml.includes('预估推广佣金'), false, 'index.html hides legacy product-level commission labels');
   assert.equal(indexHtml.includes('rebate-tag'), false, 'index.html removes legacy commission tags');
   assert.equal(css.includes('.goods-action-btn'), false, 'CSS removes dead goods-action-btn');
+  assert.equal(css.includes('.verified-badge'), false, 'CSS removes dead .verified-badge');
   assert.equal(css.includes('.rebate-tag'), false, 'CSS removes dead rebate-tag');
   assert.equal(css.includes('.meta-row'), false, 'CSS removes dead .meta-row');
   assert.ok(css.includes('.card-commission-pill'), 'CSS defines .card-commission-pill');
+  assert.ok(css.includes('.card-trust-pill'), 'CSS defines .card-trust-pill');
+  assert.ok(css.includes('.price-original-row'), 'CSS defines .price-original-row');
   assert.ok(css.includes('font-size: 13px;') && css.includes('-webkit-line-clamp: 2;'), 'CSS enlarges deal-highlight-text to prominent 2-line badge');
   assert.ok(css.includes('.goods-footer'), 'CSS defines goods-footer layout');
   assert.ok(css.includes('.coupon-tag .tag-badge'), 'CSS defines dual-tone coupon badge');
@@ -920,7 +929,9 @@ test('detail highlights price, original price, coupon and estimated commission c
   assert.ok(priceStrip.includes('formatMoney(goods.price)'));
   assert.ok(priceStrip.includes('formatMoney(goods.original_price)'));
   assert.ok(priceStrip.includes('formatMoney(goods.coupon_amount)'));
-  assert.ok(priceStrip.includes('commission-pill-detail') && priceStrip.includes('佣金 ¥{{ formatMoney(goods.commission_amount) }}'));
+  assert.ok(priceStrip.includes('isLoggedIn && Number(goods.commission_amount) > 0') && priceStrip.includes('commission-pill-detail') && priceStrip.includes('佣金 ¥{{ formatMoney(goods.commission_amount) }}'));
+  assert.equal((source.match(/detail-submit-row[\s\S]*?formatMoney\(goods\.commission_amount\)/g) || []).length, 2,
+    'both deal-submit encouragement banners surface estimated commission amount');
   assert.equal(vm.runInNewContext('formatMoney(goods.price)', {
     formatMoney, goods: { price: 10, commission_amount: 30 },
   }), '10.00');
@@ -3539,7 +3550,7 @@ test('QA surgical fixes: group_help copyShareText/firstPosterExampleUrl/smartPar
   const styleCss = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
   const groupHelpCss = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
 
-  assert.ok(indexHtml.includes('<span class="price-label">价格</span>'));
+  assert.ok(indexHtml.includes('<span class="price-label">{{ item.price_label'));
   assert.ok(!indexHtml.includes('单件券后'));
   assert.ok(indexHtml.includes('openCommissionHelp'));
   assert.ok(indexHtml.includes('平台已结算佣金不代表可提现余额，本页面不提供提现或资金账本。'));

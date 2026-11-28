@@ -8,7 +8,7 @@ import unicodedata
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from models.deal_constants import format_timestamp_cn
-from models.product import strip_ecommerce_tokens_and_urls
+from models.product import strip_ecommerce_tokens_and_urls, strip_redundant_card_highlight
 
 _MATH_ALPHANUM_RE = re.compile(r"[\U0001D400-\U0001D7FF]+")
 _COMPETITOR_ZZZDM_JIFEN_RE = re.compile(
@@ -100,7 +100,7 @@ def sanitize_clean_tutorial_step(text: str) -> str:
 
 
 def sanitize_card_highlight(raw_val: Any) -> str:
-    """提纯缩略图超短亮点（复用无链清理，剔除空洞套话并截断至 16 字）。"""
+    """提纯缩略图超短亮点（复用无链清理，剔除空洞套话、总价复读与反直觉微观单位并截断至 16 字）。"""
     if not isinstance(raw_val, str):
         return ""
     text = raw_val.replace("\r", " ").replace("\n", " ").strip()
@@ -109,6 +109,9 @@ def sanitize_card_highlight(raw_val: Any) -> str:
     text = sanitize_clean_tutorial_step(text)
     text = text.strip(" \t\r\n-·•:：|｜,，。!！;；\"'“”‘’[]【】()")
     if not text or text.lower() in _CARD_HIGHLIGHT_FLUFF:
+        return ""
+    text = strip_redundant_card_highlight(text)
+    if not text:
         return ""
     return text[:16].rstrip(" \t-·•:：|｜,，;；")
 

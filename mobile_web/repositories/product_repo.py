@@ -27,6 +27,7 @@ from models.deal_constants import (
 from models.product import (
     clean_product_id,
     compute_user_stats_score,
+    enrich_product_summary_value,
     get_source_site_name,
     is_jd_image_key,
     is_product_reliable,
@@ -34,6 +35,7 @@ from models.product import (
     normalize_jd_material_url,
     normalize_platform,
     resolve_item_identity,
+    strip_redundant_card_highlight,
     utc_millis,
 )
 from config import PROMOTION_LINK_TTL, logger
@@ -340,7 +342,7 @@ class ProductRepository(BaseRepository):
             "category", "activity_price", "price", "original_price", "saved_price",
             "coupon_amount", "has_coupon", "commission_rate", "commission_amount",
             "sales_tip", "image_url", "mall_name", "updated_at", "product_url", "coupon_url",
-            "deal_source", "deal_source_name", "user_stats_score",
+            "deal_source", "deal_source_name", "user_stats_score", "user_stats.unbuyable",
             "format_status", "need_reformat", "format_activity_price", "format_info",
             "deal_info.is_deal_tip", "deal_info.card_highlight",
             "deal_info.deal_price", "deal_info.format_deal_price",
@@ -722,7 +724,7 @@ class ProductRepository(BaseRepository):
             and float(raw_stats_score) > 0
             else 0.0
         )
-        return {
+        return enrich_product_summary_value({
             "platform": platform,
             "platform_name": platform_name(platform),
             "product_id": goods_id or goods_sign,
@@ -751,7 +753,7 @@ class ProductRepository(BaseRepository):
             "mall_name": doc.get("mall_name") or "",
             "updated_at": updated_at_str,
             "user_stats_score": stats_score,
-        }
+        })
 
     @classmethod
     def _positive_finite_float(cls, raw_val: Any) -> Optional[float]:
@@ -791,13 +793,13 @@ class ProductRepository(BaseRepository):
             sku_p = cls._positive_finite_float(fmt_obj.get("price"))
             if cur_p is not None and sku_p is not None and abs(cur_p - sku_p) > 0.01:
                 return ""
-            return str(fmt_obj.get("card_highlight") or "").strip()
+            return strip_redundant_card_highlight(fmt_obj.get("card_highlight"))
 
         first_fallback = ""
         for sku_dict in fmt_obj.values():
             if not isinstance(sku_dict, dict):
                 continue
-            hl = str(sku_dict.get("card_highlight") or "").strip()
+            hl = strip_redundant_card_highlight(sku_dict.get("card_highlight"))
             if not hl:
                 continue
             sku_p = cls._positive_finite_float(sku_dict.get("price"))
@@ -810,10 +812,10 @@ class ProductRepository(BaseRepository):
 
     @classmethod
     def _resolve_deal_highlight(cls, deal_info: Any) -> str:
-        """提取线报高光：优先采用线报清洗 `deal_info.card_highlight`，缺失/空时回退至 `deal_info.format_info.card_highlight`。"""
+        """提取线报高光：优先采用线报清洗 `deal_info.card_highlight`，缺失/空或为废话复读时回退至 `deal_info.format_info.card_highlight`。"""
         if not isinstance(deal_info, dict):
             return ""
-        card_hl = str(deal_info.get("card_highlight") or "").strip()
+        card_hl = strip_redundant_card_highlight(deal_info.get("card_highlight"))
         if card_hl:
             return card_hl
         return cls._extract_format_info_highlight(
@@ -1224,6 +1226,7 @@ class ProductRepository(BaseRepository):
                     "deal_info.publish_time": 1,
                     "deal_info.reliability_score": 1,
                     "deal_info.price_is_reliable": 1,
+                    "user_stats.unbuyable": 1,
                 },
             )
             overlays: Dict[str, Dict[str, Any]] = {}
@@ -1239,11 +1242,12 @@ class ProductRepository(BaseRepository):
                     activity_price=act_p if act_p > 0 else None,
                 )
                 pub_time = self._format_deal_datetime(get_deal_publish_ts(di)) if is_active_deal else ""
-                if not highlight and not pub_time and not is_active_deal:
+                is_rel = is_product_reliable(doc)
+                if not highlight and not pub_time and not is_active_deal and is_rel:
                     continue
                 entry = {
                     "is_deal_tip": is_active_deal,
-                    "is_reliable": is_product_reliable(doc),
+                    "is_reliable": is_rel,
                     "deal_highlight": highlight,
                     "deal_publish_time": pub_time,
                 }

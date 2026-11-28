@@ -158,8 +158,14 @@ def test_build_deal_product_desc_strips_urls_and_tokens():
 
 
 def test_check_format_info_validates_and_sanitizes_card_highlight():
-    ok_none, res_none, _, _ = gif.check_format_info([_sample_valid_llm_item("s1", 96.0, card_highlight="到手96元")], ["s1"])
-    assert ok_none and res_none["s1"]["card_highlight"] == "到手96元"
+    ok_repeat, res_repeat, _, _ = gif.check_format_info([_sample_valid_llm_item("s1", 96.0, card_highlight="到手96元")], ["s1"])
+    assert ok_repeat and res_repeat["s1"]["card_highlight"] is None
+
+    ok_unit, res_unit, _, _ = gif.check_format_info([_sample_valid_llm_item("s1b", 13.0, card_highlight="0.67元/包")], ["s1b"])
+    assert ok_unit and res_unit["s1b"]["card_highlight"] == "0.67元/包"
+
+    ok_micro, res_micro, _, _ = gif.check_format_info([_sample_valid_llm_item("s1c", 5.5, card_highlight="0.04元/张")], ["s1c"])
+    assert ok_micro and res_micro["s1c"]["card_highlight"] is None
 
     ok_null, res_null, _, _ = gif.check_format_info([_sample_valid_llm_item("s2", 96.0, card_highlight=None)], ["s2"])
     assert ok_null and res_null["s2"]["card_highlight"] is None

@@ -106,9 +106,24 @@ def get_source_site_name(source_site: Optional[str]) -> str:
     return SOURCE_SITE_NAMES.get(code, code)
 
 
+def _has_unbuyable_feedback(doc: Dict[str, Any]) -> bool:
+    """只要收到不可购买反馈 (`user_stats.unbuyable > 0`)，商品直接转为不可靠。"""
+    user_stats = doc.get("user_stats")
+    if not isinstance(user_stats, dict):
+        return False
+    cnt = _coerce_stats_int(user_stats.get("unbuyable"))
+    return cnt is not None and cnt > 0
+
+
 def is_product_reliable(doc: Optional[Dict[str, Any]]) -> bool:
-    """商品可靠性唯一真源：无活跃线报必可靠；有活跃线报则可靠分 >= 20 或价格判定可靠任一满足即可靠。"""
+    """
+    商品可靠性唯一真源：
+    1. 一旦收到不可购买反馈 (`user_stats.unbuyable > 0`)，直接判为不可靠；
+    2. 否则无活跃线报默认可靠；有活跃线报时来源可靠 (`reliability_score >= 20`) 或价格可靠 (`price_is_reliable=True`) 任一满足即可靠。
+    """
     if not isinstance(doc, dict):
+        return False
+    if _has_unbuyable_feedback(doc):
         return False
     deal_info = doc.get("deal_info")
     if not isinstance(deal_info, dict) or deal_info.get("is_deal_tip") is not True:
@@ -123,25 +138,163 @@ def is_product_reliable(doc: Optional[Dict[str, Any]]) -> bool:
 def reliable_product_mongo_filter() -> Dict[str, Any]:
     """与 `is_product_reliable(doc) is True` 严格等价的 MongoDB 查询过滤条件。"""
     return {
+        "$nor": [{"user_stats.unbuyable": {"$gt": 0}}],
         "$or": [
             {"deal_info.is_deal_tip": {"$ne": True}},
             {"deal_info.reliability_score": {"$gte": RELIABLE_SCORE_THRESHOLD}},
             {"deal_info.price_is_reliable": True},
-        ]
+        ],
     }
 
 
 def unreliable_product_mongo_filter() -> Dict[str, Any]:
     """与 `is_product_reliable(doc) is False` 严格等价的 MongoDB 查询过滤条件。"""
     return {
-        "deal_info.is_deal_tip": True,
-        "deal_info.price_is_reliable": {"$ne": True},
         "$or": [
-            {"deal_info.reliability_score": {"$lt": RELIABLE_SCORE_THRESHOLD}},
-            {"deal_info.reliability_score": {"$exists": False}},
-            {"deal_info.reliability_score": None},
-        ],
+            {"user_stats.unbuyable": {"$gt": 0}},
+            {
+                "deal_info.is_deal_tip": True,
+                "deal_info.price_is_reliable": {"$ne": True},
+                "$or": [
+                    {"deal_info.reliability_score": {"$lt": RELIABLE_SCORE_THRESHOLD}},
+                    {"deal_info.reliability_score": {"$exists": False}},
+                    {"deal_info.reliability_score": None},
+                ],
+            },
+        ]
     }
+
+
+_REPEAT_PRICE_HIGHLIGHT_RE = re.compile(
+    r"^(?:(?:仅需?|到手|实付|现价|特惠|折后|券后|低至|参考价?|总价)\s*)?[¥￥]?\d+(?:\.\d+)?\s*[元块]$"
+)
+_BANNED_UNIT_HIGHLIGHT_RE = re.compile(
+    r"^\d+(?:\.\d+)?\s*[元块]\s*/\s*(?:\d*\s*(?:g|克|ml|毫升)|百[克升]|张|抽)$",
+    re.IGNORECASE,
+)
+
+
+def strip_redundant_card_highlight(raw_val: Any) -> str:
+    """剔除只复读总价的废话亮点（如 `到手41.9元`）及反直觉微观单位（如 `元/张`、`元/100g`），完整保留 `0.67元/包` 等直观单价。"""
+    if not isinstance(raw_val, str):
+        return ""
+    text = raw_val.strip()
+    if not text:
+        return ""
+    if _REPEAT_PRICE_HIGHLIGHT_RE.fullmatch(text) or _BANNED_UNIT_HIGHLIGHT_RE.fullmatch(text):
+        return ""
+    return text
+
+
+def _fmt_card_amount(val: float) -> str:
+    rounded = round(float(val), 2)
+    if abs(rounded - round(rounded)) <= 1e-6:
+        return str(int(round(rounded)))
+    return f"{rounded:.2f}".rstrip("0").rstrip(".")
+
+
+def _extract_card_trust_note(mall_name: Any, sales_tip: Any) -> str:
+    """提取至多 1 条克制客观的信任背书（优先官方旗舰/超市/自营，否则仅展示万级及以上爆款销量）。"""
+    mall = str(mall_name or "").strip()
+    if mall:
+        if "天猫超市" in mall:
+            return "天猫超市"
+        if "京东自营" in mall:
+            return "京东自营"
+        if "自营" in mall:
+            return mall if len(mall) <= 7 else "官方自营"
+        if "旗舰店" in mall:
+            return mall if len(mall) <= 7 else ("官方旗舰" if "官方" in mall else "品牌旗舰")
+        if "官方" in mall:
+            return mall if len(mall) <= 7 else "官方好店"
+
+    sales_raw = str(sales_tip or "").strip()
+    if not sales_raw or sales_raw == "0":
+        return ""
+    cleaned = re.sub(r"^(?:已拼|已售)\s*", "", sales_raw)
+    if "万" in cleaned:
+        return cleaned if cleaned.startswith(("已", "月", "热", "年", "累")) else f"已售 {cleaned}"
+    if cleaned.isdigit():
+        num = int(cleaned)
+        if num >= 10000:
+            wan = f"{num / 10000:.1f}".rstrip("0").rstrip(".")
+            return f"已售 {wan}万+"
+    return ""
+
+
+def enrich_product_summary_value(item: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    统一卡片价值呈现规则（SSOT，好价列表与全网搜共用）：
+    - 主价始终采用稳妥官方价 `price`，前缀区分 `券后` / `特惠`；
+    - 保留 `0.67元/包` 等高冲击直观单位单价，剔除 `到手X元` 复读废话；
+    - 无单位单价时按 100 法则生成可控真实折扣/大券亮点（<100 突出几折/领券，>=100 突出直降额）；
+    - 仅在 `1.05~4.0x` 且省超 1 元时展示划线原价（超 4 倍虚标且有券时回退至 `price + coupon_amount`）。
+    """
+    if not isinstance(item, dict):
+        return item
+    out = dict(item)
+    try:
+        price = round(float(out.get("price") or 0.0), 2)
+    except (TypeError, ValueError):
+        price = 0.0
+    try:
+        orig_raw = round(float(out.get("original_price") or 0.0), 2)
+    except (TypeError, ValueError):
+        orig_raw = 0.0
+    try:
+        coupon = max(0.0, round(float(out.get("coupon_amount") or 0.0), 2))
+    except (TypeError, ValueError):
+        coupon = 0.0
+
+    compare_price = 0.0
+    if price > 0:
+        if orig_raw > price:
+            ratio = orig_raw / price
+            if 1.05 <= ratio <= 4.0 and (orig_raw - price) > 1.0:
+                compare_price = orig_raw
+            elif ratio > 4.0 and coupon > 1.0:
+                compare_price = round(price + coupon, 2)
+        elif coupon > 1.0:
+            compare_price = round(price + coupon, 2)
+
+    is_deal_tip = bool(out.get("is_deal_tip") is True)
+    clean_hl = strip_redundant_card_highlight(out.get("deal_highlight"))
+    highlight_badge = ""
+
+    if clean_hl:
+        if coupon >= 5.0 and "券" not in clean_hl:
+            clean_hl = f"{clean_hl} · 券减¥{_fmt_card_amount(coupon)}"
+        highlight_badge = "线报" if is_deal_tip else ("隐藏券" if coupon >= 5.0 else "单价省")
+    elif price > 0 and compare_price > price:
+        saved = round(compare_price - price, 2)
+        ratio_disc = price / compare_price
+        if ratio_disc <= 0.85 or saved >= 10.0:
+            disc = round(ratio_disc * 10.0, 1)
+            if price < 100.0 and 1.0 <= disc <= 9.5:
+                disc_str = f"{_fmt_card_amount(disc)}折"
+                if coupon >= 3.0:
+                    clean_hl = f"{disc_str} · 领¥{_fmt_card_amount(coupon)}券"
+                    highlight_badge = "隐藏券"
+                else:
+                    clean_hl = f"{disc_str} · 省¥{_fmt_card_amount(saved)}"
+                    highlight_badge = "直降"
+            else:
+                if coupon >= 10.0 and abs(coupon - saved) <= 1.0:
+                    clean_hl = f"领券直降 ¥{_fmt_card_amount(coupon)}"
+                    highlight_badge = "隐藏券"
+                elif coupon >= 10.0:
+                    clean_hl = f"直降¥{_fmt_card_amount(saved)} · 领¥{_fmt_card_amount(coupon)}券"
+                    highlight_badge = "隐藏券"
+                else:
+                    clean_hl = f"直降立省 ¥{_fmt_card_amount(saved)}"
+                    highlight_badge = "直降"
+
+    out["deal_highlight"] = clean_hl
+    out["highlight_badge"] = highlight_badge
+    out["compare_price"] = compare_price
+    out["price_label"] = "券后" if coupon > 0 else "特惠"
+    out["trust_note"] = _extract_card_trust_note(out.get("mall_name"), out.get("sales_tip"))
+    return out
 
 
 _TB_CURRENCY_OR_EMOJI_CHARS = r"￥¥$€₴£¢💲🗝🔑🔐"
