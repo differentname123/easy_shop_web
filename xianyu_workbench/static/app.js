@@ -145,13 +145,15 @@ createApp({
     const activeChannelCode = ref('xianyu');
     const channelBusy = ref('');
     const reconcilePreviewLoading = ref(false);
-    const sellingFilter = ref('online'); // online | has_msg | downshelf | abnormal
+    const sellingFilter = ref('online'); // online | has_msg | sold | downshelf | abnormal
     const sellingData = ref({
       online_items: [],
+      sold_items: [],
       abnormal_items: [],
       downshelf_items: [],
       publications: {},
       online_count: 0,
+      sold_count: 0,
       abnormal_count: 0,
       downshelf_count: 0,
       off_promotion_alert_count: 0,
@@ -662,10 +664,12 @@ createApp({
       prevActiveJobIds = new Set();
       sellingData.value = {
         online_items: [],
+        sold_items: [],
         abnormal_items: [],
         downshelf_items: [],
         publications: {},
         online_count: 0,
+        sold_count: 0,
         abnormal_count: 0,
         downshelf_count: 0,
         off_promotion_alert_count: 0,
@@ -1283,7 +1287,7 @@ createApp({
     }
 
     function _syncItemAutoReplyInState(itemId, enabled) {
-      for (const bucket of ['online_items', 'downshelf_items', 'abnormal_items']) {
+      for (const bucket of ['online_items', 'sold_items', 'downshelf_items', 'abnormal_items']) {
         const list = sellingData.value[bucket] || [];
         for (const row of list) {
           if (row && row.item_id === itemId) row.auto_reply_enabled = enabled;

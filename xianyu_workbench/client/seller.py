@@ -127,22 +127,31 @@ def check_login_status(
         return _build_lock_timeout_result(user_data_dir, e.timeout_sec, action="check_login_status")
 
 
-def _status_code_to_label(status_code: Any) -> Tuple[bool, str]:
+def _classify_item_status(status_code: Any) -> Tuple[str, bool, str]:
     """
-    根据闲鱼底层 `itemStatus` 判定商品是否真正正常在售：
-      - `0`  -> (True, "在售(正常)")
-      - `<0` -> (False, "已被下架/删除")  # 如 -9：虽残留在「在售」列表，但实际已被下架或删除
-      - `1`  -> (False, "已售出/已下架")
+    根据闲鱼底层 `itemStatus` 分类商品生命周期状态：
+      - `0`  -> ("online", True, "在售(正常)")
+      - `1`  -> ("sold", False, "已卖出")
+      - `<0` -> ("abnormal", False, "已被下架/删除(status=...)")  # 如 -9：虽残留在列表，实则被平台下架或删除
+      - 其他 -> ("abnormal", False, "非在售/未知状态(...)")
     """
     try:
         code = int(status_code)
     except (TypeError, ValueError):
-        return False, f"未知状态({status_code})"
+        return "abnormal", False, f"未知状态({status_code})"
     if code == 0:
-        return True, "在售(正常)"
+        return "online", True, "在售(正常)"
+    if code == 1:
+        return "sold", False, "已卖出"
     if code < 0:
-        return False, f"已被下架/删除(status={code})"
-    return False, f"非在售(status={code})"
+        return "abnormal", False, f"已被下架/删除(status={code})"
+    return "abnormal", False, f"非在售(status={code})"
+
+
+def _status_code_to_label(status_code: Any) -> Tuple[bool, str]:
+    """兼容接口：返回 `(is_online, status_label)`。"""
+    _, is_online, label = _classify_item_status(status_code)
+    return is_online, label
 
 
 # ==============================================================================
@@ -331,6 +340,7 @@ def _get_selling_items_on_page(
         }
 
     online_items: List[Dict[str, Any]] = []
+    sold_items: List[Dict[str, Any]] = []
     abnormal_items: List[Dict[str, Any]] = []
     seen_ids = set()
     online_id_set = set()
@@ -350,7 +360,7 @@ def _get_selling_items_on_page(
                 want_text = str((r3_tags[0].get("data") or {}).get("content") or "")
 
             raw_status = cd.get("itemStatus")
-            is_online, status_label = _status_code_to_label(raw_status)
+            bucket, is_online, status_label = _classify_item_status(raw_status)
             title_str = str(cd.get("title") or dp.get("title") or "")
             price_str = str((cd.get("priceInfo") or {}).get("price") or dp.get("soldPrice") or "")
 
@@ -367,12 +377,17 @@ def _get_selling_items_on_page(
                 "pic_url": str((cd.get("picInfo") or {}).get("picUrl") or dp.get("picUrl") or ""),
                 "item_url": f"{GOOFISH_HOME_URL}/item?id={item_id}",
             }
-            if is_online:
+            if bucket == "online":
                 online_items.append(item_entry)
                 online_id_set.add(item_id)
                 logger.info(
                     f"   🟢 [在售正常] item_id={item_id} | ¥{price_str} | "
                     f"热度={want_text or '暂无'} | 标题={title_str[:28]}"
+                )
+            elif bucket == "sold":
+                sold_items.append(item_entry)
+                logger.info(
+                    f"   ✅ [已卖出] item_id={item_id} | ¥{price_str} | 标题={title_str[:28]}"
                 )
             else:
                 abnormal_items.append(item_entry)
@@ -381,7 +396,7 @@ def _get_selling_items_on_page(
                     f"¥{price_str} | 标题={title_str[:28]}"
                 )
 
-    if len(online_items) + len(abnormal_items) == 0:
+    if len(online_items) + len(sold_items) + len(abnormal_items) == 0:
         expected_hint = max(int(group_summary.get("在售") or 0), int(dom_baobei_count or 0))
         if expected_hint > 0:
             msg = f"闲鱼页面显示共有 {expected_hint} 件商品但解析结果为 0 条，已中止同步以防误判在售为0件"
@@ -404,8 +419,10 @@ def _get_selling_items_on_page(
         "nick": nick,
         "group_counts": group_summary,
         "online_count": len(online_items),
+        "sold_count": len(sold_items),
         "abnormal_count": len(abnormal_items),
         "online_items": online_items,
+        "sold_items": sold_items,
         "abnormal_items": abnormal_items,
     }
 
@@ -424,7 +441,7 @@ def _get_selling_items_on_page(
     elapsed = time.monotonic() - t0
     logger.info(
         f"[在售查询/完成] ✅ 账号={nick or unb} ({tag}) | "
-        f"正常在售={len(online_items)}件 | 异常残留={len(abnormal_items)}件 | "
+        f"正常在售={len(online_items)}件 | 已卖出={len(sold_items)}件 | 异常残留={len(abnormal_items)}件 | "
         f"分组统计={group_summary} | 总耗时={elapsed:.2f}s"
     )
     return result
@@ -440,10 +457,11 @@ def get_selling_items(
     lock_scope: str = "global",
 ) -> Dict[str, Any]:
     """
-    获取当前账号在闲鱼上的商品在售状态（精准区分 `itemStatus == 0` 真正正常在售 与 `itemStatus != 0` 被平台下架/删除）：
+    获取当前账号在闲鱼上的商品在售状态（精准区分 `itemStatus == 0` 在售、`itemStatus == 1` 已卖出 与 其他异常残留）：
       - 若账号已掉线，立即打印醒目告警并返回 `{"ok": False, "is_offline": True, "error_code": "ACCOUNT_OFFLINE", ...}`
       - `online_items`    : `itemStatus == 0` 真正正常在架售卖的商品列表
-      - `abnormal_items`  : 虽在「在售」标签页内但 `itemStatus != 0`（如 `-9` 已被平台下架/删除）的异常商品列表
+      - `sold_items`      : `itemStatus == 1` 已卖出商品列表
+      - `abnormal_items`  : 虽在页面列表内但状态为被平台下架/删除/未知异常（如 `-9`）的商品列表
     若额外传入 `expected_item_ids`（你记录的已上架商品 ID 列表），还会返回：
       - `online_item_ids`          : 仍正常在售的商品 ID
       - `missing_or_downshelf_ids` : 已被下架/删除或不在售的商品 ID

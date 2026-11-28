@@ -415,6 +415,11 @@ class ChannelService:
         raw_items = self.repo.list_channel_items(owner, channel_code)
         decorated = self._decorate_channel_items(owner, raw_items, channel_code=channel_code)
         online_items = [x for x in decorated if x["status"] == "online"]
+        sold_items = sorted(
+            (x for x in decorated if x["status"] == "sold"),
+            key=lambda x: x.get("last_message_at") or x.get("last_synced_at") or "",
+            reverse=True,
+        )
         abnormal_items = [x for x in decorated if x["status"] == "abnormal"]
         downshelf_items = sorted(
             (x for x in decorated if x["status"] == "downshelf"),
@@ -429,10 +434,12 @@ class ChannelService:
         total_unread_messages = sum(int(item.get("unread_message_count") or 0) for item in decorated)
         return {
             "online_items": online_items,
+            "sold_items": sold_items,
             "abnormal_items": abnormal_items,
             "downshelf_items": downshelf_items,
             "publications": self._derive_publications(decorated),
             "online_count": len(online_items),
+            "sold_count": len(sold_items),
             "abnormal_count": len(abnormal_items),
             "downshelf_count": len(downshelf_items),
             "off_promotion_alert_count": off_promotion_count,
@@ -517,6 +524,7 @@ class ChannelService:
                 "last_checked_at": _iso_utc(doc.get("last_checked_at")),
                 **self._live_im_fields(owner, adapter, doc),
                 "online_count": enriched["online_count"],
+                "sold_count": enriched["sold_count"],
                 "abnormal_count": enriched["abnormal_count"],
                 "downshelf_count": enriched["downshelf_count"],
                 "off_promotion_alert_count": enriched["off_promotion_alert_count"],
@@ -663,6 +671,7 @@ class ChannelService:
             owner,
             adapter.channel_code,
             online_items=res.online_items,
+            sold_items=getattr(res, "sold_items", []),
             abnormal_items=res.abnormal_items,
             group_counts=res.group_counts,
             synced_at=now,
@@ -697,7 +706,7 @@ class ChannelService:
     ) -> Dict[str, Any]:
         adapter = self._adapter(channel_code)
         eff = str(status or "all").strip().lower()
-        if eff not in ("all", "online", "downshelf", "abnormal"):
+        if eff not in ("all", "online", "sold", "downshelf", "abnormal"):
             raise HTTPException(status_code=400, detail=f"不支持的渠道商品状态: {eff}")
         rows, total = self.repo.list_channel_items_paged(
             owner,

@@ -631,6 +631,7 @@ class XianyuChannelAdapter(SellingChannel):
             error_code=err_code,
             message=msg,
             online_items=list(res.get("online_items") or []),
+            sold_items=list(res.get("sold_items") or []),
             abnormal_items=list(res.get("abnormal_items") or []),
             group_counts=dict(res.get("group_counts") or {}),
             synced_at=_now_iso(),

@@ -304,6 +304,7 @@ class _FakeChannelAdapter(SellingChannel):
         self.account_id = "unb_888999"
         self.nickname = "小王好价帮拍"
         self.online_items = []
+        self.sold_items = []
         self.abnormal_items = []
         self.shutdown_called = False
         self.cancelled_sessions = []
@@ -396,6 +397,7 @@ class _FakeChannelAdapter(SellingChannel):
             account_id=self.account_id,
             nickname=self.nickname,
             online_items=list(self.online_items),
+            sold_items=list(self.sold_items),
             abnormal_items=list(self.abnormal_items),
             group_counts={"在售": len(self.online_items)},
             synced_at="2026-11-27T10:01:00Z",
@@ -2585,6 +2587,7 @@ def test_sync_fail_closed_preserves_snapshot_and_handles_personal_dom(tmp_path, 
                         "cardList": [
                             {"cardData": {"id": "111", "itemStatus": 0, "title": "正常商品A", "priceInfo": {"price": "19.9"}}},
                             {"cardData": {"id": "222", "itemStatus": 1, "title": "已售出B", "priceInfo": {"price": "0.01"}}},
+                            {"cardData": {"id": "333", "itemStatus": -9, "title": "被平台下架C", "priceInfo": {"price": "9.90"}}},
                         ],
                     },
                 }
@@ -2612,13 +2615,18 @@ def test_sync_fail_closed_preserves_snapshot_and_handles_personal_dom(tmp_path, 
     monkeypatch.setattr(seller, "_verify_account_online", lambda ctx, pg, trk, d, task_name="": "u_422")
     ctx = _FakeContext()
 
-    # 1. 新版 /personal 无「在售」Tab 时直接抓取初始包，绝不 clear() 清零
+    # 1. 新版 /personal 无「在售」Tab 时直接抓取初始包，且精确区分 在售(0) / 已卖出(1) / 异常(-9)
     pg1 = _FakePage("personal_no_tab")
     r1 = seller._get_selling_items_on_page(ctx, pg1, {"display_name": "清和愿ovo"}, user_data_dir="u1")
     assert r1["ok"] is True
     assert r1["online_count"] == 1
     assert r1["online_items"][0]["item_id"] == "111"
+    assert r1["sold_count"] == 1
+    assert r1["sold_items"][0]["item_id"] == "222"
+    assert r1["sold_items"][0]["status_label"] == "已卖出"
     assert r1["abnormal_count"] == 1
+    assert r1["abnormal_items"][0]["item_id"] == "333"
+    assert "已被下架/删除" in r1["abnormal_items"][0]["status_label"]
 
     # 2. 未抓到任何 mtop.idle.web.xyh.item.list 响应 -> Fail-Closed 报错而非返回 0 件
     pg2 = _FakePage("empty_packets")
@@ -2823,7 +2831,7 @@ def test_channel_items_granularity_downshelf_republish_and_legacy_migration(tmp_
         assert dw_list["total"] == 1
         assert dw_list["items"][0]["external_item_id"] == first_pub_id
         assert dw_list["items"][0]["linked_listing_id"] == "xyl_gran_1"
-        assert dw_list["counts"] == {"online": 1, "abnormal": 0, "downshelf": 1, "total": 2}
+        assert dw_list["counts"] == {"online": 1, "sold": 0, "abnormal": 0, "downshelf": 1, "total": 2}
 
         detail_res = client.get(f"/api/channels/xianyu/items/{first_pub_id}").json()["data"]
         assert detail_res["status"] == "downshelf"
@@ -2868,6 +2876,44 @@ def test_channel_items_granularity_downshelf_republish_and_legacy_migration(tmp_
         assert ext_back["downshelved_at"] is None
         assert ext_back["custom_reply_note"] == "外部商品专属备注"
 
+        # 5b. 已卖出商品 (item_status=1) 独立归为 sold 不标红警，消失后也不降级为 downshelf，且可修复历史误标异常数据
+        adapter.sold_items = [
+            {
+                "item_id": "xy_sold_real_1",
+                "title": "卖出去的好东西",
+                "price": "19.90",
+                "item_status": 1,
+                "is_online": False,
+                "status_label": "已卖出",
+                "item_url": "https://www.goofish.com/item?id=xy_sold_real_1",
+            }
+        ]
+        _wait_job(client, "xianyu", client.post("/api/channels/xianyu/sync").json()["data"]["job"]["job_id"])
+        sold_res = client.get("/api/channels/xianyu/items?status=sold").json()["data"]
+        assert sold_res["total"] == 1
+        assert sold_res["items"][0]["external_item_id"] == "xy_sold_real_1"
+        assert sold_res["items"][0]["status"] == "sold"
+        assert sold_res["counts"]["sold"] == 1
+        assert sold_res["counts"]["abnormal"] == 0
+        selling_with_sold = client.get("/api/channels/xianyu/selling").json()["data"]
+        assert selling_with_sold["sold_count"] == 1
+        assert selling_with_sold["abnormal_count"] == 0
+
+        # 当已卖出记录以后不再出现在个人列表里时，保持 sold 状态不误改为 downshelf
+        adapter.sold_items = []
+        _wait_job(client, "xianyu", client.post("/api/channels/xianyu/sync").json()["data"]["job"]["job_id"])
+        assert repo.get_channel_item("gran_u", "xianyu", "xy_sold_real_1")["status"] == "sold"
+
+        # 模拟历史上被错标为 abnormal 且 item_status=1 的库内旧记录，调用 normalize_sold_channel_items 自动纠偏
+        db.cols["xy_channel_items"].update_one(
+            {"owner": "gran_u", "channel": "xianyu", "external_item_id": "xy_sold_real_1"},
+            {"$set": {"status": "abnormal", "status_label": "非在售(status=1)", "item_status": 1}},
+        )
+        assert repo.normalize_sold_channel_items() == 1
+        healed = repo.get_channel_item("gran_u", "xianyu", "xy_sold_real_1")
+        assert healed["status"] == "sold"
+        assert healed["status_label"] == "已卖出"
+
         # 5. 验证链接不存在商品返回 404
         assert client.post(
             "/api/channels/xianyu/selling/non_existent_999/link",
@@ -2899,12 +2945,20 @@ def test_channel_items_granularity_downshelf_republish_and_legacy_migration(tmp_
         "abnormal_items": [
             {
                 "item_id": "leg_abn_1",
-                "title": "遗留异常商品",
+                "title": "遗留真异常商品",
                 "price": "0.01",
+                "item_status": -9,
+                "is_online": False,
+                "status_label": "已被下架/删除(status=-9)",
+            },
+            {
+                "item_id": "leg_sold_from_abn",
+                "title": "遗留误标已卖出商品",
+                "price": "9.90",
                 "item_status": 1,
                 "is_online": False,
                 "status_label": "非在售(status=1)",
-            }
+            },
         ],
         "manual_links": {"leg_on_1": "xyl_leg_1"},
         "publications": {
@@ -2932,9 +2986,10 @@ def test_channel_items_granularity_downshelf_republish_and_legacy_migration(tmp_
     for blob_key in ("online_items", "abnormal_items", "manual_links", "publications"):
         assert blob_key not in cleaned_legacy
     leg_items = {x["external_item_id"]: x for x in repo.list_channel_items("legacy_u", "xianyu")}
-    assert set(leg_items.keys()) == {"leg_on_1", "leg_abn_1", "leg_dw_1"}
+    assert set(leg_items.keys()) == {"leg_on_1", "leg_abn_1", "leg_sold_from_abn", "leg_dw_1"}
     assert leg_items["leg_on_1"]["status"] == "online" and leg_items["leg_on_1"]["listing_id"] == "xyl_leg_1"
     assert leg_items["leg_abn_1"]["status"] == "abnormal" and leg_items["leg_abn_1"]["listing_id"] == ""
+    assert leg_items["leg_sold_from_abn"]["status"] == "sold" and leg_items["leg_sold_from_abn"]["status_label"] == "已卖出"
     assert leg_items["leg_dw_1"]["status"] == "downshelf" and leg_items["leg_dw_1"]["listing_id"] == "xyl_leg_old"
     assert leg_items["leg_dw_1"]["downshelved_at"] is not None
 

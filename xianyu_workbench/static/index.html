@@ -1402,7 +1402,7 @@
             </button>
           </div>
 
-          <div v-if="!activeChannel.bound && sellingData.online_items.length === 0 && sellingData.abnormal_items.length === 0 && (sellingData.downshelf_items || []).length === 0" class="empty-state">
+          <div v-if="!activeChannel.bound && sellingData.online_items.length === 0 && (sellingData.sold_items || []).length === 0 && sellingData.abnormal_items.length === 0 && (sellingData.downshelf_items || []).length === 0" class="empty-state">
             <p>绑定{{ activeChannel.name }}账号后，可后台上下架商品、同步选品库、管理买家咨询与自动回复</p>
             <button class="btn btn-primary" @click="startQrLogin(activeChannelCode)">立即扫码绑定</button>
           </div>
@@ -1418,6 +1418,9 @@
                 @click="sellingFilter = 'has_msg'"
               >
                 有咨询 ({{ hasMsgSellingItems.length }})<span v-if="sellingData.total_unread_messages > 0" class="im-badge">{{ sellingData.total_unread_messages }}</span>
+              </button>
+              <button class="btn btn-xs" :class="sellingFilter === 'sold' ? 'btn-dark' : 'btn-soft'" @click="sellingFilter = 'sold'">
+                已卖出 ({{ sellingData.sold_count || (sellingData.sold_items || []).length || 0 }})
               </button>
               <button class="btn btn-xs" :class="sellingFilter === 'downshelf' ? 'btn-dark' : 'btn-soft'" @click="sellingFilter = 'downshelf'">
                 已下架 ({{ sellingData.downshelf_count || (sellingData.downshelf_items || []).length || 0 }})
@@ -1500,22 +1503,29 @@
               </div>
             </template>
 
-            <!-- 已下架保留历史记录 -->
-            <template v-else-if="sellingFilter === 'downshelf'">
-              <div v-for="dw in (sellingData.downshelf_items || [])" :key="'dw_' + dw.item_id" class="card">
+            <!-- 已卖出 / 已下架保留历史记录 -->
+            <template v-else-if="sellingFilter === 'downshelf' || sellingFilter === 'sold'">
+              <div
+                v-for="dw in (sellingFilter === 'sold' ? (sellingData.sold_items || []) : (sellingData.downshelf_items || []))"
+                :key="(sellingFilter === 'sold' ? 'sl_' : 'dw_') + dw.item_id"
+                class="card"
+              >
                 <div class="prod-row">
                   <img class="thumb thumb-sm" :src="dw.pic_url || ''" alt="" />
                   <div class="prod-meta">
                     <div class="prod-title">{{ dw.title || ('商品 ' + dw.item_id) }}</div>
                     <div class="price-row">
                       <span v-if="dw.price" class="price-main"><small>¥</small>{{ dw.price }}</span>
-                      <span class="pill pill-gray">已下架</span>
+                      <span class="pill" :class="dw.status === 'sold' ? 'pill-green' : 'pill-gray'">
+                        {{ dw.status === 'sold' ? (dw.status_label || '已卖出') : '已下架' }}
+                      </span>
                       <span v-if="dw.link_mode === 'removed'" class="pill pill-amber">已从选品库移出</span>
                       <span v-else-if="dw.off_promotion_alert" class="pill pill-red">上游源已失效</span>
                     </div>
                     <div style="font-size: 12px; color: var(--muted);">
                       ID: {{ dw.item_id }}
-                      <span v-if="dw.downshelved_at"> · 下架于 {{ formatTime(dw.downshelved_at) }}</span>
+                      <span v-if="dw.status !== 'sold' && dw.downshelved_at"> · 下架于 {{ formatTime(dw.downshelved_at) }}</span>
+                      <span v-else-if="dw.status === 'sold' && dw.last_synced_at"> · 同步于 {{ formatTime(dw.last_synced_at) }}</span>
                       <span v-if="dw.linked_listing_title"> · 选品：{{ dw.linked_listing_title.slice(0, 14) }}</span>
                     </div>
                   </div>
@@ -1556,8 +1566,11 @@
                   <button class="btn btn-soft btn-sm btn-icon-more" title="更多操作" @click="openItemActionSheet(dw)">⋯</button>
                 </div>
               </div>
-              <div v-if="(sellingData.downshelf_items || []).length === 0" class="empty-state">
-                <p>暂无已下架商品记录</p>
+              <div
+                v-if="(sellingFilter === 'sold' ? (sellingData.sold_items || []).length : (sellingData.downshelf_items || []).length) === 0"
+                class="empty-state"
+              >
+                <p>{{ sellingFilter === 'sold' ? '暂无已卖出商品记录' : '暂无已下架商品记录' }}</p>
               </div>
             </template>
 
@@ -1680,6 +1693,7 @@
 
           <div style="font-size: 12px; color: var(--muted); margin-bottom: 12px;">
             在售 {{ ch.online_count || 0 }} 件
+            <span v-if="ch.sold_count"> · 已卖出 {{ ch.sold_count }} 件</span>
             <span v-if="ch.abnormal_count"> · 异常 {{ ch.abnormal_count }} 件</span>
             <span v-if="ch.off_promotion_alert_count" style="color: var(--red);"> · 上游失效预警 {{ ch.off_promotion_alert_count }} 件</span>
             <span v-if="ch.last_checked_at"> · 检测于 {{ formatTime(ch.last_checked_at) }}</span>

@@ -448,7 +448,7 @@ def create_app(
     def list_channel_items(
         channel: str,
         request: Request,
-        status: str = Query("all", pattern="^(all|online|downshelf|abnormal)$"),
+        status: str = Query("all", pattern="^(all|online|sold|downshelf|abnormal)$"),
         page: int = Query(1, ge=1, le=500),
         page_size: int = Query(50, ge=1, le=100),
     ):

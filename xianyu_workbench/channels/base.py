@@ -65,6 +65,7 @@ class ChannelSyncResult:
     error_code: str = ""
     message: str = ""
     online_items: List[Dict[str, Any]] = field(default_factory=list)
+    sold_items: List[Dict[str, Any]] = field(default_factory=list)
     abnormal_items: List[Dict[str, Any]] = field(default_factory=list)
     group_counts: Dict[str, int] = field(default_factory=dict)
     synced_at: str = ""

@@ -145,6 +145,7 @@ class WorkbenchRepository:
             self.auto_reply_logs_col.create_index([("owner", 1), ("channel", 1), ("cid", 1), ("trigger_message_id", 1)])
             self._indexes_ready = True
             self.migrate_legacy_channel_docs()
+            self.normalize_sold_channel_items()
             return True
         except Exception:
             return False
@@ -479,9 +480,10 @@ class WorkbenchRepository:
         synced_dt = _parse_utc_dt(doc.get("synced_at"))
         handled_ext_ids = set()
 
-        for target_status, is_online, entries in (
-            ("online", True, doc.get("online_items") or []),
-            ("abnormal", False, doc.get("abnormal_items") or []),
+        for raw_target, entries in (
+            ("online", doc.get("online_items") or []),
+            ("sold", doc.get("sold_items") or []),
+            ("abnormal", doc.get("abnormal_items") or []),
         ):
             for idx, entry in enumerate(entries):
                 if not isinstance(entry, dict):
@@ -490,6 +492,7 @@ class WorkbenchRepository:
                 if not ext_id or ext_id in handled_ext_ids:
                     continue
                 handled_ext_ids.add(ext_id)
+                target_status, is_online, status_label = self._resolve_sync_entry_status(raw_target, entry)
                 pub_lid, pub_rec = pub_by_ext.get(ext_id, ("", {}))
                 manual_lid = str(manual_links.get(ext_id) or "").strip()
                 resolved_lid = manual_lid or pub_lid
@@ -506,7 +509,7 @@ class WorkbenchRepository:
                             "status": target_status,
                             "is_online": is_online,
                             "item_status": entry.get("item_status"),
-                            "status_label": str(entry.get("status_label") or ""),
+                            "status_label": status_label,
                             "title": str(entry.get("title") or ""),
                             "price": str(entry.get("price") or ""),
                             "post_info": str(entry.get("post_info") or ""),
@@ -664,6 +667,33 @@ class WorkbenchRepository:
     # =========================================================================
     # 渠道商品实体仓储 (xy_channel_items: 每件渠道商品独立文档，下架改状态不删记录)
     # =========================================================================
+    @staticmethod
+    def _resolve_sync_entry_status(raw_target: str, entry: Dict[str, Any]) -> Tuple[str, bool, str]:
+        if raw_target == "online":
+            return "online", True, str(entry.get("status_label") or "在售(正常)")
+        raw_code = entry.get("item_status")
+        is_sold_code = not isinstance(raw_code, bool) and str(raw_code).strip() == "1"
+        if raw_target == "sold" or (raw_target == "abnormal" and is_sold_code):
+            return "sold", False, "已卖出"
+        return "abnormal", False, str(entry.get("status_label") or "异常状态")
+
+    def normalize_sold_channel_items(self) -> int:
+        """将历史上误标为 abnormal 且 item_status == 1（已卖出）的记录纠正为标准 sold 状态。"""
+        if self.db is None:
+            return 0
+        res = self.channel_items_col.update_many(
+            {"status": "abnormal", "item_status": {"$in": [1, "1"]}},
+            {
+                "$set": {
+                    "status": "sold",
+                    "is_online": False,
+                    "status_label": "已卖出",
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            },
+        )
+        return int(getattr(res, "modified_count", 0) or 0)
+
     def _upsert_channel_item(
         self,
         owner: str,
@@ -761,7 +791,7 @@ class WorkbenchRepository:
         if eff and eff != "all":
             query["status"] = eff
         else:
-            query["status"] = {"$in": ["online", "abnormal", "downshelf"]}
+            query["status"] = {"$in": ["online", "sold", "abnormal", "downshelf"]}
 
         sort_spec = (
             [("downshelved_at", -1), ("updated_at", -1)]
@@ -789,7 +819,7 @@ class WorkbenchRepository:
         if eff and eff != "all":
             query["status"] = eff
         else:
-            query["status"] = {"$in": ["online", "abnormal", "downshelf"]}
+            query["status"] = {"$in": ["online", "sold", "abnormal", "downshelf"]}
 
         safe_page = max(1, int(page or 1))
         safe_size = max(1, min(100, int(page_size or 50)))
@@ -814,12 +844,12 @@ class WorkbenchRepository:
 
     def get_channel_item_counts(self, owner: str, channel: str) -> Dict[str, int]:
         self.ensure_indexes()
-        counts = {"online": 0, "abnormal": 0, "downshelf": 0}
+        counts = {"online": 0, "sold": 0, "abnormal": 0, "downshelf": 0}
         cursor = self.channel_items_col.find(
             {
                 "owner": str(owner or "").strip(),
                 "channel": str(channel or "").strip().lower(),
-                "status": {"$in": ["online", "abnormal", "downshelf"]},
+                "status": {"$in": ["online", "sold", "abnormal", "downshelf"]},
             },
             {"_id": 0, "status": 1},
         )
@@ -829,7 +859,7 @@ class WorkbenchRepository:
             st = str(doc.get("status") or "").strip().lower()
             if st in counts:
                 counts[st] += 1
-        counts["total"] = counts["online"] + counts["abnormal"] + counts["downshelf"]
+        counts["total"] = counts["online"] + counts["sold"] + counts["abnormal"] + counts["downshelf"]
         return counts
 
     def upsert_channel_selling(
@@ -839,6 +869,7 @@ class WorkbenchRepository:
         *,
         online_items: List[Dict[str, Any]],
         abnormal_items: List[Dict[str, Any]],
+        sold_items: Optional[List[Dict[str, Any]]] = None,
         group_counts: Dict[str, int],
         synced_at: datetime,
     ) -> Dict[str, Any]:
@@ -857,9 +888,10 @@ class WorkbenchRepository:
 
         seen_ids: List[str] = []
         seen_set = set()
-        for target_status, is_online, entries in (
-            ("online", True, online_items or []),
-            ("abnormal", False, abnormal_items or []),
+        for raw_target, entries in (
+            ("online", online_items or []),
+            ("sold", sold_items or []),
+            ("abnormal", abnormal_items or []),
         ):
             for idx, raw_entry in enumerate(entries):
                 if not isinstance(raw_entry, dict):
@@ -869,13 +901,12 @@ class WorkbenchRepository:
                     continue
                 seen_set.add(ext_id)
                 seen_ids.append(ext_id)
+                target_status, is_online, status_label = self._resolve_sync_entry_status(raw_target, raw_entry)
                 set_fields: Dict[str, Any] = {
                     "status": target_status,
                     "is_online": is_online,
                     "item_status": raw_entry.get("item_status"),
-                    "status_label": str(
-                        raw_entry.get("status_label") or ("在售(正常)" if is_online else "异常状态")
-                    ),
+                    "status_label": status_label,
                     "title": str(raw_entry.get("title") or ""),
                     "price": str(raw_entry.get("price") or ""),
                     "post_info": str(raw_entry.get("post_info") or ""),
