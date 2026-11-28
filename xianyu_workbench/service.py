@@ -271,7 +271,8 @@ class WorkbenchService:
         for fav in fav_docs:
             plat = normalize_platform(fav.get("platform"))
             pid = clean_id(fav.get("product_id"))
-            if not plat or not pid or listing_map.get((plat, pid)) is not None:
+            existing_lst = listing_map.get((plat, pid))
+            if not plat or not pid or (existing_lst is not None and _normalize_status(existing_lst.get("status")) != "dismissed"):
                 continue
 
             prod = prod_map.get((plat, pid))
@@ -301,6 +302,7 @@ class WorkbenchService:
                 "deal_highlight": str(di.get("card_highlight") or "").strip(),
                 "official_image_count": len(official_imgs),
                 "deal_image_count": len(deal_imgs),
+                "was_dismissed": existing_lst is not None,
                 "created_at": _iso_utc(fav.get("created_at")),
             })
 
@@ -379,7 +381,8 @@ class WorkbenchService:
         for ev in dedup_evals:
             plat = normalize_platform(ev.get("platform"))
             pid = clean_id(ev.get("product_id"))
-            if listing_map.get((plat, pid)) is not None:
+            existing_lst = listing_map.get((plat, pid))
+            if existing_lst is not None and _normalize_status(existing_lst.get("status")) != "dismissed":
                 continue
 
             prod = prod_map.get((plat, pid))
@@ -445,6 +448,7 @@ class WorkbenchService:
                 "cost_performance_ratio": ev.get("cost_performance_ratio"),
                 "final_winner": ev.get("final_winner"),
                 "llm_reason": str(cr.get("llm_reason") or "").strip(),
+                "was_dismissed": existing_lst is not None,
                 "evaluated_at": str(ev.get("evaluated_at") or ""),
                 "xianyu_ref": {
                     "item_id": xy_id,
@@ -691,54 +695,20 @@ class WorkbenchService:
             except Exception:
                 pass
 
-    def create_or_open_draft(
+    def _build_default_draft_material(
         self,
         owner: str,
+        plat: str,
+        pid: str,
+        prod: Optional[Dict[str, Any]],
+        ev: Optional[Dict[str, Any]],
         *,
-        platform: str,
-        product_id: str,
-        source_origin: str = "favorite",
-        auto_generate_copy: bool = True,
-    ) -> Dict[str, Any]:
-        plat = normalize_platform(platform)
-        pid = clean_id(product_id)
-        if not plat or not pid:
-            raise HTTPException(status_code=400, detail="请提供有效的 platform 和 product_id")
-
-        now = datetime.now(timezone.utc)
-        prod = self.repo.get_product_one(plat, pid)
-        ev = self.repo.find_best_evaluation_for_product(plat, pid)
-        existing = self.repo.get_listing_by_product(owner, plat, pid)
-        if existing is not None:
-            lid = existing["listing_id"]
-            updates: Dict[str, Any] = {}
-            if _normalize_status(existing.get("status")) == "dismissed":
-                updates["status"] = "draft"
-            token = ""
-            if auto_generate_copy and not str(existing.get("description") or "").strip():
-                token = self._claim_copy_slot(owner, lid)
-                if token:
-                    updates.update({
-                        "copy_status": "generating",
-                        "copy_error": "",
-                        "copy_gen_token": token,
-                    })
-            if updates:
-                updates["updated_at"] = now
-                try:
-                    existing = self.repo.update_listing_by_id(owner, lid, updates) or existing
-                except Exception:
-                    if token:
-                        self._release_copy_slot(owner, lid)
-                    raise
-                if token:
-                    self._submit_background_copy(owner, lid, token)
-            return self._hydrate_item(existing, prod, ev)
-
+        require_source: bool = False,
+    ) -> Tuple[str, List[Dict[str, str]], float]:
         user = self.repo.get_user(owner) or {}
         bound_uid = str(user.get("bound_shop_uid") or "").strip()
         fav = self.repo.find_favorite_one(bound_uid, plat, pid) if bound_uid else None
-        if prod is None and fav is None and ev is None:
+        if require_source and prod is None and fav is None and ev is None:
             raise HTTPException(status_code=404, detail="未在商品库、收藏夹或比价记录中找到该商品")
 
         snap = (fav or {}).get("snapshot") if isinstance((fav or {}).get("snapshot"), dict) else {}
@@ -773,6 +743,74 @@ class WorkbenchService:
             or str(snap.get("name") or "").strip()
             or str((ev or {}).get("name") or "").strip()
         )
+        return raw_title[:TITLE_MAX_LEN], default_images, default_price
+
+    def create_or_open_draft(
+        self,
+        owner: str,
+        *,
+        platform: str,
+        product_id: str,
+        source_origin: str = "favorite",
+        auto_generate_copy: bool = True,
+    ) -> Dict[str, Any]:
+        plat = normalize_platform(platform)
+        pid = clean_id(product_id)
+        if not plat or not pid:
+            raise HTTPException(status_code=400, detail="请提供有效的 platform 和 product_id")
+
+        now = datetime.now(timezone.utc)
+        prod = self.repo.get_product_one(plat, pid)
+        ev = self.repo.find_best_evaluation_for_product(plat, pid)
+        existing = self.repo.get_listing_by_product(owner, plat, pid)
+        if existing is not None:
+            lid = existing["listing_id"]
+            updates: Dict[str, Any] = {}
+            if _normalize_status(existing.get("status")) == "dismissed":
+                updates["status"] = "draft"
+                cur_imgs = existing.get("images") if isinstance(existing.get("images"), list) else []
+                cur_price = _positive_float(existing.get("price") if existing.get("price") is not None else existing.get("sell_price"))
+                cur_title = str(existing.get("title") or "").strip()
+                if not cur_imgs or cur_price is None or not cur_title:
+                    def_title, def_imgs, def_price = self._build_default_draft_material(owner, plat, pid, prod, ev)
+                    if not cur_imgs and def_imgs:
+                        updates["images"] = def_imgs
+                    if cur_price is None and def_price > 0:
+                        updates["price"] = def_price
+                    if not cur_title and def_title:
+                        updates["title"] = def_title
+                if not existing.get("template_ids"):
+                    updates["template_ids"] = list(DEFAULT_TEMPLATE_IDS)
+                    updates["template_id"] = DEFAULT_TEMPLATE_ID
+            token = ""
+            if auto_generate_copy and not str(existing.get("description") or "").strip():
+                token = self._claim_copy_slot(owner, lid)
+                if token:
+                    updates.update({
+                        "copy_status": "generating",
+                        "copy_error": "",
+                        "copy_gen_token": token,
+                    })
+            if updates:
+                updates["updated_at"] = now
+                try:
+                    existing = self.repo.update_listing_by_id(owner, lid, updates) or existing
+                except Exception:
+                    if token:
+                        self._release_copy_slot(owner, lid)
+                    raise
+                if token:
+                    self._submit_background_copy(owner, lid, token)
+            return self._hydrate_item(existing, prod, ev)
+
+        raw_title, default_images, default_price = self._build_default_draft_material(
+            owner,
+            plat,
+            pid,
+            prod,
+            ev,
+            require_source=True,
+        )
         listing_id = f"xyl_{uuid.uuid4().hex[:8]}"
         token = self._claim_copy_slot(owner, listing_id) if auto_generate_copy else ""
 
@@ -797,7 +835,7 @@ class WorkbenchService:
                     "product_id": pid,
                     "source_origin": source_origin or ("xianyu_eval" if ev else "favorite"),
                     "status": "draft",
-                    "title": raw_title[:TITLE_MAX_LEN],
+                    "title": raw_title,
                     "description": "",
                     "template_ids": list(DEFAULT_TEMPLATE_IDS),
                     "template_id": DEFAULT_TEMPLATE_ID,

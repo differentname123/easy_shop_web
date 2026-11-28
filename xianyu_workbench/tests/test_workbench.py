@@ -686,7 +686,35 @@ def test_candidates_screenshot_and_dismiss(tmp_path):
         )
         assert dis.status_code == 200
         assert dis.json()["data"]["status"] == "dismissed"
+        # 不再过滤已移除商品：仍可从挑品列表重新找回并带有 was_dismissed 标记，再次选入时自动补全默认价格与图片
+        ev_after = client.get("/api/candidates/evaluations").json()["data"]
+        assert ev_after["total"] == 1
+        assert ev_after["items"][0]["was_dismissed"] is True
+        fav_after = client.get("/api/candidates/favorites").json()["data"]
+        assert fav_after["total"] == 1
+        assert fav_after["items"][0]["was_dismissed"] is True
+
+        repicked = client.post(
+            "/api/items/draft",
+            json={"platform": "jd", "product_id": "jd_noodle_1", "source_origin": "xianyu_eval"},
+        ).json()["data"]
+        assert repicked["status"] == "draft"
+        assert repicked["price"] == 39.9
+        assert len(repicked["images"]) >= 1
         assert client.get("/api/candidates/evaluations").json()["data"]["total"] == 0
+
+        # 从选品库移出后，同样立刻回到挑品列表支持反悔重选，也可直接从 /api/items?status=dismissed 查出并恢复
+        assert client.delete(f"/api/items/{repicked['listing_id']}").status_code == 200
+        assert client.get("/api/candidates/evaluations").json()["data"]["total"] == 1
+        dis_list = client.get("/api/items?status=dismissed").json()["data"]
+        assert dis_list["total"] == 1
+        assert dis_list["items"][0]["listing_id"] == repicked["listing_id"]
+        restored = client.post(
+            "/api/items/draft",
+            json={"platform": "jd", "product_id": "jd_noodle_1", "source_origin": "xianyu_eval"},
+        ).json()["data"]
+        assert restored["status"] == "draft"
+        assert client.get("/api/items?status=dismissed").json()["data"]["total"] == 0
 
 
 def test_core_draft_images_proxy_buy_copy_and_upload(tmp_path):
@@ -1415,15 +1443,19 @@ def test_dismiss_is_user_isolated_and_original_urls_returned(tmp_path):
             json={"platform": "jd", "product_id": "jd_hash_1", "source_origin": "xianyu_eval"},
         ).status_code == 200
 
-        assert client.get("/api/candidates/evaluations").json()["data"]["items"] == []
-        assert [x["platform"] for x in client.get("/api/candidates/favorites").json()["data"]["items"]] == ["taobao"]
+        # 2. A 移除/跳过后，不再从挑品列表中永久过滤（可随时重新选回，并保留个人隔离互不影响）
+        ev_items_a = client.get("/api/candidates/evaluations").json()["data"]["items"]
+        assert len(ev_items_a) == 1 and ev_items_a[0]["was_dismissed"] is True
+        fav_items_a = client.get("/api/candidates/favorites").json()["data"]["items"]
+        assert sorted(x["platform"] for x in fav_items_a) == ["pdd", "taobao"]
 
-        # 3. 切换到 B 登录（同主站收藏池）：B 仍能正常看到 A 点了「不要」的比价好货和收藏商品
+        # 3. 切换到 B 登录（同主站收藏池）：B 的挑品卡片不受 A 的移除状态影响（was_dismissed=False）
         assert client.post("/api/auth/login", json={"username": "user_b", "password": "123456"}).status_code == 200
         b_eval = client.get("/api/candidates/evaluations").json()["data"]["items"]
-        assert len(b_eval) == 1 and b_eval[0]["product_id"] == "jd_hash_1"
+        assert len(b_eval) == 1 and b_eval[0]["product_id"] == "jd_hash_1" and b_eval[0]["was_dismissed"] is False
         b_fav = client.get("/api/candidates/favorites").json()["data"]["items"]
         assert sorted(x["platform"] for x in b_fav) == ["pdd", "taobao"]
+        assert all(x["was_dismissed"] is False for x in b_fav)
 
 
 def test_seller_publish_item_captures_bounded_failure_screenshot(tmp_path):

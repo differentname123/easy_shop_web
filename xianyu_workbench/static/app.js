@@ -291,7 +291,10 @@ createApp({
         return list.filter((it) => it.status === 'ready' && !onlineItemFor(it.listing_id));
       }
       if (itemFilter.value === 'draft') {
-        return list.filter((it) => it.status !== 'ready');
+        return list.filter((it) => it.status === 'draft');
+      }
+      if (itemFilter.value === 'dismissed') {
+        return list.filter((it) => it.status === 'dismissed');
       }
       if (itemFilter.value === 'online') {
         return list.filter((it) => !!onlineItemFor(it.listing_id));
@@ -844,6 +847,7 @@ createApp({
     // 本地待上架 & 在售切换
     function apiStatusForFilter() {
       if (itemFilter.value === 'draft') return 'draft';
+      if (itemFilter.value === 'dismissed') return 'dismissed';
       if (itemFilter.value === 'ready' || itemFilter.value === 'online') return 'ready';
       return 'active';
     }
@@ -1846,6 +1850,29 @@ createApp({
       ]).catch(() => {});
     }
 
+    async function restoreDismissedItem(it) {
+      if (!it || !it.platform || !it.product_id) return;
+      try {
+        const draft = await api('/api/items/draft', {
+          method: 'POST',
+          body: JSON.stringify({
+            platform: it.platform,
+            product_id: it.product_id,
+            source_origin: it.source_origin || 'xianyu_eval',
+            auto_generate_copy: true,
+          }),
+        });
+        showToast('已选回选品库草稿');
+        openEditor(draft);
+        await Promise.all([
+          loadItems({ reset: true }).catch(() => {}),
+          refreshMeAndChannels().catch(() => {}),
+        ]);
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
     function requestDismissItem(it) {
       if (!it || !it.listing_id) return;
       const online = onlineItemFor(it.listing_id);
@@ -1864,7 +1891,7 @@ createApp({
       } else {
         openConfirmModal({
           title: '移出选品库',
-          message: `确定将「${label}」从选品库移出吗？移出后不会再出现在挑品推荐中。`,
+          message: `确定将「${label}」从选品库移出吗？移出后仍可在「已移除」或挑品列表中随时选回。`,
           confirmText: '确认移出',
           confirmClass: 'btn-danger-soft',
           onConfirm: () => executeDismissListing(it, false),
@@ -2349,6 +2376,7 @@ createApp({
       generateEditorCopy,
       promoteDraftToReady,
       saveEditor,
+      restoreDismissedItem,
       requestDismissItem,
       copyItemCopy,
       startQrLogin,
