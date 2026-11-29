@@ -292,10 +292,37 @@ class WorkbenchRepository:
         "publications",
     )
 
-    def __init__(self, db: Any) -> None:
+    def __init__(self, db: Any, *, site_base_url: str = "") -> None:
         self.db = db
+        self._site_base_url = str(site_base_url or "").strip().rstrip("/")
         self._indexes_ready = False
         self._conv_lock = threading.RLock()
+
+    def build_site_refs(
+        self,
+        platform: Any,
+        product_id: Any,
+        goods_sign: Any = "",
+    ) -> Dict[str, str]:
+        from .bridge import build_product_site_refs
+
+        plat = normalize_platform(platform, default="")
+        pid = clean_id(product_id)
+        gs = str(goods_sign or "").strip()
+        return build_product_site_refs(plat, pid, gs, base_url=self._site_base_url)
+
+    def _listing_site_refs(
+        self,
+        lst: Optional[Dict[str, Any]],
+        *,
+        product_doc: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, str]:
+        if not isinstance(lst, dict):
+            return {"main_item_code": "", "cloud_detail_url": ""}
+        plat = normalize_platform(lst.get("platform"), default="")
+        pid = clean_id(lst.get("product_id"))
+        gs = str((product_doc or {}).get("goods_sign") or lst.get("goods_sign") or "").strip()
+        return self.build_site_refs(plat, pid, gs)
 
     @property
     def users_col(self):
@@ -537,6 +564,16 @@ class WorkbenchRepository:
         }
         # MongoDB 严禁同一字段同时出现在 $set 与 $setOnInsert 中（code=40 path conflict）
         clean_set = dict(set_fields or {})
+        refs = self.build_site_refs(
+            flt["platform"],
+            flt["product_id"],
+            clean_set.get("goods_sign") or (set_on_insert or {}).get("goods_sign") or "",
+        )
+        if refs["main_item_code"]:
+            if "main_item_code" not in (set_on_insert or {}):
+                clean_set.setdefault("main_item_code", refs["main_item_code"])
+            if "cloud_detail_url" not in (set_on_insert or {}):
+                clean_set.setdefault("cloud_detail_url", refs["cloud_detail_url"])
         clean_on_insert = {k: v for k, v in (set_on_insert or {}).items() if k not in clean_set}
         update_doc: Dict[str, Any] = {"$set": clean_set}
         if clean_on_insert:
@@ -1289,6 +1326,10 @@ class WorkbenchRepository:
         clean_lid = str(listing_id or "").strip()
         now = datetime.now(timezone.utc)
         self.upsert_channel_account(clean_owner, clean_ch, {"updated_at": now})
+        refs = {"main_item_code": "", "cloud_detail_url": ""}
+        if clean_lid:
+            lst = self.get_listing_by_id(clean_owner, clean_lid)
+            refs = self._listing_site_refs(lst)
         return self._upsert_channel_item(
             clean_owner,
             clean_ch,
@@ -1296,6 +1337,8 @@ class WorkbenchRepository:
             set_fields={
                 "listing_id": clean_lid,
                 "link_source": "manual" if clean_lid else "",
+                "main_item_code": refs["main_item_code"],
+                "cloud_detail_url": refs["cloud_detail_url"],
                 "updated_at": now,
             },
         )
@@ -1317,30 +1360,130 @@ class WorkbenchRepository:
         clean_lid = str(listing_id or "").strip()
         now = datetime.now(timezone.utc)
         self.upsert_channel_account(clean_owner, clean_ch, {"updated_at": now})
+        refs = {"main_item_code": "", "cloud_detail_url": ""}
+        if clean_lid:
+            lst = self.get_listing_by_id(clean_owner, clean_lid)
+            refs = self._listing_site_refs(lst)
+        set_fields: Dict[str, Any] = {
+            "listing_id": clean_lid,
+            "link_source": "published" if clean_lid else "",
+            "status": "online",
+            "is_online": True,
+            "item_status": 0,
+            "status_label": "在售(正常)",
+            "title": str(title or ""),
+            "price": str(price),
+            "post_info": "",
+            "want_info": "",
+            "pic_url": str(pic_url or ""),
+            "item_url": str(item_url or ""),
+            "published_at": now,
+            "downshelved_at": None,
+            "last_synced_at": now,
+            "sync_order": 0,
+            "updated_at": now,
+        }
+        if refs["main_item_code"]:
+            set_fields["main_item_code"] = refs["main_item_code"]
+            set_fields["cloud_detail_url"] = refs["cloud_detail_url"]
         return self._upsert_channel_item(
             clean_owner,
             clean_ch,
             external_item_id,
-            set_fields={
-                "listing_id": clean_lid,
-                "link_source": "published" if clean_lid else "",
-                "status": "online",
-                "is_online": True,
-                "item_status": 0,
-                "status_label": "在售(正常)",
-                "title": str(title or ""),
-                "price": str(price),
-                "post_info": "",
-                "want_info": "",
-                "pic_url": str(pic_url or ""),
-                "item_url": str(item_url or ""),
-                "published_at": now,
-                "downshelved_at": None,
-                "last_synced_at": now,
-                "sync_order": 0,
-                "updated_at": now,
-            },
+            set_fields=set_fields,
         )
+
+    def sync_channel_item_site_links(
+        self,
+        owner: str,
+        channel: str,
+        updates_by_ext_id: Dict[str, Dict[str, str]],
+    ) -> int:
+        """幂等补写渠道商品关联的主站编码与线上官网详情链接。"""
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        if not clean_owner or not clean_ch or not updates_by_ext_id:
+            return 0
+        self.ensure_indexes()
+        updated = 0
+        for ext_id, refs in updates_by_ext_id.items():
+            clean_ext = str(ext_id or "").strip()
+            if not clean_ext or not isinstance(refs, dict):
+                continue
+            res = self.channel_items_col.update_one(
+                {"owner": clean_owner, "channel": clean_ch, "external_item_id": clean_ext},
+                {
+                    "$set": {
+                        "main_item_code": str(refs.get("main_item_code") or ""),
+                        "cloud_detail_url": str(refs.get("cloud_detail_url") or ""),
+                    }
+                },
+            )
+            if int(getattr(res, "modified_count", 0) or 0) > 0:
+                updated += 1
+        return updated
+
+    def backfill_site_links(self, owner: str = "") -> Dict[str, int]:
+        """幂等补齐现有 xy_listings 与已关联 xy_channel_items 中的 main_item_code 与 cloud_detail_url。"""
+        self.ensure_indexes()
+        clean_owner = str(owner or "").strip()
+        flt: Dict[str, Any] = {"owner": clean_owner} if clean_owner else {}
+        listings_updated = 0
+        refs_by_lid: Dict[Tuple[str, str], Dict[str, str]] = {}
+
+        for lst in list(self.listings_col.find(flt, {"_id": 0})):
+            if not isinstance(lst, dict):
+                continue
+            own = str(lst.get("owner") or "").strip()
+            lid = str(lst.get("listing_id") or "").strip()
+            refs = self._listing_site_refs(lst)
+            if own and lid and refs["main_item_code"]:
+                refs_by_lid[(own, lid)] = refs
+            if refs["main_item_code"] and (
+                str(lst.get("main_item_code") or "") != refs["main_item_code"]
+                or str(lst.get("cloud_detail_url") or "") != refs["cloud_detail_url"]
+            ):
+                if own and lid:
+                    res = self.listings_col.update_one(
+                        {"owner": own, "listing_id": lid},
+                        {
+                            "$set": {
+                                "main_item_code": refs["main_item_code"],
+                                "cloud_detail_url": refs["cloud_detail_url"],
+                            }
+                        },
+                    )
+                    if int(getattr(res, "modified_count", 0) or 0) > 0:
+                        listings_updated += 1
+
+        channel_items_updated = 0
+        for item in list(self.channel_items_col.find(flt, {"_id": 0, "conversations": 0})):
+            if not isinstance(item, dict):
+                continue
+            own = str(item.get("owner") or "").strip()
+            ch = str(item.get("channel") or "").strip().lower()
+            ext_id = str(item.get("external_item_id") or "").strip()
+            lid = str(item.get("listing_id") or "").strip()
+            refs = refs_by_lid.get((own, lid)) if (own and lid) else None
+            if not refs or not (ch and ext_id):
+                continue
+            if (
+                str(item.get("main_item_code") or "") != refs["main_item_code"]
+                or str(item.get("cloud_detail_url") or "") != refs["cloud_detail_url"]
+            ):
+                res = self.channel_items_col.update_one(
+                    {"owner": own, "channel": ch, "external_item_id": ext_id},
+                    {
+                        "$set": {
+                            "main_item_code": refs["main_item_code"],
+                            "cloud_detail_url": refs["cloud_detail_url"],
+                        }
+                    },
+                )
+                if int(getattr(res, "modified_count", 0) or 0) > 0:
+                    channel_items_updated += 1
+
+        return {"listings_updated": listings_updated, "channel_items_updated": channel_items_updated}
 
     def mark_channel_downshelf(
         self,

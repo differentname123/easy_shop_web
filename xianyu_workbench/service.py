@@ -20,7 +20,11 @@ from fastapi import HTTPException
 from PIL import Image, ImageOps
 
 from .auth import create_token, verify_password
-from .bridge import encode_main_site_item_code, generate_ai_copy, parse_ai_json
+from .bridge import (
+    build_product_site_refs,
+    generate_ai_copy,
+    parse_ai_json,
+)
 from .config import WORKBENCH_DIR, WorkbenchConfig, load_config
 from .copy_templates import (
     DEFAULT_TEMPLATE_ID,
@@ -255,13 +259,19 @@ class WorkbenchService:
             name = str((prod or {}).get("name") or snap.get("name") or "未命名商品").strip()
             ref_price = live_price if live_price is not None else collected_price
             gsign = str((prod or {}).get("goods_sign") or snap.get("goods_sign") or "").strip()
-            main_item_code = encode_main_site_item_code(plat, pid, gsign)
+            site_refs = build_product_site_refs(
+                plat,
+                pid,
+                gsign,
+                base_url=self.config.main_site_base_url,
+            )
 
             filtered.append({
                 "source_origin": "favorite",
                 "platform": plat,
                 "product_id": pid,
-                "main_item_code": main_item_code,
+                "main_item_code": site_refs["main_item_code"],
+                "cloud_detail_url": site_refs["cloud_detail_url"],
                 "name": name,
                 "image_url": official_imgs[0] if official_imgs else "",
                 "price": ref_price,
@@ -399,7 +409,12 @@ class WorkbenchService:
                         break
 
             gsign = str((prod or {}).get("goods_sign") or cand.get("goods_sign") or "").strip()
-            main_item_code = encode_main_site_item_code(plat, pid, gsign)
+            site_refs = build_product_site_refs(
+                plat,
+                pid,
+                gsign,
+                base_url=self.config.main_site_base_url,
+            )
             xy_item_url = clean_http_url(bxy.get("item_url")) or (
                 f"https://www.goofish.com/item?id={xy_id}" if xy_id else ""
             )
@@ -408,7 +423,8 @@ class WorkbenchService:
                 "source_origin": "xianyu_eval",
                 "platform": plat,
                 "product_id": pid,
-                "main_item_code": main_item_code,
+                "main_item_code": site_refs["main_item_code"],
+                "cloud_detail_url": site_refs["cloud_detail_url"],
                 "source_type": str(ev.get("source_type") or "official"),
                 "name": str((prod or {}).get("name") or ev.get("name") or "未命名商品").strip(),
                 "image_url": official_imgs[0] if official_imgs else "",
@@ -545,7 +561,12 @@ class WorkbenchService:
             else {}
         )
         gsign = str((product_doc or {}).get("goods_sign") or cand.get("goods_sign") or "").strip()
-        main_item_code = encode_main_site_item_code(plat, pid, gsign)
+        site_refs = build_product_site_refs(
+            plat,
+            pid,
+            gsign,
+            base_url=self.config.main_site_base_url,
+        )
         bxy = (
             (eval_doc or {}).get("best_xianyu_product")
             if isinstance((eval_doc or {}).get("best_xianyu_product"), dict)
@@ -599,7 +620,8 @@ class WorkbenchService:
             "owner": owner_clean,
             "platform": plat,
             "product_id": pid,
-            "main_item_code": main_item_code,
+            "main_item_code": site_refs["main_item_code"],
+            "cloud_detail_url": site_refs["cloud_detail_url"],
             "source_origin": str(doc.get("source_origin") or "favorite"),
             "status": _normalize_status(doc.get("status")),
             "title": raw_title,
@@ -747,6 +769,24 @@ class WorkbenchService:
         if existing is not None:
             lid = existing["listing_id"]
             updates: Dict[str, Any] = {}
+            cand = (
+                (ev or {}).get("candidate_product")
+                if isinstance((ev or {}).get("candidate_product"), dict)
+                else {}
+            )
+            gsign = str((prod or {}).get("goods_sign") or cand.get("goods_sign") or "").strip()
+            site_refs = build_product_site_refs(
+                plat,
+                pid,
+                gsign,
+                base_url=self.config.main_site_base_url,
+            )
+            if site_refs["main_item_code"] and (
+                str(existing.get("main_item_code") or "").strip() != site_refs["main_item_code"]
+                or str(existing.get("cloud_detail_url") or "").strip() != site_refs["cloud_detail_url"]
+            ):
+                updates["main_item_code"] = site_refs["main_item_code"]
+                updates["cloud_detail_url"] = site_refs["cloud_detail_url"]
             if _normalize_status(existing.get("status")) == "dismissed":
                 updates["status"] = "draft"
                 cur_imgs = existing.get("images") if isinstance(existing.get("images"), list) else []

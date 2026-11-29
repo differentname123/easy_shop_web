@@ -10,6 +10,7 @@ import os
 import re
 import sys
 from typing import Any, Callable, Dict, Optional, Tuple
+import urllib.parse
 
 from pymongo import MongoClient
 
@@ -77,6 +78,9 @@ def generate_ai_copy(
     )
 
 
+DEFAULT_CLOUD_SITE_URL = "https://www.shop.easyeverything.cn"
+
+
 def get_main_site_port(default: int = 8001) -> int:
     """读取主站 Web 服务监听端口（供拼接本站商品详情直达链接）。"""
     try:
@@ -104,6 +108,32 @@ def encode_main_site_item_code(
         return str(encode_item_code(platform, target) or "").strip()
     except Exception:
         return ""
+
+
+def build_main_site_url(item_code: str, base_url: str = "") -> str:
+    """根据主站商品编码 `p1_...` 构造线上官网完整详情 URL。"""
+    code = str(item_code or "").strip()
+    if not code:
+        return ""
+    base = str(base_url or DEFAULT_CLOUD_SITE_URL).strip().rstrip("/")
+    if not base:
+        base = DEFAULT_CLOUD_SITE_URL
+    return f"{base}/detail?item={urllib.parse.quote(code, safe='')}"
+
+
+def build_product_site_refs(
+    platform: str,
+    product_id: str,
+    goods_sign: str = "",
+    *,
+    base_url: str = "",
+) -> Dict[str, str]:
+    """一次计算标准主站编码与线上官网链接（SSOT）。"""
+    code = encode_main_site_item_code(platform, product_id, goods_sign)
+    return {
+        "main_item_code": code,
+        "cloud_detail_url": build_main_site_url(code, base_url=base_url),
+    }
 
 
 def parse_ai_json(raw_text: str) -> Any:

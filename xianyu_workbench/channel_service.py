@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import HTTPException
 
-from .bridge import encode_main_site_item_code, ensure_mobile_web_on_path
+from .bridge import ensure_mobile_web_on_path
 from .channels import ChannelRegistry
 from .channels.base import SellingChannel
 from .client.im_ws import sanitize_peer_nick
@@ -672,6 +672,7 @@ class ChannelService:
                 ar_summaries[eid] = formatted
 
         decorated: List[Dict[str, Any]] = []
+        pending_site_updates: Dict[str, Dict[str, Dict[str, str]]] = {}
         for raw_entry in raw_items:
             ext_id = str(raw_entry.get("external_item_id") or raw_entry.get("item_id") or "").strip()
             status = str(raw_entry.get("status") or ("online" if raw_entry.get("is_online") else "abnormal")).strip().lower()
@@ -755,6 +756,9 @@ class ChannelService:
                     "linked_platform": "",
                     "linked_product_id": "",
                     "linked_main_item_code": "",
+                    "main_item_code": "",
+                    "linked_cloud_detail_url": "",
+                    "cloud_detail_url": "",
                     "upstream_status": "unlinked",
                     "upstream_live_price": None,
                     "upstream_official_price": None,
@@ -778,6 +782,9 @@ class ChannelService:
                     "linked_platform": "",
                     "linked_product_id": "",
                     "linked_main_item_code": "",
+                    "main_item_code": "",
+                    "linked_cloud_detail_url": "",
+                    "cloud_detail_url": "",
                     "upstream_status": "removed",
                     "upstream_live_price": None,
                     "upstream_official_price": None,
@@ -796,6 +803,17 @@ class ChannelService:
             prod = prod_map.get((plat, pid))
             health = evaluate_listing_upstream_health(lst, prod)
             gsign = str((prod or {}).get("goods_sign") or "").strip()
+            site_refs = self.repo.build_site_refs(plat, pid, gsign)
+            if not site_refs["main_item_code"] and str(lst.get("main_item_code") or "").strip():
+                site_refs = {
+                    "main_item_code": str(lst.get("main_item_code") or "").strip(),
+                    "cloud_detail_url": str(lst.get("cloud_detail_url") or "").strip(),
+                }
+            if site_refs["main_item_code"] and (
+                str(raw_entry.get("main_item_code") or "").strip() != site_refs["main_item_code"]
+                or str(raw_entry.get("cloud_detail_url") or "").strip() != site_refs["cloud_detail_url"]
+            ):
+                pending_site_updates.setdefault(ch_item_key, {})[ext_id] = dict(site_refs)
             item.update({
                 "link_mode": mode,
                 "linked_listing_id": lid,
@@ -803,7 +821,10 @@ class ChannelService:
                 "linked_listing_status": _normalize_listing_status(lst.get("status")),
                 "linked_platform": plat,
                 "linked_product_id": pid,
-                "linked_main_item_code": encode_main_site_item_code(plat, pid, gsign),
+                "linked_main_item_code": site_refs["main_item_code"],
+                "main_item_code": site_refs["main_item_code"],
+                "linked_cloud_detail_url": site_refs["cloud_detail_url"],
+                "cloud_detail_url": site_refs["cloud_detail_url"],
                 "upstream_status": health["live_status"],
                 "upstream_live_price": health["live_price"],
                 "upstream_official_price": health["official_live_price"],
@@ -815,6 +836,9 @@ class ChannelService:
                 "listing_auto_republish_enabled": self.repo.is_listing_auto_republish_enabled(lst),
             })
             decorated.append(item)
+        if pending_site_updates:
+            for ch_key, upd in pending_site_updates.items():
+                self.repo.sync_channel_item_site_links(owner, ch_key, upd)
         return decorated
 
     @staticmethod

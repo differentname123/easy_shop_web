@@ -7574,6 +7574,200 @@ def test_human_read_watermark_ai_reply_distinction_and_reopen_alerts(tmp_path):
         jr.shutdown(wait=True)
 
 
+def test_persist_cloud_detail_url_in_listings_and_channel_items(tmp_path):
+    """xy_listings 与 xy_channel_items 应统一持久化 main_item_code 与 cloud_detail_url，并在启动时幂等回填。"""
+    from fastapi.testclient import TestClient
+    from xianyu_workbench.auth import COOKIE_NAME, create_token
+    from xianyu_workbench.bridge import encode_main_site_item_code
+
+    db = _MemoryDB()
+    owner = "site_link_u"
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    db.get_collection("products").insert_one({
+        "platform": "pdd",
+        "product_id": "99887766",
+        "goods_sign": "E9r_test_sign",
+        "name": "测试拼多多爆款蓝牙耳机",
+        "price": 19.9,
+        "is_valid": True,
+    })
+    db.get_collection("products").insert_one({
+        "platform": "taobao",
+        "product_id": "tb_123456",
+        "name": "测试淘宝高品质机械键盘",
+        "price": 88.0,
+        "is_valid": True,
+    })
+
+    # 1. 插入无 main_item_code / cloud_detail_url 的历史遗留文档，验证启动/显式回填
+    db.get_collection("xy_listings").insert_one({
+        "listing_id": "xyl_legacy_pdd",
+        "owner": owner,
+        "platform": "pdd",
+        "product_id": "99887766",
+        "status": "ready",
+        "title": "历史拼多多耳机",
+        "price": 29.9,
+        "created_at": now,
+        "updated_at": now,
+    })
+    for ch_doc in [
+        {
+            "owner": owner,
+            "channel": "xianyu",
+            "external_item_id": "ext_legacy_explicit",
+            "listing_id": "xyl_legacy_pdd",
+            "status": "online",
+            "is_online": True,
+            "title": "历史显式关联耳机",
+            "price": "29.90",
+            "updated_at": now,
+        },
+        {
+            "owner": owner,
+            "channel": "xianyu",
+            "external_item_id": "ext_manual_bind",
+            "status": "online",
+            "is_online": True,
+            "title": "等待人工绑定的闲鱼商品",
+            "price": "31.00",
+            "updated_at": now,
+        },
+        {
+            "owner": owner,
+            "channel": "xianyu",
+            "external_item_id": "ext_title_matched",
+            "status": "online",
+            "is_online": True,
+            "title": "高颜值客制化机械键盘 现货秒发",
+            "price": "118.00",
+            "updated_at": now,
+        },
+    ]:
+        db.get_collection("xy_channel_items").insert_one(ch_doc)
+
+    repo = WorkbenchRepository(db)
+    cfg = WorkbenchConfig(
+        data_dir=tmp_path / "data",
+        screenshot_dir=tmp_path / "shots",
+        upload_dir=tmp_path / "up",
+        publish_fail_dir=tmp_path / "fail",
+        channel_profiles_dir=tmp_path / "profiles",
+    )
+    adapter = _FakeChannelAdapter(cfg.channel_profiles_dir, auto_publish=True, auto_downshelf=True)
+    adapter.capabilities = ChannelCapabilities(
+        qr_login=True,
+        status_check=True,
+        sync_selling=True,
+        auto_publish=True,
+        auto_downshelf=True,
+        im_messaging=True,
+    )
+    adapter.online_state = True
+    registry = ChannelRegistry()
+    registry.register(adapter)
+    repo.upsert_channel_account(
+        owner,
+        "xianyu",
+        {"bound": True, "online": True, "account_id": adapter.account_id, "nickname": adapter.nickname},
+    )
+
+    ch_svc = ChannelService(repo, registry)
+    jr = ChannelJobRunner(repo, ch_svc)
+    im = ChannelIMService(repo, registry, auto_start=False)
+    # create_app 在挂载 db 时会自动执行启动期幂等回填
+    app = create_app(cfg, db=db, channel_registry=registry, channel_service=ch_svc, job_runner=jr, im_service=im)
+    try:
+        from xianyu_workbench.bridge import encode_main_site_item_code
+
+        expected_pdd_code = encode_main_site_item_code("pdd", "99887766", "E9r_test_sign")
+        expected_pdd_url = f"https://www.shop.easyeverything.cn/detail?item={expected_pdd_code}"
+        expected_tb_code = encode_main_site_item_code("taobao", "tb_123456")
+        expected_tb_url = f"https://www.shop.easyeverything.cn/detail?item={expected_tb_code}"
+        assert expected_pdd_code.startswith("p1_")
+        assert expected_tb_code.startswith("p1_")
+
+        legacy_lst = db.get_collection("xy_listings").find_one({"listing_id": "xyl_legacy_pdd"})
+        assert legacy_lst["main_item_code"] == expected_pdd_code
+        assert legacy_lst["cloud_detail_url"] == expected_pdd_url
+
+        legacy_ch = db.get_collection("xy_channel_items").find_one({"external_item_id": "ext_legacy_explicit"})
+        assert legacy_ch["main_item_code"] == expected_pdd_code
+        assert legacy_ch["cloud_detail_url"] == expected_pdd_url
+
+        # 2. 新增 listing（upsert_listing）直接落库两字段
+        repo.upsert_listing(
+            owner,
+            "taobao",
+            "tb_123456",
+            set_fields={
+                "status": "ready",
+                "title": "高颜值客制化机械键盘 现货秒发",
+                "price": 118.0,
+                "updated_at": now,
+            },
+            set_on_insert={
+                "listing_id": "xyl_new_tb",
+                "created_at": now,
+            },
+        )
+        new_lst = db.get_collection("xy_listings").find_one({"listing_id": "xyl_new_tb"})
+        assert new_lst["main_item_code"] == expected_tb_code
+        assert new_lst["cloud_detail_url"] == expected_tb_url
+
+        # 3. 渠道发布记录（record_channel_publication）直接落库两字段
+        repo.record_channel_publication(
+            owner,
+            "xianyu",
+            listing_id="xyl_new_tb",
+            external_item_id="ext_pub_direct",
+            item_url="https://www.goofish.com/item?id=ext_pub_direct",
+            title="高颜值客制化机械键盘 现货秒发",
+            price=118.0,
+        )
+        pub_doc = db.get_collection("xy_channel_items").find_one({"external_item_id": "ext_pub_direct"})
+        assert pub_doc["main_item_code"] == expected_tb_code
+        assert pub_doc["cloud_detail_url"] == expected_tb_url
+
+        with TestClient(app) as client:
+            client.cookies.set(COOKIE_NAME, create_token(owner, cfg.auth_secret))
+
+            # 4. 手工绑定渠道商品到 PDD listing，立即持久化到 xy_channel_items
+            link_res = client.post(
+                "/api/channels/xianyu/selling/ext_manual_bind/link",
+                json={"listing_id": "xyl_legacy_pdd"},
+            )
+            assert link_res.status_code == 200
+            manual_doc = db.get_collection("xy_channel_items").find_one({"external_item_id": "ext_manual_bind"})
+            assert manual_doc["main_item_code"] == expected_pdd_code
+            assert manual_doc["cloud_detail_url"] == expected_pdd_url
+
+            # 5. 获取在售快照，标题匹配的 ext_title_matched 也同步持久化到 xy_channel_items 并返回接口字段
+            selling_res = client.get("/api/channels/xianyu/selling")
+            assert selling_res.status_code == 200
+            online_items = selling_res.json()["data"]["online_items"]
+            by_ext = {x["external_item_id"]: x for x in online_items}
+            assert by_ext["ext_title_matched"]["main_item_code"] == expected_tb_code
+            assert by_ext["ext_title_matched"]["linked_main_item_code"] == expected_tb_code
+            assert by_ext["ext_title_matched"]["cloud_detail_url"] == expected_tb_url
+            assert by_ext["ext_title_matched"]["linked_cloud_detail_url"] == expected_tb_url
+
+            title_doc = db.get_collection("xy_channel_items").find_one({"external_item_id": "ext_title_matched"})
+            assert title_doc["main_item_code"] == expected_tb_code
+            assert title_doc["cloud_detail_url"] == expected_tb_url
+
+            # 6. 选品台 listing 详情接口同步暴露 cloud_detail_url
+            lst_res = client.get("/api/items/xyl_new_tb")
+            assert lst_res.status_code == 200
+            assert lst_res.json()["data"]["main_item_code"] == expected_tb_code
+            assert lst_res.json()["data"]["cloud_detail_url"] == expected_tb_url
+    finally:
+        im.shutdown()
+        jr.shutdown(wait=True)
+
+
+
 
 
 

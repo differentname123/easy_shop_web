@@ -150,8 +150,9 @@ def create_app(
             psvc.add_on_bound_listener(pfs.resume_pdd_offline_for)
 
     if db is not None:
-        repo = WorkbenchRepository(db)
+        repo = WorkbenchRepository(db, site_base_url=cfg.main_site_base_url)
         repo.ensure_indexes()
+        repo.backfill_site_links()
         state["repo"] = repo
         if state["service"] is None:
             state["service"] = WorkbenchService(repo, cfg)
@@ -182,8 +183,9 @@ def create_app(
             if repo is None:
                 mongo_db, close_fn = open_mongo_connection(cfg)
                 state["close_db"] = close_fn
-                repo = WorkbenchRepository(mongo_db)
+                repo = WorkbenchRepository(mongo_db, site_base_url=cfg.main_site_base_url)
                 repo.ensure_indexes()
+                repo.backfill_site_links()
                 state["repo"] = repo
             if state["service"] is None:
                 state["service"] = WorkbenchService(repo, cfg)
