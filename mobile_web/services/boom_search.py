@@ -16,7 +16,11 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from infrastructure.logging_utils import format_exc_summary
-from infrastructure.search_meili import select_relevant_candidates
+from infrastructure.search_meili import (
+    expand_token_variants,
+    extract_query_tokens,
+    select_relevant_candidates,
+)
 from models.cost_performance import rank_products_by_cost_performance
 from models.product import (
     extract_search_keyword,
@@ -60,7 +64,23 @@ def build_boom_filter_query(
         filter_query["category"] = category.strip()
     cleaned_kw, _ = resolve_boom_sort(keyword, None)
     if cleaned_kw:
-        filter_query["name"] = {"$regex": re.escape(cleaned_kw), "$options": "i"}
+        tokens = extract_query_tokens(cleaned_kw)
+        if len(tokens) >= 2:
+            token_clauses: List[Dict[str, Any]] = []
+            for tok in tokens:
+                pat = "|".join(re.escape(v) for v in expand_token_variants(tok))
+                rx = {"$regex": pat, "$options": "i"}
+                token_clauses.append({
+                    "$or": [
+                        {"name": rx},
+                        {"brand": rx},
+                        {"deal_info.raw_tip_title": rx},
+                        {"deal_info.clean_title": rx},
+                    ]
+                })
+            filter_query["$and"] = token_clauses
+        else:
+            filter_query["name"] = {"$regex": re.escape(cleaned_kw), "$options": "i"}
     return filter_query
 
 

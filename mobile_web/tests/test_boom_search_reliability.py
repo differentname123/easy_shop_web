@@ -292,3 +292,31 @@ def test_frontend_positive_verified_badge_and_prompt_calibration():
     assert "不可靠" not in index_html
     assert ".verified-badge" not in style_css
     assert "高于或接近官价" in prompt_txt
+
+
+def test_mongo_fallback_supports_mixed_tokens_synonyms_and_deal_title():
+    """验证 Meilisearch 不可用降级 Mongo 查询时，同样支持可乐888、同义词及线报短标题检索。"""
+    now = datetime.datetime(2026, 11, 24, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    docs = [
+        {
+            "platform": "pdd",
+            "product_id": "PDD_COKE_888",
+            "name": "【新日期可口可乐雪碧芬达】888ml12瓶整箱装碳酸饮料夏日必备",
+            "brand": "Coca-Cola/可口可乐",
+            "activity_price": 32.92,
+            "channel_type": 5,
+            "updated_at": now,
+            "deal_info": {
+                "is_deal_tip": True,
+                "reliability_score": 20,
+                "raw_tip_title": "可口可乐雪碧888ml*12瓶 口味任选",
+                "clean_title": "可口可乐雪碧芬达888ml*12瓶整箱装口味任选",
+            },
+        }
+    ]
+    repo, _ = _mk_repo(docs)
+    repo._force_meili_enabled = False
+
+    for kw in ("可乐888", "可乐 888", "可口可乐雪碧888ml*12瓶 口味任选"):
+        res = repo.query_boom_products(platform="all", keyword=kw, sort_by="latest", page=1, page_size=10)
+        assert [x["product_id"] for x in res["data"]] == ["PDD_COKE_888"], kw

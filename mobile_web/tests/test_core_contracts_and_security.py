@@ -239,6 +239,10 @@ class TestApiSecurityRoutes(unittest.TestCase):
 
         self.assertEqual(extract_search_keyword("(iPhone16Pro) 手机壳"), "(iPhone16Pro) 手机壳")
         self.assertEqual(extract_search_keyword("￥Ab12Cd34Ef5￥ 苹果手机壳"), "苹果手机壳")
+        self.assertEqual(
+            extract_search_keyword("【多多】可口可乐雪碧888ml*12瓶  口味任选"),
+            "可口可乐雪碧888ml*12瓶 口味任选",
+        )
         self.assertTrue(
             is_explicit_coupon_target({"clean_input": "https://mobile.yangkeduo.com/duo_coupon_landing.html?goods_id=1"})
         )

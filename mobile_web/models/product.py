@@ -525,7 +525,7 @@ def extract_search_keyword(raw_text: Any, max_length: int = 60) -> str:
 
     cleaned = strip_ecommerce_tokens_and_urls(text, preserve_newlines=False)
     cleaned = re.sub(
-        r"【(?:淘宝|天猫|京东|京东自营|拼多多|多多进宝|百亿补贴|好物推荐|好物分享|好物精选|手淘分享|券后特惠|特惠参考价|抢购口令|平台口令)[^】]*】",
+        r"【(?:淘宝|天猫|京东|京东自营|拼多多|多多|多多进宝|百亿补贴|好物推荐|好物分享|好物精选|手淘分享|券后特惠|特惠参考价|抢购口令|平台口令)[^】]*】",
         " ",
         cleaned,
     )

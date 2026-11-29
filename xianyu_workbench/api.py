@@ -19,6 +19,7 @@ from .config import WORKBENCH_DIR, WorkbenchConfig, load_config
 from .copy_templates import DEFAULT_TEMPLATE_ID, DEFAULT_TEMPLATE_IDS, list_copy_templates
 from .im_service import ChannelIMService
 from .job_runner import ChannelJobRunner
+from .pdd_buyer import PddBuyerService, create_pdd_buyer_router
 from .repo import WorkbenchRepository
 from .service import WorkbenchService
 
@@ -113,6 +114,7 @@ def create_app(
     channel_service: Optional[ChannelService] = None,
     job_runner: Optional[ChannelJobRunner] = None,
     im_service: Optional[ChannelIMService] = None,
+    pdd_buyer_service: Optional[PddBuyerService] = None,
 ) -> FastAPI:
     cfg = config or load_config()
     registry = channel_registry or build_default_channel_registry(cfg)
@@ -121,6 +123,7 @@ def create_app(
         "channel_service": channel_service,
         "job_runner": job_runner,
         "im_service": im_service,
+        "pdd_buyer_service": pdd_buyer_service,
         "repo": None,
         "close_db": None,
     }
@@ -146,6 +149,8 @@ def create_app(
             state["job_runner"] = ChannelJobRunner(repo, state["channel_service"])
         if state["im_service"] is None:
             state["im_service"] = ChannelIMService(repo, registry)
+        if state["pdd_buyer_service"] is None:
+            state["pdd_buyer_service"] = PddBuyerService(db, cfg.data_dir / "pdd_buyer_profiles")
         _wire_runtime_links()
         state["job_runner"].recover_stale_jobs()
 
@@ -156,6 +161,7 @@ def create_app(
             or state["channel_service"] is None
             or state["job_runner"] is None
             or state["im_service"] is None
+            or state["pdd_buyer_service"] is None
         ):
             repo = state.get("repo")
             if repo is None:
@@ -172,6 +178,8 @@ def create_app(
                 state["job_runner"] = ChannelJobRunner(repo, state["channel_service"])
             if state["im_service"] is None:
                 state["im_service"] = ChannelIMService(repo, registry)
+            if state["pdd_buyer_service"] is None:
+                state["pdd_buyer_service"] = PddBuyerService(repo.db, cfg.data_dir / "pdd_buyer_profiles")
             _wire_runtime_links()
             state["job_runner"].recover_stale_jobs()
         im_obj = state.get("im_service")
@@ -205,6 +213,12 @@ def create_app(
                 registry.shutdown()
             except Exception:
                 pass
+            pdd_svc = state.get("pdd_buyer_service")
+            if pdd_svc is not None:
+                try:
+                    pdd_svc.shutdown()
+                except Exception:
+                    pass
             close_fn = state.get("close_db")
             state["close_db"] = None
             if callable(close_fn):
@@ -241,8 +255,16 @@ def create_app(
             raise HTTPException(status_code=503, detail="实时消息服务尚未就绪")
         return ims
 
+    def _pdd_svc() -> PddBuyerService:
+        psvc = state.get("pdd_buyer_service")
+        if psvc is None:
+            raise HTTPException(status_code=503, detail="拼多多账号服务尚未就绪")
+        return psvc
+
     def _uid(request: Request) -> str:
         return require_current_username(request, cfg.auth_secret)
+
+    app.include_router(create_pdd_buyer_router(_pdd_svc, _uid))
 
     # =========================================================================
     # 一、账号登录与主站收藏绑定

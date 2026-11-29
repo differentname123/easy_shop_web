@@ -33,7 +33,7 @@ _LAST_AVAILABILITY_CHECK = 0.0
 _IS_AVAILABLE = False
 _AVAILABILITY_CACHE_TTL = 10.0  # 健康检测缓存 10 秒，避免高频 I/O 阻塞主线程
 
-MEILI_SCHEMA_VERSION = 4
+MEILI_SCHEMA_VERSION = 5
 DEFAULT_MEILI_SYNC_INTERVAL_SECONDS = 120.0
 DEFAULT_MEILI_SYNC_INITIAL_DELAY_SECONDS = 5.0
 _ACTIVE_PRODUCTS_QUERY: Dict[str, Any] = {
@@ -62,6 +62,46 @@ _EXCLUDED_IDENTITY_ATTR_KEYS = (
 )
 _IDENTITY_PART_SPLIT_RE = re.compile(r"[/／、,，(（)）]+")
 _ASCII_ALNUM_RE = re.compile(r"^[a-z0-9][a-z0-9 ._-]*$")
+_QUERY_BOUNDARY_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-z]+|[0-9]+(?:\.[0-9]+)?")
+_ALNUM_BOUNDARY_RE = re.compile(r"([a-z])(\d)", re.IGNORECASE)
+
+
+def _extract_deal_search_titles(doc: Any) -> List[str]:
+    """提取活跃线报的短标题（严禁纳入长教程/营销文案，避免检索噪音）。"""
+    if not isinstance(doc, dict):
+        return []
+    deal_info = doc.get("deal_info")
+    if not isinstance(deal_info, dict) or deal_info.get("is_deal_tip") is not True:
+        return []
+    titles: List[str] = []
+    for key in ("raw_tip_title", "clean_title"):
+        val = str(deal_info.get(key) or "").strip()
+        if val and val not in titles:
+            titles.append(val)
+    return titles
+
+
+def _build_search_alias(doc: Any, name: str) -> str:
+    """补充活跃线报短标题与字母/数字粘连切分副本（如 888ml12瓶 -> 888ml 12瓶），仅用于召回不改展示标题。"""
+    parts: List[str] = []
+    seen: set = set()
+
+    def _add(raw_val: Any, *, skip_exact: str = "") -> None:
+        text = str(raw_val or "").strip()
+        if not text:
+            return
+        if text != skip_exact and text not in seen:
+            seen.add(text)
+            parts.append(text)
+        spaced = _ALNUM_BOUNDARY_RE.sub(r"\1 \2", text)
+        if spaced != text and spaced != skip_exact and spaced not in seen:
+            seen.add(spaced)
+            parts.append(spaced)
+
+    _add(name, skip_exact=name)
+    for dt in _extract_deal_search_titles(doc):
+        _add(dt)
+    return " ".join(parts)
 
 
 def _iter_fmt_entries(fmt: Any) -> List[Dict[str, Any]]:
@@ -343,12 +383,14 @@ def format_meili_doc(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             channel_type = None
 
     primary_ents, secondary_ents = extract_core_entities(doc)
+    search_alias = _build_search_alias(doc, name)
 
     return {
         "id": doc_id,
         "product_id": product_id,
         "platform": platform,
         "name": name,
+        "search_alias": search_alias,
         "brand": str(doc.get("brand") or "").strip(),
         "mall_name": str(doc.get("mall_name") or "").strip(),
         "category": str(doc.get("category") or "").strip(),
@@ -490,7 +532,7 @@ def ensure_index_configured(force: bool = False) -> bool:
                 index = client.index(INDEX_NAME)
 
             index.update_settings({
-                "searchableAttributes": ["core_entity", "core_entity_alias", "brand", "name"],
+                "searchableAttributes": ["core_entity", "core_entity_alias", "brand", "name", "search_alias"],
                 "filterableAttributes": ["platform", "category", "is_off_promotion", "is_deal_tip", "is_user_collected", "is_reliable", "channel_type"],
                 "sortableAttributes": ["is_reliable", "updated_at", "activity_price", "price", "saved_price"],
                 "rankingRules": ["words", "typo", "proximity", "attribute", "sort", "exactness"],
@@ -596,7 +638,32 @@ def sync_single_product(doc: Dict[str, Any]) -> bool:
         return False
 
 
-def _extract_item_search_fields(item: Dict[str, Any]) -> Tuple[str, str, List[str], List[str]]:
+def expand_token_variants(token: str) -> List[str]:
+    """展开单个查询词元的严格等价同义词（小写去重保序）。"""
+    t = str(token or "").strip().lower()
+    if not t:
+        return []
+    syns = [str(s).strip().lower() for s in DEFAULT_SYNONYMS.get(t, []) if str(s or "").strip()]
+    return list(dict.fromkeys([t] + syns))
+
+
+def extract_query_tokens(keyword: Any) -> List[str]:
+    """提取查询词元：按空白与中英/数字边界自然切分，纯符号查询保持原词。"""
+    ql = str(keyword or "").strip().lower()
+    if not ql:
+        return []
+    ws_tokens = [t for t in ql.split() if t]
+    if len(ws_tokens) == 1:
+        boundary_tokens = [t for t in _QUERY_BOUNDARY_TOKEN_RE.findall(ql) if t]
+        return boundary_tokens if len(boundary_tokens) >= 2 else ws_tokens
+    expanded: List[str] = []
+    for tok in ws_tokens:
+        sub = [t for t in _QUERY_BOUNDARY_TOKEN_RE.findall(tok) if t]
+        expanded.extend(sub if sub else [tok])
+    return expanded
+
+
+def _extract_item_search_fields(item: Dict[str, Any]) -> Tuple[str, str, List[str], List[str], str]:
     name = str(item.get("name") or "").strip()
     brand = str(item.get("brand") or "").strip()
     if "core_entities_raw" in item or "core_entities_alias_raw" in item:
@@ -606,7 +673,17 @@ def _extract_item_search_fields(item: Dict[str, Any]) -> Tuple[str, str, List[st
         secondary = [str(x).strip() for x in (raw_s if isinstance(raw_s, list) else ()) if str(x or "").strip()]
     else:
         primary, secondary = extract_core_entities(item)
-    return name, brand, primary, secondary
+    title_parts: List[str] = []
+    for raw_t in [name, *_extract_deal_search_titles(item), str(item.get("search_alias") or "").strip()]:
+        tl = str(raw_t or "").lower().strip()
+        if not tl:
+            continue
+        if tl not in title_parts:
+            title_parts.append(tl)
+        spaced = _ALNUM_BOUNDARY_RE.sub(r"\1 \2", tl)
+        if spaced != tl and spaced not in title_parts:
+            title_parts.append(spaced)
+    return name, brand, primary, secondary, " ".join(title_parts)
 
 
 def _match_modifier_head(query_lower: str, entities_lower: Sequence[str], mod_haystack: str) -> bool:
@@ -629,8 +706,9 @@ def partition_search_candidates(
     """
     极简相关性分桶（SSOT）：不修改性价比/时间排序逻辑，仅在排序前净化候选集。
     - 无清洗数据时平滑退化为无容错标题/品牌精准命中（绝不依赖 AI 字段存在）；
-    - 有可选 `core_entities` 时按中文右中心语 (`endswith`) 与自身身份属性区分：
-      L1 (strict_items): 主本体直击 / 修饰词+主本体 / 明确品牌·系列·型号·品种命中 / 同品类共识提升
+    - 自动支持无空格中英数混写边界切词与词元级同义词（如 `可乐888`、`iphone17`）；
+    - 有可选 `core_entities` 时按中文右中心语 (`endswith`) 与自身身份属性区分，并对“全词命中且主本体与 L1 同类”商品做同品类免杀：
+      L1 (strict_items): 主本体直击 / 修饰词+主本体 / 明确品牌·系列·型号·品种命中 / 同品类共识与免杀
       L2 (secondary_items): 次本体直击 / 本体衍生品包含（如 牛肉 -> 牛肉丸、牛肉辣酱）
       L3 (fallback_items): 仅标题蹭词且本体无关（如狗粮、手机壳、充电线、猫砂）
     """
@@ -639,11 +717,12 @@ def partition_search_candidates(
         return list(items), [], []
 
     ql = raw_q.lower()
-    tokens = [t for t in ql.split() if t]
+    tokens = extract_query_tokens(ql)
+    token_variants_list = [expand_token_variants(t) for t in tokens]
     syn_list = [str(s).strip().lower() for s in DEFAULT_SYNONYMS.get(raw_q, []) if str(s or "").strip()]
     q_variants = list(dict.fromkeys([ql] + syn_list))
 
-    tagged: List[Tuple[Dict[str, Any], int, bool, List[str], bool]] = []
+    tagged: List[Tuple[Dict[str, Any], int, bool, List[str], List[str], bool]] = []
     head_entity_hits = 0
     dk_identity_hits = 0
     bm_hits = 0
@@ -654,14 +733,13 @@ def partition_search_candidates(
     for item in items:
         if not isinstance(item, dict):
             continue
-        name, brand, primary, secondary = _extract_item_search_fields(item)
+        name, brand, primary, secondary, title_haystack = _extract_item_search_fields(item)
         dk_bm_vals, var_vals = _extract_dk_identity_attributes(item)
         bm_vals = ([brand] if brand and brand not in dk_bm_vals else []) + dk_bm_vals
-        if not name and not brand and not primary and not secondary and not bm_vals and not var_vals:
-            tagged.append((item, 1, True, [], False))
+        if not name and not brand and not primary and not secondary and not bm_vals and not var_vals and not title_haystack:
+            tagged.append((item, 1, True, [], [], False))
             continue
 
-        name_l = name.lower()
         brand_l = brand.lower()
         p_l = [p.lower() for p in primary]
         s_l = [s.lower() for s in secondary]
@@ -669,13 +747,16 @@ def partition_search_candidates(
         own_all_l = [v.lower() for v in (bm_vals + var_vals)]
 
         if len(tokens) >= 2:
-            name_brand_ok = all(t in name_l or t in brand_l for t in tokens)
+            name_brand_ok = all(
+                any(tv in title_haystack or tv in brand_l for tv in t_vars)
+                for t_vars in token_variants_list
+            )
         else:
-            name_brand_ok = any(qv in name_l or qv in brand_l for qv in q_variants)
+            name_brand_ok = any(qv in title_haystack or qv in brand_l for qv in q_variants)
 
         # Case A: 尚无清洗数据的商品，无缝退化为标题/品牌精准命中
         if not all_e:
-            tagged.append((item, 1 if name_brand_ok else 3, name_brand_ok, all_e, False))
+            tagged.append((item, 1 if name_brand_ok else 3, name_brand_ok, p_l, all_e, False))
             continue
 
         dk_bm_hit = _matches_identity_list(tokens, q_variants, dk_bm_vals)
@@ -686,11 +767,11 @@ def partition_search_candidates(
         )
         var_hit = _matches_identity_list(tokens, q_variants, var_vals)
 
-        # Case B: 多空格词查询（如 "伊利 纯牛奶"、"iPhone 17"）
+        # Case B: 多词或中英数混写边界查询（如 "伊利 纯牛奶"、"iPhone 17"、"可乐888"）
         if len(tokens) >= 2:
-            searchable_blob = f"{name_l} {brand_l} {' '.join(all_e)} {' '.join(own_all_l)}"
-            if not all(t in searchable_blob for t in tokens):
-                tagged.append((item, 3, name_brand_ok, all_e, False))
+            searchable_blob = f"{title_haystack} {brand_l} {' '.join(all_e)} {' '.join(own_all_l)}"
+            if not all(any(tv in searchable_blob for tv in t_vars) for t_vars in token_variants_list):
+                tagged.append((item, 3, name_brand_ok, p_l, all_e, False))
                 continue
             head = tokens[-1]
             tier = 3
@@ -715,11 +796,11 @@ def partition_search_candidates(
             if var_hit:
                 var_hits += 1
                 var_entities.update(p_l)
-            tagged.append((item, tier, name_brand_ok, all_e, var_hit))
+            tagged.append((item, tier, name_brand_ok, p_l, all_e, var_hit))
             continue
 
         # Case C: 单词查询
-        mod_haystack = f"{brand_l} {name_l} {' '.join(all_e)} {' '.join(own_all_l)}"
+        mod_haystack = f"{brand_l} {title_haystack} {' '.join(all_e)} {' '.join(own_all_l)}"
         tier = 3
         is_head_ent = False
 
@@ -733,7 +814,7 @@ def partition_search_candidates(
             len(ql) >= 4
             and len(q_variants) > 1
             and any(e == ql[-2:] or e.endswith(ql[-2:]) for e in p_l)
-            and any(qv in name_l or qv in brand_l or qv in " ".join(own_all_l) for qv in q_variants[1:])
+            and any(qv in title_haystack or qv in brand_l or qv in " ".join(own_all_l) for qv in q_variants[1:])
         ):
             tier = 1
             is_head_ent = True
@@ -755,11 +836,12 @@ def partition_search_candidates(
         if var_hit:
             var_hits += 1
             var_entities.update(p_l)
-        tagged.append((item, tier, name_brand_ok, all_e, var_hit))
+        tagged.append((item, tier, name_brand_ok, p_l, all_e, var_hit))
 
     strict_items: List[Dict[str, Any]] = []
     secondary_items: List[Dict[str, Any]] = []
-    fallback_items: List[Dict[str, Any]] = []
+    fallback_candidates: List[Tuple[Dict[str, Any], bool, List[str]]] = []
+    l1_primary_entities: set = set()
     promote_brand_or_model = head_entity_hits == 0 and dk_identity_hits == 0
     variety_allowed = var_hits > 0 and var_hits >= head_entity_hits
     active_identity_hits = bm_hits + (var_hits if variety_allowed else 0)
@@ -768,7 +850,7 @@ def partition_search_candidates(
     if variety_allowed:
         consensus_entities.update(var_entities)
 
-    for item, tier, name_brand_ok, item_entities, var_hit in tagged:
+    for item, tier, name_brand_ok, p_l, item_entities, var_hit in tagged:
         if (
             tier == 1
             or (promote_brand_or_model and name_brand_ok)
@@ -781,8 +863,16 @@ def partition_search_candidates(
             )
         ):
             strict_items.append(item)
+            l1_primary_entities.update(p_l)
         elif tier == 2:
             secondary_items.append(item)
+        else:
+            fallback_candidates.append((item, name_brand_ok, p_l))
+
+    fallback_items: List[Dict[str, Any]] = []
+    for item, name_brand_ok, p_l in fallback_candidates:
+        if l1_primary_entities and name_brand_ok and any(pe in l1_primary_entities for pe in p_l):
+            strict_items.append(item)
         else:
             fallback_items.append(item)
 

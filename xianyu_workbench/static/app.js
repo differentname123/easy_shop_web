@@ -520,6 +520,35 @@ createApp({
     });
     let qrPollTimer = null;
 
+    // 拼多多买家网页版交互式登录状态
+    const pddBuyer = ref({
+      bound: false,
+      online: false,
+      account_id: '',
+      nickname: '',
+      auth_method: '',
+      error_code: '',
+      message: '尚未绑定拼多多网页版账号',
+      checked_at: '',
+    });
+    const pddStatusBusy = ref(false);
+    const pddLoginModal = ref({
+      visible: false,
+      sessionId: '',
+      state: 'starting',
+      message: '',
+      hasScreenshot: false,
+      screenshotSeq: 0,
+      screenshotUrl: '',
+      hasLoginCookie: false,
+      expiresIn: 0,
+      busy: false,
+      finishing: false,
+      inputText: '',
+      clickMarker: null,
+    });
+    let pddLoginPollTimer = null;
+
     // 关联本地商品弹窗
     const linkModal = ref({ visible: false, sellingItem: null });
 
@@ -600,11 +629,15 @@ createApp({
     }
 
     async function refreshMeAndChannels() {
-      const [me, chData] = await Promise.all([
+      const [me, chData, pddData] = await Promise.all([
         api('/api/auth/me'),
         api('/api/channels'),
+        api('/api/pdd-buyer/status').catch(() => null),
       ]);
       user.value = { username: me.username, bound_shop_uid: me.bound_shop_uid };
+      if (pddData && typeof pddData === 'object') {
+        pddBuyer.value = pddData;
+      }
       itemCounts.value = me.item_counts || itemCounts.value;
       mainSiteCfg.value = {
         port: Number(me.main_site_port || 8001),
@@ -661,6 +694,7 @@ createApp({
 
     async function doLogout() {
       stopQrPolling();
+      stopPddLoginPolling();
       stopEditCopyPoll();
       stopItemsCopyPoll();
       stopJobsPoll();
@@ -669,6 +703,16 @@ createApp({
       chatDrawer.value.visible = false;
       try { await api('/api/auth/logout', { method: 'POST' }); } catch (_) {}
       user.value = null;
+      pddBuyer.value = {
+        bound: false,
+        online: false,
+        account_id: '',
+        nickname: '',
+        auth_method: '',
+        error_code: '',
+        message: '尚未绑定拼多多网页版账号',
+        checked_at: '',
+      };
       candidates.value = [];
       localItems.value = [];
       channelJobs.value = { active_jobs: [], recent_jobs: [], latest_job: null };
@@ -2014,6 +2058,206 @@ createApp({
       }
     }
 
+    // 拼多多网页版：远程截图交互登录、状态检测与解绑
+    function stopPddLoginPolling() {
+      if (pddLoginPollTimer) {
+        clearInterval(pddLoginPollTimer);
+        pddLoginPollTimer = null;
+      }
+    }
+
+    function applyPddLoginSnapshot(snap) {
+      if (!snap || typeof snap !== 'object') return;
+      pddLoginModal.value.state = snap.state || 'active';
+      pddLoginModal.value.message = snap.message || '';
+      pddLoginModal.value.hasLoginCookie = !!snap.has_login_cookie;
+      pddLoginModal.value.expiresIn = snap.expires_in_sec || 0;
+      if (snap.has_screenshot && snap.screenshot_seq && snap.screenshot_seq !== pddLoginModal.value.screenshotSeq) {
+        pddLoginModal.value.hasScreenshot = true;
+        pddLoginModal.value.screenshotSeq = snap.screenshot_seq;
+        pddLoginModal.value.screenshotUrl =
+          `/api/pdd-buyer/login/${encodeURIComponent(snap.session_id)}/screenshot?seq=${snap.screenshot_seq}&t=${Date.now()}`;
+      }
+    }
+
+    async function closePddLoginModal(cancelRemote = false) {
+      stopPddLoginPolling();
+      const sid = pddLoginModal.value.sessionId;
+      pddLoginModal.value.visible = false;
+      pddLoginModal.value.sessionId = '';
+      if (cancelRemote && sid) {
+        try {
+          await api('/api/pdd-buyer/login/cancel', {
+            method: 'POST',
+            body: JSON.stringify({ session_id: sid }),
+          });
+        } catch (_) {}
+      }
+    }
+
+    async function pollPddLoginStatus() {
+      const sid = pddLoginModal.value.sessionId;
+      if (!pddLoginModal.value.visible || !sid) return;
+      try {
+        const snap = await api(`/api/pdd-buyer/login/${encodeURIComponent(sid)}/status`);
+        applyPddLoginSnapshot(snap);
+        if (['expired', 'error', 'cancelled', 'success'].includes(snap.state)) {
+          stopPddLoginPolling();
+        }
+      } catch (e) {
+        stopPddLoginPolling();
+        pddLoginModal.value.state = 'error';
+        pddLoginModal.value.message = e.message;
+      }
+    }
+
+    async function startPddInteractiveLogin() {
+      stopPddLoginPolling();
+      pddLoginModal.value = {
+        visible: true,
+        sessionId: '',
+        state: 'starting',
+        message: '正在启动独立浏览器并打开拼多多登录页...',
+        hasScreenshot: false,
+        screenshotSeq: 0,
+        screenshotUrl: '',
+        hasLoginCookie: false,
+        expiresIn: 0,
+        busy: false,
+        finishing: false,
+        inputText: '',
+        clickMarker: null,
+      };
+      try {
+        const snap = await api('/api/pdd-buyer/login/start', { method: 'POST' });
+        pddLoginModal.value.sessionId = snap.session_id;
+        applyPddLoginSnapshot(snap);
+        pddLoginPollTimer = setInterval(() => pollPddLoginStatus(), 1200);
+      } catch (e) {
+        pddLoginModal.value.state = 'error';
+        pddLoginModal.value.message = e.message;
+      }
+    }
+
+    async function onPddScreenClick(ev) {
+      const m = pddLoginModal.value;
+      if (!m.visible || !m.sessionId || m.busy || m.finishing || m.state !== 'active') return;
+      const img = ev && ev.currentTarget;
+      const rect = img ? img.getBoundingClientRect() : null;
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      const rx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      const ry = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      m.clickMarker = {
+        key: `${Date.now()}_${Math.random()}`,
+        leftPct: (rx * 100).toFixed(2),
+        topPct: (ry * 100).toFixed(2),
+      };
+      m.busy = true;
+      try {
+        const res = await api(`/api/pdd-buyer/login/${encodeURIComponent(m.sessionId)}/click`, {
+          method: 'POST',
+          body: JSON.stringify({ rx, ry }),
+        });
+        if (res && res.snapshot) applyPddLoginSnapshot(res.snapshot);
+        if (res && !res.ok && res.message) showToast(res.message);
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        m.busy = false;
+      }
+    }
+
+    async function sendPddLoginInput() {
+      const m = pddLoginModal.value;
+      if (!m.visible || !m.sessionId || m.busy || m.finishing || m.state !== 'active') return;
+      const text = String(m.inputText || '');
+      if (!text) return;
+      m.busy = true;
+      try {
+        const res = await api(`/api/pdd-buyer/login/${encodeURIComponent(m.sessionId)}/input`, {
+          method: 'POST',
+          body: JSON.stringify({ text, clear_first: false }),
+        });
+        if (res && res.snapshot) applyPddLoginSnapshot(res.snapshot);
+        if (res && res.ok) m.inputText = '';
+        else if (res && res.message) showToast(res.message);
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        m.busy = false;
+      }
+    }
+
+    async function refreshPddLoginScreenshot() {
+      const m = pddLoginModal.value;
+      if (!m.visible || !m.sessionId || m.busy || m.finishing || m.state !== 'active') return;
+      m.busy = true;
+      try {
+        const res = await api(`/api/pdd-buyer/login/${encodeURIComponent(m.sessionId)}/refresh`, { method: 'POST' });
+        if (res && res.snapshot) applyPddLoginSnapshot(res.snapshot);
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        m.busy = false;
+      }
+    }
+
+    async function finishPddInteractiveLogin() {
+      const m = pddLoginModal.value;
+      if (!m.visible || !m.sessionId || m.finishing) return;
+      m.finishing = true;
+      try {
+        const res = await api(`/api/pdd-buyer/login/${encodeURIComponent(m.sessionId)}/finish`, { method: 'POST' });
+        if (res && res.snapshot) applyPddLoginSnapshot(res.snapshot);
+        if (res && res.account) pddBuyer.value = res.account;
+        if (res && res.ok) {
+          stopPddLoginPolling();
+          showToast('拼多多网页版绑定成功');
+          setTimeout(() => { pddLoginModal.value.visible = false; }, 600);
+        } else {
+          showToast((res && res.message) || '尚未检测到登录完成，请继续在画面中完成验证');
+        }
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        m.finishing = false;
+      }
+    }
+
+    async function checkPddStatus() {
+      if (pddStatusBusy.value) return;
+      pddStatusBusy.value = true;
+      try {
+        const res = await api('/api/pdd-buyer/status/check', { method: 'POST' });
+        pddBuyer.value = res;
+        showToast(res.online ? `拼多多在线：${res.nickname || res.account_id}` : (res.message || '拼多多未在线'));
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        pddStatusBusy.value = false;
+      }
+    }
+
+    function confirmLogoutPdd() {
+      openConfirmModal({
+        title: '解除拼多多绑定',
+        message: '确定清理本地保存的拼多多网页版登录态吗？解绑后可随时重新扫码登录。',
+        confirmText: '确认解绑',
+        confirmClass: 'btn-danger-soft',
+        onConfirm: async () => {
+          pddStatusBusy.value = true;
+          try {
+            pddBuyer.value = await api('/api/pdd-buyer/logout', { method: 'POST' });
+            showToast('已解除拼多多账号绑定');
+          } catch (e) {
+            showToast(e.message);
+          } finally {
+            pddStatusBusy.value = false;
+          }
+        },
+      });
+    }
+
     async function syncActiveChannel(codeArg) {
       const code = typeof codeArg === 'string' && codeArg ? codeArg : activeChannelCode.value;
       try {
@@ -2200,6 +2444,12 @@ createApp({
           new Blob([JSON.stringify({ session_id: qrModal.value.sessionId })], { type: 'application/json' })
         );
       }
+      if (pddLoginModal.value.visible && pddLoginModal.value.sessionId) {
+        navigator.sendBeacon?.(
+          '/api/pdd-buyer/login/cancel',
+          new Blob([JSON.stringify({ session_id: pddLoginModal.value.sessionId })], { type: 'application/json' })
+        );
+      }
     }
 
     function handleVisibilityChange() {
@@ -2223,6 +2473,7 @@ createApp({
       if (jobDetailModal.value.visible) { jobDetailModal.value.visible = false; return; }
       if (reconcileModal.value.visible) { reconcileModal.value.visible = false; return; }
       if (linkModal.value.visible) { linkModal.value.visible = false; return; }
+      if (pddLoginModal.value.visible) { closePddLoginModal(true); return; }
       if (qrModal.value.visible) { closeQrModal(true); return; }
       if (editing.value) { closeEditor(); }
     }
@@ -2237,6 +2488,7 @@ createApp({
 
     onBeforeUnmount(() => {
       stopQrPolling();
+      stopPddLoginPolling();
       stopEditCopyPoll();
       stopItemsCopyPoll();
       stopJobsPoll();
@@ -2342,6 +2594,17 @@ createApp({
       zoomImageUrl,
       unusedPoolImages,
       qrModal,
+      pddBuyer,
+      pddStatusBusy,
+      pddLoginModal,
+      startPddInteractiveLogin,
+      closePddLoginModal,
+      onPddScreenClick,
+      sendPddLoginInput,
+      refreshPddLoginScreenshot,
+      finishPddInteractiveLogin,
+      checkPddStatus,
+      confirmLogoutPdd,
       linkModal,
       reconcileModal,
       recommendedDownshelfList,

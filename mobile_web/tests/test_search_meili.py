@@ -69,7 +69,7 @@ class TestSearchMeili(unittest.TestCase):
         self.assertFalse(res["is_user_collected"])
         self.assertFalse(res["is_reliable"])
         self.assertEqual(res["channel_type"], 1)
-        self.assertEqual(MEILI_SCHEMA_VERSION, 4)
+        self.assertEqual(MEILI_SCHEMA_VERSION, 5)
         self.assertTrue(format_meili_doc({
             "platform": "pdd", "product_id": "P_UC", "name": "万能转链品", "is_user_collected": True,
         })["is_user_collected"])
@@ -174,7 +174,7 @@ class TestSearchMeili(unittest.TestCase):
         self.assertTrue(ensure_index_configured(force=True))
         mock_index.update_settings.assert_called_once()
         cfg = mock_index.update_settings.call_args.args[0]
-        self.assertEqual(cfg["searchableAttributes"], ["core_entity", "core_entity_alias", "brand", "name"])
+        self.assertEqual(cfg["searchableAttributes"], ["core_entity", "core_entity_alias", "brand", "name", "search_alias"])
         self.assertNotIn("mall_name", cfg["searchableAttributes"])
         self.assertNotIn("category", cfg["searchableAttributes"])
         self.assertIn("is_reliable", cfg["filterableAttributes"])
@@ -764,6 +764,95 @@ class TestProductRepoMeiliIntegration(unittest.TestCase):
         self.assertEqual([d["product_id"] for d in l1], ["M1", "M2"])
         self.assertEqual(l2, [])
         self.assertEqual([d["product_id"] for d in l3], ["MELON_NOISE", "TARO_NOISE"])
+
+    def test_partition_mixed_cjk_alnum_synonyms_same_category_and_search_alias(self):
+        """验证无空格中英数混写（可乐888/iphone17）、同品类实体免杀（可口可乐雪碧）及 search_alias 索引构造。"""
+        # 1. 可乐888 / 可乐 888 / 可口可乐雪碧 / 可口可乐雪碧888ml*12瓶 口味任选：拼多多粘连标题均不误杀
+        coke_docs = [
+            {
+                "platform": "jd",
+                "product_id": "JD_SPRITE_500",
+                "name": "可口可乐雪碧柠檬味汽水碳酸饮料500ml*24瓶",
+                "brand": "Coca-Cola/可口可乐",
+                "format_info": {
+                    "core_entities": [{"name": "雪碧", "score": 10}, {"name": "碳酸饮料", "score": 9}],
+                    "decision_keywords": [{"attribute_name": "品牌", "attribute_value": "可口可乐", "score": 9}],
+                },
+            },
+            {
+                "platform": "jd",
+                "product_id": "JD_888_2",
+                "name": "可口可乐 可乐汽水 碳酸饮料 888ml 无糖的可乐888ml*2瓶",
+                "brand": "",
+                "format_info": {
+                    "core_entities": [{"name": "碳酸饮料", "score": 10}, {"name": "可乐", "score": 8}],
+                    "decision_keywords": [{"attribute_name": "品牌", "attribute_value": "可口可乐", "score": 9}],
+                },
+            },
+            {
+                "platform": "pdd",
+                "product_id": "PDD_888_12",
+                "name": "【新日期可口可乐雪碧芬达】888ml12瓶整箱装碳酸饮料夏日必备",
+                "brand": "Coca-Cola/可口可乐",
+                "format_info": {
+                    "core_entities": [{"name": "碳酸饮料", "score": 10}, {"name": "汽水", "score": 9}],
+                    "decision_keywords": [{"attribute_name": "品牌", "attribute_value": "可口可乐、雪碧、芬达", "score": 10}],
+                },
+                "deal_info": {
+                    "is_deal_tip": True,
+                    "raw_tip_title": "可口可乐雪碧888ml*12瓶 口味任选",
+                    "clean_title": "可口可乐雪碧芬达888ml*12瓶整箱装口味任选",
+                    "tutorial_text": "不可被收入检索的高噪教程文案",
+                },
+            },
+            {
+                "platform": "jd",
+                "product_id": "CANDY_NOISE",
+                "name": "可口可乐雪碧味气泡糖果软糖",
+                "brand": "",
+                "format_info": {"core_entities": [{"name": "糖果", "score": 10}]},
+            },
+        ]
+        for kw in ("可乐888", "可乐 888"):
+            l1, _l2, l3 = partition_search_candidates(kw, coke_docs[1:3])
+            self.assertEqual([d["product_id"] for d in l1], ["JD_888_2", "PDD_888_12"], kw)
+            self.assertEqual(l3, [], kw)
+
+        l1_exact, _l2_exact, l3_exact = partition_search_candidates("可口可乐雪碧888ml*12瓶 口味任选", coke_docs[1:3])
+        self.assertEqual([d["product_id"] for d in l1_exact], ["PDD_888_12"])
+        self.assertEqual([d["product_id"] for d in l3_exact], ["JD_888_2"])
+
+        l1_mix, _l2_mix, l3_mix = partition_search_candidates("可口可乐雪碧", [coke_docs[0], coke_docs[2], coke_docs[3]])
+        self.assertEqual([d["product_id"] for d in l1_mix], ["JD_SPRITE_500", "PDD_888_12"])
+        self.assertEqual([d["product_id"] for d in l3_mix], ["CANDY_NOISE"])
+
+        # 2. iphone17 无空格型号同样隔离手机壳
+        iphone_docs = [
+            {
+                "product_id": "IP17",
+                "name": "Apple/苹果 iPhone 17 256GB 手机",
+                "format_info": {"core_entities": [{"name": "手机", "score": 10}], "decision_keywords": [{"attribute_name": "型号", "attribute_value": "iPhone 17", "score": 10}]},
+            },
+            {
+                "product_id": "IP17_CASE",
+                "name": "适用iphone17磁吸防摔手机壳",
+                "format_info": {"core_entities": [{"name": "手机壳", "score": 10}], "decision_keywords": [{"attribute_name": "适配机型", "attribute_value": "iPhone 17", "score": 9}]},
+            },
+        ]
+        l1_ip, _l2_ip, l3_ip = partition_search_candidates("iphone17", iphone_docs)
+        self.assertEqual([d["product_id"] for d in l1_ip], ["IP17"])
+        self.assertEqual([d["product_id"] for d in l3_ip], ["IP17_CASE"])
+
+        # 3. format_meili_doc 的 search_alias 仅保留粘连规格切分与活跃线报短标题，绝不泄漏教程文案或已过期线报
+        meili_active = format_meili_doc(coke_docs[2])
+        self.assertIn("888ml 12瓶", meili_active["search_alias"])
+        self.assertIn("可口可乐雪碧888ml*12瓶 口味任选", meili_active["search_alias"])
+        self.assertNotIn("高噪教程文案", meili_active["search_alias"])
+
+        expired_doc = {**coke_docs[2], "deal_info": {**coke_docs[2]["deal_info"], "is_deal_tip": False}}
+        meili_expired = format_meili_doc(expired_doc)
+        self.assertIn("888ml 12瓶", meili_expired["search_alias"])
+        self.assertNotIn("口味任选", meili_expired["search_alias"])
 
 
 if __name__ == "__main__":
