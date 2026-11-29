@@ -578,3 +578,132 @@ def test_jd_canonical_image_key_extraction_order_attribution_and_partial_upsert(
     assert real_repo.count_valid_orders_by_goods_ids(
         "jd", ["66bde2a7Fb47aa096_69ff34903c83a560", "100122053502"]
     ) == {"66bde2a7Fb47aa096_69ff34903c83a560": 1, "100122053502": 1}
+
+
+def test_deal_commission_deducts_cash_gift_without_double_subtraction():
+    from decimal import Decimal
+
+    # 1. classify_order_commission_bucket 单测：已入库（含 gross_commission_yuan）与原始构造均只扣减一次礼金且保底 0
+    assert classify_order_commission_bucket({
+        "platform": "jd",
+        "order_status": 16,
+        "is_settled": False,
+        "estimated_commission_yuan": 1.85,
+        "settled_commission_yuan": 0.0,
+        "gross_commission_yuan": 1.85,
+        "cash_gift_key": "12dd13b395f6cfaf",
+        "cash_gift_amount_yuan": 2.0,
+        "promotion_amount_yuan": 0.0,
+    }, "jd") == ("pending", Decimal("0.00"))
+
+    assert classify_order_commission_bucket({
+        "platform": "jd",
+        "order_status": 18,
+        "is_settled": True,
+        "estimated_commission_yuan": 1.85,
+        "settled_commission_yuan": 5.0,
+        "gross_commission_yuan": 5.0,
+        "cash_gift_key": "batch_abc",
+        "cash_gift_amount_yuan": 2.0,
+        "promotion_amount_yuan": 3.0,
+    }, "jd") == ("settled", Decimal("3.00"))
+
+    assert classify_order_commission_bucket({
+        "platform": "pdd",
+        "order_status": 1,
+        "is_settled": False,
+        "promotion_amount_yuan": 6.5,
+        "cash_gift_key": "4921096768",
+        "cash_gift_amount_yuan": 2.0,
+    }, "pdd") == ("pending", Decimal("4.50"))
+
+    # 2. 端到端 compute_user_deals_commission_report：验证仓储 projection 透传礼金与毛佣，且统计不虚高也不二次扣减
+    db = _MemDB()
+    raw_repo = DealRawPoolRepository(db_instance=db)
+    order_repo = OrderRepository(db_instance=db)
+    start_dt = datetime.datetime(2026, 11, 29, 0, 0, 0)
+    start_ts = int(start_dt.replace(tzinfo=datetime.timezone.utc).timestamp())
+
+    raw_repo.formal_col.docs.append({
+        "platform": "jd",
+        "product_id": "jd_img_gift",
+        "product_url": "https://item.jd.com/100122053502.html",
+        "deal_info": {
+            "is_deal_tip": True,
+            "source_site": USER_SUBMIT_SITE,
+            "source_item_id": "us_jd_gift",
+            "updated_at": start_dt,
+        },
+    })
+    rows = [{
+        "source_site": USER_SUBMIT_SITE,
+        "source_item_id": "us_jd_gift",
+        "resolved_platform": "jd",
+        "resolved_product_id": "jd_img_gift",
+        "display_started_at": start_dt,
+    }]
+
+    order_repo.col.docs.extend([
+        {
+            "platform": "jd",
+            "order_sn": "JD_GIFT_EXCEEDED",
+            "goods_id": "100122053502",
+            "order_create_time": start_ts + 60,
+            "order_time": start_ts + 60,
+            "order_amount_yuan": 9.8,
+            "estimated_commission_yuan": 1.85,
+            "settled_commission_yuan": 0.0,
+            "gross_commission_yuan": 1.85,
+            "cash_gift_key": "12dd13b395f6cfaf",
+            "cash_gift_amount_yuan": 2.0,
+            "promotion_amount_yuan": 0.0,
+            "is_settled": False,
+            "order_status": 16,
+            "order_status_desc": "已付款",
+            "is_refund": False,
+            "is_invalid": False,
+            "position_id": "3110104129",
+            "promoter_id": "3110104129",
+            "sub_union_id": "",
+        },
+        {
+            "platform": "jd",
+            "order_sn": "JD_GIFT_SETTLED",
+            "goods_id": "100122053502",
+            "order_create_time": start_ts + 120,
+            "order_time": start_ts + 120,
+            "order_amount_yuan": 29.8,
+            "estimated_commission_yuan": 4.2,
+            "settled_commission_yuan": 5.0,
+            "gross_commission_yuan": 5.0,
+            "cash_gift_key": "12dd13b395f6cfaf",
+            "cash_gift_amount_yuan": 2.0,
+            "promotion_amount_yuan": 3.0,
+            "is_settled": True,
+            "order_status": 18,
+            "order_status_desc": "已结算",
+            "is_refund": False,
+            "is_invalid": False,
+            "position_id": "3110104129",
+            "promoter_id": "3110104129",
+            "sub_union_id": "",
+        },
+    ])
+
+    per_item, summary = compute_user_deals_commission_report(
+        rows,
+        order_repo=order_repo,
+        formal_col=raw_repo.formal_col,
+        default_jd_position_id="3110104129",
+        now_ts=start_ts + 3600,
+    )
+    st = per_item["us_jd_gift"]["commission_stats"]
+    assert st["valid_order_count"] == 2
+    assert st["settled_order_count"] == 1
+    assert st["pending_order_count"] == 1
+    assert st["estimated_commission_yuan"] == 3.0
+    assert st["settled_commission_yuan"] == 3.0
+    assert st["pending_commission_yuan"] == 0.0
+    assert summary["estimated_commission_yuan"] == 3.0
+    assert summary["settled_commission_yuan"] == 3.0
+    assert [row["commission_yuan"] for row in st["recent_orders"]] == [3.0, 0.0]

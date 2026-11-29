@@ -28,6 +28,7 @@ from infrastructure.http_utils import (
     parse_finite_money as _money,
     parse_shanghai_timestamp as _timestamp,
 )
+from models.order import build_netted_commission_fields
 from models.product import (
     DetailSnapshot,
     ProductRef,
@@ -1528,7 +1529,11 @@ class TaobaoAdapter(BasePlatformAdapter):
             "goods_id": canonical_gid, "goods_name": order.get("item_title") or "",
             "goods_thumbnail_url": order.get("item_img") or "", "goods_quantity": int(order.get("item_num") or 1),
             "order_amount_yuan": _money(order.get("alipay_total_price")) or 0.0,
-            "promotion_amount_yuan": commission if commission is not None else 0.0,
+            **build_netted_commission_fields(
+                commission,
+                cash_gift_key=order.get("rights_id"),
+                cash_gift_amount_yuan=_money(order.get("cash_gift_amount_yuan")),
+            ),
             "estimated_commission_yuan": estimate, "settled_commission_yuan": settlement,
             "commission_basis": "settlement_estimate" if settled and settlement is not None else
                                 "missing_settlement" if settled else "payment_estimate" if estimate is not None else "missing_estimate",

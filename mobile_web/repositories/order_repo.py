@@ -7,7 +7,7 @@ from pymongo import UpdateOne
 from repositories.base_repo import BaseRepository
 from infrastructure.logging_utils import format_exc_summary
 from models.product import normalize_platform
-from models.order import normalize_order_fields
+from models.order import normalize_cash_gift_key, normalize_order_fields, to_decimal_money
 from models.user import normalize_promoter_id
 from config import logger
 
@@ -142,8 +142,11 @@ class OrderRepository(BaseRepository):
             "goods_quantity": doc.get("goods_quantity", 1),
             "order_amount_yuan": doc.get("order_amount_yuan", 0.0),
             "order_amount_basis": doc["order_amount_basis"],
-            # 当前报告口径由适配器选择；付款/结算预估均不表示净到账。
+            # 当前报告口径由适配器选择；promotion_amount_yuan 已在入库与读取边界扣除礼金成本 (>=0)。
             "promotion_amount_yuan": float(doc.get("promotion_amount_yuan") or 0.0),
+            "gross_commission_yuan": doc.get("gross_commission_yuan"),
+            "cash_gift_key": normalize_cash_gift_key(doc.get("cash_gift_key")),
+            "cash_gift_amount_yuan": float(to_decimal_money(doc.get("cash_gift_amount_yuan")) or 0.0),
             "estimated_commission_yuan": doc.get("estimated_commission_yuan"),
             "settled_commission_yuan": doc.get("settled_commission_yuan"),
             "commission_basis": doc.get("commission_basis"),
@@ -325,6 +328,9 @@ class OrderRepository(BaseRepository):
             "goods_quantity": 1,
             "order_amount_yuan": 1,
             "promotion_amount_yuan": 1,
+            "gross_commission_yuan": 1,
+            "cash_gift_key": 1,
+            "cash_gift_amount_yuan": 1,
             "estimated_commission_yuan": 1,
             "settled_commission_yuan": 1,
             "order_status": 1,

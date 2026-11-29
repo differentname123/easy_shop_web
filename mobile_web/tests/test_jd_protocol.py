@@ -438,6 +438,51 @@ def test_order_normalizer_extracts_goods_info_thumbnail_and_canonical_image_key(
     assert missing_or_external[1]["canonical_goods_id"] == ""
 
 
+def test_order_normalizer_deducts_cash_gift_cost_and_keeps_raw_gross():
+    from models.order import normalize_order_fields
+
+    a = adapter()
+    # 实盘订单 3697485011046555 契约：毛预估 1.85 元，站点发放礼金 2.0 元 -> 净佣金归 0，且保留原始毛佣供对账
+    exceeded = a.normalize_order({
+        "id": "row_3697485011046555",
+        "orderId": "3697485011046555",
+        "validCode": 16,
+        "skuId": "100122053502",
+        "estimateCosPrice": 9.8,
+        "commissionRate": 21.0,
+        "estimateFee": 1.85,
+        "actualFee": 0.0,
+        "giftCouponKey": "12dd13b395f6cfaf",
+        "giftCouponOcsAmount": 2.0,
+    })
+    assert exceeded["estimated_commission_yuan"] == 1.85
+    assert exceeded["settled_commission_yuan"] == 0.0
+    assert exceeded["gross_commission_yuan"] == 1.85
+    assert exceeded["cash_gift_key"] == "12dd13b395f6cfaf"
+    assert exceeded["cash_gift_amount_yuan"] == 2.0
+    assert exceeded["promotion_amount_yuan"] == 0.0
+
+    # 已结算且佣金大于礼金时：settled_commission_yuan 保持毛佣 5.0，净佣金 3.0，重复 normalize 不二次扣减
+    settled_gift = a.normalize_order({
+        "id": "row_settled_gift",
+        "orderId": "parent_settled_gift",
+        "validCode": 18,
+        "estimateFee": "1.85",
+        "actualFee": "5.00",
+        "giftCouponKey": "batch_abc",
+        "giftCouponOcsAmount": "2.00",
+    })
+    assert settled_gift["settled_commission_yuan"] == 5.0
+    assert settled_gift["gross_commission_yuan"] == 5.0
+    assert settled_gift["cash_gift_key"] == "batch_abc"
+    assert settled_gift["cash_gift_amount_yuan"] == 2.0
+    assert settled_gift["promotion_amount_yuan"] == 3.0
+
+    re_normalized = normalize_order_fields(normalize_order_fields(settled_gift, "jd"), "jd")
+    assert re_normalized["gross_commission_yuan"] == 5.0
+    assert re_normalized["promotion_amount_yuan"] == 3.0
+
+
 @pytest.mark.parametrize("value", ["https://evil.test/p", "https://jd.com.evil.test/p", "https://@item.jd.com/1.html",
                                     "https://item.jd.com:8443/p", "javascript:alert(1)", "https://item.jd.com/1.html#x"])
 def test_supplier_material_url_requires_official_host_and_safe_components(value):

@@ -12,12 +12,13 @@ from __future__ import annotations
 import math
 import re
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from config import logger
 from infrastructure.logging_utils import format_exc_summary
 from models.deal_constants import DEAL_FORMAL_EXPIRY_HOURS, USER_SUBMIT_SITE
+from models.order import compute_net_commission_decimal, to_decimal_money
 from models.product import extract_canonical_goods_id, extract_jd_image_key, is_jd_image_key, normalize_platform
 from models.user import normalize_promoter_id
 
@@ -47,35 +48,7 @@ def _safe_canonical_promoter_id(value: Any) -> str:
         return ""
 
 
-def _to_decimal_money(value: Any) -> Optional[Decimal]:
-    """将金额字段转为 2 位小数 Decimal（四舍五入），非有限数或负数返回 None。"""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        if isinstance(value, Decimal):
-            d = value
-        elif isinstance(value, int):
-            d = Decimal(value)
-        elif isinstance(value, float):
-            if not math.isfinite(value):
-                return None
-            d = Decimal(str(value))
-        elif isinstance(value, str):
-            text = value.strip()
-            if not text:
-                return None
-            d = Decimal(text)
-        else:
-            to_decimal = getattr(value, "to_decimal", None)
-            if callable(to_decimal):
-                d = Decimal(str(to_decimal()))
-            else:
-                return None
-    except (InvalidOperation, ValueError, TypeError):
-        return None
-    if not d.is_finite() or d < _ZERO:
-        return None
-    return d.quantize(_CENT, rounding=ROUND_HALF_UP)
+_to_decimal_money = to_decimal_money
 
 
 def _money_float(val: Decimal) -> float:
@@ -200,10 +173,17 @@ def classify_order_commission_bucket(order: Dict[str, Any], platform: str) -> Tu
     plat = normalize_platform(platform or order.get("platform") or "", default="")
     status_int = _parse_int_status(order.get("order_status"))
 
-    settled_dec = _to_decimal_money(order.get("settled_commission_yuan"))
-    promo_dec = _to_decimal_money(order.get("promotion_amount_yuan"))
-    est_dec = _to_decimal_money(order.get("estimated_commission_yuan"))
-    default_comm = promo_dec if promo_dec is not None else (est_dec if est_dec is not None else _ZERO)
+    gift_dec = to_decimal_money(order.get("cash_gift_amount_yuan")) or _ZERO
+    gross_dec = to_decimal_money(order.get("gross_commission_yuan"))
+    settled_dec = to_decimal_money(order.get("settled_commission_yuan"))
+    promo_dec = to_decimal_money(order.get("promotion_amount_yuan"))
+    est_dec = to_decimal_money(order.get("estimated_commission_yuan"))
+    # 若入库文档已冻结 gross_commission_yuan，则 promotion_amount_yuan 已是扣礼金后的净佣；
+    # 否则（如旧文档或测试只提供毛佣 + cash_gift_amount_yuan），按单处公式扣减一次并保底 0.00。
+    raw_active = gross_dec if gross_dec is not None else (
+        promo_dec if promo_dec is not None else (est_dec if est_dec is not None else _ZERO)
+    )
+    default_comm = compute_net_commission_decimal(raw_active, gift_dec)
 
     is_excluded = (
         order.get("is_refund") is True
@@ -223,7 +203,11 @@ def classify_order_commission_bucket(order: Dict[str, Any], platform: str) -> Tu
         return "after_sale", default_comm
 
     if order.get("is_settled") is True:
-        settled_val = settled_dec if settled_dec is not None else default_comm
+        settled_val = (
+            compute_net_commission_decimal(settled_dec, gift_dec)
+            if settled_dec is not None
+            else default_comm
+        )
         return "settled", settled_val
 
     return "pending", default_comm

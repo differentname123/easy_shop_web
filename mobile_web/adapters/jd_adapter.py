@@ -29,6 +29,7 @@ from infrastructure.jd_client import (
     canonical_promoter_id, is_encrypted_jd_item_id, is_jd_official_venue_url, jd_coupon_url, product_url,
     resolve_jd_short_url,
 )
+from models.order import build_netted_commission_fields
 from models.product import (
     JD_DOMAINS,
     JD_JINGFEN_ID_RE,
@@ -2101,7 +2102,11 @@ class JdAdapter(BasePlatformAdapter):
             "order_amount_basis": "commissionable", "order_time": created, "order_time_basis": "created",
             "order_create_time": created, "order_pay_time": None, "order_pay_time_str": "",
             "order_finish_time": _timestamp(order.get("finishTime")), "order_settle_time": None,
-            "promotion_amount_yuan": commission if commission is not None else 0.0,
+            **build_netted_commission_fields(
+                commission,
+                cash_gift_key=order.get("giftCouponKey"),
+                cash_gift_amount_yuan=_money(order.get("giftCouponOcsAmount")),
+            ),
             "estimated_commission_yuan": estimate, "settled_commission_yuan": actual,
             "commission_basis": ("settlement_reported" if actual is not None else "missing_settlement") if settled else
                                 ("estimate" if estimate is not None else "missing_estimate"),

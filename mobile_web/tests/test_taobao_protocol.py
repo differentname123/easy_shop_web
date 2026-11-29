@@ -417,6 +417,18 @@ def test_settled_missing_fee_never_uses_payment_estimate_and_unknown_identity_no
     result = make_adapter().normalize_order({"trade_id": "1", "tk_status": 3, "pub_share_pre_fee": "50"})
     assert result["promotion_amount_yuan"] == 0 and result["settled_commission_yuan"] is None
     assert result["commission_basis"] == "missing_settlement" and result["attribution_identity"] == {}
+    assert result["cash_gift_key"] == "" and result["cash_gift_amount_yuan"] == 0.0
+
+    with_rights = make_adapter().normalize_order({
+        "trade_id": "2", "tk_status": 3, "pub_share_fee": "8.76",
+        "rights_id": "998877", "cash_gift_amount_yuan": "1.50",
+    })
+    assert with_rights["cash_gift_key"] == "998877"
+    assert with_rights["cash_gift_amount_yuan"] == 1.5
+    assert with_rights["gross_commission_yuan"] == 8.76
+    assert with_rights["settled_commission_yuan"] == 8.76
+    assert with_rights["promotion_amount_yuan"] == 7.26
+    assert make_adapter().normalize_order({"trade_id": "3", "tk_status": 3, "rights_id": "0"})["cash_gift_key"] == ""
 
 
 def test_ztk_convert_channel_url_success_and_error_contract():

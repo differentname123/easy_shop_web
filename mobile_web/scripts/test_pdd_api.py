@@ -64,8 +64,9 @@
   - ✅ `pdd.ddk.rp.prom.url.generate` (`channel_type=10`, `p_id_list=[pid]`, `custom_parameters={"uid": uid}`)：
     生成该推手专属 H5/小程序授权备案链接。
 
-七、【功能 6：增量订单拉取 (`pdd.ddk.order.list.increment.get`)】
+七、【功能 6：增量订单拉取 (`pdd.ddk.order.list.increment.get` / `pdd.ddk.order.detail.get`)】
   - ✅ 可用：入参为秒级时间戳 `start_update_time` 与 `end_update_time`（建议窗口 `<= 3600s`），金额单位均为“分”。
+  - ✅ 【2026-11-29 礼金成本订单实证】：实盘校验非礼金订单（如 `order_sn=261101-623787415080749`）返回 47 个字段且不含礼金字段；使用礼金券的订单返回 `cash_gift_id`（礼金批次 ID）与 `cash_gift_amount`（礼金金额，单位：分）。`pdd_client.clean_order_item` 与 `PddAdapter.normalize_order` 统一保留毛佣 `gross_commission_yuan`、换算 `cash_gift_key` 与 `cash_gift_amount_yuan`（分转元），并通过 `models/order.py` 计算净佣金 `promotion_amount_yuan = max(0.0, gross - cash_gift_amount_yuan)`。
 
 八、【功能 7：万能转链与详情反查 (`convert_and_resolve_universal_input` 第一性原理实现：极简透传 + 零模糊搜索兜底)】
   - ✅ 核心原则（宁可报错也不返回错误商品 & 流程极简）：

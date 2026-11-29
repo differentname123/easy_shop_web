@@ -72,6 +72,7 @@
     本地直接请求京东官方网关获取真实订单行（或由个人 `jd_app_key` 直连官方 `jd.union.open.order.row.query`）。
   - ⚠️ 协议约束：查询时间窗跨度不得超过 1 小时 (`<= 3600s`)，推荐 `type=3` (按更新时间查询)。
   - ✅ 【2026-11-26 订单与商品库主图指纹闭环实证】：请求参数固定携带 `fields="goodsInfo,categoryInfo"` 时，京东官方订单行原生返回 `goodsInfo.imageUrl`（官方 `360buyimg.com/jfs/...` 主图）；实测线上真实订单经 `extract_jd_image_key(goodsInfo.imageUrl)` 提取主图指纹后与 `products.product_id` **5/5（100%）精准匹配**。`JdAdapter.normalize_order` 现同步保留 `goods_id`（原始数字 `skuId`，向后兼容）、`goods_thumbnail_url`（`goodsInfo.imageUrl`）与 `canonical_goods_id`（主图指纹），彻底打通京东爆料佣金归因与商品有效下单计数。
+  - ✅ 【2026-11-29 礼金订单实盘契约验证】：实测真实礼金下单行（`orderId: 3697485011046555`, 订单状态 `validCode=16`, 计佣 `estimateCosPrice=9.8`, `estimateFee=1.85`, `actualFee=0.0`），京东官方 `jd.union.open.order.row.query` 原生返回 `giftCouponKey: "12dd13b395f6cfaf"` 与 `giftCouponOcsAmount: 2.0`（单位：元）；其中 `estimateFee`/`actualFee` 为扣除礼金成本前的毛佣金。`JdAdapter.normalize_order` 通过 `models/order.py::build_netted_commission_fields` 保留原始 `estimated_commission_yuan` / `settled_commission_yuan` / `gross_commission_yuan` 供对账，提取 `cash_gift_key` 与 `cash_gift_amount_yuan`，并将净佣金 `promotion_amount_yuan` 统一计算为 `max(0.0, gross - cash_gift_amount_yuan)`（上例实得 `0.0`，杜绝向推手/爆料人超额返佣）。
 
 六、【功能 6：万能转链与详情反查 (`convert_and_resolve_universal_input` 第一性原理实现：直接原样透传折淘客，零模糊搜索兜底)】
   - ✅ 核心原则：直接将用户输入的原始文本 (`raw_text`) 原样透传给折淘客 `open_jing_union_open_promotion_byunionid_get.ashx` (`chainType=3`)，
@@ -700,8 +701,11 @@ def fetch_orders(
                 "price": str(o.get("price") or "0.00"),          # 单价
                 "estimate_cos_price": str(o.get("estimateCosPrice") or "0.00"), # 计佣/实付金额
                 "commission_rate": str(o.get("commissionRate") or "0"),        # 佣金比例
-                "estimate_fee": str(o.get("estimateFee") or "0.00"),           # 预估佣金金额
-                "actual_fee": str(o.get("actualFee") or "0.00"),               # 实际佣金金额
+                "estimate_fee": str(o.get("estimateFee") or "0.00"),           # 预估毛佣金金额
+                "actual_fee": str(o.get("actualFee") or "0.00"),               # 实际毛佣金金额
+                "gift_coupon_key": str(o.get("giftCouponKey") or ""),          # 京东礼金批次 Key（无礼金为空）
+                "gift_coupon_ocs_amount": float(o.get("giftCouponOcsAmount") or 0.0),  # 订单实抵礼金金额（元）
+                "net_commission_yuan": round(max(0.0, float((o.get("actualFee") if v_code == 18 else o.get("estimateFee")) or 0) - float(o.get("giftCouponOcsAmount") or 0)), 2),
                 "sub_union_id": str(o.get("subUnionId", "")),    # 订单归属的推手标识 (如 'owner', 'user_8899')
                 "position_id": str(o.get("positionId", ""))      # 订单归属的推广位ID
             })

@@ -17,6 +17,7 @@ from infrastructure.api_governance import (
 )
 from infrastructure.logging_utils import logger
 from infrastructure.transport import create_http_session
+from models.order import build_netted_commission_fields, cents_to_decimal_yuan
 
 # Session/pool construction performs no requests, configuration reads or writes.
 _PDD_SESSION = create_http_session(
@@ -280,7 +281,11 @@ def clean_order_item(order):
         "goods_quantity": order.get("goods_quantity", 1),
         "goods_price_yuan": round(goods_price_fen / 100.0, 2),
         "order_amount_yuan": round(order_amount_fen / 100.0, 2),
-        "promotion_amount_yuan": round(promotion_amount_fen / 100.0, 2),
+        **build_netted_commission_fields(
+            cents_to_decimal_yuan(promotion_amount_fen),
+            cash_gift_key=order.get("cash_gift_id"),
+            cash_gift_amount_yuan=cents_to_decimal_yuan(order.get("cash_gift_amount")),
+        ),
         "promotion_rate": round(order.get("promotion_rate", 0) / 10.0, 2),
         "order_status": status_code,
         "order_status_desc": status_desc,

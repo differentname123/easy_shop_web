@@ -12,6 +12,7 @@ from infrastructure.api_governance import (
 from infrastructure.hdk_client import HdkClient
 from infrastructure.http_utils import clean_money, error_dict as _error, normalize_http_url
 from infrastructure.logging_utils import format_exc_summary, get_app_logger
+from models.order import apply_cash_gift_commission_netting
 from models.product import (
     PDD_DOMAINS,
     PDD_GOODS_SIGN_RE,
@@ -139,7 +140,7 @@ class PddAdapter(BasePlatformAdapter):
         status_rules = {"is_refund": (4,), "is_settled": (3, 5)}
         for field, codes in status_rules.items():
             result[field] = bool(result[field]) if result.get(field) is not None else status in codes
-        return result
+        return apply_cash_gift_commission_netting(result)
 
     def _normalize_goods_summary(self, raw_cleaned: dict) -> dict:
         """摘要是详情的公共子集，金额/佣金只在平台边界转换一次。"""

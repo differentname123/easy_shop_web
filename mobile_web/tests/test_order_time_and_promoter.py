@@ -195,3 +195,69 @@ def test_unlimited_historical_query_displays_unknown_time_and_null_fallback_safe
     assert by_sn["null"]["order_time"] == 2000 and by_sn["null"]["order_time_basis"] == "paid"
     assert by_sn["zero"]["order_time"] == 0 and by_sn["zero"]["order_time_basis"] == "created"
     assert all(row["order_amount_basis"] == "paid" for row in result["order_list"])
+
+
+def test_promoter_order_totals_and_format_deduct_cash_gift_without_double_subtraction():
+    from adapters.jd_adapter import JdAdapter
+
+    jd = JdAdapter()
+    col = MemoryCollection()
+    repo = repository(col)
+
+    gift_exceeded = jd.normalize_order({
+        "id": "jd_gift_zero",
+        "orderId": "3697485011046555",
+        "positionId": "3001",
+        "validCode": 16,
+        "estimateFee": 1.85,
+        "actualFee": 0.0,
+        "giftCouponKey": "12dd13b395f6cfaf",
+        "giftCouponOcsAmount": 2.0,
+        "orderTime": "2026-11-29 08:00:00",
+        "modifyTime": "2026-11-29 08:01:00",
+    })
+    gift_exceeded["promoter_uid"] = "owner"
+
+    raw_settled_gift = {
+        "order_sn": "legacy_settled_gift",
+        "order_time": 1800000000,
+        "order_modify_at": 1800000010,
+        "promoter_uid": "owner",
+        "promotion_amount_yuan": 5.0,
+        "cash_gift_key": "batch_xyz",
+        "cash_gift_amount_yuan": 1.5,
+        "is_settled": True,
+        "is_refund": False,
+        "is_invalid": False,
+    }
+    refund_gift = jd.normalize_order({
+        "id": "jd_gift_refund",
+        "orderId": "parent_refund",
+        "positionId": "3001",
+        "validCode": 28,
+        "estimateFee": 4.0,
+        "giftCouponKey": "k_ref",
+        "giftCouponOcsAmount": 1.0,
+        "orderTime": "2026-11-29 08:02:00",
+        "modifyTime": "2026-11-29 08:03:00",
+    })
+    refund_gift["promoter_uid"] = "owner"
+
+    repo.upsert_orders([gift_exceeded, raw_settled_gift, refund_gift], "jd")
+    result = repo.query_user_orders("jd", "owner", start_timestamp=None)
+    assert result["total_count"] == 3
+    assert result["total_commission"] == 3.5
+    assert result["settled_commission"] == 3.5
+    assert result["refund_commission"] == 3.0
+
+    by_sn = {row["order_sn"]: row for row in result["order_list"]}
+    assert by_sn["jd_gift_zero"]["gross_commission_yuan"] == 1.85
+    assert by_sn["jd_gift_zero"]["cash_gift_amount_yuan"] == 2.0
+    assert by_sn["jd_gift_zero"]["promotion_amount_yuan"] == 0.0
+
+    assert by_sn["legacy_settled_gift"]["gross_commission_yuan"] == 5.0
+    assert by_sn["legacy_settled_gift"]["cash_gift_amount_yuan"] == 1.5
+    assert by_sn["legacy_settled_gift"]["promotion_amount_yuan"] == 3.5
+
+    assert by_sn["jd_gift_refund"]["gross_commission_yuan"] == 4.0
+    assert by_sn["jd_gift_refund"]["promotion_amount_yuan"] == 3.0

@@ -285,6 +285,53 @@ def test_increment_orders_uses_local_cleaner_and_original_gateway_parameters(fak
     assert params["custom_key"] == "false"
 
 
+def test_pdd_order_cleaner_and_adapter_deduct_cash_gift_in_cents():
+    from adapters.pdd_adapter import PddAdapter
+
+    adapter = PddAdapter(client_id="c", client_secret="s", pid="pid")
+
+    # 1. 非礼金订单（47 字段无 cash_gift_id / cash_gift_amount）保持原佣金
+    plain = adapter.normalize_order(pdd_client.clean_order_item({
+        "order_sn": "261101-623787415080749",
+        "order_status": 3,
+        "order_amount": 1990,
+        "promotion_amount": 320,
+    }))
+    assert plain["gross_commission_yuan"] == 3.2
+    assert plain["cash_gift_key"] == ""
+    assert plain["cash_gift_amount_yuan"] == 0.0
+    assert plain["promotion_amount_yuan"] == 3.2
+
+    # 2. 礼金大于佣金（毛佣 1.20 元，礼金 140 分=1.40 元）-> 净佣金保底 0.0
+    exceeded = adapter.normalize_order(pdd_client.clean_order_item({
+        "order_sn": "PDD_GIFT_ZERO",
+        "order_status": 2,
+        "order_amount": 1590,
+        "promotion_amount": 120,
+        "cash_gift_id": 4921096768,
+        "cash_gift_amount": 140,
+    }))
+    assert exceeded["gross_commission_yuan"] == 1.2
+    assert exceeded["cash_gift_key"] == "4921096768"
+    assert exceeded["cash_gift_amount_yuan"] == 1.4
+    assert exceeded["promotion_amount_yuan"] == 0.0
+
+    # 3. 已结算正剩余净佣（毛佣 3.50 元，礼金 150 分=1.50 元）-> 净佣金 2.00
+    positive = adapter.normalize_order(pdd_client.clean_order_item({
+        "order_sn": "PDD_GIFT_POS",
+        "order_status": 5,
+        "order_amount": 3990,
+        "promotion_amount": 350,
+        "cash_gift_id": "4921098230",
+        "cash_gift_amount": 150,
+    }))
+    assert positive["gross_commission_yuan"] == 3.5
+    assert positive["cash_gift_key"] == "4921098230"
+    assert positive["cash_gift_amount_yuan"] == 1.5
+    assert positive["promotion_amount_yuan"] == 2.0
+    assert positive["is_settled"] is True
+
+
 def test_increment_orders_failure_preserves_empty_list(fake_gateway):
     _, replies = fake_gateway
     replies.append(requests.Timeout("offline"))
