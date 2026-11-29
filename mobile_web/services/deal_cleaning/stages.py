@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 from adapters import platform_name
-from config import PROMOTION_LINK_TTL
+from config import promotion_link_ttl_for_platform
 from infrastructure.api_governance import ResolutionKind, api_caller_context
 from infrastructure.jd_client import jd_coupon_url
 from models.deal_constants import (
@@ -740,7 +740,7 @@ def _attach_preseeded_default_promotion(
         return
 
     now_ts = time.time()
-    default_exp_ts = now_ts + PROMOTION_LINK_TTL
+    default_exp_ts = now_ts + promotion_link_ttl_for_platform(plat)
     exp_ts = default_exp_ts
     raw_exp = promo_meta.get("expires_at")
     has_valid_upstream_exp = (

@@ -62,6 +62,17 @@ def clear_product_off_promotion(platform: str, goods_id: str = "", goods_sign: s
         OFF_PROMOTION_CACHE.pop((plat, t), None)
 
 
+def evict_promotion_cache(platform: str, goods_id: str = "", goods_sign: str = "") -> None:
+    """仅清理指定商品在 PROMOTION_CACHE 中的转链缓存，不写入下架黑名单。"""
+    plat = str(platform or "").strip().lower()
+    targets = {str(x).strip() for x in (goods_id, goods_sign) if str(x or "").strip()}
+    if not plat or not targets:
+        return
+    for pkey in PROMOTION_CACHE.keys():
+        if isinstance(pkey, tuple) and len(pkey) >= 4 and pkey[1] == plat and pkey[3] in targets:
+            PROMOTION_CACHE.pop(pkey, None)
+
+
 def evict_product_from_caches(platform: str, goods_id: str = "", goods_sign: str = "", blacklist: bool = True) -> None:
     """当上游明确裁决商品已取消推广或下架时，从全内存缓存域驱逐并登记防复活黑名单。若 blacklist=False，则只清理各级展示与详情缓存，不记录黑名单以支持透明转发。"""
     plat = str(platform or "").strip().lower()
@@ -79,9 +90,7 @@ def evict_product_from_caches(platform: str, goods_id: str = "", goods_sign: str
             continue
         if len(dkey) >= 5 and dkey[0] == "detail" and dkey[1] == plat and dkey[4] in targets:
             DETAIL_CACHE.pop(dkey, None)
-    for pkey in PROMOTION_CACHE.keys():
-        if isinstance(pkey, tuple) and len(pkey) >= 4 and pkey[1] == plat and pkey[3] in targets:
-            PROMOTION_CACHE.pop(pkey, None)
+    evict_promotion_cache(plat, goods_id, goods_sign)
     for bkey in BOOM_SORT_CACHE.keys():
         if not (isinstance(bkey, tuple) and len(bkey) >= 1 and bkey[0] in (plat, "all")):
             continue

@@ -38,7 +38,7 @@ from models.product import (
     strip_redundant_card_highlight,
     utc_millis,
 )
-from config import PROMOTION_LINK_TTL, logger
+from config import PROMOTION_LINK_TTL, logger, promotion_link_ttl_for_platform
 from infrastructure.jd_client import is_encrypted_jd_item_id
 from infrastructure.search_meili import (
     is_meili_available,
@@ -1525,7 +1525,10 @@ class ProductRepository(BaseRepository):
             collection = self.col
             inserted_id = None
             for _ in range(self._DETAIL_CAS_ATTEMPTS):
-                doc = collection.find_one(find_filter, {"_id": 1, "detail_updated_at": 1, "superseded_by": 1})
+                doc = collection.find_one(
+                    find_filter,
+                    {"_id": 1, "detail_updated_at": 1, "superseded_by": 1, "is_off_promotion": 1},
+                )
                 if doc is None:
                     insert_doc = {**update["$setOnInsert"], **update["$set"]}
                     try:
@@ -1552,12 +1555,14 @@ class ProductRepository(BaseRepository):
                 old_time = ({"$eq": doc["detail_updated_at"], "$exists": True}
                             if "detail_updated_at" in doc else {"$exists": False})
                 update_doc: Dict[str, Any] = {"$set": update["$set"]}
+                unset_fields: Dict[str, str] = {}
                 if doc.get("superseded_by"):
-                    update_doc["$unset"] = {
-                        "superseded_by": "",
-                        "off_promotion_reason": "",
-                        "off_promotion_at": "",
-                    }
+                    unset_fields["superseded_by"] = ""
+                if doc.get("superseded_by") or doc.get("is_off_promotion") is True:
+                    unset_fields["off_promotion_reason"] = ""
+                    unset_fields["off_promotion_at"] = ""
+                if unset_fields:
+                    update_doc["$unset"] = unset_fields
                 try:
                     result = collection.update_one(
                         {"_id": doc["_id"], "detail_updated_at": old_time},
@@ -1637,8 +1642,9 @@ class ProductRepository(BaseRepository):
             if expiry.tzinfo is None:
                 expiry = expiry.replace(tzinfo=datetime.timezone.utc)
             expires_at = expiry.timestamp()
+            platform_ttl = promotion_link_ttl_for_platform(platform)
             now = time.time()
-            if not math.isfinite(expires_at) or not now < expires_at <= now + PROMOTION_LINK_TTL:
+            if not math.isfinite(expires_at) or not now < expires_at <= now + platform_ttl:
                 return None
             result = deepcopy(promo_data)
             result["from_cache"] = True
@@ -1666,13 +1672,16 @@ class ProductRepository(BaseRepository):
         if not data or not isinstance(data, dict):
             return False
 
+        platform = self._platform(platform)
+        platform_ttl = promotion_link_ttl_for_platform(platform)
         now_ts = time.time()
         if expires_at is None:
-            expires_at = now_ts + PROMOTION_LINK_TTL
+            expires_at = now_ts + platform_ttl
         if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
             return False
         if not math.isfinite(expires_at) or not now_ts < expires_at <= now_ts + PROMOTION_LINK_TTL:
             return False
+        expires_at = min(float(expires_at), now_ts + platform_ttl)
         now = datetime.datetime.fromtimestamp(now_ts, datetime.timezone.utc)
         # BSON datetime 仅有毫秒精度，向下取整，避免内存/持久缓存意外延长寿命。
         expiry = datetime.datetime.fromtimestamp(math.floor(expires_at * 1000) / 1000, datetime.timezone.utc)
@@ -1681,7 +1690,6 @@ class ProductRepository(BaseRepository):
             if key not in ("command_text", "from_cache") and not str(key).startswith("_")
         }
 
-        platform = self._platform(platform)
         gid, gsign = self._promotion_identity(goods_id, goods_sign, goods_key)
 
         if gid:
@@ -1701,24 +1709,10 @@ class ProductRepository(BaseRepository):
 
         try:
             if only_if_exists:
-                if gid and gsign and gid != gsign:
-                    filter_spec = {
-                        "platform": platform,
-                        "superseded_by": {"$exists": False},
-                        "is_off_promotion": {"$ne": True},
-                        "$or": [
-                            {"product_id": gid},
-                            {"goods_sign": gsign, "product_id": gsign},
-                            {"goods_sign": gsign, "product_id": {"$exists": False}},
-                        ],
-                    }
-                else:
-                    filter_spec = {
-                        **filter_spec,
-                        "superseded_by": {"$exists": False},
-                        "is_off_promotion": {"$ne": True},
-                    }
-                self.col.update_one(filter_spec, {"$set": update_set}, upsert=False)
+                existing_filter = self._promotion_match_filter(platform, gid, gsign, active_only=True)
+                if not existing_filter:
+                    return False
+                self.col.update_one(existing_filter, {"$set": update_set}, upsert=False)
             else:
                 self.col.update_one(
                     filter_spec,
@@ -1729,6 +1723,65 @@ class ProductRepository(BaseRepository):
         except Exception as e:
             logger.warning(
                 "❌ 【转链缓存写入异常】保存通用推广链接缓存到products集合失败 | 平台[%s] 商品[%s] 异常<%s> 排查方向<请检查MongoDB写入状态或唯一索引冲突>",
+                platform, gid or gsign, format_exc_summary(e),
+            )
+            return False
+
+    @staticmethod
+    def _promotion_match_filter(
+        platform: str,
+        gid: str,
+        gsign: str,
+        *,
+        active_only: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """构造匹配已有商品记录（含旧 sign 占位）的查询过滤条件。"""
+        if gid and gsign and gid != gsign:
+            filter_spec: Dict[str, Any] = {
+                "platform": platform,
+                "$or": [
+                    {"product_id": gid},
+                    {"goods_sign": gsign, "product_id": gsign},
+                    {"goods_sign": gsign, "product_id": {"$exists": False}},
+                ],
+            }
+        elif gid:
+            filter_spec = {"platform": platform, "product_id": gid}
+        elif gsign:
+            filter_spec = {"platform": platform, "goods_sign": gsign}
+        else:
+            return None
+        if active_only:
+            filter_spec["superseded_by"] = {"$exists": False}
+            filter_spec["is_off_promotion"] = {"$ne": True}
+        return filter_spec
+
+    def clear_promotion_link_cache(
+        self,
+        platform: str,
+        goods_id: Optional[str] = None,
+        goods_sign: Optional[str] = None,
+        goods_key: Optional[str] = None,
+    ) -> bool:
+        """仅清理商品的 default_promotion 缓存字段，保留商品基础与详情记录本身。"""
+        platform = self._platform(platform)
+        gid, gsign = self._promotion_identity(goods_id, goods_sign, goods_key)
+        filter_spec = self._promotion_match_filter(platform, gid, gsign, active_only=False)
+        if not filter_spec:
+            return False
+        try:
+            result = self.col.update_many(
+                filter_spec,
+                {"$unset": {
+                    "default_promotion": "",
+                    "default_promotion_updated_at": "",
+                    "default_promotion_expires_at": "",
+                }},
+            )
+            return bool(getattr(result, "acknowledged", True))
+        except Exception as e:
+            logger.warning(
+                "❌ 【清理转链缓存异常】清理商品 default_promotion 失败 | 平台[%s] 商品[%s] 异常<%s>",
                 platform, gid or gsign, format_exc_summary(e),
             )
             return False

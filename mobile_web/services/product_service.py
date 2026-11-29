@@ -36,7 +36,7 @@ from cache import (
     parse_detail_deadline,
     snapshot_detail_deadline,
 )
-from config import PRODUCT_DETAIL_TTL, logger
+from config import OFF_PROMOTION_RECHECK_TTL, PRODUCT_DETAIL_TTL, logger
 
 
 @dataclass
@@ -599,6 +599,18 @@ class ProductService:
             return self._commit_snapshot(snapshot, result, stop_event, requested_ref=ref)
         return self._singleflight(ref, kwargs, load, stop_event)
 
+    @staticmethod
+    def _can_recheck_off_promotion(item: dict) -> bool:
+        """仅当非替代下架且距上次确认下架已过冷却期，才允许触发一次在线复核。"""
+        if not isinstance(item, dict) or item.get("is_off_promotion") is not True or item.get("superseded_by"):
+            return False
+        off_at = item.get("off_promotion_at") or item.get("updated_at")
+        if not isinstance(off_at, datetime):
+            return False
+        if off_at.tzinfo is None:
+            off_at = off_at.replace(tzinfo=timezone.utc)
+        return (time.time() - off_at.timestamp()) >= OFF_PROMOTION_RECHECK_TTL
+
     def get_goods_detail(self, platform="pdd", goods_id_or_sign="", goods_id=None,
                          goods_sign=None, uid=None, **kwargs) -> Dict[str, Any]:
         _visited = set(kwargs.pop("_superseded_visited", ()))
@@ -656,10 +668,14 @@ class ProductService:
             else:
                 evict_product_from_caches(plat, ref.goods_id, ref.goods_sign)
                 return {"status": "error", "error_code": "PRODUCT_OFF_PROMOTION", "error_msg": "该商品已取消推广或已下架，请挑选其他好物"}
+        rechecking_off_promo = False
         if isinstance(item, dict) and item.get("is_off_promotion") is True:
-            evict_product_from_caches(plat, ref.goods_id, ref.goods_sign)
-            return {"status": "error", "error_code": "PRODUCT_OFF_PROMOTION", "error_msg": "该商品已取消推广或已下架，请挑选其他好物"}
-        deadline = self._detail_expires_at(item) if item else 0.0
+            if not self._can_recheck_off_promotion(item):
+                evict_product_from_caches(plat, ref.goods_id, ref.goods_sign)
+                return {"status": "error", "error_code": "PRODUCT_OFF_PROMOTION", "error_msg": "该商品已取消推广或已下架，请挑选其他好物"}
+            rechecking_off_promo = True
+            clear_product_off_promotion(plat, ref.goods_id, ref.goods_sign)
+        deadline = self._detail_expires_at(item) if (item and not rechecking_off_promo) else 0.0
         if time.time() < deadline:
             result = self._apply_deal_tip(plat, self._database_detail(item, "database"), ref)
             return self._cache_detail(plat, result, deadline)
@@ -678,6 +694,8 @@ class ProductService:
                     plat, goods_tag, reason,
                 )
                 return loaded.public
+            if rechecking_off_promo:
+                return {"status": "error", "error_code": "PRODUCT_OFF_PROMOTION", "error_msg": "该商品已取消推广或已下架，请挑选其他好物"}
             if item and item.get("is_off_promotion") is not True:
                 if err_code == "RATE_LIMIT":
                     logger.info(

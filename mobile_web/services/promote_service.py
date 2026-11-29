@@ -31,12 +31,13 @@ from cache import (
     UNIVERSAL_COLLECT_DEDUP,
     cache_deal_tip,
     cache_product_detail,
+    evict_promotion_cache,
     get_cached_deal_tip,
     is_valid_detail_cache_entry,
     make_detail_snapshot,
     snapshot_detail_deadline,
 )
-from config import PROMOTION_LINK_TTL, logger
+from config import PROMOTION_LINK_TTL, logger, promotion_link_ttl_for_platform
 
 _UID_PATTERN = re.compile(r"^u_[0-9a-f]{8}$")
 _UNIVERSAL_COLLECT_SEM = threading.BoundedSemaphore(4)
@@ -161,11 +162,12 @@ class PromoteService:
                             ("uid", "external_id", "identity", "relation_id", "special_id", "attribution_identity")))
 
     @staticmethod
-    def _valid_deadline(expires_at) -> bool:
+    def _valid_deadline(expires_at, platform: str = "") -> bool:
         if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
             return False
         remaining = expires_at - time.time()
-        return math.isfinite(remaining) and 0 < remaining <= PROMOTION_LINK_TTL
+        max_ttl = promotion_link_ttl_for_platform(platform) if platform else PROMOTION_LINK_TTL
+        return math.isfinite(remaining) and 0 < remaining <= max_ttl
 
     @staticmethod
     def _link_data(result: dict) -> dict:
@@ -363,7 +365,7 @@ class PromoteService:
             cache_key += (hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest(),)
 
         cached = PROMOTION_CACHE.get(cache_key)
-        if (isinstance(cached, tuple) and len(cached) == 2 and self._valid_deadline(cached[0])
+        if (isinstance(cached, tuple) and len(cached) == 2 and self._valid_deadline(cached[0], ref.platform)
                 and self._cacheable(cached[1]) and (uid or self._public_attribution(cached[1]))):
             if trace is not None:
                 trace.update(source="memory", provider_ms=0.0)
@@ -378,7 +380,7 @@ class PromoteService:
                 goods_sign=ref.goods_sign or None, goods_key=ref.key,
             )
             if (self._cacheable(cached) and self._public_attribution(cached)
-                    and self._valid_deadline(cached.get("_expires_at"))):
+                    and self._valid_deadline(cached.get("_expires_at"), ref.platform)):
                 expires_at = cached["_expires_at"]
                 data = self._link_data(cached)
                 PROMOTION_CACHE.set(cache_key, (expires_at, deepcopy(data)))
@@ -428,6 +430,10 @@ class PromoteService:
             if isinstance(result, dict):
                 error.update({key: result[key] for key in ("error_code", "need_auth", "auth_platform", "auth_msg", "attribution_status")
                               if key in result})
+            if self._is_off_promotion_error_result(error):
+                self._clear_stale_promotion_cache(ref)
+                if ref.platform == "taobao" and str(error.get("error_code") or "").upper() != "PRODUCT_OFF_PROMOTION":
+                    return self._promo_unavailable_result(tmall_supermarket=self._is_tmall_supermarket(ref, kwargs))
             return error
 
         data = self._link_data(result)
@@ -442,7 +448,22 @@ class PromoteService:
             if not self._public_attribution(data):
                 return {"status": "error", "error_code": "invalid_public_promotion",
                         "error_msg": "平台通用推广结果包含个人归因，已拒绝复用"}
-        expires_at = time.time() + PROMOTION_LINK_TTL
+            if (
+                ref.platform == "taobao"
+                and "折淘客" not in str(data.get("link_type") or "")
+                and final_link.startswith(("http://", "https://"))
+                and self._is_tmall_supermarket(ref, kwargs)
+            ):
+                verify_fn = getattr(adapter, "resolve_and_convert_universal", None)
+                if callable(verify_fn):
+                    try:
+                        ztk_check = verify_fn(final_link, uid=None)
+                    except Exception:
+                        ztk_check = None
+                    if self._is_off_promotion_error_result(ztk_check):
+                        self._clear_stale_promotion_cache(ref)
+                        return self._promo_unavailable_result(tmall_supermarket=True)
+        expires_at = time.time() + promotion_link_ttl_for_platform(ref.platform)
         source_deadline = data.get("expires_at")
         if source_deadline is not None:
             if (isinstance(source_deadline, bool) or not isinstance(source_deadline, (int, float))
@@ -459,8 +480,53 @@ class PromoteService:
                 )
         return data
 
+    _OFF_PROMOTION_KEYWORDS = ("该商品已下架", "已停止推广", "已取消推广", "商品已下架")
+
+    @classmethod
+    def _is_off_promotion_error_result(cls, result: Any) -> bool:
+        """判定转链返回是否明确表示商品已下架或当前不可推广。"""
+        if not isinstance(result, dict) or result.get("status") == "success":
+            return False
+        code = str(result.get("error_code") or "").strip().upper()
+        if code in {"PRODUCT_OFF_PROMOTION", "PROMO_UNAVAILABLE"}:
+            return True
+        msg = str(result.get("error_msg") or "").strip()
+        return any(kw in msg for kw in cls._OFF_PROMOTION_KEYWORDS)
+
+    @staticmethod
+    def _promo_unavailable_result(*, tmall_supermarket: bool = False) -> dict:
+        msg = (
+            "该商品当前暂不可领券或活动已结束，请挑选同店其他商品"
+            if tmall_supermarket
+            else "该商品当前暂不可领券或活动已结束，请挑选其他好物"
+        )
+        return {"status": "error", "error_code": "PROMO_UNAVAILABLE", "error_msg": msg}
+
+    def _clear_stale_promotion_cache(self, ref: ProductRef) -> None:
+        """仅清理内存与数据库中的失效推广缓存，不篡改商品在架状态。"""
+        if not ref or not ref.key:
+            return
+        evict_promotion_cache(ref.platform, ref.goods_id, ref.goods_sign)
+        clear_fn = getattr(self.repo, "clear_promotion_link_cache", None)
+        if callable(clear_fn):
+            clear_fn(
+                platform=ref.platform,
+                goods_id=ref.goods_id or None,
+                goods_sign=ref.goods_sign or None,
+                goods_key=ref.key,
+            )
+
+    def _is_tmall_supermarket(self, ref: ProductRef, kwargs: dict) -> bool:
+        mall = str(kwargs.get("mall_name") or "").strip()
+        if not mall and ref.platform == "taobao":
+            doc = self._verified_local_doc(ref)
+            if isinstance(doc, dict):
+                mall = str(doc.get("mall_name") or "").strip()
+        return mall == "天猫超市"
+
     _NON_FALLBACK_PRODUCT_ERRORS = frozenset({
         "PRODUCT_OFF_PROMOTION",
+        "PROMO_UNAVAILABLE",
         "UNSUPPORTED_JD_NUMERIC_SKU",
         "UNSUPPORTED_TB_NUMERIC_ID",
         "UNSUPPORTED_TB_PORTAL_PAGE",
@@ -594,7 +660,9 @@ class PromoteService:
         )
         if effective_uid and has_personal_mode and data.get("status") != "success":
             code = str(data.get("error_code") or "")
-            if code.upper() not in self._NON_FALLBACK_PRODUCT_ERRORS:
+            if self._is_off_promotion_error_result(data):
+                self._clear_stale_promotion_cache(ref)
+            elif code.upper() not in self._NON_FALLBACK_PRODUCT_ERRORS:
                 if code == "AUTH_REQUIRED" and data.get("need_auth") is True:
                     # 策略 B: 乐观重试/无损兜底。不在转链失败时物理注销数据库中的授权信息，防止网络抖动误伤推手
                     context = {"authorization_status": "unauthorized"}
@@ -851,7 +919,7 @@ class PromoteService:
         if is_public and self._cacheable(promo_data) and self._public_attribution(promo_data):
             save_promo_fn = getattr(self.repo, "save_promotion_link_cache", None)
             if callable(save_promo_fn):
-                expires_at = time.time() + PROMOTION_LINK_TTL
+                expires_at = time.time() + promotion_link_ttl_for_platform(snapshot.ref.platform)
                 source_deadline = promo_data.get("expires_at")
                 if (
                     isinstance(source_deadline, (int, float))

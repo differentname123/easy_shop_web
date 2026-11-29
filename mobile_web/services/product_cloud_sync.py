@@ -127,6 +127,7 @@ FINGERPRINT_PROJECTION: Dict[str, Any] = {
     "detail_updated_at": 1,
     "channel_type": 1,
     "is_off_promotion": 1,
+    "off_promotion_at": 1,
     "format_status": 1,
     "format_updated_at": 1,
     "_fmt_count": {
@@ -359,6 +360,7 @@ def extract_sync_fingerprint(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "platform": platform,
         "product_id": product_id,
         "is_off_promotion": bool(doc.get("is_off_promotion") is True),
+        "off_promotion_ms": to_utc_millis(doc.get("off_promotion_at")),
         "updated_ms": to_utc_millis(doc.get("updated_at")),
         "detail_ms": to_utc_millis(doc.get("detail_updated_at")),
         "has_channel_type": has_channel,
@@ -494,18 +496,31 @@ def _should_push_local_deal(local_fp: Dict[str, Any], cloud_fp: Optional[Dict[st
     return None
 
 
+def _is_resurrected_after_off(live_fp: Dict[str, Any], off_fp: Optional[Dict[str, Any]]) -> bool:
+    """判定在售方是否在停推方的 `off_promotion_at` 之后经官方详情校验复活。"""
+    if not off_fp or not off_fp.get("is_off_promotion") or live_fp.get("is_off_promotion"):
+        return False
+    live_detail_ms = int(live_fp.get("detail_ms") or 0)
+    off_ms = int(off_fp.get("off_promotion_ms") or 0)
+    return live_detail_ms > off_ms and live_detail_ms > 0
+
+
 def needs_cloud_merge(
     local_fp: Dict[str, Any],
     cloud_fp: Optional[Dict[str, Any]],
 ) -> Tuple[bool, str]:
     """判定本地商品是否需要向云端新增或按五区块白名单合并更新，并返回原因标签。"""
-    if cloud_fp is not None and cloud_fp.get("is_off_promotion"):
+    local_resurrected = _is_resurrected_after_off(local_fp, cloud_fp)
+    if cloud_fp is not None and cloud_fp.get("is_off_promotion") and not local_resurrected:
         return False, "cloud_off_promotion"
 
     if cloud_fp is None:
         if _is_local_user_submit_only(local_fp):
             return False, "local_user_submit_isolated"
         return True, "insert"
+
+    if local_resurrected:
+        return True, "local_resurrected"
 
     if _should_push_local_commercial(local_fp, cloud_fp):
         return True, "newer_updated_at"
@@ -549,12 +564,14 @@ def build_product_merge_operation(
     local_fp = extract_sync_fingerprint(local_doc)
     if local_fp is None:
         return None
-    if cloud_fp is not None and cloud_fp.get("is_off_promotion"):
+    local_resurrected = _is_resurrected_after_off(local_fp, cloud_fp)
+    if cloud_fp is not None and cloud_fp.get("is_off_promotion") and not local_resurrected:
         return None
     if cloud_fp is None and _is_local_user_submit_only(local_fp):
         return None
 
     set_fields: Dict[str, Any] = {}
+    unset_fields: Dict[str, str] = {}
 
     if cloud_fp is None:
         set_fields.update(_copy_whitelist_fields(local_doc, COMMERCIAL_FIELDS))
@@ -582,7 +599,13 @@ def build_product_merge_operation(
         if _should_push_local_deal(local_fp, cloud_fp) is not None and isinstance(local_doc.get("deal_info"), dict):
             set_fields["deal_info"] = copy.deepcopy(local_doc["deal_info"])
 
-    if not set_fields:
+        if local_resurrected:
+            set_fields.update(_copy_whitelist_fields(local_doc, COMMERCIAL_FIELDS))
+            set_fields.update(_copy_whitelist_fields(local_doc, DETAIL_FIELDS))
+            set_fields["is_off_promotion"] = False
+            unset_fields.update({"off_promotion_at": "", "off_promotion_reason": ""})
+
+    if not set_fields and not unset_fields:
         return None
 
     set_fields["platform"] = platform
@@ -600,6 +623,8 @@ def build_product_merge_operation(
         "$set": set_fields,
         "$setOnInsert": {"created_at": created_at},
     }
+    if unset_fields:
+        update_doc["$unset"] = unset_fields
     return UpdateOne({"platform": platform, "product_id": product_id}, update_doc, upsert=True)
 
 
@@ -710,7 +735,15 @@ def _sync_off_promotion_direction(
         for pid_chunk in _chunked(pids, DEFAULT_QUERY_CHUNK_SIZE):
             for t_doc in target_col.find(
                 {"platform": plat, "product_id": {"$in": pid_chunk}},
-                {"_id": 0, "platform": 1, "product_id": 1, "is_off_promotion": 1, "superseded_by": 1},
+                {
+                    "_id": 0,
+                    "platform": 1,
+                    "product_id": 1,
+                    "is_off_promotion": 1,
+                    "superseded_by": 1,
+                    "detail_updated_at": 1,
+                    "off_promotion_at": 1,
+                },
             ):
                 cp = normalize_platform(t_doc.get("platform") or plat)
                 cpid = clean_product_id(t_doc.get("product_id"))
@@ -727,6 +760,12 @@ def _sync_off_promotion_direction(
             sup_val = doc.get("superseded_by")
             if t_doc.get("is_off_promotion") is True and (not sup_val or t_doc.get("superseded_by") == sup_val):
                 continue
+            if not sup_val and t_doc.get("is_off_promotion") is not True:
+                t_detail_ms = to_utc_millis(t_doc.get("detail_updated_at")) or 0
+                src_off_ms = to_utc_millis(doc.get("off_promotion_at")) or 0
+                if t_detail_ms > src_off_ms and t_detail_ms > 0:
+                    off_promo_keys.discard((plat, pid))
+                    continue
             set_doc: Dict[str, Any] = {"is_off_promotion": True}
             if isinstance(doc.get("off_promotion_at"), datetime.datetime):
                 set_doc["off_promotion_at"] = _normalize_value_for_local(doc["off_promotion_at"])
@@ -995,10 +1034,13 @@ def needs_local_merge_from_cloud(
     """判定云端商品是否需要回流到本地新增或按五区块白名单更新。"""
     if cloud_fp.get("is_off_promotion"):
         return False, "cloud_off_promotion"
-    if local_fp is not None and local_fp.get("is_off_promotion"):
+    cloud_resurrected = _is_resurrected_after_off(cloud_fp, local_fp)
+    if local_fp is not None and local_fp.get("is_off_promotion") and not cloud_resurrected:
         return False, "local_off_promotion"
     if local_fp is None:
         return True, "cloud_insert"
+    if cloud_resurrected:
+        return True, "cloud_resurrected"
     if _should_pull_cloud_commercial(cloud_fp, local_fp):
         return True, "cloud_newer_updated_at"
     if cloud_fp["has_channel_type"] and not local_fp["has_channel_type"]:
@@ -1029,7 +1071,8 @@ def build_local_merge_operation(
     cloud_fp = extract_sync_fingerprint(cloud_doc)
     if cloud_fp is None:
         return None
-    if local_fp is not None and local_fp.get("is_off_promotion"):
+    cloud_resurrected = _is_resurrected_after_off(cloud_fp, local_fp)
+    if local_fp is not None and local_fp.get("is_off_promotion") and not cloud_resurrected:
         return None
 
     set_fields: Dict[str, Any] = {}
@@ -1075,6 +1118,12 @@ def build_local_merge_operation(
 
         if cloud_fp["is_user_collected"] and not local_fp["is_user_collected"]:
             set_fields["is_user_collected"] = True
+
+        if cloud_resurrected:
+            set_fields.update(_normalize_value_for_local(_copy_whitelist_fields(cloud_doc, COMMERCIAL_FIELDS)))
+            set_fields.update(_normalize_value_for_local(_copy_whitelist_fields(cloud_doc, DETAIL_FIELDS)))
+            set_fields["is_off_promotion"] = False
+            unset_fields.update({"off_promotion_at": "", "off_promotion_reason": ""})
 
     if not set_fields and not unset_fields:
         return None

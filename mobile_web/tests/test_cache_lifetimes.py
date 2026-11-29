@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from config import PRODUCT_DETAIL_TTL, PROMOTION_LINK_TTL
+from config import PRODUCT_DETAIL_TTL, PROMOTION_LINK_TTL, TB_PROMOTION_LINK_TTL
 from services import product_service as product_module
 from services import promote_service as promote_module
 from repositories.product_repo import ProductRepository
@@ -681,7 +681,8 @@ def test_preseed_guardrails_and_three_day_expiry_refresh(monkeypatch):
     assert res["final_link"] == "https://s.click.taobao.com/refreshed_3d"
     assert adapter.convert_promotion_url.call_count == 1
     assert formal_col.docs[0]["default_promotion"]["final_link"] == "https://s.click.taobao.com/refreshed_3d"
-    assert formal_col.docs[0]["default_promotion_expires_at"].timestamp() > py_time.time() + PROMOTION_LINK_TTL - 30
+    refresh_exp = formal_col.docs[0]["default_promotion_expires_at"].timestamp()
+    assert py_time.time() + TB_PROMOTION_LINK_TTL - 30 < refresh_exp <= py_time.time() + TB_PROMOTION_LINK_TTL + 1
     promote_module.PROMOTION_CACHE.clear()
 
 
