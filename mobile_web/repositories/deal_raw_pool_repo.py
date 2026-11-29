@@ -27,8 +27,8 @@ from models.deal_constants import (
     CLEAN_STAGE_NEED_USER_AUDIT,
     CN_TZ,
     USER_SUBMIT_SITE,
-    DEAL_FORMAL_EXPIRY_HOURS,
     DEAL_MAX_CLEAN_AGE_DAYS,
+    DEAL_PRICE_INCREASE_RATIO,
     DEAL_RAW_TTL_DAYS,
     DEFAULT_FORMAL_PRODUCTS_COLLECTION,
     DEFAULT_NORMAL_RELIABILITY_SCORE,
@@ -41,6 +41,7 @@ from models.deal_constants import (
     MAX_CLEAN_RETRIES,
     MAX_JSONL_FILE_BYTES,
     UPSTREAM_DISAPPEARED,
+    evaluate_deal_validity_against_snapshot,
     get_default_site_max_age_days_map,
     parse_publish_time_epoch,
     resolve_deal_max_age_days,
@@ -299,47 +300,95 @@ class DealRawPoolRepository:
     def expire_stale_formal_deals(
         self,
         now_utc: Optional[datetime.datetime] = None,
-        max_age_hours: float = DEAL_FORMAL_EXPIRY_HOURS,
+        max_age_hours: Optional[float] = None,
         source_site: Optional[str] = None,
+        dead_coupon_keys: Optional[Set[Tuple[str, str]]] = None,
+        price_increase_ratio: float = DEAL_PRICE_INCREASE_RATIO,
     ) -> int:
-        """将超过保鲜窗口未再被任何新线报刷新的好价商品自动摘除实时好价标 (`deal_info.is_deal_tip = False`)。"""
+        """基于官方快照与客观状态变化仲裁并摘除失效正式好价 (`deal_info.is_deal_tip = False`)；不再按固定小时数盲删。"""
+        del max_age_hours
         ref_now = now_utc or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-        cutoff = ref_now - datetime.timedelta(hours=max(1.0, float(max_age_hours)))
+        if ref_now.tzinfo is not None:
+            ref_now = ref_now.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        ref_now_ts = ref_now.replace(tzinfo=datetime.timezone.utc).timestamp()
+
         clean_site = str(source_site or "").strip()
-        flt: Dict[str, Any] = {
-            "deal_info.is_deal_tip": True,
-            "$or": [
-                {"deal_info.last_seen_at": {"$lt": cutoff}},
-                {"deal_info.last_seen_at": {"$exists": False}, "deal_info.updated_at": {"$lt": cutoff}},
-            ],
+        dead_set = {
+            (str(p or "").strip().lower(), str(pid or "").strip())
+            for p, pid in (dead_coupon_keys or set())
+            if p and pid
         }
+        flt: Dict[str, Any] = {"deal_info.is_deal_tip": True}
         if clean_site:
             flt["deal_info.source_site"] = clean_site
+
+        proj = {
+            "_id": 1,
+            "platform": 1,
+            "product_id": 1,
+            "activity_price": 1,
+            "price": 1,
+            "original_price": 1,
+            "coupon_amount": 1,
+            "saved_price": 1,
+            "has_coupon": 1,
+            "coupon_info": 1,
+            "is_off_promotion": 1,
+            "deal_info.source_site": 1,
+            "deal_info.source_item_id": 1,
+            "deal_info.official_snapshot": 1,
+        }
         try:
             expiring_keys: List[Tuple[str, str]] = []
             seen_keys: Set[Tuple[str, str]] = set()
-            for exp_doc in self.formal_col.find(
-                flt,
-                {"_id": 0, "deal_info.source_site": 1, "deal_info.source_item_id": 1},
-            ):
-                di = exp_doc.get("deal_info") if isinstance(exp_doc, dict) else None
-                if not isinstance(di, dict):
+            exp_ops: List[UpdateOne] = []
+            for exp_doc in self.formal_col.find(flt, proj):
+                if not isinstance(exp_doc, dict):
                     continue
-                s_site = str(di.get("source_site") or "").strip()
-                s_id = str(di.get("source_item_id") or "").strip()
-                if s_site and s_id and (s_site, s_id) not in seen_keys:
-                    seen_keys.add((s_site, s_id))
-                    expiring_keys.append((s_site, s_id))
-            res = self.formal_col.update_many(
-                flt,
-                {
-                    "$set": {
-                        "deal_info.is_deal_tip": False,
-                        "deal_info.expired_at": ref_now,
-                        "deal_info.updated_at": ref_now,
-                    }
-                },
-            )
+                plat = str(exp_doc.get("platform") or "").strip().lower()
+                pid = str(exp_doc.get("product_id") or "").strip()
+                is_valid, reason = evaluate_deal_validity_against_snapshot(
+                    exp_doc,
+                    now_ts=ref_now_ts,
+                    dead_coupon=((plat, pid) in dead_set) if plat and pid else False,
+                    price_increase_ratio=price_increase_ratio,
+                )
+                if is_valid:
+                    continue
+
+                if "_id" in exp_doc and exp_doc["_id"] is not None:
+                    target_flt: Dict[str, Any] = {"_id": exp_doc["_id"]}
+                elif plat and pid:
+                    target_flt = {"platform": plat, "product_id": pid}
+                else:
+                    continue
+
+                exp_ops.append(
+                    UpdateOne(
+                        target_flt,
+                        {
+                            "$set": {
+                                "deal_info.is_deal_tip": False,
+                                "deal_info.expired_at": ref_now,
+                                "deal_info.expire_reason": reason,
+                                "deal_info.updated_at": ref_now,
+                            }
+                        },
+                        upsert=False,
+                    )
+                )
+                di = exp_doc.get("deal_info") if isinstance(exp_doc.get("deal_info"), dict) else None
+                if isinstance(di, dict):
+                    s_site = str(di.get("source_site") or "").strip()
+                    s_id = str(di.get("source_item_id") or "").strip()
+                    if s_site and s_id and (s_site, s_id) not in seen_keys:
+                        seen_keys.add((s_site, s_id))
+                        expiring_keys.append((s_site, s_id))
+
+            if not exp_ops:
+                return 0
+
+            res = self.formal_col.bulk_write(exp_ops, ordered=False)
             modified = int(getattr(res, "modified_count", 0) or 0)
             if modified > 0 and expiring_keys and self.col is not None:
                 try:
@@ -359,10 +408,10 @@ class DealRawPoolRepository:
                     if end_ops:
                         self.col.bulk_write(end_ops, ordered=False)
                 except Exception as exc_raw:
-                    logger.warning("回写超期好价结束展示时间 (`display_ended_at`) 异常: %s", exc_raw)
+                    logger.warning("回写失效好价结束展示时间 (`display_ended_at`) 异常: %s", exc_raw)
             return modified
         except Exception as e:
-            logger.warning("清理超期好价标识 (`deal_info.is_deal_tip`) 异常: %s", e)
+            logger.warning("清理失效好价标识 (`deal_info.is_deal_tip`) 异常: %s", e)
             return 0
 
     def reset_raw_collection(self) -> int:
@@ -515,27 +564,14 @@ class DealRawPoolRepository:
                         {"deal_info.merged_tip_ids": {"$in": id_variants}},
                     ],
                 }
-                # 仍在榜好价仅续命 last_seen_at + publish_ts，不动 deal_info.updated_at，避免每 30 分钟引发全库云同步与搜索索引风暴
+                # 仍在榜好价仅续命 last_seen_at + publish_ts，不动 deal_info.updated_at；
+                # 严禁因来源列表仍挂旧帖而将已判失效的好价死灰复燃。
                 self.formal_col.update_many(
                     {**base_match, "deal_info.is_deal_tip": True},
                     {
                         "$set": {
                             "deal_info.publish_ts": now_ts,
                             "deal_info.last_seen_at": now,
-                        }
-                    },
-                )
-                # 仅已失效重回榜单的好价复活时，才同步更新 deal_info.updated_at 触发增量同步
-                self.formal_col.update_many(
-                    {**base_match, "deal_info.is_deal_tip": {"$ne": True}},
-                    {
-                        "$set": {
-                            "deal_info.is_deal_tip": True,
-                            "deal_info.expired_at": None,
-                            "deal_info.expire_reason": None,
-                            "deal_info.publish_ts": now_ts,
-                            "deal_info.last_seen_at": now,
-                            "deal_info.updated_at": now,
                         }
                     },
                 )

@@ -43,6 +43,7 @@ from models.deal_constants import (
     MAX_AI1_MAIN_CANDIDATES,
     MAX_CLEAN_RETRIES,
     OK_SKIPPED_ALREADY_CLEANED,
+    build_deal_official_snapshot,
     coerce_unix_timestamp,
     parse_publish_time_epoch,
     resolve_reliability_score,
@@ -2750,6 +2751,19 @@ def process_ai2_unit(
             or coerce_unix_timestamp(doc.get("fetched_at"))
             or time.time()
         )
+        official_snapshot = build_deal_official_snapshot(
+            official_price=official_price,
+            activity_price=official_activity_price,
+            original_price=original_price,
+            coupon_amount=coupon_amount,
+            has_coupon=coupon_amount > 0,
+            coupon_info=product_card.get("coupon_info") if isinstance(product_card.get("coupon_info"), dict) else None,
+            coupon_url=(
+                product_card.get("coupon_url")
+                or (adapter_res.get("coupon_url") if isinstance(adapter_res, dict) else "")
+            ),
+            has_coupon_links=bool(coupon_links),
+        )
 
         deal_info = {
             "is_deal_tip": True,
@@ -2763,6 +2777,7 @@ def process_ai2_unit(
             "price_reliability_reason": price_reliability_reason,
             "reliability_score": reliability_score,
             "official_price": round(official_price, 2),
+            "official_snapshot": official_snapshot,
             "raw_tip_title": raw_title or str(product_card.get("name") or ""),
             "original_copywriting": original_copywriting,
             "coupon_links": coupon_links,

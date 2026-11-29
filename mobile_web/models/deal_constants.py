@@ -4,6 +4,7 @@ import datetime
 import math
 import os
 import re
+import time
 from typing import Any, Dict, FrozenSet, Optional, Tuple
 
 # 目录路径计算（单一真源）
@@ -23,7 +24,12 @@ DEFAULT_RELIABLE_SCORE = 20
 RELIABLE_SCORE_THRESHOLD = 20
 RELIABILITY_TIER_GAP = 10
 DEAL_SAME_TIER_PROTECTION_HOURS = 6.0
+# 佣金归因与历史统计保留的 72 小时最大时间窗；正式好价在架有效性已改为基于快照实证（不再按 72 小时盲删）
 DEAL_FORMAL_EXPIRY_HOURS = 72.0
+DEAL_PRICE_INCREASE_RATIO = 0.05
+DEAL_STALE_REFRESH_HOURS = 72.0
+DEAL_ACTIVE_REFRESH_INTERVAL_SECONDS = 6 * 3600.0
+DEAL_ACTIVE_REFRESH_LIMIT_PER_PLATFORM = 20
 DEAL_PRICE_CHEAPER_RATIO = 0.05
 DEAL_PRICE_CHEAPER_MIN_DIFF = 1.0
 DEAL_RAW_TTL_DAYS = 14
@@ -321,7 +327,7 @@ def evaluate_deal_replacement(
     price_relation: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """全仓唯一的好价替换仲裁真源（支持跨级压制与同级 6 小时保护）。"""
-    if not existing_active or (existing_age_hours is not None and existing_age_hours >= DEAL_FORMAL_EXPIRY_HOURS):
+    if not existing_active:
         return True, "当前无有效在架好价，直接发布"
 
     ex_s = int(existing_reliability_score)
@@ -345,3 +351,198 @@ def evaluate_deal_replacement(
             return True, "原同级好价已满6小时保护期，新实证价格已替换"
         return False, "当前商品已有同级别好价在6小时保护期内，更高价暂未替换"
     return False, "当前商品已有同级别同价或更低价好价在架，本次暂未替换"
+
+
+def _coerce_float_or_none(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def _coerce_positive_float(val: Any) -> Optional[float]:
+    num = _coerce_float_or_none(val)
+    return num if num is not None and num > 0 else None
+
+
+def _coerce_non_negative_float(val: Any) -> Optional[float]:
+    num = _coerce_float_or_none(val)
+    return num if num is not None and num >= 0 else None
+
+
+def _coerce_int_or_none(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def first_positive_price(*values: Any) -> Optional[float]:
+    """按优先级提取首个正数价格（用于统一官方实价与快照对齐口径）。"""
+    for val in values:
+        num = _coerce_positive_float(val)
+        if num is not None:
+            return num
+    return None
+
+
+def build_deal_official_snapshot(
+    *,
+    official_price: Any = None,
+    activity_price: Any = None,
+    original_price: Any = None,
+    coupon_amount: Any = 0.0,
+    has_coupon: Optional[bool] = None,
+    coupon_info: Optional[Dict[str, Any]] = None,
+    coupon_url: Any = None,
+    has_coupon_links: bool = False,
+    captured_at: Any = None,
+) -> Dict[str, Any]:
+    """构建好价入库瞬间的官方客观基准快照（SSOT），供后台裁判唯一比对使用。"""
+    eff_price = first_positive_price(activity_price, official_price) or 0.0
+    orig_price = first_positive_price(original_price, official_price, eff_price) or eff_price
+    cpn_amt = _coerce_non_negative_float(coupon_amount)
+    safe_cpn = round(cpn_amt, 2) if cpn_amt is not None else 0.0
+    has_cpn = bool(has_coupon) if isinstance(has_coupon, bool) else (safe_cpn > 0)
+
+    cpn_dict = coupon_info if isinstance(coupon_info, dict) else {}
+    end_ts = coerce_unix_timestamp(cpn_dict.get("coupon_end_time"))
+    clean_end_ts = int(end_ts) if end_ts and end_ts > 0 else None
+    clean_cpn_url = str(coupon_url or "").strip() or None
+
+    cap_ts = coerce_unix_timestamp(captured_at)
+    safe_cap_ts = int(cap_ts) if cap_ts and cap_ts > 0 else int(time.time())
+
+    return {
+        "official_price": round(eff_price, 2),
+        "original_price": round(orig_price, 2),
+        "coupon_amount": safe_cpn,
+        "has_coupon": has_cpn,
+        "coupon_end_ts": clean_end_ts,
+        "coupon_url": clean_cpn_url,
+        "has_coupon_links": bool(has_coupon_links),
+        "captured_at": safe_cap_ts,
+    }
+
+
+def extract_current_official_state(product_doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """从正式表商品文档提取当前最新的官方实价、优惠券金额及券库存/有效期状态。"""
+    if not isinstance(product_doc, dict):
+        return {
+            "official_price": None,
+            "original_price": None,
+            "coupon_amount": None,
+            "has_coupon": None,
+            "coupon_end_ts": None,
+            "coupon_total_quantity": None,
+            "coupon_remain_quantity": None,
+            "is_off_promotion": False,
+        }
+
+    eff_price = first_positive_price(product_doc.get("activity_price"), product_doc.get("price"))
+    orig_price = first_positive_price(product_doc.get("original_price"), product_doc.get("price"), eff_price)
+    cpn_amt = _coerce_non_negative_float(product_doc.get("coupon_amount"))
+    if cpn_amt is None:
+        cpn_amt = _coerce_non_negative_float(product_doc.get("saved_price"))
+
+    raw_has_coupon = product_doc.get("has_coupon")
+    if isinstance(raw_has_coupon, bool):
+        has_cpn: Optional[bool] = raw_has_coupon
+    elif cpn_amt is not None:
+        has_cpn = cpn_amt > 0
+    else:
+        has_cpn = None
+
+    cpn_info = product_doc.get("coupon_info") if isinstance(product_doc.get("coupon_info"), dict) else {}
+    raw_end_ts = coerce_unix_timestamp(cpn_info.get("coupon_end_time"))
+    end_ts = int(raw_end_ts) if raw_end_ts and raw_end_ts > 0 else None
+
+    return {
+        "official_price": round(eff_price, 2) if eff_price is not None else None,
+        "original_price": round(orig_price, 2) if orig_price is not None else None,
+        "coupon_amount": round(cpn_amt, 2) if cpn_amt is not None else None,
+        "has_coupon": has_cpn,
+        "coupon_end_ts": end_ts,
+        "coupon_total_quantity": _coerce_int_or_none(cpn_info.get("coupon_total_quantity")),
+        "coupon_remain_quantity": _coerce_int_or_none(cpn_info.get("coupon_remain_quantity")),
+        "is_off_promotion": product_doc.get("is_off_promotion") is True,
+    }
+
+
+def evaluate_deal_validity_against_snapshot(
+    product_doc: Optional[Dict[str, Any]],
+    *,
+    now_ts: Optional[float] = None,
+    dead_coupon: bool = False,
+    price_increase_ratio: float = DEAL_PRICE_INCREASE_RATIO,
+) -> Tuple[bool, str]:
+    """
+    基于事实快照仲裁单条在架好价是否仍有效（唯一裁判规则真源）：
+    - 不以 72h 等固定时间盲删；
+    - 历史未记录 `official_snapshot` 的旧数据仅检查明确下架/外链死券（不重构兼容包袱）；
+    - 拥有 `official_snapshot` 时：商品下架、外链券失效、官方券过期/领光/消失/缩水，
+      或官方实价涨幅严格超过 5% 即判失效，其余（含降价/<=5%小幅波动）继续保鲜。
+    """
+    if not isinstance(product_doc, dict):
+        return True, "no_doc"
+    if product_doc.get("is_off_promotion") is True:
+        return False, "off_promotion"
+    if dead_coupon:
+        return False, "external_coupon_dead"
+
+    deal_info = product_doc.get("deal_info") if isinstance(product_doc.get("deal_info"), dict) else {}
+    snap = deal_info.get("official_snapshot") if isinstance(deal_info.get("official_snapshot"), dict) else None
+    if not snap:
+        return True, "no_snapshot"
+
+    curr = extract_current_official_state(product_doc)
+    ref_now = float(now_ts if now_ts is not None else time.time())
+
+    snap_has_cpn = bool(snap.get("has_coupon"))
+    snap_cpn_amt = _coerce_non_negative_float(snap.get("coupon_amount")) or 0.0
+    snap_end_ts = coerce_unix_timestamp(snap.get("coupon_end_ts"))
+
+    curr_end_ts = curr.get("coupon_end_ts")
+    if curr_end_ts and curr_end_ts > 0 and curr_end_ts < ref_now:
+        return False, "coupon_expired"
+    if (
+        (curr_end_ts is None or curr_end_ts <= 0)
+        and (snap_has_cpn or snap_cpn_amt > 0)
+        and snap_end_ts
+        and snap_end_ts > 0
+        and snap_end_ts < ref_now
+    ):
+        return False, "coupon_expired"
+
+    # 拼多多无官方券商品常见 remain=0 且 total=0；仅当 total>0 时 remain<=0 才代表已领完
+    curr_total = curr.get("coupon_total_quantity")
+    curr_remain = curr.get("coupon_remain_quantity")
+    if curr_total is not None and curr_total > 0 and curr_remain is not None and curr_remain <= 0:
+        return False, "coupon_exhausted"
+
+    if snap_has_cpn or snap_cpn_amt > 0:
+        curr_cpn_amt = curr.get("coupon_amount")
+        curr_has_cpn = curr.get("has_coupon")
+        if curr_cpn_amt is not None:
+            if curr_cpn_amt <= 0:
+                return False, "coupon_disappeared"
+            if snap_cpn_amt > 0 and curr_cpn_amt + 0.01 < snap_cpn_amt:
+                return False, "coupon_shrunk"
+        elif curr_has_cpn is False:
+            return False, "coupon_disappeared"
+
+    snap_price = _coerce_positive_float(snap.get("official_price"))
+    curr_price = _coerce_positive_float(curr.get("official_price"))
+    if snap_price is not None and curr_price is not None:
+        max_allowed = snap_price * (1.0 + max(0.0, float(price_increase_ratio)))
+        if curr_price > max_allowed + 1e-6:
+            return False, "price_increased"
+
+    return True, "valid"

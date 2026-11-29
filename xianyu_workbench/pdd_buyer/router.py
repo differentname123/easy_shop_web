@@ -353,7 +353,10 @@ def create_pdd_buyer_router(
     def list_pdd_fulfillments(
         request: Request,
         external_item_id: str = Query("", max_length=64),
-        state: str = Query("all", pattern="^(all|waiting_pdd_ship|shipping_xianyu|shipped|paused_error|ignored)$"),
+        state: str = Query(
+            "all",
+            pattern="^(all|needs_pdd_order|waiting_pdd_ship|shipping_xianyu|shipped|paused_error|ignored)$",
+        ),
     ):
         owner = require_owner(request)
         return {

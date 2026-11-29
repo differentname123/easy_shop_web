@@ -29,7 +29,7 @@ ensure_mobile_web_on_path()
 
 from xianyu_workbench.auth import hash_password
 from xianyu_workbench.config import WorkbenchConfig, load_config
-from xianyu_workbench.repo import WorkbenchRepository
+from xianyu_workbench.repo import WorkbenchRepository, reset_v2_operational_collections
 
 
 def cmd_create_user(
@@ -123,6 +123,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sub.add_parser("list-users", help="列出所有工作台账号")
 
+    p_reset_v2 = sub.add_parser("reset-v2", help="清空历史旧运营脏表，重建纯净 V2 结构（保留账号和主站数据）")
+    p_reset_v2.add_argument("--yes", action="store_true", help="跳过交互确认直接执行清理")
+
     args = parser.parse_args(argv)
     cmd = args.command or "serve"
 
@@ -171,6 +174,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(
                     f"- {u['username']} | bound_shop_uid={u.get('bound_shop_uid') or '(未绑定)'}"
                 )
+            return 0
+        if cmd == "reset-v2":
+            if not getattr(args, "yes", False):
+                raise ValueError("请显式传入 --yes 确认清空旧工作台运营集合（不会动账号及主站商品库）")
+            deleted = reset_v2_operational_collections(db)
+            repo.ensure_indexes()
+            print(f"✅ 已清空工作台历史运营表并重建 V2 索引: {deleted}")
             return 0
     except Exception as exc:
         print(f"❌ 执行失败: {exc}", file=sys.stderr)

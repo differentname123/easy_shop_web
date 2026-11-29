@@ -180,6 +180,17 @@ def extract_sku_unit_entries(doc: Dict[str, Any]) -> List[Tuple[float, str, Dict
         if not math.isfinite(fmt_act_f) or fmt_act_f <= 0 or abs(min_act_price - fmt_act_f) > 0.01:
             return []
 
+    raw_fmt_name = doc.get("format_name")
+    raw_name = doc.get("name")
+    if (
+        isinstance(raw_fmt_name, str)
+        and raw_fmt_name.strip()
+        and isinstance(raw_name, str)
+        and raw_name.strip()
+        and raw_name.strip() != raw_fmt_name.strip()
+    ):
+        return []
+
     raw_sku_list: List[Tuple[float, Dict[str, Any]]] = []
     if isinstance(raw_format_info.get("pricing_basis"), dict):
         sku_price = raw_format_info.get("price")

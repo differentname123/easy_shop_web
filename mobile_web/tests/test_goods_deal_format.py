@@ -557,3 +557,106 @@ def test_goods_formatter_prompts_align_card_highlight_without_weakening_pricing_
     assert "仅作用于 `card_highlight`" in combined
     assert "pricing_basis" in combined and "base_unit" in combined
 
+
+def test_run_format_round_recleans_when_official_name_changes_without_price_change(monkeypatch):
+    """官方价格未变但标题规格变更时：性价比立即停用旧规格，并自动触发官方重洗与同步更新 format_name。"""
+    from repositories.product_repo import ProductRepository
+
+    now_utc = datetime.now(timezone.utc)
+    renamed_doc = {
+        "_id": "oid-rename-1",
+        "platform": "pdd",
+        "product_id": "RENAME_100",
+        "name": "维达超韧抽纸 3层100抽*16包",  # 标题从 24 包改为 16 包，价格未变
+        "activity_price": 39.9,
+        "updated_at": now_utc,
+        "format_status": "success",
+        "format_activity_price": 39.9,
+        "format_name": "维达超韧抽纸 3层100抽*24包",
+        "format_info": {
+            "RENAME_100_0": {
+                "sku_id": "RENAME_100_0",
+                "price": 39.9,
+                "core_entities": [{"name": "抽纸", "score": 10}],
+                "decision_keywords": [],
+                "pricing_basis": {
+                    "is_inferred": False,
+                    "structure": [{"value": 24, "unit": "包"}, {"value": 100, "unit": "抽"}],
+                    "total_value": 2400,
+                    "base_unit": "抽",
+                    "equivalent_description": None,
+                },
+                "card_highlight": "1.66元/包",
+            }
+        },
+    }
+    legacy_doc = {
+        "_id": "oid-legacy-1",
+        "platform": "pdd",
+        "product_id": "LEGACY_NO_FMT_NAME",
+        "name": "历史商品无format_name字段",
+        "activity_price": 19.9,
+        "updated_at": now_utc,
+        "format_status": "success",
+        "format_activity_price": 19.9,
+        "format_info": {
+            "LEGACY_NO_FMT_NAME_0": _sample_valid_llm_item("LEGACY_NO_FMT_NAME_0", price=19.9, total_value=24, unit="包")
+        },
+    }
+
+    # 1. 重洗完成前：价格虽未变，但 name != format_name，性价比和卡片高光都立即拦截过期规格
+    assert extract_sku_unit_entries(renamed_doc) == []
+    assert (
+        ProductRepository._resolve_card_highlight(renamed_doc, is_active_deal=False, activity_price=39.9)
+        == ""
+    )
+    # 无 format_name 的历史商品不引入兼容重洗风暴，仍正常可用且不被 pending_format_query 扫出
+    assert len(extract_sku_unit_entries(legacy_doc)) == 1
+    query = gif.pending_format_query()
+    assert ProductMemoryCollection.matches(renamed_doc, query) is True
+    assert ProductMemoryCollection.matches(legacy_doc, query) is False
+
+    # 2. run_format_round 自动重洗并写回新的 format_name + 新规格（1600 抽）
+    captured = []
+
+    def _fake_generate(prompt, **kwargs):
+        captured.append(prompt)
+        assert "16包" in prompt
+        payload = [{
+            "sku_id": "RENAME_100_0",
+            "price": 39.9,
+            "core_entities": [{"name": "抽纸", "score": 10}],
+            "decision_keywords": [],
+            "pricing_basis": {
+                "is_inferred": False,
+                "structure": [{"value": 16, "unit": "包"}, {"value": 100, "unit": "抽"}],
+                "total_value": 1600,
+                "base_unit": "抽",
+                "equivalent_description": None,
+            },
+            "card_highlight": "2.49元/包",
+        }]
+        return {
+            "status": "✅ 成功",
+            "content": json.dumps(payload, ensure_ascii=False),
+            "metrics": {"model_used": "mock-goods-model"},
+        }
+
+    monkeypatch.setattr(gif, "generate_content", _fake_generate)
+    mgr = gif.ProductManager(FakeMongoDB([renamed_doc, legacy_doc]))
+    counts = gif.run_format_round(mgr)
+
+    assert len(captured) == 1
+    assert counts["reformat_success"] == 1
+    assert renamed_doc["format_name"] == "维达超韧抽纸 3层100抽*16包"
+    assert renamed_doc["format_activity_price"] == 39.9
+    entries = extract_sku_unit_entries(renamed_doc)
+    assert len(entries) == 1 and entries[0][2]["抽"] == 1600
+    assert (
+        ProductRepository._resolve_card_highlight(renamed_doc, is_active_deal=False, activity_price=39.9)
+        == "2.49元/包"
+    )
+    # 下一轮彻底跳过
+    assert ProductMemoryCollection.matches(renamed_doc, gif.pending_format_query()) is False
+    assert gif.run_format_round(mgr)["success"] == 0
+

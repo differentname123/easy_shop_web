@@ -173,6 +173,6 @@
     const url = /^[A-Za-z0-9_-]{3,32}$/.test(cleanInvite)
       ? `${baseOrigin}/?invite_code=${encodeURIComponent(cleanInvite)}`
       : `${baseOrigin}/`;
-    return `🔍 推荐一个查真好价的小工具：精选三平台好价、自动算清真实单价、还支持拼多多多人团互助，点开即用 👉 ${url}`;
+    return `🔍 分享一个「内部捡漏」工具：实时更新隐藏大券与内部爆料，自动算清单价还支持拼多多凑团，点开即用 👉 ${url}`;
   };
 })(globalThis);

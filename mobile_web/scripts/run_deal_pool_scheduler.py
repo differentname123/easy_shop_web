@@ -25,9 +25,9 @@ for _path in (PROJECT_ROOT, WORKSPACE_ROOT, CURRENT_DIR):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from adapters import get_adapter
 from infrastructure.runtime_io import bootstrap_script, install_shutdown_signals, interruptible_sleep
 from models.deal_constants import (
-    DEAL_FORMAL_EXPIRY_HOURS,
     DEAL_POOL_LOG_PREFIXES,
     DEAL_POOL_RUNTIME_HEALTH_PATH,
     DEFAULT_AI_TIMEOUT_SECONDS,
@@ -154,7 +154,7 @@ def _run_scheduler_body(
 
     init_expired = repo.expire_stale_formal_deals()
     if init_expired > 0:
-        logger.info("🧹 [启动好价保鲜清扫] 自动摘除超 %.0f 小时未刷新好价标 %d 个", DEAL_FORMAL_EXPIRY_HOURS, init_expired)
+        logger.info("🧹 [启动好价保鲜裁判] 基于快照与官方状态变化自动摘除失效好价标 %d 个", init_expired)
 
     clean_limit = int(cfg["clean_limit"])
     if mode == "clean_only":
@@ -204,6 +204,12 @@ def _run_scheduler_body(
         cleaner.ai_batch_size,
     )
 
+    def _lazy_product_service():
+        from repositories.product_repo import ProductRepository
+        from services.product_service import ProductService
+
+        return ProductService(repo=ProductRepository(collection_name=cfg["formal_collection"]))
+
     runner = DealPipelineRunner(
         repo=repo,
         cleaner=cleaner,
@@ -214,6 +220,8 @@ def _run_scheduler_body(
         convert_poll_interval=1.5,
         ai2_poll_interval=2.0,
         maint_poll_interval=30.0,
+        product_service_factory=_lazy_product_service,
+        adapter_getter=get_adapter,
     )
 
     def _producer_fetch_worker() -> None:

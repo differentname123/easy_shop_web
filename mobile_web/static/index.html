@@ -8,14 +8,14 @@
   <meta name="theme-color" content="#e02e24">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="查券省钱">
-  <title>查券省钱</title>
+  <meta name="apple-mobile-web-app-title" content="内部捡漏">
+  <title>内部捡漏 - 隐藏优惠与实时捡漏爆料</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261129-1">
+  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261129-2">
   <!-- 离线本地 Vue 3，彻底消除境外 CDN 延迟阻塞，实现 0ms 瞬间加载 -->
-  <script src="/static/js/vue.global.prod.js?v=ux-20261129-1"></script>
+  <script src="/static/js/vue.global.prod.js?v=ux-20261129-2"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -70,7 +70,7 @@
 
     <!-- 核心价值提示条（可一键关闭记忆） -->
     <div class="value-guide-strip curated-strip" v-if="showValueGuide && !activeKeyword">
-      <span class="value-guide-text">🔥 <b>专挖三平台隐藏大额券</b> · 算清真实单价 · 普通页面难刷到的真低价</span>
+      <span class="value-guide-text">🔥 <b>内部隐藏大券</b> · 实时爆料更新 · 普通页面难刷到</span>
       <button type="button" class="value-guide-close" @click="dismissValueGuide" title="关闭提示" aria-label="关闭提示">✕</button>
     </div>
 
@@ -133,7 +133,7 @@
     <!-- 首屏加载状态 -->
     <div v-if="loading && goodsList.length === 0" class="loading-wrap" style="padding-top: 4px;">
       <span class="loading-spinner"></span>
-      <span>{{ activeKeyword ? '正在深挖三平台隐藏券与低价好物...' : '正在汇聚各渠道高性价比隐藏好价...' }}</span>
+      <span>{{ activeKeyword ? '正在深挖内部隐藏券与实时爆料...' : '正在汇聚实时捡漏爆料与隐藏优惠...' }}</span>
     </div>
 
     <!-- 分页加载状态 -->
@@ -160,7 +160,7 @@
       <div v-if="emptyMessage && goodsList.length === 0" class="empty-wrap">{{ emptyMessage }}</div>
       <div v-else-if="goodsList.length === 0 && !networkExpanded" class="network-empty-card">
         <div class="network-empty-title">精选榜单暂未直接命中「{{ activeKeyword }}」</div>
-        <div class="network-empty-sub">未入日常榜单同样藏有神券，点击立即直连三平台实时深挖低价</div>
+        <div class="network-empty-sub">未入日常榜单同样藏有内部券，点击立即直连全网实时深挖</div>
         <button v-if="canExpandNetworkSearch()" type="button" class="network-expand-btn primary" @click="expandNetworkSearch">
           🔍 立即全网深挖「{{ activeKeyword }}」隐藏券
         </button>
@@ -168,9 +168,9 @@
       </div>
 
       <div v-if="goodsList.length > 0 && !networkExpanded" class="network-expand-bar">
-        <div class="network-expand-hint">已呈现高匹配严选 · 想进一步掘金全网渠道价与隐藏券？</div>
+        <div class="network-expand-hint">已呈现相关实测爆料 · 想继续深挖隐藏渠道价？</div>
         <button v-if="canExpandNetworkSearch()" type="button" class="network-expand-btn" @click="expandNetworkSearch">
-          🔍 继续深挖{{ platform !== 'all' ? platformName() : '三平台' }}全网隐藏好价 ▾
+          🔍 继续深挖{{ platform !== 'all' ? platformName() : '全网' }}隐藏大券 ▾
         </button>
         <div v-else class="network-expand-disabled">当前所选平台暂不支持全网实时搜索</div>
       </div>
@@ -324,7 +324,7 @@
         </button>
       </div>
       <p class="universal-desc">
-        在<strong>淘宝、京东、拼多多</strong> App 点击「分享 → 复制链接/口令」粘贴到下方，即可自动查优惠券与实在到手价，并生成专属下单口令与链接（搜商品名称请去「好价」页）。
+        在<strong>淘宝、京东、拼多多</strong> App 点击「分享 → 复制链接/口令」粘贴到下方，即可自动查隐藏券与真实低价，并生成下单口令与链接（搜商品名称请去「今日捡漏」页）。
       </p>
 
       <div class="universal-plat-tabs" role="tablist" aria-label="转链平台选择">
@@ -668,10 +668,10 @@
   <!-- 首页轻量添加到手机桌面引导浮条（点 ✕ 关闭后不再自动打扰） -->
   <div class="a2hs-banner" v-if="showDesktopBanner && !isStandalone && currentTab === 'home'">
     <div class="a2hs-banner-left" @click="triggerAddToDesktop">
-      <img src="/static/icons/icon-192.png?v=20261111-1" alt="查券省钱" class="a2hs-banner-icon" />
+      <img src="/static/icons/icon-192.png?v=20261111-1" alt="内部捡漏" class="a2hs-banner-icon" />
       <div class="a2hs-banner-texts">
-        <div class="a2hs-banner-title">把「查券省钱」放到手机桌面</div>
-        <div class="a2hs-banner-sub">买前查券算单价，全网真好价不错过</div>
+        <div class="a2hs-banner-title">把「内部捡漏」放到手机桌面</div>
+        <div class="a2hs-banner-sub">隐藏大券与实时爆料，买前点开不错过</div>
       </div>
     </div>
     <div class="a2hs-banner-actions">
@@ -695,7 +695,7 @@
   <footer class="bottom-tab-bar">
     <div class="tab-item" :class="{ active: currentTab === 'home' }" @click="onClickHomeTab">
       <svg viewBox="0 0 24 24"><path d="M13.5.67s.74 2.65.74 4.8c0 2.06-1.35 3.73-3.41 3.73-2.07 0-3.63-1.67-3.63-3.73l.03-.36C5.21 7.51 4 10.61 4 14c0 4.42 3.58 8 8 8s8-3.58 8-8C20 8.61 17.41 3.8 13.5.67zM11.71 19c-1.78 0-3.22-1.4-3.22-3.14 0-1.62 1.05-2.76 2.81-3.12 1.77-.36 3.6-1.21 4.62-2.58.39 1.29.59 2.65.59 4.04 0 2.65-2.15 4.8-4.8 4.8z"/></svg>
-      <span>好价</span>
+      <span>今日捡漏</span>
     </div>
     <a class="tab-item" href="/group_help" style="text-decoration:none">
       <svg viewBox="0 0 24 24"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>
@@ -716,10 +716,10 @@
       </div>
       <div class="a2hs-guide-body sheet-scroll-body">
         <div class="a2hs-guide-preview">
-          <img src="/static/icons/icon-192.png?v=20261111-1" alt="查券省钱" class="a2hs-guide-logo" />
+          <img src="/static/icons/icon-192.png?v=20261111-1" alt="内部捡漏" class="a2hs-guide-logo" />
           <div>
-            <div class="a2hs-guide-appname">查券省钱</div>
-            <div class="a2hs-guide-appdesc">按下方两步操作即可把图标放到手机桌面，随时点开查券</div>
+            <div class="a2hs-guide-appname">内部捡漏</div>
+            <div class="a2hs-guide-appdesc">按下方两步操作即可把图标放到手机桌面，随时打开看实时捡漏</div>
           </div>
         </div>
 
@@ -842,12 +842,12 @@
 </div>
 
 <!-- 引入前端核心驱动脚本 -->
-<script src="/static/js/api.js?v=ux-20261129-1"></script>
-<script src="/static/js/session.js?v=ux-20261129-1"></script>
-<script src="/static/js/format.js?v=ux-20261129-1"></script>
-<script src="/static/js/browser.js?v=ux-20261129-1"></script>
-<script src="/static/js/feeds.js?v=ux-20261129-1"></script>
-<script src="/static/js/account.js?v=ux-20261129-1"></script>
-<script src="/static/js/app.js?v=ux-20261129-1"></script>
+<script src="/static/js/api.js?v=ux-20261129-2"></script>
+<script src="/static/js/session.js?v=ux-20261129-2"></script>
+<script src="/static/js/format.js?v=ux-20261129-2"></script>
+<script src="/static/js/browser.js?v=ux-20261129-2"></script>
+<script src="/static/js/feeds.js?v=ux-20261129-2"></script>
+<script src="/static/js/account.js?v=ux-20261129-2"></script>
+<script src="/static/js/app.js?v=ux-20261129-2"></script>
 </body>
 </html>

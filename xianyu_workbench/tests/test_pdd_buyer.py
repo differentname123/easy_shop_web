@@ -427,8 +427,9 @@ def test_pdd_headless_default_and_logistics_parsers(tmp_path: Path, monkeypatch)
 
 
 def test_pdd_fulfillment_bind_monitor_and_xianyu_auto_ship(tmp_path: Path):
-    import asyncio
+    from xianyu_workbench.events import EventBus
     from xianyu_workbench.im_service import ChannelIMService
+    from xianyu_workbench.order_service import OrderService
 
     db = _MemoryDB()
     repo = WorkbenchRepository(db)
@@ -494,7 +495,7 @@ def test_pdd_fulfillment_bind_monitor_and_xianyu_auto_ship(tmp_path: Path):
         guess_mailno_fn=fake_guess,
         consign_offline_fn=fake_offline,
     )
-    loop = hub._ensure_loop()
+    hub._ensure_loop()
     rt = _AccountRuntime(
         account_key="xianyu::alice",
         profile_dir=str(tmp_path / "profiles" / "xianyu" / "alice"),
@@ -507,38 +508,37 @@ def test_pdd_fulfillment_bind_monitor_and_xianyu_auto_ship(tmp_path: Path):
     )
     with hub._guard:
         hub._accounts["xianyu::alice"] = rt
-    im_svc = ChannelIMService(repo, registry, hub=hub, auto_start=False)
 
-    # 写入 alice 的两个在售会话：已付款待发货、退款中
-    repo.upsert_channel_item_conversations(
+    bus = EventBus()
+    im_svc = ChannelIMService(repo, registry, bus, hub=hub, auto_start=False)
+    order_svc = OrderService(repo, im_svc, bus)
+
+    # 创建拼多多选品与店铺帖子，并写入 alice 的会话 + 订单真相
+    lst1 = repo.upsert_listing(
         "alice",
-        "xianyu",
-        "item_1",
-        conversations=[
-            {
-                "cid": "1001@goofish",
-                "peer_user_id": "1001",
-                "peer_nick": "买家A",
-                "messages": [],
-                "trade_info": im_svc.hub._headinfo_fn("item_1", "1001@goofish", cookies={"_m_h5_tk": "t"})["trade_info"],
-            },
-            {
-                "cid": "2002@goofish",
-                "peer_user_id": "2002",
-                "peer_nick": "买家B",
-                "messages": [],
-                "trade_info": im_svc.hub._headinfo_fn("item_1", "2002@goofish", cookies={"_m_h5_tk": "t"})["trade_info"],
-            },
-            {
-                "cid": "9999@goofish",
-                "peer_user_id": "9999",
-                "peer_nick": "退款买家",
-                "messages": [],
-                "trade_info": im_svc.hub._headinfo_fn("item_1", "9999@goofish", cookies={"_m_h5_tk": "t"})["trade_info"],
-            },
-        ],
-        item_meta={"title": "可口可乐18瓶"},
+        "pdd",
+        "pdd_1",
+        set_fields={
+            "status": "ready",
+            "title": "可口可乐18瓶",
+            "description": "百亿补贴直发",
+            "price": 29.9,
+            "upstream_price": 25.0,
+            "images": [],
+            "auto_reply_enabled": True,
+            "auto_republish_enabled": True,
+        },
+        set_on_insert={"listing_id": "xyl_pdd_1"},
     )
+    repo.upsert_post("alice", "xianyu", "item_1", set_fields={"listing_id": lst1["listing_id"], "title": "可口可乐18瓶", "status": "online", "price": 29.9})
+    for cid, uid, nick in [("1001@goofish", "1001", "买家A"), ("2002@goofish", "2002", "买家B"), ("9999@goofish", "9999", "退款买家")]:
+        repo.upsert_conversation_messages("alice", "xianyu", external_item_id="item_1", cid=cid, peer_user_id=uid, peer_nick=nick, incoming_messages=[])
+        ti = im_svc.hub._headinfo_fn("item_1", cid, cookies={"_m_h5_tk": "t"})["trade_info"]
+        order_svc.record_verified_trade_info("alice", "xianyu", "item_1", cid, ti)
+
+    # 验证 PDD 商品已自动进入 needs_pdd_order，且退款买家为 not_required
+    assert order_svc.get_order("alice", "xianyu", "1001@goofish")["fulfillment_state"] == "needs_pdd_order"
+    assert order_svc.get_order("alice", "xianyu", "9999@goofish")["fulfillment_state"] == "not_required"
 
     fake_pdd = _FakePddClient(cfg.data_dir / "pdd_buyer_profiles")
     pdd_svc = PddBuyerService(db, cfg.data_dir / "pdd_buyer_profiles", client=fake_pdd)
@@ -546,8 +546,10 @@ def test_pdd_fulfillment_bind_monitor_and_xianyu_auto_ship(tmp_path: Path):
     app = create_app(
         cfg,
         db=db,
+        event_bus=bus,
         channel_registry=registry,
         im_service=im_svc,
+        order_service=order_svc,
         pdd_buyer_service=pdd_svc,
         pdd_fulfillment_service=pdd_fulfill,
     )
@@ -590,26 +592,23 @@ def test_pdd_fulfillment_bind_monitor_and_xianyu_auto_ship(tmp_path: Path):
         assert f_data["xianyu_order_id"] == "5127956677235113223"
 
         # 5. 同一个拼多多订单号禁止绑定到另一笔闲鱼订单（模拟不同 orderId 会话）
-        repo.upsert_channel_item_conversations(
+        repo.upsert_post("alice", "xianyu", "item_2", set_fields={"listing_id": lst1["listing_id"], "title": "可口可乐18瓶-2", "status": "online", "price": 29.9})
+        repo.upsert_conversation_messages("alice", "xianyu", external_item_id="item_2", cid="3003@goofish", peer_user_id="3003", peer_nick="买家C", incoming_messages=[])
+        order_svc.record_verified_trade_info(
             "alice",
             "xianyu",
             "item_2",
-            conversations=[{
-                "cid": "3003@goofish",
-                "peer_user_id": "3003",
-                "peer_nick": "买家C",
-                "messages": [],
-                "trade_info": {
-                    "verified": True,
-                    "has_order": True,
-                    "order_id": "5127956677235888888",
-                    "trade_state": "paid_to_ship",
-                    "is_paid": True,
-                    "is_shipped": False,
-                    "is_refunding": False,
-                    "is_closed": False,
-                },
-            }],
+            "3003@goofish",
+            {
+                "verified": True,
+                "has_order": True,
+                "order_id": "5127956677235888888",
+                "trade_state": "paid_to_ship",
+                "is_paid": True,
+                "is_shipped": False,
+                "is_refunding": False,
+                "is_closed": False,
+            },
         )
         # 防止 refresh=True 覆盖 item_2 测试数据，暂返回匹配 orderId 的 headinfo
         orig_head = hub._headinfo_fn
@@ -708,11 +707,13 @@ def test_pdd_fulfillment_bind_monitor_and_xianyu_auto_ship(tmp_path: Path):
         resumed = pdd_fulfill.list_fulfillments("alice", external_item_id="item_2")["fulfillments"][0]
         assert resumed["state"] == "waiting_pdd_ship"
 
-        # 崩溃前遗留 shipping_xianyu -> recover_stale_shipping Conservatively paused
-        pdd_fulfill.col.update_one({"fulfillment_id": fid2}, {"$set": {"state": "shipping_xianyu"}})
+        # 崩溃前遗留 shipping_xianyu -> recover_stale_shipping 保守暂停
+        pdd_fulfill.col.update_one({"fulfillment_id": fid2}, {"$set": {"fulfillment_state": "shipping_xianyu"}})
         assert pdd_fulfill.recover_stale_shipping() == 1
         rec_doc = pdd_fulfill.col.find_one({"fulfillment_id": fid2})
-        assert rec_doc["state"] == "paused_error" and rec_doc["last_error_code"] == "RESTART_INTERRUPTED"
+        assert rec_doc["fulfillment_state"] == "paused_error" and rec_doc["fulfillment_error_code"] == "RESTART_INTERRUPTED"
         assert client_a.delete(f"/api/pdd-buyer/fulfillments/{fid2}").status_code == 200
 
+    order_svc.shutdown()
+    im_svc.shutdown()
     hub.shutdown()

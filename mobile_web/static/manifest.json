@@ -1,7 +1,7 @@
 {
-  "name": "查券省钱",
-  "short_name": "查券省钱",
-  "description": "查券省钱",
+  "name": "内部捡漏",
+  "short_name": "内部捡漏",
+  "description": "内部捡漏 - 隐藏优惠与实时捡漏爆料",
   "start_url": "/?from=desktop",
   "scope": "/",
   "display": "standalone",

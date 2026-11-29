@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""好价帮拍工作台 FastAPI 应用：平台无关核心接口 + 可插拔销售渠道接口。"""
+"""闲鱼工作台 V2 FastAPI 应用：单一总览聚合、高内聚事件驱动装配、零全局开关包袱。"""
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
@@ -12,16 +12,19 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .auth import COOKIE_NAME, require_current_username
+from .auto_reply import AutoReplyService
 from .bridge import open_mongo_connection
-from .channel_service import ChannelService
 from .channels import ChannelRegistry, build_default_channel_registry
 from .config import WORKBENCH_DIR, WorkbenchConfig, load_config
 from .copy_templates import DEFAULT_TEMPLATE_ID, DEFAULT_TEMPLATE_IDS, list_copy_templates
-from .im_service import ChannelIMService
-from .job_runner import ChannelJobRunner
+from .events import EventBus
+from .im_service import ChannelIMService, serialize_conversation
+from .order_service import OrderService
 from .pdd_buyer import PddBuyerService, PddFulfillmentService, create_pdd_buyer_router
-from .repo import WorkbenchRepository
+from .repo import WorkbenchRepository, iso_utc
 from .service import WorkbenchService
+from .shelf_service import ShelfService
+from .upstream_guard import UpstreamGuard
 
 STATIC_DIR = WORKBENCH_DIR / "static"
 _SCREENSHOT_FILE_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}\.jpg$")
@@ -61,10 +64,11 @@ class ItemUpdateRequest(BaseModel):
     images: Optional[List[Any]] = None
     price: Optional[float] = None
     status: Optional[str] = Field(None, max_length=32)
+    auto_reply_enabled: Optional[bool] = None
     auto_republish_enabled: Optional[bool] = None
 
 
-class LinkSellingRequest(BaseModel):
+class LinkPostRequest(BaseModel):
     listing_id: str = Field("", max_length=64)
 
 
@@ -78,7 +82,7 @@ class DownshelfRequest(BaseModel):
 
 class ReconcilePreviewRequest(BaseModel):
     refresh: bool = False
-    scan_upstream: bool = False
+    scan_upstream: bool = True
 
 
 class ReconcileApplyRequest(BaseModel):
@@ -94,10 +98,6 @@ class ImReconnectRequest(BaseModel):
     force_refresh: bool = False
 
 
-class AutoReplyToggleRequest(BaseModel):
-    enabled: bool
-
-
 class ReplyRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=600)
 
@@ -110,146 +110,117 @@ def create_app(
     config: Optional[WorkbenchConfig] = None,
     *,
     db: Any = None,
+    event_bus: Optional[EventBus] = None,
+    upstream_guard: Optional[UpstreamGuard] = None,
     service: Optional[WorkbenchService] = None,
     channel_registry: Optional[ChannelRegistry] = None,
-    channel_service: Optional[ChannelService] = None,
-    job_runner: Optional[ChannelJobRunner] = None,
+    shelf_service: Optional[ShelfService] = None,
     im_service: Optional[ChannelIMService] = None,
+    order_service: Optional[OrderService] = None,
+    auto_reply_service: Optional[AutoReplyService] = None,
     pdd_buyer_service: Optional[PddBuyerService] = None,
     pdd_fulfillment_service: Optional[PddFulfillmentService] = None,
 ) -> FastAPI:
     cfg = config or load_config()
     registry = channel_registry or build_default_channel_registry(cfg)
+    bus = event_bus or EventBus()
     state: Dict[str, Any] = {
+        "repo": None,
+        "bus": bus,
+        "upstream_guard": upstream_guard,
         "service": service,
-        "channel_service": channel_service,
-        "job_runner": job_runner,
+        "shelf_service": shelf_service,
         "im_service": im_service,
+        "order_service": order_service,
+        "auto_reply_service": auto_reply_service,
         "pdd_buyer_service": pdd_buyer_service,
         "pdd_fulfillment_service": pdd_fulfillment_service,
-        "repo": None,
         "close_db": None,
     }
 
-    def _wire_runtime_links() -> None:
-        cs = state.get("channel_service")
-        jr = state.get("job_runner")
-        ims = state.get("im_service")
-        psvc = state.get("pdd_buyer_service")
-        pfs = state.get("pdd_fulfillment_service")
-        if cs is not None and jr is not None:
-            cs.set_auto_republish_trigger(jr.trigger_auto_republish)
-        if ims is not None and jr is not None:
-            ims.set_auto_republish_trigger(jr.trigger_auto_republish)
-        if pfs is not None and ims is not None:
-            pfs.set_channel_hooks(
-                get_conv_context_fn=ims.get_conversation_trade_context,
-                ship_order_fn=ims.ship_conversation_order,
+    def _assemble(repo: WorkbenchRepository) -> None:
+        state["repo"] = repo
+        if state["upstream_guard"] is None:
+            state["upstream_guard"] = UpstreamGuard(repo)
+        if state["service"] is None:
+            state["service"] = WorkbenchService(repo, cfg)
+        if state["im_service"] is None:
+            state["im_service"] = ChannelIMService(repo, registry, bus)
+        if state["order_service"] is None:
+            state["order_service"] = OrderService(repo, state["im_service"], bus)
+        if state["shelf_service"] is None:
+            state["shelf_service"] = ShelfService(repo, registry, state["upstream_guard"], bus)
+        if state["auto_reply_service"] is None:
+            state["auto_reply_service"] = AutoReplyService(
+                repo,
+                state["im_service"],
+                state["order_service"],
+                state["upstream_guard"],
+                bus,
             )
-        if pfs is not None and psvc is not None:
-            psvc.add_on_bound_listener(pfs.resume_pdd_offline_for)
+        if state["pdd_buyer_service"] is None:
+            state["pdd_buyer_service"] = PddBuyerService(repo.db, cfg.data_dir / "pdd_buyer_profiles")
+        if state["pdd_fulfillment_service"] is None:
+            state["pdd_fulfillment_service"] = PddFulfillmentService(repo.db, state["pdd_buyer_service"])
+
+        pfs: PddFulfillmentService = state["pdd_fulfillment_service"]
+        osvc: OrderService = state["order_service"]
+        ims: ChannelIMService = state["im_service"]
+        psvc: PddBuyerService = state["pdd_buyer_service"]
+        ssvc: ShelfService = state["shelf_service"]
+
+        pfs.set_hooks(
+            refresh_order_fn=osvc.refresh_order,
+            ship_order_fn=ims.consign_offline_order,
+            append_log_fn=repo.append_log,
+        )
+        psvc.add_on_bound_listener(pfs.resume_pdd_offline_for)
+        ssvc.recover_stale_jobs()
 
     if db is not None:
         repo = WorkbenchRepository(db, site_base_url=cfg.main_site_base_url)
         repo.ensure_indexes()
-        repo.backfill_site_links()
-        state["repo"] = repo
-        if state["service"] is None:
-            state["service"] = WorkbenchService(repo, cfg)
-        if state["channel_service"] is None:
-            state["channel_service"] = ChannelService(repo, registry)
-        if state["job_runner"] is None:
-            state["job_runner"] = ChannelJobRunner(repo, state["channel_service"])
-        if state["im_service"] is None:
-            state["im_service"] = ChannelIMService(repo, registry)
-        if state["pdd_buyer_service"] is None:
-            state["pdd_buyer_service"] = PddBuyerService(db, cfg.data_dir / "pdd_buyer_profiles")
-        if state["pdd_fulfillment_service"] is None:
-            state["pdd_fulfillment_service"] = PddFulfillmentService(db, state["pdd_buyer_service"])
-        _wire_runtime_links()
-        state["job_runner"].recover_stale_jobs()
+        _assemble(repo)
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        if (
-            state["service"] is None
-            or state["channel_service"] is None
-            or state["job_runner"] is None
-            or state["im_service"] is None
-            or state["pdd_buyer_service"] is None
-            or state["pdd_fulfillment_service"] is None
-        ):
-            repo = state.get("repo")
-            if repo is None:
-                mongo_db, close_fn = open_mongo_connection(cfg)
-                state["close_db"] = close_fn
-                repo = WorkbenchRepository(mongo_db, site_base_url=cfg.main_site_base_url)
-                repo.ensure_indexes()
-                repo.backfill_site_links()
-                state["repo"] = repo
-            if state["service"] is None:
-                state["service"] = WorkbenchService(repo, cfg)
-            if state["channel_service"] is None:
-                state["channel_service"] = ChannelService(repo, registry)
-            if state["job_runner"] is None:
-                state["job_runner"] = ChannelJobRunner(repo, state["channel_service"])
-            if state["im_service"] is None:
-                state["im_service"] = ChannelIMService(repo, registry)
-            if state["pdd_buyer_service"] is None:
-                state["pdd_buyer_service"] = PddBuyerService(repo.db, cfg.data_dir / "pdd_buyer_profiles")
-            if state["pdd_fulfillment_service"] is None:
-                state["pdd_fulfillment_service"] = PddFulfillmentService(repo.db, state["pdd_buyer_service"])
-            _wire_runtime_links()
-            state["job_runner"].recover_stale_jobs()
-        im_obj = state.get("im_service")
-        if im_obj is not None:
-            try:
-                im_obj.start_all_bound_accounts()
-            except Exception:
-                pass
-        pfs_obj = state.get("pdd_fulfillment_service")
-        if pfs_obj is not None:
-            try:
-                pfs_obj.start()
-            except Exception:
-                pass
+    async def lifespan(_app: FastAPI):
+        if state["repo"] is None:
+            mongo_db, close_fn = open_mongo_connection(cfg)
+            state["close_db"] = close_fn
+            repo = WorkbenchRepository(mongo_db, site_base_url=cfg.main_site_base_url)
+            repo.ensure_indexes()
+            _assemble(repo)
+
+        try:
+            state["im_service"].start_all_bound_accounts()
+        except Exception:
+            pass
+        try:
+            state["pdd_fulfillment_service"].start()
+        except Exception:
+            pass
         try:
             yield
         finally:
-            pfs_end = state.get("pdd_fulfillment_service")
-            if pfs_end is not None:
-                try:
-                    pfs_end.shutdown()
-                except Exception:
-                    pass
-            im_obj_end = state.get("im_service")
-            if im_obj_end is not None:
-                try:
-                    im_obj_end.shutdown()
-                except Exception:
-                    pass
-            jr = state.get("job_runner")
-            if jr is not None:
-                try:
-                    jr.shutdown(wait=True)
-                except Exception:
-                    pass
-            svc_obj = state.get("service")
-            if svc_obj is not None:
-                try:
-                    svc_obj.shutdown(wait=True)
-                except Exception:
-                    pass
+            for key, call in (
+                ("pdd_fulfillment_service", lambda x: x.shutdown()),
+                ("auto_reply_service", lambda x: x.shutdown(wait=True)),
+                ("order_service", lambda x: x.shutdown(wait=True)),
+                ("im_service", lambda x: x.shutdown()),
+                ("shelf_service", lambda x: x.shutdown(wait=True)),
+                ("service", lambda x: x.shutdown(wait=True)),
+                ("pdd_buyer_service", lambda x: x.shutdown()),
+            ):
+                obj = state.get(key)
+                if obj is not None:
+                    try:
+                        call(obj)
+                    except Exception:
+                        pass
             try:
                 registry.shutdown()
             except Exception:
                 pass
-            pdd_svc = state.get("pdd_buyer_service")
-            if pdd_svc is not None:
-                try:
-                    pdd_svc.shutdown()
-                except Exception:
-                    pass
             close_fn = state.get("close_db")
             state["close_db"] = None
             if callable(close_fn):
@@ -258,50 +229,35 @@ def create_app(
                 except Exception:
                     pass
 
-    app = FastAPI(title="帮拍选品工作台", lifespan=lifespan)
+    app = FastAPI(title="帮拍选品工作台 V2", lifespan=lifespan)
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="workbench_static")
 
+    def _repo() -> WorkbenchRepository:
+        r = state.get("repo")
+        if r is None:
+            raise HTTPException(status_code=503, detail="仓储服务尚未就绪")
+        return r
+
     def _svc() -> WorkbenchService:
-        svc = state.get("service")
-        if svc is None:
-            raise HTTPException(status_code=503, detail="工作台服务尚未就绪")
-        return svc
+        return state["service"]
 
-    def _ch_svc() -> ChannelService:
-        csvc = state.get("channel_service")
-        if csvc is None:
-            raise HTTPException(status_code=503, detail="渠道服务尚未就绪")
-        return csvc
+    def _shelf() -> ShelfService:
+        return state["shelf_service"]
 
-    def _job_runner() -> ChannelJobRunner:
-        jr = state.get("job_runner")
-        if jr is None:
-            raise HTTPException(status_code=503, detail="后台任务服务尚未就绪")
-        return jr
+    def _im() -> ChannelIMService:
+        return state["im_service"]
 
-    def _im_svc() -> ChannelIMService:
-        ims = state.get("im_service")
-        if ims is None:
-            raise HTTPException(status_code=503, detail="实时消息服务尚未就绪")
-        return ims
+    def _pdd() -> PddBuyerService:
+        return state["pdd_buyer_service"]
 
-    def _pdd_svc() -> PddBuyerService:
-        psvc = state.get("pdd_buyer_service")
-        if psvc is None:
-            raise HTTPException(status_code=503, detail="拼多多账号服务尚未就绪")
-        return psvc
-
-    def _pdd_fulfill_svc() -> PddFulfillmentService:
-        pfs = state.get("pdd_fulfillment_service")
-        if pfs is None:
-            raise HTTPException(status_code=503, detail="拼多多自动发货服务尚未就绪")
-        return pfs
+    def _pdd_fulfill() -> PddFulfillmentService:
+        return state["pdd_fulfillment_service"]
 
     def _uid(request: Request) -> str:
         return require_current_username(request, cfg.auth_secret)
 
-    app.include_router(create_pdd_buyer_router(_pdd_svc, _uid, get_fulfillment_service=_pdd_fulfill_svc))
+    app.include_router(create_pdd_buyer_router(_pdd, _uid, get_fulfillment_service=_pdd_fulfill))
 
     # =========================================================================
     # 一、账号登录与主站收藏绑定
@@ -326,17 +282,92 @@ def create_app(
 
     @app.get("/api/auth/me")
     def get_me(request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _svc().get_me(username)}
+        return {"status": "success", "data": _svc().get_me(_uid(request))}
 
     @app.patch("/api/auth/binding")
     def update_binding(req: BindingUpdateRequest, request: Request):
-        username = _uid(request)
-        data = _svc().update_binding(username, shop_uid=req.shop_uid, shop_phone=req.shop_phone)
+        data = _svc().update_binding(_uid(request), shop_uid=req.shop_uid, shop_phone=req.shop_phone)
         return {"status": "success", "data": data}
 
     # =========================================================================
-    # 二、挑品候选池（比价好货 & 我的收藏）
+    # 二、决策者首页聚合看板（「待办」首页核心接口）
+    # =========================================================================
+    @app.get("/api/workbench/overview")
+    def get_workbench_overview(request: Request, channel: str = Query("xianyu", max_length=32)):
+        owner = _uid(request)
+        repo = _repo()
+        shelf = _shelf()
+        channels = shelf.list_channels(owner)
+        acct = next((c for c in channels if c["channel"] == channel), channels[0] if channels else {})
+        pdd_acct = _pdd().get_account_status(owner)
+
+        posts_res = shelf.list_posts(owner, channel, status="all")
+        all_posts = posts_res["items"]
+        post_by_id = {p["external_item_id"]: p for p in all_posts}
+
+        alerts = [p for p in all_posts if p["status"] == "online" and p["link_state"] == "linked" and p["upstream_alert"]]
+        republish_alerts = [
+            p for p in all_posts if p["status"] == "sold" and p["republish_state"] in ("blocked", "failed")
+        ]
+
+        convs = repo.list_conversations(owner, channel, limit=200)
+        orders = repo.list_orders(owner, channel, limit=300)
+        order_by_cid = {str(o.get("cid") or ""): o for o in orders}
+        inbox_chats: List[Dict[str, Any]] = []
+        for c in convs:
+            if not (int(c.get("unread_count") or 0) > 0 or c.get("awaiting_reply") or c.get("ai_replied_unread")):
+                continue
+            ext_id = str(c.get("external_item_id") or "")
+            pinfo = post_by_id.get(ext_id) or {}
+            ser = serialize_conversation(c, order_by_cid.get(str(c.get("cid") or "")))
+            ser["item_title"] = pinfo.get("title") or ""
+            ser["item_pic_url"] = pinfo.get("pic_url") or ""
+            ser["item_price"] = pinfo.get("price") or ""
+            ser["listing_id"] = pinfo.get("listing_id") or ""
+            ser["cloud_detail_url"] = pinfo.get("cloud_detail_url") or ""
+            ser["auto_reply_enabled"] = bool(pinfo.get("auto_reply_enabled", True)) if pinfo.get("listing_id") else False
+            inbox_chats.append(ser)
+
+        fulfillment_todos: List[Dict[str, Any]] = []
+        for o in orders:
+            if o.get("fulfillment_state") not in ("needs_pdd_order", "waiting_pdd_ship", "shipping_xianyu", "paused_error"):
+                continue
+            item = PddFulfillmentService._serialize(o)
+            ext_id = str(o.get("external_item_id") or "")
+            pinfo = post_by_id.get(ext_id) or {}
+            item["cloud_detail_url"] = pinfo.get("cloud_detail_url") or ""
+            fulfillment_todos.append(item)
+
+        jobs = shelf.list_jobs(owner, channel)["jobs"]
+        active_jobs = [j for j in jobs if j.get("status") in ("queued", "running")]
+        item_counts = repo.get_item_counts(owner)
+
+        return {
+            "status": "success",
+            "data": {
+                "channel": channel,
+                "account": acct,
+                "pdd_account": pdd_acct,
+                "active_jobs": active_jobs,
+                "counts": {
+                    "alerts": len(alerts),
+                    "chats_attention": len(inbox_chats),
+                    "fulfillment_todos": len(fulfillment_todos),
+                    "republish_alerts": len(republish_alerts),
+                    "online_posts": posts_res["counts"]["online"],
+                    "sold_posts": posts_res["counts"]["sold"],
+                    "ready_listings": item_counts["ready"],
+                    "draft_listings": item_counts["draft"],
+                },
+                "alerts": alerts,
+                "inbox_chats": inbox_chats,
+                "fulfillment_todos": fulfillment_todos,
+                "republish_alerts": republish_alerts,
+            },
+        }
+
+    # =========================================================================
+    # 三、挑品池与商品素材库（无全局开关，AI回复/自动补货均为商品属性）
     # =========================================================================
     @app.get("/api/candidates/favorites")
     def get_favorite_candidates(
@@ -345,14 +376,10 @@ def create_app(
         page_size: int = Query(20, ge=1, le=100),
         include_off: bool = Query(False),
     ):
-        username = _uid(request)
-        data = _svc().list_favorite_candidates(
-            username,
-            page=page,
-            page_size=page_size,
-            include_off=include_off,
-        )
-        return {"status": "success", "data": data}
+        return {
+            "status": "success",
+            "data": _svc().list_favorite_candidates(_uid(request), page=page, page_size=page_size, include_off=include_off),
+        }
 
     @app.get("/api/candidates/evaluations")
     def get_evaluation_candidates(
@@ -364,43 +391,43 @@ def create_app(
         page: int = Query(1, ge=1, le=500),
         page_size: int = Query(20, ge=1, le=100),
     ):
-        username = _uid(request)
-        data = _svc().list_evaluation_candidates(
-            username,
-            source_type=source_type,
-            sort_by=sort_by,
-            include_all_winners=include_all_winners,
-            include_off=include_off,
-            page=page,
-            page_size=page_size,
-        )
-        return {"status": "success", "data": data}
+        return {
+            "status": "success",
+            "data": _svc().list_evaluation_candidates(
+                _uid(request),
+                source_type=source_type,
+                sort_by=sort_by,
+                include_all_winners=include_all_winners,
+                include_off=include_off,
+                page=page,
+                page_size=page_size,
+            ),
+        }
 
     @app.post("/api/candidates/dismiss")
     def dismiss_candidate(req: DismissCandidateRequest, request: Request):
-        username = _uid(request)
-        data = _svc().dismiss_candidate(
-            username,
-            platform=req.platform,
-            product_id=req.product_id,
-            source_origin=req.source_origin,
-        )
-        return {"status": "success", "data": data}
+        return {
+            "status": "success",
+            "data": _svc().dismiss_candidate(
+                _uid(request),
+                platform=req.platform,
+                product_id=req.product_id,
+                source_origin=req.source_origin,
+            ),
+        }
 
-    # =========================================================================
-    # 三、通用商品素材库（平台无关）
-    # =========================================================================
     @app.post("/api/items/draft")
     def create_or_open_draft(req: DraftCreateRequest, request: Request):
-        username = _uid(request)
-        data = _svc().create_or_open_draft(
-            username,
-            platform=req.platform,
-            product_id=req.product_id,
-            source_origin=req.source_origin,
-            auto_generate_copy=req.auto_generate_copy,
-        )
-        return {"status": "success", "data": data}
+        return {
+            "status": "success",
+            "data": _svc().create_or_open_draft(
+                _uid(request),
+                platform=req.platform,
+                product_id=req.product_id,
+                source_origin=req.source_origin,
+                auto_generate_copy=req.auto_generate_copy,
+            ),
+        }
 
     @app.get("/api/items")
     def list_items(
@@ -409,42 +436,34 @@ def create_app(
         page: int = Query(1, ge=1, le=500),
         page_size: int = Query(30, ge=1, le=100),
     ):
-        username = _uid(request)
-        data = _svc().list_items(username, status=status, page=page, page_size=page_size)
-        return {"status": "success", "data": data}
+        return {"status": "success", "data": _svc().list_items(_uid(request), status=status, page=page, page_size=page_size)}
 
     @app.get("/api/items/{listing_id}")
     def get_item_detail(listing_id: str, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _svc().get_item_detail(username, listing_id)}
+        return {"status": "success", "data": _svc().get_item_detail(_uid(request), listing_id)}
 
     @app.get("/api/items/{listing_id}/history")
     def get_item_history(listing_id: str, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _ch_svc().get_listing_history(username, listing_id)}
+        return {"status": "success", "data": _shelf().get_listing_history(_uid(request), listing_id)}
 
     @app.patch("/api/items/{listing_id}")
     def update_item(listing_id: str, req: ItemUpdateRequest, request: Request):
-        username = _uid(request)
-        data = _svc().update_item(username, listing_id, req.model_dump(exclude_unset=True))
-        return {"status": "success", "data": data}
+        return {
+            "status": "success",
+            "data": _svc().update_item(_uid(request), listing_id, req.model_dump(exclude_unset=True)),
+        }
 
     @app.delete("/api/items/{listing_id}")
     def dismiss_item(listing_id: str, request: Request):
-        username = _uid(request)
-        data = _svc().dismiss_item(username, listing_id)
-        return {"status": "success", "data": data}
+        return {"status": "success", "data": _svc().dismiss_item(_uid(request), listing_id)}
 
     @app.post("/api/items/{listing_id}/generate-copy")
     def generate_copy(listing_id: str, request: Request):
-        username = _uid(request)
-        data = _svc().generate_copy(username, listing_id)
-        return {"status": "success", "data": data}
+        return {"status": "success", "data": _svc().generate_copy(_uid(request), listing_id)}
 
     @app.post("/api/items/{listing_id}/failure/clear")
     def clear_item_failure(listing_id: str, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _svc().clear_item_failure(username, listing_id)}
+        return {"status": "success", "data": _svc().clear_item_failure(_uid(request), listing_id)}
 
     @app.get("/api/copy-templates")
     def get_copy_templates(request: Request):
@@ -459,20 +478,19 @@ def create_app(
         }
 
     # =========================================================================
-    # 四、可插拔销售渠道（扫码绑定、状态检测、真实在售同步与对账）
+    # 四、上下架中心、IM 通道与统一执行流水
     # =========================================================================
     @app.get("/api/channels")
     def list_channels(request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": {"channels": _ch_svc().list_channels(username)}}
+        return {"status": "success", "data": {"channels": _shelf().list_channels(_uid(request))}}
 
     @app.post("/api/channels/{channel}/login/start")
     def start_channel_login(channel: str, request: Request):
         username = _uid(request)
-        snap = _ch_svc().start_qr_login(username, channel)
+        snap = _shelf().start_qr_login(username, channel)
         if snap.get("state") == "success":
             try:
-                _im_svc().ensure_account_monitoring(username, channel, force_refresh=True)
+                _im().ensure_account_monitoring(username, channel, force_refresh=True)
             except Exception:
                 pass
         return {"status": "success", "data": snap}
@@ -480,225 +498,75 @@ def create_app(
     @app.get("/api/channels/{channel}/login/status/{session_id}")
     def get_channel_login_status(channel: str, session_id: str, request: Request):
         username = _uid(request)
-        snap = _ch_svc().get_qr_login_status(username, channel, session_id)
+        snap = _shelf().get_qr_login_status(username, channel, session_id)
         if snap.get("state") == "success":
             try:
-                _im_svc().ensure_account_monitoring(username, channel, force_refresh=True)
+                _im().ensure_account_monitoring(username, channel, force_refresh=True)
             except Exception:
                 pass
         return {"status": "success", "data": snap}
 
     @app.get("/api/channels/{channel}/login/qr/{session_id}")
     def get_channel_login_qr(channel: str, session_id: str, request: Request):
-        username = _uid(request)
-        png = _ch_svc().get_qr_image_bytes(username, channel, session_id)
-        return Response(
-            content=png,
-            media_type="image/png",
-            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
-        )
+        png = _shelf().get_qr_image_bytes(_uid(request), channel, session_id)
+        return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
     @app.post("/api/channels/{channel}/login/cancel")
     def cancel_channel_login(channel: str, request: Request, req: Optional[CancelQrRequest] = None):
-        username = _uid(request)
-        sid = req.session_id if req else None
-        return {"status": "success", "data": _ch_svc().cancel_qr_login(username, channel, sid)}
+        return {"status": "success", "data": _shelf().cancel_qr_login(_uid(request), channel, req.session_id if req else None)}
 
     @app.post("/api/channels/{channel}/status")
     def check_channel_status(channel: str, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _ch_svc().check_account_status(username, channel)}
+        return {"status": "success", "data": _shelf().check_account_status(_uid(request), channel)}
 
     @app.post("/api/channels/{channel}/sync", status_code=202)
     def sync_channel_selling(channel: str, request: Request):
-        username = _uid(request)
-        job = _job_runner().submit_sync(username, channel)
-        return {"status": "success", "data": {"job": job}}
+        return {"status": "success", "data": {"job": _shelf().submit_sync(_uid(request), channel)}}
 
-    @app.get("/api/channels/{channel}/selling")
-    def get_channel_selling(channel: str, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _ch_svc().get_selling_snapshot(username, channel)}
-
-    @app.get("/api/channels/{channel}/items")
-    def list_channel_items(
+    @app.get("/api/channels/{channel}/posts")
+    def list_channel_posts(
         channel: str,
         request: Request,
         status: str = Query("all", pattern="^(all|online|sold|downshelf|abnormal)$"),
-        page: int = Query(1, ge=1, le=500),
-        page_size: int = Query(50, ge=1, le=100),
     ):
-        username = _uid(request)
-        data = _ch_svc().list_channel_items(
-            username,
-            channel,
-            status=status,
-            page=page,
-            page_size=page_size,
-        )
-        return {"status": "success", "data": data}
+        return {"status": "success", "data": _shelf().list_posts(_uid(request), channel, status=status)}
 
-    @app.get("/api/channels/{channel}/items/{external_item_id}")
-    def get_channel_item_detail(channel: str, external_item_id: str, request: Request):
-        username = _uid(request)
-        data = _ch_svc().get_channel_item_detail(username, channel, external_item_id)
-        return {"status": "success", "data": data}
+    @app.post("/api/channels/{channel}/posts/{external_item_id}/link")
+    def link_channel_post(channel: str, external_item_id: str, req: LinkPostRequest, request: Request):
+        return {"status": "success", "data": _shelf().link_post(_uid(request), channel, external_item_id, req.listing_id)}
 
-    @app.get("/api/channels/{channel}/im/status")
-    def get_channel_im_status(channel: str, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _im_svc().get_im_status(username, channel)}
+    @app.post("/api/channels/{channel}/posts/{external_item_id}/retry-republish", status_code=202)
+    def retry_post_republish(channel: str, external_item_id: str, request: Request):
+        return {"status": "success", "data": _shelf().retry_republish(_uid(request), channel, external_item_id)}
 
-    @app.post("/api/channels/{channel}/im/reconnect")
-    def reconnect_channel_im(
-        channel: str,
-        request: Request,
-        req: Optional[ImReconnectRequest] = None,
-    ):
-        username = _uid(request)
-        force = bool(req.force_refresh) if req is not None else False
-        return {"status": "success", "data": _im_svc().reconnect_account(username, channel, force_refresh=force)}
-
-    @app.get("/api/channels/{channel}/auto-reply")
-    def get_channel_auto_reply(channel: str, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _im_svc().get_auto_reply_settings(username, channel)}
-
-    @app.patch("/api/channels/{channel}/auto-reply")
-    def toggle_channel_auto_reply(channel: str, req: AutoReplyToggleRequest, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _im_svc().set_auto_reply_enabled(username, channel, req.enabled)}
-
-    @app.get("/api/channels/{channel}/auto-republish")
-    def get_channel_auto_republish(channel: str, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _ch_svc().get_auto_republish_settings(username, channel)}
-
-    @app.patch("/api/channels/{channel}/auto-republish")
-    def toggle_channel_auto_republish(channel: str, req: AutoReplyToggleRequest, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _ch_svc().set_auto_republish_enabled(username, channel, req.enabled)}
-
-    @app.patch("/api/channels/{channel}/items/{external_item_id}/auto-reply")
-    def toggle_item_auto_reply(
-        channel: str,
-        external_item_id: str,
-        req: AutoReplyToggleRequest,
-        request: Request,
-    ):
-        username = _uid(request)
-        return {
-            "status": "success",
-            "data": _im_svc().set_item_auto_reply_enabled(username, channel, external_item_id, req.enabled),
-        }
-
-    @app.get("/api/channels/{channel}/auto-reply/logs")
-    def list_channel_auto_reply_logs(
-        channel: str,
-        request: Request,
-        external_item_id: str = Query("", max_length=64),
-        outcome: str = Query("all", pattern="^(all|sent|abstained|ai_failed|blocked_guard|aborted_changed|send_failed)$"),
-        limit: int = Query(50, ge=1, le=200),
-    ):
-        username = _uid(request)
-        data = _im_svc().list_auto_reply_logs(
-            username,
-            channel,
-            external_item_id=external_item_id,
-            outcome=outcome,
-            limit=limit,
-        )
-        return {"status": "success", "data": data}
-
-    @app.get("/api/channels/{channel}/items/{external_item_id}/conversations")
-    def get_channel_item_conversations(channel: str, external_item_id: str, request: Request):
-        username = _uid(request)
-        data = _im_svc().get_item_conversations(username, channel, external_item_id)
-        return {"status": "success", "data": data}
-
-    @app.post("/api/channels/{channel}/items/{external_item_id}/conversations/{cid}/read")
-    def mark_channel_item_conversation_read(
-        channel: str,
-        external_item_id: str,
-        cid: str,
-        request: Request,
-    ):
-        username = _uid(request)
-        data = _im_svc().mark_conversation_read(username, channel, external_item_id, cid)
-        return {"status": "success", "data": data}
-
-    @app.post("/api/channels/{channel}/items/{external_item_id}/conversations/{cid}/reply")
-    def reply_channel_item_conversation(
-        channel: str,
-        external_item_id: str,
-        cid: str,
-        req: ReplyRequest,
-        request: Request,
-    ):
-        username = _uid(request)
-        data = _im_svc().send_item_reply(username, channel, external_item_id, cid, req.text)
-        return {"status": "success", "data": data}
-
-    @app.post("/api/channels/{channel}/items/{external_item_id}/conversations/{cid}/reply-image")
-    def reply_channel_item_image(
-        channel: str,
-        external_item_id: str,
-        cid: str,
-        req: UploadImageRequest,
-        request: Request,
-    ):
-        username = _uid(request)
-        data = _im_svc().send_item_image_reply(username, channel, external_item_id, cid, req.image_base64)
-        return {"status": "success", "data": data}
-
-    @app.post("/api/channels/{channel}/selling/{external_item_id}/link")
-    def link_selling_item(channel: str, external_item_id: str, req: LinkSellingRequest, request: Request):
-        username = _uid(request)
-        data = _ch_svc().link_selling_item(username, channel, external_item_id, req.listing_id)
-        return {"status": "success", "data": data}
-
-    @app.post("/api/channels/{channel}/selling/{external_item_id}/retry-republish", status_code=202)
-    def retry_selling_item_republish(channel: str, external_item_id: str, request: Request):
-        username = _uid(request)
-        data = _job_runner().retry_auto_republish(username, channel, external_item_id)
-        return {"status": "success", "data": data}
+    @app.post("/api/channels/{channel}/posts/{external_item_id}/downshelf-error/clear")
+    def clear_post_downshelf_error(channel: str, external_item_id: str, request: Request):
+        return {"status": "success", "data": _shelf().clear_post_downshelf_error(_uid(request), channel, external_item_id)}
 
     @app.post("/api/channels/{channel}/publish", status_code=202)
     def publish_channel_item(channel: str, req: PublishRequest, request: Request):
-        username = _uid(request)
-        job = _job_runner().submit_publish(username, channel, req.listing_id)
-        return {"status": "success", "data": {"job": job}}
+        return {"status": "success", "data": {"job": _shelf().submit_publish(_uid(request), channel, req.listing_id)}}
 
     @app.post("/api/channels/{channel}/downshelf", status_code=202)
     def downshelf_channel_item(channel: str, req: DownshelfRequest, request: Request):
-        username = _uid(request)
-        job = _job_runner().submit_downshelf(username, channel, req.external_item_id)
-        return {"status": "success", "data": {"job": job}}
+        return {"status": "success", "data": {"job": _shelf().submit_downshelf(_uid(request), channel, req.external_item_id)}}
 
     @app.post("/api/channels/{channel}/reconcile/preview")
-    def preview_channel_reconcile(
-        channel: str,
-        request: Request,
-        req: Optional[ReconcilePreviewRequest] = None,
-    ):
-        username = _uid(request)
-        refresh = bool(req.refresh) if req is not None else False
-        scan_upstream = bool(req.scan_upstream) if req is not None else False
+    def preview_channel_reconcile(channel: str, request: Request, req: Optional[ReconcilePreviewRequest] = None):
         return {
             "status": "success",
-            "data": _ch_svc().preview_reconcile(
-                username,
+            "data": _shelf().preview_reconcile(
+                _uid(request),
                 channel,
-                refresh=refresh,
-                scan_upstream=scan_upstream,
+                refresh=bool(req.refresh) if req is not None else False,
+                scan_upstream=bool(req.scan_upstream) if req is not None else True,
             ),
         }
 
     @app.post("/api/channels/{channel}/reconcile/apply", status_code=202)
     def apply_channel_reconcile(channel: str, req: ReconcileApplyRequest, request: Request):
-        username = _uid(request)
-        job = _job_runner().submit_reconcile(
-            username,
+        job = _shelf().submit_reconcile(
+            _uid(request),
             channel,
             publish_listing_ids=req.publish_listing_ids,
             downshelf_item_ids=req.downshelf_item_ids,
@@ -707,27 +575,70 @@ def create_app(
 
     @app.get("/api/channels/{channel}/jobs")
     def list_channel_jobs(channel: str, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _job_runner().list_jobs(username, channel)}
+        return {"status": "success", "data": _shelf().list_jobs(_uid(request), channel)}
 
     @app.get("/api/channels/{channel}/jobs/{job_id}")
     def get_channel_job(channel: str, job_id: str, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _job_runner().get_job(username, channel, job_id)}
+        return {"status": "success", "data": _shelf().get_job(_uid(request), channel, job_id)}
 
     @app.post("/api/channels/{channel}/jobs/{job_id}/cancel")
     def cancel_channel_job(channel: str, job_id: str, request: Request):
-        username = _uid(request)
-        return {"status": "success", "data": _job_runner().cancel_job(username, channel, job_id)}
+        return {"status": "success", "data": _shelf().cancel_job(_uid(request), channel, job_id)}
+
+    @app.get("/api/channels/{channel}/im/status")
+    def get_channel_im_status(channel: str, request: Request):
+        return {"status": "success", "data": _im().get_im_status(_uid(request), channel)}
+
+    @app.post("/api/channels/{channel}/im/reconnect")
+    def reconnect_channel_im(channel: str, request: Request, req: Optional[ImReconnectRequest] = None):
+        return {
+            "status": "success",
+            "data": _im().reconnect_account(_uid(request), channel, force_refresh=bool(req.force_refresh) if req else False),
+        }
+
+    @app.get("/api/channels/{channel}/posts/{external_item_id}/conversations")
+    def get_post_conversations(channel: str, external_item_id: str, request: Request):
+        return {"status": "success", "data": _im().get_post_conversations(_uid(request), channel, external_item_id)}
+
+    @app.post("/api/channels/{channel}/conversations/{cid}/read")
+    def mark_conversation_read(channel: str, cid: str, request: Request):
+        return {"status": "success", "data": _im().mark_conversation_read(_uid(request), channel, cid)}
+
+    @app.post("/api/channels/{channel}/conversations/{cid}/reply")
+    def reply_conversation(channel: str, cid: str, req: ReplyRequest, request: Request):
+        return {"status": "success", "data": _im().send_text_reply(_uid(request), channel, cid, req.text)}
+
+    @app.post("/api/channels/{channel}/conversations/{cid}/reply-image")
+    def reply_conversation_image(channel: str, cid: str, req: UploadImageRequest, request: Request):
+        return {"status": "success", "data": _im().send_image_reply(_uid(request), channel, cid, req.image_base64)}
+
+    @app.get("/api/channels/{channel}/logs")
+    def list_execution_logs(
+        channel: str,
+        request: Request,
+        kind: str = Query("all", pattern="^(all|ai_reply|publish|downshelf|republish|ship)$"),
+        external_item_id: str = Query("", max_length=64),
+        outcome: str = Query("all", max_length=32),
+        limit: int = Query(50, ge=1, le=200),
+    ):
+        rows = _repo().list_logs(
+            _uid(request),
+            channel,
+            kind=kind,
+            external_item_id=external_item_id,
+            outcome=outcome,
+            limit=limit,
+        )
+        out = [{**r, "created_at": iso_utc(r.get("created_at"))} for r in rows]
+        return {"status": "success", "data": {"logs": out}}
 
     # =========================================================================
-    # 五、图片上传与受保护媒体读取
+    # 五、图片上传与媒体读取
     # =========================================================================
     @app.post("/api/assets/upload")
     def upload_image(req: UploadImageRequest, request: Request):
         _uid(request)
-        url = _svc().save_uploaded_image_base64(req.image_base64)
-        return {"status": "success", "data": {"url": url}}
+        return {"status": "success", "data": {"url": _svc().save_uploaded_image_base64(req.image_base64)}}
 
     @app.get("/api/assets/screenshots/{filename}")
     def get_screenshot(filename: str, request: Request):
@@ -756,11 +667,11 @@ def create_app(
     @app.get("/api/deals/image/{image_id}")
     def get_deal_image(image_id: str, request: Request):
         _uid(request)
-        clean_id = str(image_id or "").strip()
-        if not _DEAL_IMAGE_ID_RE.fullmatch(clean_id):
+        clean = str(image_id or "").strip()
+        if not _DEAL_IMAGE_ID_RE.fullmatch(clean):
             raise HTTPException(status_code=404, detail="爆料图不存在")
         base_dir = cfg.deal_image_dir.resolve()
-        candidate = (base_dir / f"{clean_id}.jpg").resolve()
+        candidate = (base_dir / f"{clean}.jpg").resolve()
         if candidate.parent != base_dir or not candidate.is_file():
             raise HTTPException(status_code=404, detail="爆料图不存在")
         return FileResponse(candidate, media_type="image/jpeg")

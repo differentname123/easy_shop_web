@@ -705,7 +705,7 @@ class TestProductRepository(unittest.TestCase):
                 "commission_rate", "commission_amount", "sales_tip", "image_url", "mall_name", "updated_at",
                 "product_url", "coupon_url",
                 "deal_source", "deal_source_name", "user_stats_score", "user_stats.unbuyable",
-                "format_status", "need_reformat", "format_activity_price", "format_info",
+                "format_status", "need_reformat", "format_activity_price", "format_name", "format_info",
                 "deal_info.is_deal_tip", "deal_info.card_highlight",
                 "deal_info.deal_price", "deal_info.format_deal_price",
                 "deal_info.format_status", "deal_info.need_reformat", "deal_info.format_info",

@@ -521,24 +521,6 @@ def strip_emojis(text: str) -> str:
     """移除闲鱼网页发布框禁止的 Emoji 与装饰符号，完整保留汉字、标点与换行。"""
     return _EMOJI_RE.sub("", str(text or ""))
 
-_EXTREME_WORD_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
-    ("全网最低价", "高性价比"),
-    ("全网最低", "诚意好价"),
-    ("全网底价", "超值好价"),
-    ("史上最低", "超值特惠"),
-    ("历史最低", "超值好价"),
-    ("国家级", "高品质"),
-    ("第一品牌", "口碑品牌"),
-    ("最便宜", "实惠"),
-    ("顶级", "优质"),
-    ("极品", "精品"),
-    ("绝对正品", "正品保障"),
-    ("100%正品", "正品保障"),
-    ("假一赔十", "支持验货"),
-    ("假一罚十", "支持验货"),
-    ("专柜正品", "正品好物"),
-)
-
 _PROHIBITED_KEYWORDS: Tuple[str, ...] = (
     "加微信",
     "加v",
@@ -576,26 +558,27 @@ _REPLY_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])(?:vx|wx|qq|pdd|jd)(?![A-Za-z0-9
 
 
 def validate_reply_text(text: Any) -> Tuple[bool, str]:
-    """发前合规门禁：拦截空消息、站外导流/竞品词、外链、淘口令与模型思考标记。"""
+    """发前合规门禁：拦截空消息、过长、站外导流/竞品词与模型思考标记；放行合法网页链接。"""
     clean = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not clean:
         return False, "回复内容不能为空"
     if len(clean) > 500:
         return False, "单条回复不能超过 500 字"
-    if _URL_RE.search(clean) or _SHORTLINK_RE.search(clean) or _TAOKOULING_RE.search(clean):
-        return False, "回复中禁止包含外部链接、短链或淘口令"
-    lowered = clean.lower()
+
+    # 剥离 URL 编码串（避免 base64/参数中的随机字母误触词表），仅校验周边自然语言文本
+    check_text = _URL_RE.sub(" ", clean)
+    lowered = check_text.lower()
     for kw in _PROHIBITED_KEYWORDS + _REPLY_EXTRA_FORBIDDEN_KEYWORDS:
         if kw.lower() in lowered:
             return False, f"回复触发闲鱼合规拦截词：【{kw}】"
-    tok_m = _REPLY_TOKEN_RE.search(clean)
+    tok_m = _REPLY_TOKEN_RE.search(check_text)
     if tok_m:
         return False, f"回复触发闲鱼合规拦截词：【{tok_m.group(0)}】"
     return True, clean
 
 
 def sanitize_content(title: str, desc: str) -> Tuple[str, str, List[str]]:
-    """剥离推广短链、淘口令、第三方平台词与 Emoji，替换极限广告词，拦截外联违禁词，并保留段落空行。"""
+    """剥离推广短链、淘口令、第三方平台词与 Emoji，硬拦截外联违禁词，保留合法卖点表达与段落空行。"""
     raw_title = _TAOKOULING_RE.sub("", _SHORTLINK_RE.sub("", _URL_RE.sub("", str(title or ""))))
     raw_desc = _TAOKOULING_RE.sub("", _SHORTLINK_RE.sub("", _URL_RE.sub("", str(desc or ""))))
     no_emoji_title = strip_emojis(raw_title)
@@ -608,12 +591,6 @@ def sanitize_content(title: str, desc: str) -> Tuple[str, str, List[str]]:
         replaced.append("移除Emoji")
     if clean_title != no_emoji_title or clean_desc != no_emoji_desc:
         replaced.append("剥离平台词")
-
-    for bad, good in _EXTREME_WORD_REPLACEMENTS:
-        if bad in clean_title or bad in clean_desc:
-            clean_title = clean_title.replace(bad, good)
-            clean_desc = clean_desc.replace(bad, good)
-            replaced.append(f"{bad}->{good}")
 
     clean_title = re.sub(r"\s+", " ", clean_title).strip()[:TITLE_MAX_LEN].rstrip()
     raw_lines = clean_desc.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -642,7 +619,7 @@ def format_publish_text(clean_title: str, clean_desc: str) -> str:
 
 
 def _prepare_local_image_files(images: List[str], temp_dir: str) -> List[str]:
-    """将本地图片或 http/https URL 准备为临时文件，并对 JPEG 注入注释微扰防撞图。"""
+    """将本地图片或 http/https URL 准备为临时本地文件供网页上传。"""
     local_files: List[str] = []
     for idx, src in enumerate(images[:9], start=1):
         src_str = str(src or "").strip()
@@ -662,9 +639,6 @@ def _prepare_local_image_files(images: List[str], temp_dir: str) -> List[str]:
 
         if raw_bytes.startswith(b"\xff\xd8\xff") and raw_bytes.endswith(b"\xff\xd9"):
             ext = ".jpg"
-            seed = f"xy_{int(time.time() * 1000000)}_{idx}_{random.randint(100, 999)}".encode("ascii")
-            length = len(seed) + 2
-            raw_bytes = raw_bytes[:-2] + b"\xff\xfe" + length.to_bytes(2, "big") + seed + b"\xff\xd9"
         elif raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
             ext = ".png"
 

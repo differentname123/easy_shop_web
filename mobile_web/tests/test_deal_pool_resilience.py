@@ -1632,14 +1632,14 @@ def test_deal_ai1_scoring_and_upgrade_conditions():
 
 
 def test_source_reliability_upgrade_and_formal_upsert_matrix():
-    """验证 Stage 3 与 Stage 5 数字可靠分（10/20/30）、72h 保护与同批竞态及不续期规则。"""
+    """验证 Stage 3 与 Stage 5 数字可靠分（10/20/30）、在架持续保护与已摘标可替换及不续期规则。"""
     import datetime
     from services.deal_cleaning.cache_state import (
         query_active_formal_products,
         should_upgrade_existing_deal,
     )
 
-    # 1. query_active_formal_products 正确透出 deal_info.reliability_score 并覆盖 72h
+    # 1. query_active_formal_products 正确透出 deal_info.reliability_score 且不再受 72h 截止限制
     formal_find_col = MagicMock()
     formal_find_col.find.return_value = [
         {
@@ -1671,9 +1671,9 @@ def test_source_reliability_upgrade_and_formal_upsert_matrix():
     )
     assert up_ft is True and "可靠分" in reason_ft
 
-    # (ex=20, new=10): 差<=-10，即使便宜一半在 72h 内也保护不降级
+    # (ex=20, new=10): 只要仍在架有效，即使超 72h 且便宜一半也继续保护不降级
     up_tf, _ = should_upgrade_existing_deal(
-        {**ex_rel, "updated_at": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - datetime.timedelta(hours=50)},
+        {**ex_rel, "updated_at": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - datetime.timedelta(hours=100)},
         {"deal_price": 19.0},
         {"reliability_score": 10},
     )
@@ -1688,7 +1688,7 @@ def test_source_reliability_upgrade_and_formal_upsert_matrix():
     )
     assert up_tt_dup is False and up_tt_better is True
 
-    # 3. Stage 5 upsert_cleaned_products_to_formal_table 同批竞态 + 72h 保护 + 禁止给 user_submit/高分续期 last_seen_at
+    # 3. Stage 5 upsert_cleaned_products_to_formal_table 同批竞态 + 长期保鲜保护 + 已失效摘标可覆盖 + 禁止给 user_submit/高分续期 last_seen_at
     now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
     fresh_at = now - datetime.timedelta(hours=1)
     expired_at = now - datetime.timedelta(hours=75)
@@ -1729,12 +1729,24 @@ def test_source_reliability_upgrade_and_formal_upsert_matrix():
                 "updated_at": fresh_at,
             },
         },
-        # 库内超 72h 高分 -> 过期可被新线报正常覆写
+        # 库内超 72h 但仍有效在架高分 -> 继续受保护，不被低可靠分覆盖
         {
             "platform": "jd",
-            "product_id": "CASE_STALE",
+            "product_id": "CASE_OLD_ACTIVE",
             "deal_info": {
                 "is_deal_tip": True,
+                "source_site": "tehuicaicai",
+                "reliability_score": 20,
+                "deal_price": 19.9,
+                "updated_at": expired_at,
+            },
+        },
+        # 已被裁判摘标失效 (is_deal_tip=False) -> 可被新线报正常覆写
+        {
+            "platform": "jd",
+            "product_id": "CASE_EXPIRED",
+            "deal_info": {
+                "is_deal_tip": False,
                 "source_site": "tehuicaicai",
                 "reliability_score": 20,
                 "deal_price": 19.9,
@@ -1813,8 +1825,19 @@ def test_source_reliability_upgrade_and_formal_upsert_matrix():
         },
         {
             "platform": "jd",
-            "product_id": "CASE_STALE",
-            "name": "过期高可靠覆写",
+            "product_id": "CASE_OLD_ACTIVE",
+            "name": "超72h仍有效高可靠受保护",
+            "price": 39.0,
+            "deal_info": {
+                "is_deal_tip": True,
+                "reliability_score": 10,
+                "deal_price": 9.9,
+            },
+        },
+        {
+            "platform": "jd",
+            "product_id": "CASE_EXPIRED",
+            "name": "已失效好价允许新线报覆写",
             "price": 39.0,
             "deal_info": {
                 "is_deal_tip": True,
@@ -1827,7 +1850,7 @@ def test_source_reliability_upgrade_and_formal_upsert_matrix():
     with patch("infrastructure.search_meili.is_meili_available", return_value=False):
         res = upsert_cleaned_products_to_formal_table(formal_col, batch_docs)
 
-    assert res["protected_high_score"] == 1
+    assert res["protected_high_score"] == 2
     by_pid = {op._filter["product_id"]: op._doc["$set"] for op in captured_ops}
 
     assert by_pid["CASE_BATCH"]["deal_info.source_item_id"] == "rel_1"
@@ -1838,9 +1861,10 @@ def test_source_reliability_upgrade_and_formal_upsert_matrix():
 
     assert "deal_info.reliability_score" not in by_pid["CASE_TF"]
     assert "deal_info.last_seen_at" not in by_pid["CASE_TF"]
+    assert "deal_info.reliability_score" not in by_pid["CASE_OLD_ACTIVE"]
 
     assert by_pid["CASE_TT"]["deal_info.deal_price"] == 24.9
-    assert by_pid["CASE_STALE"]["deal_info.reliability_score"] == 10
+    assert by_pid["CASE_EXPIRED"]["deal_info.reliability_score"] == 10
 
 
 def test_upsert_cleaned_products_honors_lower_price_improvement():

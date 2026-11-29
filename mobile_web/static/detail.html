@@ -8,14 +8,14 @@
   <meta name="theme-color" content="#e02e24">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="查券省钱">
-  <title>查券省钱</title>
+  <meta name="apple-mobile-web-app-title" content="内部捡漏">
+  <title>内部捡漏</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261129-1">
-  <script src="/static/js/vue.global.prod.js?v=ux-20261129-1"></script>
-  <link rel="stylesheet" href="/static/css/detail.css?v=ux-20261129-1">
+  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261129-2">
+  <script src="/static/js/vue.global.prod.js?v=ux-20261129-2"></script>
+  <link rel="stylesheet" href="/static/css/detail.css?v=ux-20261129-2">
 </head>
 <body>
 <div id="app" class="detail-container" v-cloak>
@@ -108,16 +108,27 @@
   </div>
 
   <!-- ==================== 线报好价卡片（有线报信息时统一展示，无则完全不渲染） ==================== -->
-  <div class="detail-card-section deal-tip-card" v-if="dealTip">
+  <div class="detail-card-section deal-tip-card" v-if="dealTip" :class="{ expired: isExpiredDealTip }">
     <div class="deal-tip-header">
-      <span class="deal-tip-badge" :style="dealTip.is_deal_tip === false ? 'background: #f3f4f6; color: #6b7280; border: 1px solid #e5e7eb;' : ''">
-        {{ dealTip.is_deal_tip === false ? '🕒 历史好价' : '🔥 线报好价' }}
+      <span class="deal-tip-badge">
+        {{ isExpiredDealTip ? '🕒 历史好价' : '🔥 线报好价' }}
       </span>
       <div class="deal-tip-header-right">
         <span class="deal-tip-time" v-if="dealTip.publish_time">{{ dealTip.publish_time }} 爆料</span>
         <button type="button" class="deal-tip-submit-link" v-if="canOperateDetail" @click="goToSubmitDeal">✍️ 爆料最新价 ›</button>
       </div>
     </div>
+
+    <div class="deal-expired-bar" v-if="isExpiredDealTip">
+      <span class="deal-expired-summary">
+        该历史好价已失效<template v-if="dealTip.deal_price !== null && dealTip.deal_price !== undefined">（曾报 ¥{{ formatMoney(dealTip.deal_price) }}）</template>
+      </span>
+      <button type="button" class="deal-expired-toggle-btn" @click="toggleExpiredDealExpand" :aria-expanded="String(isExpiredDealExpanded)">
+        {{ isExpiredDealExpanded ? '收起历史详情 ▲' : '展开历史详情 ▼' }}
+      </button>
+    </div>
+
+    <div class="deal-tip-body" v-if="isDealBodyVisible">
 
     <div class="deal-price-box" v-if="(dealTip.deal_price !== null && dealTip.deal_price !== undefined) || dealTip.card_highlight">
       <div class="deal-price-row">
@@ -205,6 +216,7 @@
     </div>
 
     <div class="deal-tip-footnote">提示：线报优惠有较强时效性，领券或凑单后实际付款金额请以平台结算页为准。</div>
+    </div>
   </div>
 
   <!-- ==================== 深度图文详情加载态与失败重试兜底 ==================== -->
@@ -385,10 +397,10 @@
 
 </div>
 
-<script src="/static/js/api.js?v=ux-20261129-1"></script>
-<script src="/static/js/session.js?v=ux-20261129-1"></script>
-<script src="/static/js/format.js?v=ux-20261129-1"></script>
-<script src="/static/js/browser.js?v=ux-20261129-1"></script>
-<script src="/static/js/detail.js?v=ux-20261129-1"></script>
+<script src="/static/js/api.js?v=ux-20261129-2"></script>
+<script src="/static/js/session.js?v=ux-20261129-2"></script>
+<script src="/static/js/format.js?v=ux-20261129-2"></script>
+<script src="/static/js/browser.js?v=ux-20261129-2"></script>
+<script src="/static/js/detail.js?v=ux-20261129-2"></script>
 </body>
 </html>

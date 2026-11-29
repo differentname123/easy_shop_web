@@ -343,7 +343,7 @@ class ProductRepository(BaseRepository):
             "coupon_amount", "has_coupon", "commission_rate", "commission_amount",
             "sales_tip", "image_url", "mall_name", "updated_at", "product_url", "coupon_url",
             "deal_source", "deal_source_name", "user_stats_score", "user_stats.unbuyable",
-            "format_status", "need_reformat", "format_activity_price", "format_info",
+            "format_status", "need_reformat", "format_activity_price", "format_name", "format_info",
             "deal_info.is_deal_tip", "deal_info.card_highlight",
             "deal_info.deal_price", "deal_info.format_deal_price",
             "deal_info.format_status", "deal_info.need_reformat", "deal_info.format_info",
@@ -776,11 +776,21 @@ class ProductRepository(BaseRepository):
         need_reformat: bool = False,
         current_price: Any = None,
         format_price: Any = None,
+        current_name: Any = None,
+        format_name: Any = None,
     ) -> str:
         """从结构化清洗结果（单对象或 SKU 映射）中提取未过期的 card_highlight。"""
         if need_reformat is True:
             return ""
         if format_status is not None and format_status != "success":
+            return ""
+        if (
+            isinstance(format_name, str)
+            and format_name.strip()
+            and isinstance(current_name, str)
+            and current_name.strip()
+            and current_name.strip() != format_name.strip()
+        ):
             return ""
         cur_p = cls._positive_finite_float(current_price)
         fmt_p = cls._positive_finite_float(format_price)
@@ -848,6 +858,8 @@ class ProductRepository(BaseRepository):
             need_reformat=(doc.get("need_reformat") is True),
             current_price=activity_price,
             format_price=doc.get("format_activity_price"),
+            current_name=doc.get("name"),
+            format_name=doc.get("format_name"),
         )
 
     @staticmethod
@@ -1209,11 +1221,13 @@ class ProductRepository(BaseRepository):
                     "product_id": 1,
                     "goods_id": 1,
                     "goods_sign": 1,
+                    "name": 1,
                     "activity_price": 1,
                     "price": 1,
                     "format_status": 1,
                     "need_reformat": 1,
                     "format_activity_price": 1,
+                    "format_name": 1,
                     "format_info": 1,
                     "deal_info.is_deal_tip": 1,
                     "deal_info.card_highlight": 1,

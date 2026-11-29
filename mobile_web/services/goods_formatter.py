@@ -173,6 +173,13 @@ def pending_format_query(recent_days: int = RECENT_DAYS) -> Dict[str, Any]:
                     },
                     {
                         "$and": [
+                            {"format_name": {"$exists": True}},
+                            {"name": {"$type": "string", "$regex": r"\S"}},
+                            {"$expr": {"$ne": [{"$ifNull": ["$name", ""]}, "$format_name"]}},
+                        ]
+                    },
+                    {
+                        "$and": [
                             {
                                 "$or": [
                                     {"format_status": {"$ne": "success"}},
@@ -669,6 +676,7 @@ def run_format_round(
             "format_status": 1,
             "format_retry_count": 1,
             "format_activity_price": 1,
+            "format_name": 1,
         },
         sort=[("updated_at", -1)],
     )
@@ -694,7 +702,8 @@ def run_format_round(
             continue
 
         product_id = str(product.get("product_id") or "").strip()
-        name = str(product.get("name") or "").strip()
+        raw_name = str(product.get("name") or "")
+        name = raw_name.strip()
         raw_format_info = product.get("format_info")
         has_invalid_format_info = "format_info" in product and not isinstance(raw_format_info, dict)
         has_legacy_flat_format = isinstance(raw_format_info, dict) and "pricing_basis" in raw_format_info
@@ -705,8 +714,9 @@ def run_format_round(
         )
 
         has_price_mismatch, _ = _detect_product_price_changes(product)
+        has_title_mismatch = ("format_name" in product) and (str(product.get("format_name") or "") != raw_name)
         explicit_reformat = bool(product.get("need_reformat"))
-        is_reformat = explicit_reformat or has_price_mismatch
+        is_reformat = explicit_reformat or has_price_mismatch or has_title_mismatch
 
         if not is_reformat and not has_legacy_flat_format and not has_invalid_format_info:
             if type(retry_cnt) in (int, float) and retry_cnt >= FORMAT_MAX_RETRIES:
@@ -739,6 +749,7 @@ def run_format_round(
                     if type(act_raw) in (int, float) and math.isfinite(act_raw)
                     else 0.0
                 ),
+                "format_name": raw_name,
             }
             if is_reformat or has_legacy_flat_format or has_invalid_format_info:
                 fail_patch["format_info"] = {}
@@ -758,6 +769,7 @@ def run_format_round(
                 "format_info": retained_format_info,
                 "format_retry_count": 0,
                 "format_activity_price": act_float,
+                "format_name": raw_name,
             }
             existing_format_info = retained_format_info
             product["format_info"] = existing_format_info
@@ -776,6 +788,7 @@ def run_format_round(
                 "format_error": "",
                 "format_updated_at": datetime.now(timezone.utc),
                 "format_activity_price": act_float,
+                "format_name": raw_name,
             }
             product_manager.update(done_patch, condition={"_id": product["_id"]}, upsert=False)
             continue
@@ -784,6 +797,7 @@ def run_format_round(
             "sku_id": sku_id,
             "product_id": product_id,
             "product_desc": name,
+            "raw_name": raw_name,
             "sku_desc": "",
             "价格": _clean_price_number_str(act_float),
             "expected_price": act_float,
@@ -833,6 +847,7 @@ def run_format_round(
                 "format_model": generated["model_used"],
                 "format_updated_at": datetime.now(timezone.utc),
                 "format_activity_price": task["expected_price"],
+                "format_name": task["raw_name"],
             }
 
             increments_arg = None

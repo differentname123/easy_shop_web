@@ -25,7 +25,6 @@ from infrastructure.runtime_io import load_prompt_cached
 from models.deal_constants import (
     CLEAN_STAGE_DONE,
     CLEAN_STAGE_NEED_USER_AUDIT,
-    DEAL_FORMAL_EXPIRY_HOURS,
     DEFAULT_NORMAL_RELIABILITY_SCORE,
     DEFAULT_RELIABLE_SCORE,
     DEFAULT_STAGE_LEASE_SECONDS_AI,
@@ -39,6 +38,7 @@ from models.deal_constants import (
     PROMPT_USER_AUDIT_PATH,
     RELIABILITY_TIER_GAP,
     USER_SUBMIT_SITE,
+    build_deal_official_snapshot,
     coerce_unix_timestamp,
     evaluate_deal_replacement,
     parse_publish_time_epoch,
@@ -158,17 +158,13 @@ def _to_naive_utc(dt_val: Any) -> Optional[datetime.datetime]:
 
 
 def _extract_existing_deal_snapshot(formal_doc: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """提取正式商品当前有效在架线报摘要供单阶段多模态对比与可靠分仲裁；超过 72h 视为已失效。"""
+    """提取正式商品当前有效在架线报摘要供单阶段多模态对比与可靠分仲裁（仅看 `is_deal_tip is True`）。"""
     if not isinstance(formal_doc, dict):
         return None
     di = formal_doc.get("deal_info")
     if not isinstance(di, dict) or di.get("is_deal_tip") is not True:
         return None
     upd_naive = _to_naive_utc(di.get("updated_at"))
-    if upd_naive is not None:
-        now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-        if (now_utc - upd_naive).total_seconds() / 3600.0 >= DEAL_FORMAL_EXPIRY_HOURS:
-            return None
     coupon_labels = [
         str(c.get("label") or "").strip()
         for c in (di.get("coupon_links") or [])
@@ -207,6 +203,7 @@ def _build_official_baseline_snapshot(
     for cand in (
         off_prod.get("activity_price"),
         off_prod.get("price"),
+        (formal_doc or {}).get("activity_price") if isinstance(formal_doc, dict) else None,
         (formal_doc or {}).get("price") if isinstance(formal_doc, dict) else None,
     ):
         if isinstance(cand, (int, float)) and not isinstance(cand, bool) and float(cand) > 0:
@@ -997,6 +994,16 @@ class DealSubmitWorker:
             doc.get("reliability_score"),
             default=DEFAULT_RELIABLE_SCORE,
         )
+        official_snapshot = build_deal_official_snapshot(
+            official_price=official_price,
+            activity_price=official_activity_price,
+            original_price=original_price,
+            coupon_amount=coupon_amount,
+            has_coupon=coupon_amount > 0,
+            coupon_info=product_card.get("coupon_info") if isinstance(product_card.get("coupon_info"), dict) else None,
+            coupon_url=product_card.get("coupon_url"),
+            has_coupon_links=bool(coupon_links),
+        )
         deal_info: Dict[str, Any] = {
             "is_deal_tip": True,
             "clean_title": clean_title,
@@ -1009,6 +1016,7 @@ class DealSubmitWorker:
             "price_reliability_reason": "用户已提供实证截图并通过多模态核验",
             "reliability_score": reliability_score,
             "official_price": round(official_price, 2),
+            "official_snapshot": official_snapshot,
             "raw_tip_title": raw_title or str(product_card.get("title") or ""),
             "original_copywriting": original_copywriting,
             "coupon_links": coupon_links,
@@ -1243,7 +1251,7 @@ class DealSubmitWorker:
         return summary
 
     def run_maintenance_once(self) -> None:
-        """针对 user_submit 队列执行租约回收、重试封顶、30 天本地截图清理与统一 72 小时好价自动过期。"""
+        """针对 user_submit 队列执行租约回收、重试封顶、30 天本地截图清理与基于官方快照的好价自动下线。"""
         repo = self.submit_service.raw_repo
         repo.reclaim_expired_leases(source_site=USER_SUBMIT_SITE)
         repo.sweep_expired_and_max_retry(source_site=USER_SUBMIT_SITE)
@@ -1256,7 +1264,7 @@ class DealSubmitWorker:
                 try:
                     self._on_formal_updated()
                 except Exception as exc:
-                    logger.warning("用户好价 72h 过期后唤醒回调异常: %s", format_exc_summary(exc))
+                    logger.warning("用户好价失效后唤醒回调异常: %s", format_exc_summary(exc))
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():

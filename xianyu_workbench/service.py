@@ -41,17 +41,17 @@ from .copy_templates import (
     resolve_listing_template_ids,
     strip_platform_names,
 )
+from .client.seller import sanitize_content
 from .repo import (
     WorkbenchRepository,
     clean_http_url,
     clean_id,
-    evaluate_listing_upstream_health,
     iso_utc,
     normalize_platform,
     parse_nonneg_float,
     parse_positive_price,
-    resolve_product_live_state,
 )
+from .upstream_guard import evaluate_upstream_health, resolve_upstream_state
 
 Image.MAX_IMAGE_PIXELS = 25_000_000
 
@@ -80,10 +80,6 @@ def _normalize_image_url(raw: Any) -> str:
 
 def _normalize_status(raw_status: Any) -> str:
     s = str(raw_status or "draft").strip().lower()
-    if s in ("online", "offline"):
-        return "ready"
-    if s == "rejected":
-        return "dismissed"
     return s if s in ALLOWED_STATUSES else "draft"
 
 
@@ -245,7 +241,7 @@ class WorkbenchService:
                 continue
 
             prod = prod_map.get((plat, pid))
-            st = resolve_product_live_state(prod)
+            st = resolve_upstream_state(prod)
             live_status = st["live_status"]
             live_price = st["live_price"]
             is_active_deal = st["is_active_deal"]
@@ -365,7 +361,7 @@ class WorkbenchService:
                 continue
 
             prod = prod_map.get((plat, pid))
-            st = resolve_product_live_state(prod)
+            st = resolve_upstream_state(prod)
             live_status = st["live_status"]
             live_price = st["live_price"]
             is_active_deal = st["is_active_deal"]
@@ -535,6 +531,8 @@ class WorkbenchService:
                 "copy_error": "",
                 "images": [],
                 "price": 0.0,
+                "auto_reply_enabled": True,
+                "auto_republish_enabled": True,
                 "created_at": now,
                 "confirmed_at": None,
             },
@@ -550,7 +548,7 @@ class WorkbenchService:
         product_doc: Optional[Dict[str, Any]],
         eval_doc: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        health = evaluate_listing_upstream_health(doc, product_doc)
+        health = evaluate_upstream_health(doc, product_doc)
         di = health["deal_info"]
         official_imgs, deal_imgs = _collect_product_media(product_doc)
         plat = normalize_platform(doc.get("platform"))
@@ -576,7 +574,7 @@ class WorkbenchService:
         xianyu_ref_url = clean_http_url(bxy.get("item_url")) or (
             f"https://www.goofish.com/item?id={xy_id}" if xy_id else ""
         )
-        raw_pf = doc.get("publish_failure")
+        raw_pf = doc.get("last_publish_error")
         publish_failure = dict(raw_pf) if isinstance(raw_pf, dict) and raw_pf else None
 
         copy_status = str(doc.get("copy_status") or "").strip()
@@ -594,9 +592,7 @@ class WorkbenchService:
                         copy_status = "failed"
                         copy_error = "后台生成已中断，请点击重试"
 
-        # 向后兼容读取老文档的 sell_price / rejected
-        raw_price = doc.get("price") if doc.get("price") is not None else doc.get("sell_price")
-        display_price = parse_nonneg_float(raw_price, 0.0)
+        display_price = parse_nonneg_float(doc.get("price"), 0.0)
         raw_images = doc.get("images") if isinstance(doc.get("images"), list) else []
         clean_images: List[Dict[str, str]] = []
         for entry in raw_images:
@@ -637,7 +633,7 @@ class WorkbenchService:
             "images": clean_images,
             "price": display_price,
             "xianyu_ref_url": xianyu_ref_url,
-            "publish_failure": publish_failure,
+            "last_publish_error": publish_failure,
             "live_status": health["live_status"],
             "live_price": health["live_price"],
             "official_live_price": health["official_live_price"],
@@ -645,8 +641,9 @@ class WorkbenchService:
             "price_inverted_alert": health["price_inverted_alert"],
             "upstream_alert": health["upstream_alert"],
             "upstream_alert_reason": health["alert_reason"],
-            "upstream_scanned_at": health["scanned_at"],
-            "auto_republish_enabled": self.repo.is_listing_auto_republish_enabled(doc),
+            "upstream_checked_at": health["checked_at"],
+            "auto_reply_enabled": bool(doc.get("auto_reply_enabled", True)),
+            "auto_republish_enabled": bool(doc.get("auto_republish_enabled", True)),
             "is_deal_tip": health["is_active_deal"],
             "deal_highlight": str(di.get("card_highlight") or "").strip(),
             "product_name": str((product_doc or {}).get("name") or doc.get("title") or "").strip(),
@@ -730,7 +727,7 @@ class WorkbenchService:
                 seen_urls.add(u)
                 default_images.append({"url": u, "origin": "deal"})
 
-        st = resolve_product_live_state(prod)
+        st = resolve_upstream_state(prod)
         live_price = st["live_price"]
         di = st["deal_info"]
         default_price = (
@@ -865,6 +862,8 @@ class WorkbenchService:
                     "copy_gen_token": token,
                     "images": default_images,
                     "price": default_price,
+                    "auto_reply_enabled": True,
+                    "auto_republish_enabled": True,
                     "created_at": now,
                     "confirmed_at": None,
                 },
@@ -890,7 +889,11 @@ class WorkbenchService:
         return self._hydrate_item(doc, prod, ev)
 
     def clear_item_failure(self, owner: str, listing_id: str) -> Dict[str, Any]:
-        updated = self.repo.clear_listing_publish_failure(owner, listing_id)
+        updated = self.repo.update_listing_by_id(
+            owner,
+            listing_id,
+            {"last_publish_error": None, "updated_at": datetime.now(timezone.utc)},
+        )
         if not updated:
             raise HTTPException(status_code=404, detail="商品素材不存在或无权操作")
         prod = self.repo.get_product_one(updated["platform"], updated["product_id"])
@@ -966,6 +969,8 @@ class WorkbenchService:
             if pr < 0:
                 raise HTTPException(status_code=400, detail="标价不能为负数")
             set_fields["price"] = pr
+        if "auto_reply_enabled" in updates and updates["auto_reply_enabled"] is not None:
+            set_fields["auto_reply_enabled"] = bool(updates["auto_reply_enabled"])
         if "auto_republish_enabled" in updates and updates["auto_republish_enabled"] is not None:
             set_fields["auto_republish_enabled"] = bool(updates["auto_republish_enabled"])
 
@@ -982,11 +987,28 @@ class WorkbenchService:
                 if existing.get("copy_status") == "generating":
                     set_fields["copy_status"] = ""
 
+        # 源头合规清洗收口：仅在编辑标题/文案或提交就绪时做红线拦截与外链/Emoji剥离，绝不静默删改卖点词
+        if ("title" in set_fields or "description" in set_fields or target_status == "ready") and target_status != "dismissed":
+            cand_title = str(set_fields.get("title", existing.get("title") or "")).strip()
+            cand_desc = str(set_fields.get("description", existing.get("description") or "")).strip()
+            if cand_title or target_status == "ready":
+                try:
+                    clean_t, clean_d, _ = sanitize_content(cand_title, cand_desc)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                if "title" in set_fields or target_status == "ready":
+                    set_fields["title"] = clean_t
+                if "description" in set_fields or target_status == "ready":
+                    set_fields["description"] = clean_d
+            elif cand_desc:
+                try:
+                    _, clean_d, _ = sanitize_content("商品标题占位", cand_desc)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                set_fields["description"] = clean_d
+
         merged = {**existing, **set_fields}
-        eff_price = parse_nonneg_float(
-            merged.get("price") if merged.get("price") is not None else merged.get("sell_price"),
-            0.0,
-        )
+        eff_price = parse_nonneg_float(merged.get("price"), 0.0)
         if target_status == "ready":
             if not str(merged.get("title") or "").strip():
                 raise HTTPException(status_code=400, detail="加入待上架前请先填写商品标题")
@@ -1014,7 +1036,7 @@ class WorkbenchService:
         raw_price = doc.get("price") if doc.get("price") is not None else doc.get("sell_price")
         display_price = parse_nonneg_float(raw_price, 0.0)
         if display_price <= 0:
-            live_p = resolve_product_live_state(prod)["live_price"]
+            live_p = resolve_upstream_state(prod)["live_price"]
             if live_p:
                 display_price = live_p
         fallback_name = strip_platform_names(prod.get("name") or doc.get("title") or "")
@@ -1071,8 +1093,9 @@ class WorkbenchService:
                 title = lines[0]
                 description = "\n".join(lines[1:]).strip() or lines[0]
 
-        clean_title = strip_platform_names(title) or strip_platform_names(doc.get("title") or fallback_name)
-        clean_desc = strip_platform_names(description) or strip_platform_names(raw_content)
+        raw_title = strip_platform_names(title) or strip_platform_names(doc.get("title") or fallback_name)
+        raw_desc = strip_platform_names(description) or strip_platform_names(raw_content)
+        clean_title, clean_desc, _ = sanitize_content(raw_title[:TITLE_MAX_LEN], raw_desc[:2000])
         return {
             "title": clean_title[:TITLE_MAX_LEN],
             "description": clean_desc[:2000],

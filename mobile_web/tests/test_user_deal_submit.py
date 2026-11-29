@@ -971,31 +971,58 @@ def test_audit_fail_closed_retry_source_isolation_and_lifespan(monkeypatch, tmp_
             {
                 "platform": "jd",
                 "product_id": "crawler_prod_1",
+                "activity_price": 49.9,
+                "price": 59.9,
+                "coupon_amount": 10.0,
+                "has_coupon": True,
                 "deal_info": {
                     "is_deal_tip": True,
                     "source_site": "guangdiu",
                     "source_item_id": "gd_formal_1",
                     "updated_at": old_utc,
+                    "official_snapshot": {
+                        "official_price": 49.9,
+                        "original_price": 59.9,
+                        "coupon_amount": 10.0,
+                        "has_coupon": True,
+                        "has_coupon_links": False,
+                        "captured_at": int(old_utc.timestamp()),
+                    },
                 },
             },
             {
                 "platform": "jd",
                 "product_id": "user_prod_1",
+                "activity_price": 58.0,
+                "price": 58.0,
+                "coupon_amount": 0.0,
+                "has_coupon": False,
                 "deal_info": {
                     "is_deal_tip": True,
                     "source_site": USER_SUBMIT_SITE,
                     "source_item_id": "us_formal_1",
-                    "updated_at": old_utc,
+                    "updated_at": now - datetime.timedelta(hours=2),
+                    "official_snapshot": {
+                        "official_price": 50.0,
+                        "original_price": 50.0,
+                        "coupon_amount": 0.0,
+                        "has_coupon": False,
+                        "has_coupon_links": False,
+                        "captured_at": int((now - datetime.timedelta(hours=2)).timestamp()),
+                    },
                 },
             },
             {
                 "platform": "jd",
                 "product_id": "user_prod_2",
+                "activity_price": 39.9,
+                "price": 39.9,
+                "is_off_promotion": True,
                 "deal_info": {
                     "is_deal_tip": True,
                     "source_site": USER_SUBMIT_SITE,
                     "source_item_id": "us_formal_2",
-                    "updated_at": old_utc,
+                    "updated_at": now - datetime.timedelta(hours=1),
                 },
             },
         ],
@@ -1058,25 +1085,33 @@ def test_audit_fail_closed_retry_source_isolation_and_lifespan(monkeypatch, tmp_
         cache_deal_tip("jd", "user_prod_1", "ok", {"is_deal_tip": True})
         BOOM_SORT_CACHE.set(("all", "desc"), [{"product_id": "user_prod_1"}])
 
-        # 用户爆料工作线程维护只负责 user_submit（队列重试/租约/超期72h自动下线+缓存刷新+结束展期回写），不动普通渠道
+        # 用户爆料工作线程维护只负责 user_submit（队列重试/租约/快照事实失效+缓存刷新+结束展期回写），不动普通渠道
         w_err.run_maintenance_once()
         assert raw_repo.col.find_one({"source_site": "guangdiu", "source_item_id": "gd_1"})["clean_status"] == "pending"
         assert raw_repo.formal_col.find_one({"product_id": "crawler_prod_1"})["deal_info"]["is_deal_tip"] is True
         assert raw_repo.formal_col.find_one({"product_id": "user_prod_1"})["deal_info"]["is_deal_tip"] is False
+        assert raw_repo.formal_col.find_one({"product_id": "user_prod_1"})["deal_info"]["expire_reason"] == "price_increased"
         assert raw_repo.formal_col.find_one({"product_id": "user_prod_2"})["deal_info"]["is_deal_tip"] is False
+        assert raw_repo.formal_col.find_one({"product_id": "user_prod_2"})["deal_info"]["expire_reason"] == "off_promotion"
         assert raw_repo.col.find_one({"source_item_id": "us_formal_1"}).get("display_ended_at") is not None
         assert "replaced_by_item_id" not in raw_repo.col.find_one({"source_item_id": "us_formal_1"})
         assert get_cached_deal_tip("jd", "user_prod_1") is None
         assert BOOM_SORT_CACHE.get(("all", "desc")) is None
         assert len(woke) == 1
 
-        # 恢复一条超过 72h 的 user_prod_2，验证全局 expire_stale_formal_deals() 对全平台含 user_submit 一视同仁 72h 自动过期
+        # 快照无变化时即使超 80h 也不盲删；仅当官方券消失与 user_prod_2 下架后，全局扫库按事实精准摘除
+        assert raw_repo.expire_stale_formal_deals() == 0
+        raw_repo.formal_col.update_many(
+            {"product_id": "crawler_prod_1"},
+            {"$set": {"coupon_amount": 0.0, "has_coupon": False}},
+        )
         raw_repo.formal_col.update_many(
             {"product_id": "user_prod_2"},
             {"$set": {"deal_info.is_deal_tip": True, "deal_info.updated_at": old_utc}},
         )
         assert raw_repo.expire_stale_formal_deals() == 2
         assert raw_repo.formal_col.find_one({"product_id": "crawler_prod_1"})["deal_info"]["is_deal_tip"] is False
+        assert raw_repo.formal_col.find_one({"product_id": "crawler_prod_1"})["deal_info"]["expire_reason"] == "coupon_disappeared"
         assert raw_repo.formal_col.find_one({"product_id": "user_prod_2"})["deal_info"]["is_deal_tip"] is False
     finally:
         clear_cached_deal_tip()
@@ -1154,7 +1189,7 @@ def test_http_routes_and_submit_page(monkeypatch, tmp_path):
 
 
 def test_deal_display_lifecycle_and_product_history(tmp_path):
-    """验证每条爆料开始展示时间、被替代时间及替代者标识、72h 过期结束时间与按商品历史反查。"""
+    """验证每条爆料开始展示时间、被替代时间及替代者标识、事实失效闭合结束时间与按商品历史反查。"""
     db, raw_repo, _, ps, svc = _make_harness(
         initial_users=[
             {"uid": "u_alice", "phone": "13800138000", "nickname": "阿丽"},
@@ -1248,11 +1283,17 @@ def test_deal_display_lifecycle_and_product_history(tmp_path):
     doc_c = raw_repo.col.find_one({"source_item_id": tip_c})
     assert "display_started_at" not in doc_c
 
-    # 4. 所有好价（含用户爆料）超过 72h 统一自动下线，并自动闭合展示结束时间 `display_ended_at`，记录永久留存可反查
+    # 4. 超 80h 但官网状态未变时保持保鲜；当官网价格涨超 5% 后触发事实失效并闭合展示结束时间 `display_ended_at`
     old_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - datetime.timedelta(hours=80)
     raw_repo.formal_col.update_many(
         {"platform": "jd", "product_id": "1001001"},
         {"$set": {"deal_info.updated_at": old_utc, "deal_info.last_seen_at": old_utc}},
+    )
+    assert raw_repo.expire_stale_formal_deals() == 0
+    assert raw_repo.formal_col.find_one({"platform": "jd", "product_id": "1001001"})["deal_info"]["is_deal_tip"] is True
+    raw_repo.formal_col.update_many(
+        {"platform": "jd", "product_id": "1001001"},
+        {"$set": {"activity_price": 79.9}},
     )
     assert raw_repo.expire_stale_formal_deals() == 1
     assert raw_repo.formal_col.find_one({"platform": "jd", "product_id": "1001001"})["deal_info"]["is_deal_tip"] is False

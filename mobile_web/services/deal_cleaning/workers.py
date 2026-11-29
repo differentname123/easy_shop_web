@@ -7,7 +7,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from pymongo import UpdateOne
 
@@ -17,7 +17,6 @@ from models.deal_constants import (
     CLEAN_STAGE_NEED_AI1,
     CLEAN_STAGE_NEED_AI2,
     CLEAN_STAGE_NEED_CONVERT,
-    DEAL_FORMAL_EXPIRY_HOURS,
     DEFAULT_STAGE_POLL_INTERVAL_SECONDS,
     LOG_DIR,
     OK_SKIPPED_ALREADY_CLEANED,
@@ -25,6 +24,7 @@ from models.deal_constants import (
 )
 from repositories.deal_raw_pool_repo import DealRawPoolRepository, record_deal_display_transitions
 from repositories.product_repo import upsert_cleaned_products_to_formal_table
+from services.deal_validity_service import DealValidityReferee
 
 logger = logging.getLogger("deal_pool_scheduler")
 
@@ -392,11 +392,24 @@ class MaintenanceWorker(threading.Thread):
         repo: DealRawPoolRepository,
         poll_interval: float = 30.0,
         stop_event: Optional[threading.Event] = None,
+        *,
+        product_service: Optional[Any] = None,
+        product_service_factory: Optional[Callable[[], Any]] = None,
+        adapter_getter: Optional[Callable[[str], Any]] = None,
+        on_formal_updated: Optional[Callable[[], None]] = None,
+        validity_referee: Optional[DealValidityReferee] = None,
     ):
         super().__init__(name="DealMaintenanceWorker", daemon=True)
         self.repo = repo
         self.poll_interval = max(5.0, float(poll_interval))
         self.stop_event = stop_event or threading.Event()
+        self.validity_referee = validity_referee or DealValidityReferee(
+            repo,
+            product_service=product_service,
+            product_service_factory=product_service_factory,
+            adapter_getter=adapter_getter,
+            on_formal_updated=on_formal_updated,
+        )
 
     def run_once(self, tick: int = 1) -> None:
         """执行单次维护周期，便于确定性单测与常驻循环复用。"""
@@ -414,11 +427,13 @@ class MaintenanceWorker(threading.Thread):
             )
 
         if tick % 30 == 0:
-            exp_cnt = self.repo.expire_stale_formal_deals(now_utc=now_utc)
-            if exp_cnt > 0:
+            ref_res = self.validity_referee.run_once(now_utc=now_utc, stop_event=self.stop_event)
+            exp_cnt = int(ref_res.get("expired_count") or 0)
+            refreshed_cnt = int(ref_res.get("refreshed_count") or 0)
+            if exp_cnt > 0 or refreshed_cnt > 0:
                 logger.info(
-                    "🧹 [正式库好价保鲜] 已摘除超 %.0f 小时未刷新好价标 %d 个",
-                    DEAL_FORMAL_EXPIRY_HOURS,
+                    "🧹 [正式库好价保鲜裁判] 主动巡检刷新=%d条, 基于客观状态变动摘除失效好价标=%d个",
+                    refreshed_cnt,
                     exp_cnt,
                 )
 

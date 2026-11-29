@@ -102,6 +102,7 @@ FORMAT_SUCCESS_FIELDS = frozenset({
     "format_updated_at",
     "format_model",
     "format_activity_price",
+    "format_name",
     "need_reformat",
 })
 

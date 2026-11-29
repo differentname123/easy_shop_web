@@ -821,6 +821,9 @@ class DealPipelineRunner:
         convert_poll_interval: float = 1.0,
         ai2_poll_interval: float = 1.0,
         maint_poll_interval: float = 15.0,
+        product_service: Optional[Any] = None,
+        product_service_factory: Optional[Any] = None,
+        adapter_getter: Optional[Any] = None,
     ):
         self.repo = repo
         self.cleaner = cleaner
@@ -877,6 +880,9 @@ class DealPipelineRunner:
             repo=repo,
             poll_interval=maint_poll_interval,
             stop_event=self.stop_event,
+            product_service=product_service,
+            product_service_factory=product_service_factory,
+            adapter_getter=adapter_getter,
         )
         self.ai1_batch = ai1_batch
 

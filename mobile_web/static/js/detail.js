@@ -21,9 +21,9 @@
       if (!global.document) return;
       if (goods.value && goods.value.name && !isOffPromotion.value) {
         const shortName = String(goods.value.name).trim().slice(0, 28);
-        global.document.title = `【好价 ¥${shop.formatMoney(goods.value.price)}】${shortName} - 查券省钱`;
+        global.document.title = `【好价 ¥${shop.formatMoney(goods.value.price)}】${shortName} - 内部捡漏`;
       } else {
-        global.document.title = '商品详情 - 查券省钱';
+        global.document.title = '商品详情 - 内部捡漏';
       }
     };
     const commandModal = ref({ visible: false, text: '', wechatGuide: false });
@@ -186,10 +186,13 @@
     const previewTrackRef = ref(null);
     const previewIndex = ref(0);
     const isCopywritingExpanded = ref(false);
+    const isExpiredDealExpanded = ref(false);
     const dealTip = computed(() => {
       const tip = goods.value?.deal_tip;
       return tip && typeof tip === 'object' ? tip : null;
     });
+    const isExpiredDealTip = computed(() => Boolean(dealTip.value && dealTip.value.is_deal_tip === false));
+    const isDealBodyVisible = computed(() => !isExpiredDealTip.value || isExpiredDealExpanded.value);
     const hasDealGuide = computed(() => Boolean(
       dealTip.value && Array.isArray(dealTip.value.tutorial_steps) && dealTip.value.tutorial_steps.length,
     ));
@@ -242,6 +245,9 @@
     };
     const toggleCopywritingExpand = () => {
       isCopywritingExpanded.value = !isCopywritingExpanded.value;
+    };
+    const toggleExpiredDealExpand = () => {
+      isExpiredDealExpanded.value = !isExpiredDealExpanded.value;
     };
     const copyDealTutorial = () => {
       const steps = dealTip.value?.tutorial_steps;
@@ -528,6 +534,7 @@
           brokenDealImages.value = {};
           currentImgIndex.value = 0;
           isCopywritingExpanded.value = false;
+          isExpiredDealExpanded.value = false;
           const nextImageUrl = normalizeImg(detail.image_url)
             || normalizeImg(Array.isArray(detail.carousel_images) ? detail.carousel_images[0] : '')
             || safePrevMain;
@@ -785,8 +792,8 @@
     };
     return {
       ...browser, goods, carouselRef, currentImgIndex, carouselList, detailGalleryList, hasNoAvailableImages, onProductImageError, isLoggedIn, uid,
-      dealTip, hasDealGuide, dealShareImages, previewImageUrl, previewTrackRef, previewIndex, previewImages, isCopywritingExpanded, isLongCopywriting,
-      onDealImageError, openImagePreview, closeImagePreview, onPreviewScroll, toggleCopywritingExpand,
+      dealTip, isExpiredDealTip, isExpiredDealExpanded, isDealBodyVisible, hasDealGuide, dealShareImages, previewImageUrl, previewTrackRef, previewIndex, previewImages, isCopywritingExpanded, isLongCopywriting,
+      onDealImageError, openImagePreview, closeImagePreview, onPreviewScroll, toggleCopywritingExpand, toggleExpiredDealExpand,
       copyDealTutorial, copyDealCopywriting, copyDealAuxItem, openDealAuxItem,
       isDeepLoading, detailError, detailErrorMsg, isOffPromotion, canOperateDetail, commandModal, closeCommandModal, copyCommandFromModal,
       isFavorited, isFavoriteBusy, handleToggleFavorite, priceFeedbackChoice, submitPriceFeedback,

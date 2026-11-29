@@ -1915,10 +1915,12 @@ test('desktop icon tags, manifest and add-to-home-screen guide work without logi
     assert.ok(html.includes('/manifest.json'), `${page} links manifest.json`);
   }
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
-  assert.ok(indexHtml.includes('<title>查券省钱</title>'), 'index.html uses concise title');
+  assert.ok(indexHtml.includes('<title>内部捡漏 - 隐藏优惠与实时捡漏爆料</title>'), 'index.html uses updated brand title');
+  assert.ok(indexHtml.includes('内部') && indexHtml.includes('隐藏') && indexHtml.includes('实时爆料'), 'index.html hero guide highlights internal, hidden and live deals');
+  assert.equal(/专挖三平台|普通页面难刷到的真低价/.test(indexHtml), false, 'index.html removes generic 3-platform phrasing');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'static', 'manifest.json'), 'utf8'));
-  assert.equal(manifest.name, '查券省钱');
-  assert.equal(manifest.short_name, '查券省钱');
+  assert.equal(manifest.name, '内部捡漏');
+  assert.equal(manifest.short_name, '内部捡漏');
   assert.equal(manifest.display, 'standalone');
   assert.equal(manifest.icons.length, 2);
 
@@ -2116,7 +2118,7 @@ test('WeChat browser intercepts Taobao jump into command modal while detail disa
   assert.equal([...hWx.timers.values()].some(t => t.delay === 400), false, 'WeChat Taobao buy does not navigate into blocked white screen');
   assert.ok(hWx.copied.at(-1).includes('￥TB123456￥'));
 
-  // 3. 底部导航统一精简为「好价 / 多人团互助 / 我的」且全量前端静态资源零敏感词
+  // 3. 底部导航统一精简为「今日捡漏 / 多人团互助 / 我的」且全量前端静态资源零敏感词
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
   const detailHtml = fs.readFileSync(path.join(root, 'static', 'detail.html'), 'utf8');
   const groupHelpHtml = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
@@ -2124,8 +2126,8 @@ test('WeChat browser intercepts Taobao jump into command modal while detail disa
   const groupHelpCss = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
   const detailCss = fs.readFileSync(path.join(root, 'static', 'css', 'detail.css'), 'utf8');
   const styleCss = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
-  assert.ok(indexHtml.includes('<span>好价</span>'));
-  assert.ok(groupHelpHtml.includes('<span>好价</span>'));
+  assert.ok(indexHtml.includes('<span>今日捡漏</span>'));
+  assert.ok(groupHelpHtml.includes('<span>今日捡漏</span>'));
   assert.equal(indexHtml.includes('<span>首页</span>'), false);
   assert.equal(indexHtml.includes('<span>爆单推广</span>'), false);
   const forbidden = /返利|返现|打钱|提现红包|购物补贴|折合到手|自动存入钱包|随时提现/;
@@ -2330,7 +2332,7 @@ test('viral sharing & deep-linking: ?gid= auto-open and full-group retention, de
   });
   await initDetail;
   assert.equal(hDetail.context.localStorage.getItem('easy_shop_pending_invite'), 'INV_SHARER', 'guest session.clear preserves pending invite');
-  assert.equal(hDetail.context.document.title, '【好价 ¥19.90】农夫山泉矿泉水24瓶 - 查券省钱');
+  assert.equal(hDetail.context.document.title, '【好价 ¥19.90】农夫山泉矿泉水24瓶 - 内部捡漏');
   await hDetail.page.handleShareDetail();
   assert.ok(!hDetail.requests.some(r => r.url.includes('/api/promote/convert')), 'sharing detail page copies site link without triggering promote/convert');
   assert.equal(hDetail.requests.length, 2, 'sharing detail page only adds lightweight share action telemetry');
@@ -2604,9 +2606,60 @@ test('detail deal_tip card unifies tip display, 1-click tutorial/copywriting cop
   assert.equal(hDeal.copied.at(-1).includes('合并付款'), false);
   hDeal.page.dispose();
 
-  // 3. 模板守卫：统一条件渲染、外链图片声明 referrerpolicy="no-referrer"，且线报时间仅保留单一爆料时间
+  // 3. 已失效历史好价默认灰色+折叠，可点击展开并再次收起
+  assert.equal(hDeal.page.isExpiredDealTip.value, false);
+  assert.equal(hDeal.page.isDealBodyVisible.value, true);
+  hDeal.page.dispose();
+
+  const hExpired = harness({ url: 'https://shop.test/detail?item=p1_TB_EXPIRED_1', useRealVue: true });
+  hExpired.load('detail');
+  const initExp = hExpired.mounted[0]();
+  await hExpired.finish(0, {
+    status: 'success',
+    data: {
+      item_code: 'p1_TB_EXPIRED_1',
+      platform: 'taobao',
+      platform_name: '淘宝',
+      name: '失效好价商品',
+      price: 69.9,
+      deal_tip: { ...sampleTip, is_deal_tip: false },
+    },
+  });
+  await initExp;
+  assert.equal(hExpired.page.isExpiredDealTip.value, true);
+  assert.equal(hExpired.page.isExpiredDealExpanded.value, false);
+  assert.equal(hExpired.page.isDealBodyVisible.value, false);
+  hExpired.page.toggleExpiredDealExpand();
+  assert.equal(hExpired.page.isExpiredDealExpanded.value, true);
+  assert.equal(hExpired.page.isDealBodyVisible.value, true);
+  hExpired.page.toggleExpiredDealExpand();
+  assert.equal(hExpired.page.isExpiredDealExpanded.value, false);
+  assert.equal(hExpired.page.isDealBodyVisible.value, false);
+  hExpired.page.toggleExpiredDealExpand();
+  const reloadExp = hExpired.page.retryLoadDeepDetail();
+  await hExpired.finish(hExpired.requests.length - 1, {
+    status: 'success',
+    data: {
+      item_code: 'p1_TB_EXPIRED_1',
+      platform: 'taobao',
+      platform_name: '淘宝',
+      name: '失效好价商品',
+      price: 69.9,
+      deal_tip: { ...sampleTip, is_deal_tip: false },
+    },
+  });
+  await reloadExp;
+  assert.equal(hExpired.page.isExpiredDealExpanded.value, false);
+  hExpired.page.dispose();
+
+  // 4. 模板与样式守卫：统一条件渲染、外链图片声明 referrerpolicy="no-referrer"，失效灰态折叠样式存在
   const detailHtml = fs.readFileSync(path.join(root, 'static', 'detail.html'), 'utf8');
+  const detailCss = fs.readFileSync(path.join(root, 'static', 'css', 'detail.css'), 'utf8');
   assert.ok(detailHtml.includes('class="detail-card-section deal-tip-card" v-if="dealTip"'));
+  assert.ok(detailHtml.includes(':class="{ expired: isExpiredDealTip }"'));
+  assert.ok(detailHtml.includes('class="deal-expired-bar"'));
+  assert.ok(detailHtml.includes('class="deal-tip-body" v-if="isDealBodyVisible"'));
+  assert.ok(detailCss.includes('.deal-tip-card.expired'));
   assert.ok(detailHtml.includes('dealTip.publish_time'));
   assert.equal(detailHtml.includes('dealTip.updated_at'), false);
   assert.equal(detailHtml.includes('最新更新'), false);
@@ -4019,8 +4072,8 @@ test('E2E audit fixes: safe return redirect, detail error layout, PDD sign-only 
 
   for (const htmlName of ['index.html', 'detail.html', 'favorites.html', 'submit_deal.html', 'group_help.html']) {
     const content = fs.readFileSync(path.join(root, 'static', htmlName), 'utf8');
-    assert.ok(content.includes('?v=ux-20261129-1'), `${htmlName} bumped asset version`);
-    assert.ok(!content.includes('?v=ux-20261127-1'), `${htmlName} has no stale asset version`);
+    assert.ok(content.includes('?v=ux-20261129-2'), `${htmlName} bumped asset version`);
+    assert.ok(!content.includes('?v=ux-20261129-1'), `${htmlName} has no stale asset version`);
   }
 });
 

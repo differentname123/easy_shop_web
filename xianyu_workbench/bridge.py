@@ -137,24 +137,24 @@ def build_product_site_refs(
 
 
 def parse_ai_json(raw_text: str) -> Any:
-    """解析大模型返回的 JSON 文本，优先复用主站容错解析器，失败时走标准库兜底。"""
+    """解析大模型返回的 JSON 文本，优先复用主站容错解析器，绝不吞掉原始输出预览报错。"""
     text = str(raw_text or "").strip()
     if not text:
         raise ValueError("AI 返回内容为空")
     try:
         _ensure_mobile_web_on_path()
         from infrastructure.ai_api.json_parser import parse_llm_json
-
-        return parse_llm_json(text)
-    except Exception:
+    except ImportError:
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
         try:
             return json.loads(cleaned)
-        except Exception:
+        except Exception as exc:
             m = re.search(r"\{[\s\S]*\}", cleaned)
             if m:
                 return json.loads(m.group(0))
-            raise
+            preview = cleaned[:140].replace("\n", " ")
+            raise ValueError(f"无法解析合法 JSON | 原始输出预览: {preview!r}") from exc
+    return parse_llm_json(text)
 
 
 def sanitize_ecommerce_text(raw_text: Any, *, preserve_newlines: bool = True) -> str:

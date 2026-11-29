@@ -443,6 +443,78 @@
   border: 1px solid #ffe0d9;
   background: linear-gradient(180deg, #fff6f4 0%, #ffffff 72px);
 }
+.deal-tip-card.expired {
+  border-color: #e5e7eb;
+  background: linear-gradient(180deg, #f7f8fa 0%, #ffffff 72px);
+}
+.deal-tip-card.expired .deal-tip-badge {
+  color: #6b7280;
+  background: #f3f4f6;
+  border: 1px solid #e5e7eb;
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+.deal-tip-card.expired .deal-tip-submit-link {
+  color: #4b5563;
+  background: #f3f4f6;
+  border-color: #d1d5db;
+}
+.deal-expired-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #f3f4f6;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+.deal-expired-summary {
+  font-size: 12px;
+  color: #6b7280;
+  min-width: 0;
+}
+.deal-expired-toggle-btn {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #4b5563;
+  background: #ffffff;
+  border: 1px solid #d1d5db;
+  border-radius: 12px;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+.deal-tip-card.expired .deal-tip-body {
+  margin-top: 10px;
+}
+.deal-tip-card.expired .deal-price-box {
+  background: #f9fafb;
+  border-color: #e5e7eb;
+}
+.deal-tip-card.expired .deal-price-lbl,
+.deal-tip-card.expired .deal-price-yen,
+.deal-tip-card.expired .deal-price-num,
+.deal-tip-card.expired .deal-collapse-arrow {
+  color: #6b7280;
+}
+.deal-tip-card.expired .deal-unit-pill,
+.deal-tip-card.expired .deal-aux-tag.coupon,
+.deal-tip-card.expired .deal-copy-btn,
+.deal-tip-card.expired .deal-mini-btn {
+  color: #6b7280;
+  background: #f3f4f6;
+  border-color: #e5e7eb;
+}
+.deal-tip-card.expired .deal-mini-btn.primary {
+  background: #9ca3af;
+  border-color: #9ca3af;
+  color: #ffffff;
+}
+.deal-tip-card.expired .deal-aux-row {
+  background: #f9fafb;
+  border-color: #e5e7eb;
+}
 .deal-tip-header {
   display: flex;
   justify-content: space-between;

@@ -9,7 +9,6 @@ from collections import OrderedDict
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from models.deal_constants import (
-    DEAL_FORMAL_EXPIRY_HOURS,
     DEFAULT_NORMAL_RELIABILITY_SCORE,
     ERR_ADAPTER_CONVERT_FAILED,
     MAX_ANCHOR_CACHE_SIZE,
@@ -125,17 +124,13 @@ def query_active_formal_products(
     formal_col,
     pid_keys: Optional[Iterable[Tuple[str, str]]] = None,
 ) -> Dict[Tuple[str, str], Dict[str, Any]]:
-    """精确查询正式库 72h 有效期内活跃好价商品摘要映射。"""
+    """精确查询正式库当前有效在架活跃好价商品摘要映射（无固定时间盲切）。"""
     active_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
     if formal_col is None:
         return active_map
     try:
-        cutoff = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - datetime.timedelta(
-            hours=DEAL_FORMAL_EXPIRY_HOURS
-        )
         base_q: Dict[str, Any] = {
             "deal_info.is_deal_tip": True,
-            "deal_info.updated_at": {"$gte": cutoff},
         }
         if pid_keys is not None:
             keys_list = [(str(p or "").strip(), str(i or "").strip()) for p, i in pid_keys if p and i]
