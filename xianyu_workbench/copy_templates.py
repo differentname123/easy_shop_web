@@ -6,10 +6,10 @@ import re
 from typing import Any, Dict, List, Optional
 
 DEFAULT_TEMPLATE_ID = "direct_fast"
-DEFAULT_TEMPLATE_IDS: List[str] = [DEFAULT_TEMPLATE_ID]
+DEFAULT_TEMPLATE_IDS: List[str] = [DEFAULT_TEMPLATE_ID, "buy_options"]
 NONE_TEMPLATE_ID = "none"
 
-# 精选 8 个全品类全价位通用模板（5 个吸引买家亮点 + 3 个提前说清须知；零售后赔付引导，支持多选按序空行分隔拼接）
+# 精选 9 个全品类全价位通用模板（6 个吸引买家亮点 + 3 个提前说清须知；零售后赔付引导，支持多选按序空行分隔拼接）
 COPY_TEMPLATES: List[Dict[str, str]] = [
     {
         "id": "direct_fast",
@@ -17,8 +17,17 @@ COPY_TEMPLATES: List[Dict[str, str]] = [
         "group_label": "吸引与服务承诺",
         "name": "全自动秒发",
         "badge": "默认推荐",
-        "summary": "24h自动系统接单锁发，同步单号、非偏远包邮",
-        "content": "已接入24小时全自动下单系统，有货直接拍就行，拍下后极速锁单发出并自动同步快递单号，非偏远地区包邮。",
+        "summary": "在架即有货直接拍，24h自动接单马上发货同步单号、非偏远包邮",
+        "content": "商品在架就是有货，看中直接拍！24小时自动接单，拍下马上安排发出并同步单号，非偏远包邮。",
+    },
+    {
+        "id": "buy_options",
+        "group": "attract",
+        "group_label": "吸引与服务承诺",
+        "name": "获取方式",
+        "badge": "默认推荐",
+        "summary": "支持直接拍下代下单直发，或私聊领同款优惠入口自购",
+        "content": "【获取方式】支持直接拍下，由我帮你代下单直发到你的收货地址；也可以私聊我发同款优惠入口，自己查看优惠去买。",
     },
     {
         "id": "brand_auth",
@@ -110,10 +119,11 @@ _STANDALONE_PLATFORM_RE = re.compile(
 
 def list_copy_templates() -> List[Dict[str, Any]]:
     """返回供前端展示与用户多选搭配的精选短模板列表（含默认标记）。"""
+    default_set = set(DEFAULT_TEMPLATE_IDS)
     return [
         {
             **tpl,
-            "is_default": tpl["id"] == DEFAULT_TEMPLATE_ID,
+            "is_default": tpl["id"] in default_set,
         }
         for tpl in COPY_TEMPLATES
     ]
@@ -166,7 +176,7 @@ def resolve_listing_template_ids(doc: Optional[Dict[str, Any]]) -> List[str]:
     """
     从商品文档兼容解析最终生效的模板 ID 列表：
     1. 优先读取 `template_ids`（即便是 `[]` 也尊重用户明确取消所有模板的意图）；
-    2. 否则向后兼容读取旧字段 `template_id`；都未配置时默认使用 `["direct_fast"]`。
+    2. 否则向后兼容读取旧字段 `template_id`；都未配置时默认使用 `DEFAULT_TEMPLATE_IDS`。
     """
     src = doc if isinstance(doc, dict) else {}
     if "template_ids" in src and src.get("template_ids") is not None:

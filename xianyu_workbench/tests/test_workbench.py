@@ -1523,3 +1523,44 @@ def test_evaluation_pool_filters_sort_evidence_and_dual_links(tmp_path):
     env["auto_reply"].shutdown()
     env["im"].shutdown()
     env["shelf"].shutdown()
+
+
+def test_default_dual_templates_and_compliance_pass_through(tmp_path):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    env = _build_env(tmp_path)
+    db, repo, app = env["db"], env["repo"], env["app"]
+    repo.create_user("alice", hash_password("pass123"))
+    db.get_collection("products").insert_one({
+        "platform": "jd",
+        "product_id": "tpl_item_1",
+        "name": "官旗直发洗衣液",
+        "activity_price": 29.9,
+        "updated_at": now,
+    })
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "alice", "password": "pass123"}).status_code == 200
+        me = client.get("/api/auth/me").json()["data"]
+        assert me["default_template_ids"] == ["direct_fast", "buy_options"]
+        tpls = client.get("/api/copy-templates").json()["data"]
+        assert tpls["default_template_ids"] == ["direct_fast", "buy_options"]
+        tpl_map = {t["id"]: t for t in tpls["templates"]}
+        assert tpl_map["direct_fast"]["is_default"] is True
+        assert tpl_map["buy_options"]["is_default"] is True
+
+        draft = client.post(
+            "/api/items/draft",
+            json={"platform": "jd", "product_id": "tpl_item_1", "auto_generate_copy": False},
+        ).json()["data"]
+        assert draft["template_ids"] == ["direct_fast", "buy_options"]
+        assert "商品在架就是有货，看中直接拍" in draft["full_description"]
+        assert "【获取方式】支持直接拍下，由我帮你代下单直发到你的收货地址" in draft["full_description"]
+
+        clean_t, clean_d, replaced = sanitize_content(draft["title"] or "测试商品", draft["full_description"])
+        assert clean_d == draft["full_description"]
+        assert replaced == []
+
+    env["orders"].shutdown()
+    env["auto_reply"].shutdown()
+    env["im"].shutdown()
+    env["shelf"].shutdown()
