@@ -64,6 +64,7 @@ createApp({
     // Listings & Pool
     const listingMode = ref('mine');
     const listingStatus = ref('active');
+    const listingSortBy = ref('updated');
     const listingSearch = ref('');
     const listings = ref([]);
     const listingsPage = ref(1);
@@ -79,7 +80,11 @@ createApp({
     const poolSource = ref('eval');
     const evalSourceType = ref('all');
     const evalSortBy = ref('want');
-    const poolIncludeAll = ref(false);
+    const favSortBy = ref('recent');
+    const poolIncludeAll = ref(true);
+    const evalFilters = reactive({ minCommission: '', minCommissionRate: '', minRatio: '', minPrice: '', maxPrice: '' });
+    const favFilters = reactive({ minCommission: '', minCommissionRate: '', minPrice: '', maxPrice: '' });
+    const listingFilters = reactive({ minCommission: '', minCommissionRate: '', minPrice: '', maxPrice: '' });
     const candidates = ref([]);
     const candidatesPage = ref(1);
     const candidatesTotal = ref(0);
@@ -210,6 +215,46 @@ createApp({
       return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
     };
 
+    const formatMoney = (val) => {
+      const n = Number(val);
+      return (Number.isFinite(n) ? n : 0).toFixed(2);
+    };
+
+    const formatRate = (val) => {
+      const n = Number(val);
+      return Number.isFinite(n) && n > 0 ? n.toFixed(1).replace(/\.0$/, '') : '';
+    };
+
+    const hasCommission = (item) => Boolean(
+      item && item.commission_amount !== null && item.commission_amount !== undefined
+      && Number.isFinite(Number(item.commission_amount))
+    );
+
+    const toOptionalFilterParam = (raw) => {
+      if (raw === '' || raw === null || raw === undefined) return '';
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? String(n) : '';
+    };
+
+    const hasActiveFilters = (filters) => Boolean(
+      filters && Object.values(filters).some((v) => toOptionalFilterParam(v) !== '')
+    );
+
+    const buildFilterQuery = (filters, includeRatio = false) => {
+      if (!filters) return '';
+      const pairs = [
+        ['min_commission', toOptionalFilterParam(filters.minCommission)],
+        ['min_commission_rate', toOptionalFilterParam(filters.minCommissionRate)],
+        ['min_price', toOptionalFilterParam(filters.minPrice)],
+        ['max_price', toOptionalFilterParam(filters.maxPrice)],
+      ];
+      if (includeRatio) pairs.push(['min_ratio', toOptionalFilterParam(filters.minRatio)]);
+      return pairs
+        .filter(([, val]) => val !== '')
+        .map(([k, val]) => `&${k}=${encodeURIComponent(val)}`)
+        .join('');
+    };
+
     const imStateText = (st) => ({
       online: '消息实时在线',
       recovering: '消息重连中',
@@ -303,7 +348,8 @@ createApp({
       listingsLoading.value = true;
       try {
         const qSuffix = qParam ? `&q=${encodeURIComponent(qParam)}` : '';
-        const d = await api(`/api/items?status=${listingStatus.value}&page=${targetPage}&page_size=${pageSize}${qSuffix}`);
+        const filterSuffix = buildFilterQuery(listingFilters, false);
+        const d = await api(`/api/items?status=${listingStatus.value}&sort_by=${encodeURIComponent(listingSortBy.value)}&page=${targetPage}&page_size=${pageSize}${qSuffix}${filterSuffix}`);
         const batch = d.items || [];
         listings.value = reset ? batch : listings.value.concat(batch);
         if (reset && keepPages && listingsPage.value > 1 && batch.length > 50) {
@@ -335,8 +381,8 @@ createApp({
       candidatesLoading.value = true;
       try {
         const url = poolSource.value === 'fav'
-          ? `/api/candidates/favorites?page=${targetPage}&page_size=20`
-          : `/api/candidates/evaluations?source_type=${encodeURIComponent(evalSourceType.value)}&sort_by=${encodeURIComponent(evalSortBy.value)}&include_all_winners=${poolIncludeAll.value}&page=${targetPage}&page_size=20`;
+          ? `/api/candidates/favorites?sort_by=${encodeURIComponent(favSortBy.value)}&page=${targetPage}&page_size=20${buildFilterQuery(favFilters, false)}`
+          : `/api/candidates/evaluations?source_type=${encodeURIComponent(evalSourceType.value)}&sort_by=${encodeURIComponent(evalSortBy.value)}&include_all_winners=${poolIncludeAll.value}&page=${targetPage}&page_size=20${buildFilterQuery(evalFilters, true)}`;
         const d = await api(url);
         const batch = d.items || [];
         candidates.value = reset ? batch : candidates.value.concat(batch);
@@ -363,14 +409,45 @@ createApp({
       loadCandidates(true);
     };
 
-    const toggleEvalSortBy = () => {
-      evalSortBy.value = evalSortBy.value === 'want' ? 'ratio' : 'want';
+    const setEvalSortBy = (sortKey) => {
+      if (evalSortBy.value === sortKey) return;
+      evalSortBy.value = sortKey;
       loadCandidates(true);
+    };
+
+    const setFavSortBy = (sortKey) => {
+      if (favSortBy.value === sortKey) return;
+      favSortBy.value = sortKey;
+      loadCandidates(true);
+    };
+
+    const setListingSortBy = (sortKey) => {
+      if (listingSortBy.value === sortKey) return;
+      listingSortBy.value = sortKey;
+      loadListings(true);
     };
 
     const togglePoolIncludeAll = () => {
       poolIncludeAll.value = !poolIncludeAll.value;
+      if (!poolIncludeAll.value && toOptionalFilterParam(evalFilters.minRatio) !== '' && Number(evalFilters.minRatio) < 1) {
+        evalFilters.minRatio = '';
+      }
       loadCandidates(true);
+    };
+
+    const resetEvalFilters = () => {
+      Object.assign(evalFilters, { minCommission: '', minCommissionRate: '', minRatio: '', minPrice: '', maxPrice: '' });
+      loadCandidates(true);
+    };
+
+    const resetFavFilters = () => {
+      Object.assign(favFilters, { minCommission: '', minCommissionRate: '', minPrice: '', maxPrice: '' });
+      loadCandidates(true);
+    };
+
+    const resetListingFilters = () => {
+      Object.assign(listingFilters, { minCommission: '', minCommissionRate: '', minPrice: '', maxPrice: '' });
+      loadListings(true);
     };
 
     const loadPosts = async () => {
@@ -696,7 +773,7 @@ createApp({
         editor.form.description = res.description;
         editor.initialTitle = res.title;
         editor.initialDescription = res.description;
-        editor.item = res;
+        Object.assign(editor.item, res);
         showToast('文案已重新生成');
       } catch (e) {
         showToast(e.message);
@@ -1364,6 +1441,9 @@ createApp({
     };
 
     let searchDebounceTimer = null;
+    let evalFilterTimer = null;
+    let favFilterTimer = null;
+    let listingFilterTimer = null;
     watch(listingSearch, () => {
       if (!authed.value || activeTab.value !== 'listings' || listingMode.value !== 'mine') return;
       if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
@@ -1371,6 +1451,30 @@ createApp({
         loadListings(true);
       }, 240);
     });
+    watch(listingFilters, () => {
+      if (!authed.value || activeTab.value !== 'listings' || listingMode.value !== 'mine') return;
+      if (listingFilterTimer) clearTimeout(listingFilterTimer);
+      listingFilterTimer = setTimeout(() => {
+        loadListings(true);
+      }, 300);
+    }, { deep: true });
+    watch(evalFilters, () => {
+      if (toOptionalFilterParam(evalFilters.minRatio) !== '' && Number(evalFilters.minRatio) < 1 && !poolIncludeAll.value) {
+        poolIncludeAll.value = true;
+      }
+      if (!authed.value || activeTab.value !== 'listings' || listingMode.value !== 'pool' || poolSource.value !== 'eval') return;
+      if (evalFilterTimer) clearTimeout(evalFilterTimer);
+      evalFilterTimer = setTimeout(() => {
+        loadCandidates(true);
+      }, 300);
+    }, { deep: true });
+    watch(favFilters, () => {
+      if (!authed.value || activeTab.value !== 'listings' || listingMode.value !== 'pool' || poolSource.value !== 'fav') return;
+      if (favFilterTimer) clearTimeout(favFilterTimer);
+      favFilterTimer = setTimeout(() => {
+        loadCandidates(true);
+      }, 300);
+    }, { deep: true });
 
     onMounted(async () => {
       window.addEventListener('popstate', onPopState);
@@ -1385,6 +1489,9 @@ createApp({
       window.removeEventListener('popstate', onPopState);
       window.removeEventListener('pointerdown', onUserGestureGuard);
       if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+      if (evalFilterTimer) clearTimeout(evalFilterTimer);
+      if (favFilterTimer) clearTimeout(favFilterTimer);
+      if (listingFilterTimer) clearTimeout(listingFilterTimer);
       if (mainPollTimer) clearInterval(mainPollTimer);
       if (qrPollTimer) clearInterval(qrPollTimer);
       if (pddPollTimer) clearInterval(pddPollTimer);
@@ -1396,16 +1503,17 @@ createApp({
     return {
       authed, activeTab, toast, loginForm, loginLoading, me, shopBindPhone,
       overview, pddSnInputs, fulfillBusyId, orderRefreshing, syncing, todoTotalBadge,
-      listingMode, listingStatus, listingSearch, listings, listingsPage, listingsHasMore, listingsLoading, listingCounts, filteredListings,
-      poolSource, evalSourceType, evalSortBy, poolIncludeAll,
+      listingMode, listingStatus, listingSortBy, listingSearch, listingFilters, listings, listingsPage, listingsHasMore, listingsLoading, listingCounts, filteredListings,
+      poolSource, evalSourceType, evalSortBy, favSortBy, poolIncludeAll, evalFilters, favFilters,
       candidates, candidatesPage, candidatesTotal, candidatesHasMore, candidatesLoading, favNeedsBinding,
-      platformLabel, isReasonExpanded, toggleReason, switchPoolSource, setEvalSourceType, toggleEvalSortBy, togglePoolIncludeAll,
+      platformLabel, isReasonExpanded, toggleReason, switchPoolSource, setEvalSourceType, setEvalSortBy, setFavSortBy, setListingSortBy, togglePoolIncludeAll,
+      hasActiveFilters, resetEvalFilters, resetFavFilters, resetListingFilters,
       postStatus, postSearch, posts, shopChats, postsCounts, filteredPosts, filteredShopChats, logFilter, logs,
       editor, chatBodyRef, chat, activeConv,
       unusedPoolImages, addPoolImage, setEditorCover,
       attractTemplates, ruleTemplates, templateOrderIndex, clearEditorTemplates, selectedTemplateText, editorFormattedPreview, copyText,
       qrModal, pddModal, reconcileModal, linkModal, filteredLinkChoices, historyModal, zoomUrl, openZoom,
-      formatTime, formatDateTimeSec, formatTimeOnly, imStateText, fulfillStateText, fulfillBadgeClass, logKindText, logOutcomeText, postStatusText, isListingPublishable, scrollToSection,
+      formatTime, formatDateTimeSec, formatTimeOnly, formatMoney, formatRate, hasCommission, imStateText, fulfillStateText, fulfillBadgeClass, logKindText, logOutcomeText, postStatusText, isListingPublishable, scrollToSection,
       switchTab, doLogin, doLogout, triggerSync, downshelfPost, clearPostDownshelfError, downshelfAllAlerts,
       bindPddSn, ignoreFulfillment, syncFulfillment, retryFulfillment, unbindFulfillment, retryRepublish, disableItemRepublish,
       loadListings, loadCandidates, loadPosts, loadLogs,

@@ -169,6 +169,35 @@
       white-space: nowrap;
     }
     .fpill.active { background: var(--text); color: #fff; border-color: var(--text); }
+    .filter-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      padding: 8px;
+      border-radius: 10px;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+    }
+    .filter-field {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      font-size: 11px;
+      color: var(--sub);
+    }
+    .filter-field-lbl { white-space: nowrap; flex-shrink: 0; font-weight: 600; }
+    .input-xs {
+      width: 100%;
+      min-width: 0;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 4px 6px;
+      font-size: 12px;
+      color: var(--text);
+      background: #fff;
+      font-family: inherit;
+    }
 
     .thumb { width: 56px; height: 56px; border-radius: 10px; object-fit: cover; background: #f3f4f6; flex-shrink: 0; }
     .thumb-sm { width: 42px; height: 42px; border-radius: 8px; object-fit: cover; background: #f3f4f6; flex-shrink: 0; }
@@ -721,9 +750,34 @@
           <button class="btn btn-blue-soft btn-sm" @click="openReconcile(false)">⇄ 对账同步</button>
         </div>
 
-        <div class="row" style="gap: 6px;">
-          <input v-model.trim="listingSearch" class="input" style="padding: 7px 10px; font-size: 12px;" placeholder="🔍 搜索已加载商品（标题 / 平台货号 / 在售ID）" />
-          <button v-if="listingSearch" class="btn btn-soft btn-sm" style="flex-shrink: 0;" @click="listingSearch = ''">清空</button>
+        <div class="row-between wrap" style="gap: 6px;">
+          <div class="row" style="gap: 6px; flex: 1; min-width: 180px;">
+            <input v-model.trim="listingSearch" class="input" style="padding: 7px 10px; font-size: 12px;" placeholder="🔍 搜索已加载商品（标题 / 平台货号 / 在售ID）" />
+            <button v-if="listingSearch" class="btn btn-soft btn-sm" style="flex-shrink: 0;" @click="listingSearch = ''">清空</button>
+          </div>
+          <div class="row wrap" style="gap: 5px; flex-shrink: 0;">
+            <button class="fpill" :class="{ active: listingSortBy === 'updated' }" @click="setListingSortBy('updated')">🕒 最近</button>
+            <button class="fpill" :class="{ active: listingSortBy === 'commission' }" @click="setListingSortBy('commission')">💰 佣金 ↓</button>
+            <button class="fpill" :class="{ active: listingSortBy === 'commission_rate' }" @click="setListingSortBy('commission_rate')">📊 佣金比例 ↓</button>
+          </div>
+        </div>
+
+        <div class="filter-grid">
+          <div class="filter-field">
+            <span class="filter-field-lbl">最低佣金¥</span>
+            <input v-model="listingFilters.minCommission" type="number" min="0" step="0.5" class="input-xs" placeholder="不限" @keyup.enter="loadListings(true)" />
+          </div>
+          <div class="filter-field">
+            <span class="filter-field-lbl">佣金比例%</span>
+            <input v-model="listingFilters.minCommissionRate" type="number" min="0" step="1" class="input-xs" placeholder="如 10" @keyup.enter="loadListings(true)" />
+          </div>
+          <div class="filter-field" style="grid-column: span 2;">
+            <span class="filter-field-lbl">价格¥</span>
+            <input v-model="listingFilters.minPrice" type="number" min="0" step="1" class="input-xs" placeholder="最低" @keyup.enter="loadListings(true)" />
+            <span>~</span>
+            <input v-model="listingFilters.maxPrice" type="number" min="0" step="1" class="input-xs" placeholder="最高" @keyup.enter="loadListings(true)" />
+            <button v-if="hasActiveFilters(listingFilters)" type="button" class="link-btn" style="padding: 0 2px; flex-shrink: 0;" @click="resetListingFilters">清空</button>
+          </div>
         </div>
 
         <div v-if="listings.length === 0" class="card" style="text-align: center; color: var(--muted); padding: 28px;">
@@ -749,6 +803,9 @@
                 <span style="color: var(--red); font-weight: 700;">售价 ¥{{ it.price }}</span>
                 <span v-if="it.is_published_online && Number(it.online_price) > 0 && Math.abs(Number(it.online_price) - Number(it.price)) > 0.01" class="pill pill-amber">线上 ¥{{ it.online_price }}</span>
                 <span style="color: var(--sub);">上游 {{ it.live_price ? ('¥' + it.live_price) : '待核实' }}</span>
+                <span v-if="hasCommission(it)" class="pill" :class="Number(it.commission_amount) > 0 ? 'pill-amber' : 'pill-gray'">
+                  💰 佣金 ¥{{ formatMoney(it.commission_amount) }}<template v-if="Number(it.commission_rate) > 0"> ({{ formatRate(it.commission_rate) }}%)</template>
+                </span>
                 <span v-if="it.is_published_online && it.online_want_info" class="pill pill-orange">{{ it.online_want_info }}</span>
                 <span v-if="it.copy_status === 'generating'" class="pill pill-blue">⏳ 生成文案中</span>
                 <span v-else-if="it.copy_status === 'failed'" class="pill pill-red">⚠️ 文案失败</span>
@@ -815,21 +872,74 @@
         </div>
 
         <div v-if="poolSource === 'eval'" class="card" style="padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;">
-          <div class="row-between wrap">
+          <div class="row-between wrap" style="gap: 6px;">
             <div class="row" style="gap: 6px;">
               <button class="fpill" :class="{ active: evalSourceType === 'all' }" @click="setEvalSourceType('all')">全部</button>
               <button class="fpill" :class="{ active: evalSourceType === 'deal_tip' }" @click="setEvalSourceType('deal_tip')">线报</button>
               <button class="fpill" :class="{ active: evalSourceType === 'official' }" @click="setEvalSourceType('official')">官方</button>
             </div>
-            <button class="btn btn-sm" :class="evalSortBy === 'want' ? 'btn-blue-soft' : 'btn-green-soft'" @click="toggleEvalSortBy">
-              {{ evalSortBy === 'want' ? '🔥 按想要数 ↓' : '⚖️ 按性价比 ↓' }}
+            <button class="link-btn" style="padding: 0;" @click="togglePoolIncludeAll">
+              {{ poolIncludeAll ? '当前：含平局/参考款' : '只看我方更优(≥1x) ›' }}
             </button>
+          </div>
+          <div class="row wrap" style="gap: 6px;">
+            <span style="font-size: 12px; color: var(--sub);">排序</span>
+            <button class="fpill" :class="{ active: evalSortBy === 'want' }" @click="setEvalSortBy('want')">🔥 想要数 ↓</button>
+            <button class="fpill" :class="{ active: evalSortBy === 'ratio' }" @click="setEvalSortBy('ratio')">⚖️ 性价比 ↓</button>
+            <button class="fpill" :class="{ active: evalSortBy === 'commission' }" @click="setEvalSortBy('commission')">💰 佣金 ↓</button>
+            <button class="fpill" :class="{ active: evalSortBy === 'commission_rate' }" @click="setEvalSortBy('commission_rate')">📊 佣金比例 ↓</button>
+          </div>
+          <div class="filter-grid">
+            <div class="filter-field">
+              <span class="filter-field-lbl">最低佣金¥</span>
+              <input v-model="evalFilters.minCommission" type="number" min="0" step="0.5" class="input-xs" placeholder="如 2" @keyup.enter="loadCandidates(true)" />
+            </div>
+            <div class="filter-field">
+              <span class="filter-field-lbl">佣金比例%</span>
+              <input v-model="evalFilters.minCommissionRate" type="number" min="0" step="1" class="input-xs" placeholder="如 10" @keyup.enter="loadCandidates(true)" />
+            </div>
+            <div class="filter-field">
+              <span class="filter-field-lbl">最低性价比</span>
+              <input v-model="evalFilters.minRatio" type="number" min="0" step="0.1" class="input-xs" placeholder="如 0.5" @keyup.enter="loadCandidates(true)" />
+            </div>
+            <div class="filter-field">
+              <span class="filter-field-lbl">价格¥</span>
+              <input v-model="evalFilters.minPrice" type="number" min="0" step="1" class="input-xs" placeholder="最低" @keyup.enter="loadCandidates(true)" />
+              <span>~</span>
+              <input v-model="evalFilters.maxPrice" type="number" min="0" step="1" class="input-xs" placeholder="最高" @keyup.enter="loadCandidates(true)" />
+            </div>
           </div>
           <div class="row-between" style="font-size: 12px; color: var(--sub);">
             <span>共 {{ candidatesTotal }} 条待审</span>
-            <button class="link-btn" style="padding: 0;" @click="togglePoolIncludeAll">
-              {{ poolIncludeAll ? '当前：含平局/参考款' : '只看我方更优 ›' }}
-            </button>
+            <button v-if="hasActiveFilters(evalFilters)" type="button" class="link-btn" style="padding: 0;" @click="resetEvalFilters">清空筛选</button>
+          </div>
+        </div>
+        <div v-else-if="poolSource === 'fav' && !favNeedsBinding" class="card" style="padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;">
+          <div class="row-between wrap" style="gap: 6px;">
+            <div class="row wrap" style="gap: 6px;">
+              <span style="font-size: 12px; color: var(--sub);">排序</span>
+              <button class="fpill" :class="{ active: favSortBy === 'recent' }" @click="setFavSortBy('recent')">🕒 最新收藏 ↓</button>
+              <button class="fpill" :class="{ active: favSortBy === 'commission' }" @click="setFavSortBy('commission')">💰 佣金 ↓</button>
+              <button class="fpill" :class="{ active: favSortBy === 'commission_rate' }" @click="setFavSortBy('commission_rate')">📊 佣金比例 ↓</button>
+            </div>
+            <span style="font-size: 12px; color: var(--sub);">共 {{ candidatesTotal }} 条收藏</span>
+          </div>
+          <div class="filter-grid">
+            <div class="filter-field">
+              <span class="filter-field-lbl">最低佣金¥</span>
+              <input v-model="favFilters.minCommission" type="number" min="0" step="0.5" class="input-xs" placeholder="如 2" @keyup.enter="loadCandidates(true)" />
+            </div>
+            <div class="filter-field">
+              <span class="filter-field-lbl">佣金比例%</span>
+              <input v-model="favFilters.minCommissionRate" type="number" min="0" step="1" class="input-xs" placeholder="如 10" @keyup.enter="loadCandidates(true)" />
+            </div>
+            <div class="filter-field" style="grid-column: span 2;">
+              <span class="filter-field-lbl">价格¥</span>
+              <input v-model="favFilters.minPrice" type="number" min="0" step="1" class="input-xs" placeholder="最低" @keyup.enter="loadCandidates(true)" />
+              <span>~</span>
+              <input v-model="favFilters.maxPrice" type="number" min="0" step="1" class="input-xs" placeholder="最高" @keyup.enter="loadCandidates(true)" />
+              <button v-if="hasActiveFilters(favFilters)" type="button" class="link-btn" style="padding: 0 2px; flex-shrink: 0;" @click="resetFavFilters">清空</button>
+            </div>
           </div>
         </div>
 
@@ -859,7 +969,10 @@
                 </span>
                 <span v-else-if="c.is_deal_tip" class="pill pill-orange">线报好价</span>
                 <span v-if="c.xianyu_ref && c.xianyu_ref.want_cnt" class="pill pill-red">🔥 {{ c.xianyu_ref.want_cnt }}人想要</span>
-                <span v-if="c.cost_performance_ratio" class="pill pill-green">性价比 {{ Number(c.cost_performance_ratio).toFixed(2) }}x</span>
+                <span v-if="c.cost_performance_ratio" class="pill" :class="Number(c.cost_performance_ratio) >= 1 ? 'pill-green' : 'pill-gray'">性价比 {{ Number(c.cost_performance_ratio).toFixed(2) }}x</span>
+                <span v-if="hasCommission(c)" class="pill" :class="Number(c.commission_amount) > 0 ? 'pill-amber' : 'pill-gray'">
+                  💰 佣金 ¥{{ formatMoney(c.commission_amount) }}<template v-if="Number(c.commission_rate) > 0"> ({{ formatRate(c.commission_rate) }}%)</template>
+                </span>
               </div>
               <div v-if="c.deal_highlight" style="font-size: 12px; color: var(--primary); margin-top: 3px;">{{ c.deal_highlight }}</div>
             </div>
@@ -1262,11 +1375,16 @@
       </div>
 
       <div>
-        <div class="row-between" style="margin-bottom: 4px;">
+        <div class="row-between wrap" style="margin-bottom: 4px; gap: 6px;">
           <label style="font-weight: 600; font-size: 12px;">闲鱼售价 (¥)</label>
-          <span style="font-size: 12px;" :style="{ color: editor.item.upstream_alert ? 'var(--red)' : 'var(--green)' }">
-            上游实价：{{ editor.item.live_price ? ('¥' + editor.item.live_price) : '未知' }}
-          </span>
+          <div class="row wrap" style="gap: 8px; font-size: 12px;">
+            <span v-if="hasCommission(editor.item)" :style="{ color: Number(editor.item.commission_amount) > 0 ? 'var(--amber)' : 'var(--sub)', fontWeight: 600 }">
+              参考佣金：¥{{ formatMoney(editor.item.commission_amount) }}<template v-if="Number(editor.item.commission_rate) > 0"> ({{ formatRate(editor.item.commission_rate) }}%)</template>
+            </span>
+            <span :style="{ color: editor.item.upstream_alert ? 'var(--red)' : 'var(--green)' }">
+              上游实价：{{ editor.item.live_price ? ('¥' + editor.item.live_price) : '未知' }}
+            </span>
+          </div>
         </div>
         <input v-model.number="editor.form.price" type="number" step="0.01" class="input" />
       </div>

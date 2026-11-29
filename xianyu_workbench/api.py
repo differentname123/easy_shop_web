@@ -372,22 +372,42 @@ def create_app(
     @app.get("/api/candidates/favorites")
     def get_favorite_candidates(
         request: Request,
+        sort_by: str = Query("recent", pattern="^(recent|commission|commission_rate)$"),
+        min_commission: Optional[float] = Query(None, ge=0),
+        min_commission_rate: Optional[float] = Query(None, ge=0),
+        min_price: Optional[float] = Query(None, ge=0),
+        max_price: Optional[float] = Query(None, ge=0),
         page: int = Query(1, ge=1, le=500),
         page_size: int = Query(20, ge=1, le=100),
         include_off: bool = Query(False),
     ):
         return {
             "status": "success",
-            "data": _svc().list_favorite_candidates(_uid(request), page=page, page_size=page_size, include_off=include_off),
+            "data": _svc().list_favorite_candidates(
+                _uid(request),
+                sort_by=sort_by,
+                min_commission=min_commission,
+                min_commission_rate=min_commission_rate,
+                min_price=min_price,
+                max_price=max_price,
+                page=page,
+                page_size=page_size,
+                include_off=include_off,
+            ),
         }
 
     @app.get("/api/candidates/evaluations")
     def get_evaluation_candidates(
         request: Request,
         source_type: str = Query("all", pattern="^(all|deal_tip|official)$"),
-        sort_by: str = Query("want", pattern="^(want|ratio)$"),
+        sort_by: str = Query("want", pattern="^(want|ratio|commission|commission_rate)$"),
         include_all_winners: bool = Query(False),
         include_off: bool = Query(False),
+        min_commission: Optional[float] = Query(None, ge=0),
+        min_commission_rate: Optional[float] = Query(None, ge=0),
+        min_ratio: Optional[float] = Query(None, ge=0),
+        min_price: Optional[float] = Query(None, ge=0),
+        max_price: Optional[float] = Query(None, ge=0),
         page: int = Query(1, ge=1, le=500),
         page_size: int = Query(20, ge=1, le=100),
     ):
@@ -399,6 +419,11 @@ def create_app(
                 sort_by=sort_by,
                 include_all_winners=include_all_winners,
                 include_off=include_off,
+                min_commission=min_commission,
+                min_commission_rate=min_commission_rate,
+                min_ratio=min_ratio,
+                min_price=min_price,
+                max_price=max_price,
                 page=page,
                 page_size=page_size,
             ),
@@ -434,10 +459,29 @@ def create_app(
         request: Request,
         status: str = Query("active", pattern="^(active|ready|draft|dismissed|all)$"),
         q: str = Query("", max_length=64),
+        sort_by: str = Query("updated", pattern="^(updated|commission|commission_rate)$"),
+        min_commission: Optional[float] = Query(None, ge=0),
+        min_commission_rate: Optional[float] = Query(None, ge=0),
+        min_price: Optional[float] = Query(None, ge=0),
+        max_price: Optional[float] = Query(None, ge=0),
         page: int = Query(1, ge=1, le=500),
         page_size: int = Query(30, ge=1, le=100),
     ):
-        return {"status": "success", "data": _svc().list_items(_uid(request), status=status, q=q, page=page, page_size=page_size)}
+        return {
+            "status": "success",
+            "data": _svc().list_items(
+                _uid(request),
+                status=status,
+                q=q,
+                sort_by=sort_by,
+                min_commission=min_commission,
+                min_commission_rate=min_commission_rate,
+                min_price=min_price,
+                max_price=max_price,
+                page=page,
+                page_size=page_size,
+            ),
+        }
 
     @app.get("/api/items/{listing_id}")
     def get_item_detail(listing_id: str, request: Request):

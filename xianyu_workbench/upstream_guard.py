@@ -114,6 +114,7 @@ def default_batch_upstream_verifier(
     try:
         ensure_mobile_web_on_path()
         from adapters import get_adapter
+        from adapters.base import ProductRef
         from infrastructure.api_governance import api_caller_context
     except Exception:
         return results
@@ -127,9 +128,13 @@ def default_batch_upstream_verifier(
         with api_caller_context(caller_mode):
             for idx in range(0, len(pairs), batch_limit):
                 chunk = pairs[idx : idx + batch_limit]
-                id_or_signs = [gs or pid for pid, gs in chunk]
+                ref_entries = [
+                    (pid, gs, ProductRef(plat, pid, gs or ""))
+                    for pid, gs in chunk
+                ]
+                refs = [ref for _, _, ref in ref_entries]
                 try:
-                    raw = adapter.batch_get_goods_details(id_or_signs)
+                    raw = adapter.batch_get_goods_details(refs)
                 except Exception as exc:
                     for pid, _ in chunk:
                         results[(plat, pid)] = {
@@ -140,9 +145,11 @@ def default_batch_upstream_verifier(
                         }
                     continue
                 if isinstance(raw, dict):
-                    for pid, gs in chunk:
-                        single_res = raw.get(gs) if gs else None
-                        if single_res is None:
+                    for pid, gs, ref in ref_entries:
+                        single_res = raw.get(ref.key)
+                        if single_res is None and gs:
+                            single_res = raw.get(gs)
+                        if single_res is None and pid:
                             single_res = raw.get(pid)
                         if single_res is not None:
                             results[(plat, pid)] = _parse_upstream_detail_result(single_res)

@@ -68,14 +68,56 @@ def parse_positive_price(raw: Any) -> Optional[float]:
     return round(num, 2) if math.isfinite(num) and num > 0 else None
 
 
-def parse_nonneg_float(raw: Any, default: float = 0.0) -> float:
+def parse_optional_nonneg_float(raw: Any, decimals: int = 2) -> Optional[float]:
+    """解析非负浮点数（兼容 BSON Decimal128 与数字字符串）；缺失或无效时返回 None。"""
     if raw is None or isinstance(raw, bool):
-        return default
+        return None
     try:
         num = float(raw.to_decimal() if hasattr(raw, "to_decimal") else raw)
     except (TypeError, ValueError, OverflowError):
-        return default
-    return round(num, 2) if math.isfinite(num) and num >= 0 else default
+        return None
+    return round(num, decimals) if math.isfinite(num) and num >= 0 else None
+
+
+def parse_nonneg_float(raw: Any, default: float = 0.0) -> float:
+    val = parse_optional_nonneg_float(raw, decimals=2)
+    return val if val is not None else default
+
+
+def resolve_product_commission(
+    product_doc: Optional[Dict[str, Any]],
+    fallback_doc: Optional[Dict[str, Any]] = None,
+    *,
+    ref_price: Optional[float] = None,
+) -> Dict[str, Optional[float]]:
+    """
+    单一真源（SSOT）：从主站商品档案及候选快照解析商品参考佣金金额与佣金比例。
+    缺失时如实返回 None，绝不捏造 0 值。
+    """
+    amt: Optional[float] = None
+    rate: Optional[float] = None
+    for doc in (product_doc, fallback_doc):
+        if not isinstance(doc, dict):
+            continue
+        cand_amt = parse_optional_nonneg_float(doc.get("commission_amount"), decimals=2)
+        if cand_amt is None:
+            cand_amt = parse_optional_nonneg_float(doc.get("estimated_commission_yuan"), decimals=2)
+        cand_rate = parse_optional_nonneg_float(doc.get("commission_rate"), decimals=2)
+        if cand_amt is not None or cand_rate is not None:
+            amt, rate = cand_amt, cand_rate
+            break
+
+    base_price = (
+        parse_positive_price((product_doc or {}).get("activity_price"))
+        or parse_positive_price((product_doc or {}).get("price"))
+        or parse_positive_price((fallback_doc or {}).get("activity_price"))
+        or parse_positive_price(ref_price)
+    )
+    if amt is None and rate is not None and rate > 0 and base_price:
+        amt = round(base_price * rate / 100.0, 2)
+    if rate is None and amt is not None and amt > 0 and base_price:
+        rate = round((amt / base_price) * 100.0, 1)
+    return {"commission_amount": amt, "commission_rate": rate}
 
 
 def iso_utc(val: Any) -> str:
@@ -610,6 +652,30 @@ class WorkbenchRepository:
         )
         return int(getattr(res, "matched_count", 0) or 0) > 0
 
+    def _build_listings_query(self, owner: str, status: Optional[str] = None) -> Dict[str, Any]:
+        query: Dict[str, Any] = {"owner": str(owner or "").strip()}
+        eff = str(status or "active").strip().lower()
+        if eff == "active":
+            query["status"] = {"$in": ["ready", "draft"]}
+        elif eff != "all":
+            query["status"] = eff
+        return query
+
+    @staticmethod
+    def _filter_listings_by_query(docs: Sequence[Dict[str, Any]], q: str) -> List[Dict[str, Any]]:
+        clean_q = str(q or "").strip().lower()
+        if not clean_q:
+            return [dict(d) for d in docs if isinstance(d, dict)]
+        return [
+            dict(d)
+            for d in docs
+            if isinstance(d, dict)
+            and any(
+                clean_q in str(d.get(k) or "").lower()
+                for k in ("title", "product_id", "main_item_code", "listing_id")
+            )
+        ]
+
     def list_listings(
         self,
         owner: str,
@@ -620,26 +686,14 @@ class WorkbenchRepository:
         page_size: int = 30,
     ) -> Tuple[List[Dict[str, Any]], int]:
         self.ensure_indexes()
-        query: Dict[str, Any] = {"owner": str(owner or "").strip()}
-        eff = str(status or "active").strip().lower()
-        if eff == "active":
-            query["status"] = {"$in": ["ready", "draft"]}
-        elif eff != "all":
-            query["status"] = eff
-
+        query = self._build_listings_query(owner, status=status)
         safe_page = max(1, int(page or 1))
         safe_size = max(1, min(100, int(page_size or 30)))
-        clean_q = str(q or "").strip().lower()
-        if clean_q:
-            matched = [
-                dict(d)
-                for d in self.listings_col.find(query, {"_id": 0}).sort([("updated_at", -1)])
-                if isinstance(d, dict)
-                and any(
-                    clean_q in str(d.get(k) or "").lower()
-                    for k in ("title", "product_id", "main_item_code", "listing_id")
-                )
-            ]
+        if str(q or "").strip():
+            matched = self._filter_listings_by_query(
+                self.listings_col.find(query, {"_id": 0}).sort([("updated_at", -1)]),
+                q,
+            )
             total = len(matched)
             skip = (safe_page - 1) * safe_size
             return matched[skip : skip + safe_size], total
@@ -652,6 +706,19 @@ class WorkbenchRepository:
             return [], total
         docs = list(self.listings_col.find(query, {"_id": 0}).sort([("updated_at", -1)]).skip(skip).limit(safe_size))
         return [dict(d) for d in docs if isinstance(d, dict)], total
+
+    def list_all_matching_listings(
+        self,
+        owner: str,
+        *,
+        status: Optional[str] = None,
+        q: str = "",
+        limit: int = 2000,
+    ) -> List[Dict[str, Any]]:
+        self.ensure_indexes()
+        query = self._build_listings_query(owner, status=status)
+        cursor = self.listings_col.find(query, {"_id": 0}).sort([("updated_at", -1)]).limit(max(1, int(limit)))
+        return self._filter_listings_by_query(cursor, q)
 
     def list_all_active_listings(self, owner: str, limit: int = 300) -> List[Dict[str, Any]]:
         self.ensure_indexes()

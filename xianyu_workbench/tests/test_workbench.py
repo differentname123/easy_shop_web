@@ -1181,6 +1181,7 @@ def test_downshelf_failure_error_cleaning_and_editor_ux_assets(tmp_path):
     env["shelf"].shutdown()
 
 
+
 def test_auto_reply_retry_on_format_error_and_human_abort(tmp_path):
     now = datetime.datetime.now(datetime.timezone.utc)
     prompts: List[str] = []
@@ -1514,15 +1515,16 @@ def test_evaluation_pool_filters_sort_evidence_and_dual_links(tmp_path):
         res_off = client.get("/api/candidates/evaluations?source_type=official").json()["data"]
         assert len(res_off["items"]) == 1 and res_off["items"][0]["product_id"] == "eval_off_1"
 
-        # 4. 页面模板包含完整的筛选、排序、比价理由框与双端链接
+        # 4. 页面模板包含完整的筛选、排序（含佣金）、比价理由框与双端链接
         html = client.get("/").text
-        for token in ("evalSourceType", "evalSortBy", "toggleEvalSortBy", "eval-box", "llm_reason", "cost_performance_ratio", "本店商品详情", "闲鱼参考帖"):
+        for token in ("evalSourceType", "evalSortBy", "setEvalSortBy", "setFavSortBy", "setListingSortBy", "commission_amount", "eval-box", "llm_reason", "cost_performance_ratio", "本店商品详情", "闲鱼参考帖", "佣金"):
             assert token in html
 
     env["orders"].shutdown()
     env["auto_reply"].shutdown()
     env["im"].shutdown()
     env["shelf"].shutdown()
+
 
 
 def test_default_dual_templates_and_compliance_pass_through(tmp_path):
@@ -1566,6 +1568,7 @@ def test_default_dual_templates_and_compliance_pass_through(tmp_path):
     env["auto_reply"].shutdown()
     env["im"].shutdown()
     env["shelf"].shutdown()
+
 
 
 def test_listing_online_state_hydration_and_ux_state_cleanup(tmp_path):
@@ -1718,6 +1721,7 @@ def test_listing_online_state_hydration_and_ux_state_cleanup(tmp_path):
     env["auto_reply"].shutdown()
     env["im"].shutdown()
     env["shelf"].shutdown()
+
 
 
 def test_auto_reply_zero_delay_and_low_model_first_two_turns(tmp_path):
@@ -2072,6 +2076,7 @@ def test_workbench_ux_sold_order_dismiss_and_chat_pdd_panel(tmp_path):
     env["auto_reply"].shutdown()
     env["im"].shutdown()
     env["shelf"].shutdown()
+
     hub.shutdown()
 
 
@@ -2277,4 +2282,353 @@ def test_paid_order_fixed_notice_and_offline_recovery(tmp_path):
     env["auto_reply"].shutdown()
     env["im"].shutdown()
     env["shelf"].shutdown()
+
     hub.shutdown()
+
+
+def test_selection_commission_display_and_sort_by_commission_desc(tmp_path):
+    from bson.decimal128 import Decimal128
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    env = _build_env(tmp_path)
+    db, repo, app = env["db"], env["repo"], env["app"]
+    repo.create_user("alice", hash_password("pass123"), bound_shop_uid="u_shop_1")
+
+    # 1) 比价精选候选：涵盖 Decimal128 佣金、按比例反算、零佣金、缺失佣金及 candidate_product 兜底
+    db.get_collection("products").insert_one({
+        "platform": "jd", "product_id": "c_high", "name": "高佣商品",
+        "activity_price": 50.0, "commission_amount": Decimal128("12.80"), "commission_rate": 25.6, "updated_at": now,
+    })
+    db.get_collection("products").insert_one({
+        "platform": "pdd", "product_id": "c_mid_rate_only", "name": "仅比例商品",
+        "activity_price": 40.0, "commission_rate": 15.0, "updated_at": now,
+    })
+    db.get_collection("products").insert_one({
+        "platform": "taobao", "product_id": "c_zero", "name": "零佣商品",
+        "activity_price": 19.9, "commission_amount": 0.0, "commission_rate": 0.0, "updated_at": now,
+    })
+    # c_missing 无 products 文档也无 candidate_product 佣金；c_snap_fallback 无 products 文档但 candidate_product 有快照佣金
+    for pid, ratio, want, eval_at, cand in [
+        ("c_zero", 3.10, 99, "2026-11-30T01:00:00Z", {}),
+        ("c_missing", 2.80, 80, "2026-11-30T02:00:00Z", {}),
+        ("c_snap_fallback", 1.90, 20, "2026-11-30T02:30:00Z", {"commission_amount": 3.5, "commission_rate": 10.0}),
+        ("c_mid_rate_only", 1.50, 15, "2026-11-30T03:00:00Z", {}),
+        ("c_high", 1.20, 10, "2026-11-30T04:00:00Z", {}),
+    ]:
+        plat = "jd" if pid == "c_high" else ("taobao" if pid == "c_zero" else "pdd")
+        db.get_collection("xianyu_deal_evaluations").insert_one({
+            "platform": plat,
+            "product_id": pid,
+            "source_type": "official",
+            "is_my_product_better": True,
+            "final_winner": "my_product",
+            "cost_performance_ratio": ratio,
+            "activity_price": 35.0,
+            "evaluated_at": eval_at,
+            "candidate_product": cand,
+            "best_xianyu_product": {"item_id": f"xy_{pid}", "comparable_price": 60.0, "want_cnt": want},
+        })
+
+    # 2) 收藏夹候选
+    db.get_collection("favorites").insert_one({
+        "uid": "u_shop_1", "platform": "taobao", "product_id": "c_zero",
+        "collected_price": 19.9, "created_at": now,
+    })
+    db.get_collection("favorites").insert_one({
+        "uid": "u_shop_1", "platform": "pdd", "product_id": "c_mid_rate_only",
+        "collected_price": 40.0, "created_at": now - datetime.timedelta(minutes=5),
+    })
+    db.get_collection("favorites").insert_one({
+        "uid": "u_shop_1", "platform": "jd", "product_id": "c_high",
+        "collected_price": 50.0, "created_at": now - datetime.timedelta(minutes=10),
+    })
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "alice", "password": "pass123"}).status_code == 200
+
+        # 比价精选按佣金从高到低排序：12.80 > 6.00 (40*15%) > 3.50 (fallback) > 0.0 > None
+        res_eval_comm = client.get("/api/candidates/evaluations?sort_by=commission").json()["data"]
+        assert res_eval_comm["sort_by"] == "commission"
+        assert [x["product_id"] for x in res_eval_comm["items"]] == [
+            "c_high", "c_mid_rate_only", "c_snap_fallback", "c_zero", "c_missing",
+        ]
+        assert res_eval_comm["items"][0]["commission_amount"] == 12.8
+        assert res_eval_comm["items"][0]["commission_rate"] == 25.6
+        assert res_eval_comm["items"][1]["commission_amount"] == 6.0
+        assert res_eval_comm["items"][1]["commission_rate"] == 15.0
+        assert res_eval_comm["items"][2]["commission_amount"] == 3.5
+        assert res_eval_comm["items"][3]["commission_amount"] == 0.0
+        assert res_eval_comm["items"][4]["commission_amount"] is None
+
+        # 原有按想要数 / 按性价比排序不受影响且仍携带佣金字段
+        res_eval_want = client.get("/api/candidates/evaluations?sort_by=want").json()["data"]
+        assert res_eval_want["items"][0]["product_id"] == "c_zero"
+        assert res_eval_want["items"][0]["commission_amount"] == 0.0
+        res_eval_ratio = client.get("/api/candidates/evaluations?sort_by=ratio").json()["data"]
+        assert res_eval_ratio["items"][0]["product_id"] == "c_zero"
+
+        # 收藏夹展示佣金 + 支持按佣金从高到低排序（默认 recent 按时间）
+        res_fav_recent = client.get("/api/candidates/favorites").json()["data"]
+        assert [x["product_id"] for x in res_fav_recent["items"]] == ["c_zero", "c_mid_rate_only", "c_high"]
+        res_fav_comm = client.get("/api/candidates/favorites?sort_by=commission").json()["data"]
+        assert res_fav_comm["sort_by"] == "commission"
+        assert [x["product_id"] for x in res_fav_comm["items"]] == ["c_high", "c_mid_rate_only", "c_zero"]
+        assert res_fav_comm["items"][0]["commission_amount"] == 12.8
+        assert res_fav_comm["items"][2]["commission_amount"] == 0.0
+
+        # 录用至我的商品库后，详情与列表均带佣金且支持按佣金排序
+        d1 = client.post("/api/items/draft", json={"platform": "taobao", "product_id": "c_zero", "auto_generate_copy": False}).json()["data"]
+        d2 = client.post("/api/items/draft", json={"platform": "jd", "product_id": "c_high", "auto_generate_copy": False}).json()["data"]
+        d3 = client.post("/api/items/draft", json={"platform": "pdd", "product_id": "c_mid_rate_only", "auto_generate_copy": False}).json()["data"]
+        assert d2["commission_amount"] == 12.8
+        assert d2["commission_rate"] == 25.6
+
+        detail_d2 = client.get(f"/api/items/{d2['listing_id']}").json()["data"]
+        assert detail_d2["commission_amount"] == 12.8
+
+        res_items_comm = client.get("/api/items?status=active&sort_by=commission").json()["data"]
+        assert res_items_comm["sort_by"] == "commission"
+        assert [x["product_id"] for x in res_items_comm["items"]] == ["c_high", "c_mid_rate_only", "c_zero"]
+        assert d1["listing_id"] != d2["listing_id"] != d3["listing_id"]
+
+        # 静态 JS/HTML 均包含佣金展示与排序逻辑
+        js_text = client.get("/static/app.js").text
+        for tok in ("setEvalSortBy", "setFavSortBy", "setListingSortBy", "hasCommission", "formatMoney"):
+            assert tok in js_text
+
+    env["orders"].shutdown()
+    env["auto_reply"].shutdown()
+    env["im"].shutdown()
+    env["shelf"].shutdown()
+
+
+def test_selection_commission_rate_sort_and_numeric_filters(tmp_path):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    env = _build_env(tmp_path)
+    db, repo, app = env["db"], env["repo"], env["app"]
+    repo.create_user("alice", hash_password("pass123"), bound_shop_uid="u_shop_rate")
+
+    # 造一组覆盖高佣低比例、低佣高比例、性价比 0.65 / 0.35 / 1.40 的商品
+    db.get_collection("products").insert_one({
+        "platform": "jd", "product_id": "p_high_amt_low_rate", "name": "大件高佣低比例",
+        "activity_price": 200.0, "commission_amount": 16.0, "commission_rate": 8.0, "updated_at": now,
+    })
+    db.get_collection("products").insert_one({
+        "platform": "pdd", "product_id": "p_mid_amt_high_rate", "name": "小件高比例",
+        "activity_price": 20.0, "commission_amount": 6.0, "commission_rate": 30.0, "updated_at": now,
+    })
+    db.get_collection("products").insert_one({
+        "platform": "taobao", "product_id": "p_ratio_065", "name": "0.65性价比高佣品",
+        "activity_price": 40.0, "commission_amount": 8.0, "commission_rate": 20.0, "updated_at": now,
+    })
+    db.get_collection("products").insert_one({
+        "platform": "jd", "product_id": "p_ratio_035", "name": "0.35低性价比品",
+        "activity_price": 30.0, "commission_amount": 4.5, "commission_rate": 15.0, "updated_at": now,
+    })
+
+    for pid, plat, winner, is_better, ratio, want, eval_at in [
+        ("p_high_amt_low_rate", "jd", "my_product", True, 1.40, 20, "2026-11-30T01:00:00Z"),
+        ("p_mid_amt_high_rate", "pdd", "tie", False, 1.00, 30, "2026-11-30T02:00:00Z"),
+        ("p_ratio_065", "taobao", "xianyu_product", False, 0.65, 50, "2026-11-30T03:00:00Z"),
+        ("p_ratio_035", "jd", "xianyu_product", False, 0.35, 80, "2026-11-30T04:00:00Z"),
+    ]:
+        db.get_collection("xianyu_deal_evaluations").insert_one({
+            "platform": plat,
+            "product_id": pid,
+            "source_type": "official",
+            "is_my_product_better": is_better,
+            "final_winner": winner,
+            "cost_performance_ratio": ratio,
+            "activity_price": 30.0,
+            "evaluated_at": eval_at,
+            "best_xianyu_product": {"item_id": f"xy_{pid}", "comparable_price": 45.0, "want_cnt": want},
+        })
+
+    for idx, (plat, pid, price) in enumerate([
+        ("jd", "p_high_amt_low_rate", 200.0),
+        ("pdd", "p_mid_amt_high_rate", 20.0),
+        ("taobao", "p_ratio_065", 40.0),
+    ]):
+        db.get_collection("favorites").insert_one({
+            "uid": "u_shop_rate",
+            "platform": plat,
+            "product_id": pid,
+            "collected_price": price,
+            "created_at": now - datetime.timedelta(minutes=idx),
+        })
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "alice", "password": "pass123"}).status_code == 200
+
+        # 1. 比价精选：按佣金比例降序（30% > 20% > 15% > 8%）
+        res_rate = client.get("/api/candidates/evaluations?sort_by=commission_rate&include_all_winners=true").json()["data"]
+        assert res_rate["sort_by"] == "commission_rate"
+        assert [x["product_id"] for x in res_rate["items"]] == [
+            "p_mid_amt_high_rate", "p_ratio_065", "p_ratio_035", "p_high_amt_low_rate",
+        ]
+
+        # 2. 比价精选：最低性价比=0.5 即使未显式传 include_all_winners 也自动包含 >= 0.5 的参考款并过滤掉 0.35
+        res_ratio_05 = client.get("/api/candidates/evaluations?min_ratio=0.5&sort_by=commission_rate").json()["data"]
+        assert [x["product_id"] for x in res_ratio_05["items"]] == [
+            "p_mid_amt_high_rate", "p_ratio_065", "p_high_amt_low_rate",
+        ]
+
+        # 3. 比价精选：组合筛选 最低佣金>=7 + 最低比例>=10% + 最低性价比>=0.5 + 价格<=100 -> 仅剩 p_ratio_065 (¥40, 佣金¥8, 20%, 0.65x)
+        res_combo = client.get(
+            "/api/candidates/evaluations?min_commission=7&min_commission_rate=10&min_ratio=0.5&max_price=100"
+        ).json()["data"]
+        assert [x["product_id"] for x in res_combo["items"]] == ["p_ratio_065"]
+
+        # 4. 收藏夹：按佣金比例排序 + 最低佣金/价格筛选
+        res_fav_rate = client.get("/api/candidates/favorites?sort_by=commission_rate").json()["data"]
+        assert [x["product_id"] for x in res_fav_rate["items"]] == [
+            "p_mid_amt_high_rate", "p_ratio_065", "p_high_amt_low_rate",
+        ]
+        res_fav_filtered = client.get(
+            "/api/candidates/favorites?min_commission=7&min_price=30&max_price=100"
+        ).json()["data"]
+        assert [x["product_id"] for x in res_fav_filtered["items"]] == ["p_ratio_065"]
+
+        # 5. 我的商品库：按佣金比例排序 + 带后置过滤时的准确分页 total/has_more
+        client.post("/api/items/draft", json={"platform": "jd", "product_id": "p_high_amt_low_rate", "auto_generate_copy": False})
+        client.post("/api/items/draft", json={"platform": "pdd", "product_id": "p_mid_amt_high_rate", "auto_generate_copy": False})
+        client.post("/api/items/draft", json={"platform": "taobao", "product_id": "p_ratio_065", "auto_generate_copy": False})
+
+        res_items_rate = client.get("/api/items?status=active&sort_by=commission_rate").json()["data"]
+        assert [x["product_id"] for x in res_items_rate["items"]] == [
+            "p_mid_amt_high_rate", "p_ratio_065", "p_high_amt_low_rate",
+        ]
+        res_items_filtered_p1 = client.get(
+            "/api/items?status=active&sort_by=updated&min_commission=7&page=1&page_size=1"
+        ).json()["data"]
+        assert res_items_filtered_p1["total"] == 2
+        assert res_items_filtered_p1["has_more"] is True
+        assert len(res_items_filtered_p1["items"]) == 1
+
+        # 6. 前端模板与 JS 默认放开全部可比（不再锁 >=1），并包含比例排序与所有筛选输入框
+        html = client.get("/").text
+        js_text = client.get("/static/app.js").text
+        for tok in ("commission_rate", "minCommission", "minCommissionRate", "minRatio", "minPrice", "maxPrice", "resetEvalFilters"):
+            assert tok in html
+            assert tok in js_text
+        assert "poolIncludeAll = ref(true)" in js_text
+
+    env["orders"].shutdown()
+    env["auto_reply"].shutdown()
+    env["im"].shutdown()
+    env["shelf"].shutdown()
+
+
+def test_default_batch_upstream_verifier_uses_product_ref_and_recovers_deal_cache(monkeypatch):
+    """回归测试：batch_refresh 默认批量扫价必须传 ProductRef（否则 JD/TB/PDD 报 'str' object has no attribute 'key'），并能随官方价回落恢复线报有效价。"""
+    from xianyu_workbench.bridge import ensure_mobile_web_on_path
+    from xianyu_workbench.upstream_guard import UpstreamGuard, default_batch_upstream_verifier
+
+    ensure_mobile_web_on_path()
+    from adapters.base import ProductRef
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    seen_calls = []
+    live_prices = {"jd": 29.09, "pdd": 18.9}
+
+    class _StrictRefAdapter:
+        BATCH_MAX = 20
+
+        def __init__(self, platform: str):
+            self.platform = platform
+
+        def batch_get_goods_details(self, refs) -> Dict[str, Dict[str, Any]]:
+            seen_calls.append((self.platform, list(refs)))
+            outcomes: Dict[str, Dict[str, Any]] = {}
+            for raw_ref in refs:
+                # 与线上 JdAdapter/TbAdapter/PddAdapter 一致：必须传入 ProductRef，传 str 会触发 AttributeError
+                key = raw_ref.key
+                _ = (raw_ref.goods_id, raw_ref.goods_sign)
+                assert isinstance(raw_ref, ProductRef)
+                outcomes[key] = {
+                    "status": "success",
+                    "data": {
+                        "goods_id": raw_ref.goods_id,
+                        "goods_sign": raw_ref.goods_sign,
+                        "price": live_prices[self.platform],
+                    },
+                }
+            return outcomes
+
+    import adapters as mobile_adapters
+
+    monkeypatch.setattr(mobile_adapters, "get_adapter", lambda plat: _StrictRefAdapter(plat))
+
+    batch_out = default_batch_upstream_verifier([
+        ("jd", "6ad088c7Fc93feb22_0083320320210d8a", "eu8jj1faWhFN1Y0LmaDhN1YPN9w1K8_385Vjhm2y2N01EtEx6"),
+        ("pdd", "835982902492", "pdd_sign_ok"),
+    ])
+    assert batch_out[("jd", "6ad088c7Fc93feb22_0083320320210d8a")]["ok"] is True
+    assert batch_out[("jd", "6ad088c7Fc93feb22_0083320320210d8a")]["live_price"] == 29.09
+    assert batch_out[("pdd", "835982902492")]["ok"] is True
+    assert batch_out[("pdd", "835982902492")]["live_price"] == 18.9
+    assert len(seen_calls) == 2
+
+    # 全链路验证 UpstreamGuard(默认 default_batch_upstream_verifier) 对外链线报涨价拦截 -> 券回归后 batch_refresh 恢复
+    db = _MemoryDB()
+    repo = WorkbenchRepository(db)
+    repo.products_col.insert_one({
+        "platform": "jd",
+        "product_id": "6ad088c7Fc93feb22_0083320320210d8a",
+        "goods_sign": "eu8jj1faWhFN1Y0LmaDhN1YPN9w1K8_385Vjhm2y2N01EtEx6",
+        "name": "巧姨挂绳乳胶手套 3双 M码",
+        "price": 29.09,
+        "activity_price": 23.09,
+        "updated_at": now,
+        "deal_info": {"is_deal_tip": True, "deal_price": 19.09, "official_price": 23.09},
+    })
+    repo.products_col.insert_one({
+        "platform": "pdd",
+        "product_id": "835982902492",
+        "goods_sign": "pdd_sign_ok",
+        "name": "生抽酱油",
+        "price": 38.9,
+        "activity_price": 18.9,
+        "updated_at": now,
+        "deal_info": {"is_deal_tip": True, "deal_price": 15.9, "official_price": 18.9},
+    })
+    l_jd = {
+        "listing_id": "xyl_glove",
+        "owner": "alice",
+        "platform": "jd",
+        "product_id": "6ad088c7Fc93feb22_0083320320210d8a",
+        "status": "ready",
+        "title": "巧姨乳胶手套",
+        "price": 19.09,
+        "updated_at": now,
+    }
+    l_pdd = {
+        "listing_id": "xyl_soy",
+        "owner": "alice",
+        "platform": "pdd",
+        "product_id": "835982902492",
+        "status": "ready",
+        "title": "生抽",
+        "price": 18.9,
+        "updated_at": now,
+    }
+    repo.listings_col.insert_one(dict(l_jd))
+    repo.listings_col.insert_one(dict(l_pdd))
+
+    guard = UpstreamGuard(repo)
+    # 1) 京东 6 元券掉券 -> official_live=29.09 > 23.09 -> 拒绝 19.09，按 29.09 拦截
+    h1 = guard.batch_refresh("alice", [l_jd, l_pdd])
+    assert h1["xyl_glove"]["live_price"] == 29.09
+    assert h1["xyl_glove"]["price_inverted_alert"] is True
+    assert h1["xyl_soy"]["live_price"] == 15.9
+    assert h1["xyl_soy"]["upstream_alert"] is False
+
+    # 2) 若后续京东 6 元券恢复 (23.09) -> batch_refresh 能立刻刷回 effective_live_price=19.09
+    live_prices["jd"] = 23.09
+    reloaded = repo.list_all_active_listings("alice")
+    h2 = guard.batch_refresh("alice", reloaded)
+    assert h2["xyl_glove"]["live_price"] == 19.09
+    assert h2["xyl_glove"]["upstream_alert"] is False
+    saved_glove = repo.get_listing_by_id("alice", "xyl_glove")
+    assert saved_glove["upstream_cache"]["official_live_price"] == 23.09
+    assert saved_glove["upstream_cache"]["effective_live_price"] == 19.09

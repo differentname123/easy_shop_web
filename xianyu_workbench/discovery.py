@@ -176,7 +176,7 @@ def _num(val: Any, default: float = 0.0) -> float:
     if val is None or isinstance(val, bool):
         return default
     try:
-        f = float(val)
+        f = float(val.to_decimal() if hasattr(val, "to_decimal") else val)
         return f if math.isfinite(f) else default
     except Exception:
         return default
@@ -798,6 +798,10 @@ def _pick_verified_candidate_from_category(
         if isinstance(k, dict) and k.get("attribute_value")
     ]
     orig_p = _num(w_doc.get("official_reference_price") or w_doc.get("original_price"), 0.0)
+    raw_comm_amt = w_doc.get("commission_amount")
+    raw_comm_rate = w_doc.get("commission_rate")
+    comm_amt = round(_num(raw_comm_amt, -1.0), 2) if raw_comm_amt is not None else None
+    comm_rate = round(_num(raw_comm_rate, -1.0), 2) if raw_comm_rate is not None else None
     return {
         "source_type": src_type,
         "platform": normalize_platform(w_doc.get("platform") or "pdd"),
@@ -812,6 +816,8 @@ def _pick_verified_candidate_from_category(
         "db_activity_price": chosen["db_activity_price"],
         "activity_price": chosen["verified_activity_price"],
         "original_price": round(orig_p, 2) if orig_p > 0 else None,
+        "commission_amount": comm_amt if (comm_amt is not None and comm_amt >= 0) else None,
+        "commission_rate": comm_rate if (comm_rate is not None and comm_rate >= 0) else None,
         "primary_unit": best_primary_unit,
         "unit_quantities": chosen["unit_quantities"],
         "unit_cost_performance": chosen["unit_cost_performance"],
@@ -2476,6 +2482,10 @@ def _ensure_eval_indexes(eval_col: Any) -> None:
     )
     eval_col.create_index(
         [("is_my_product_better", -1), ("cost_performance_ratio", -1), ("evaluated_at", -1)],
+        background=True,
+    )
+    eval_col.create_index(
+        [("is_my_product_better", -1), ("candidate_product.commission_amount", -1), ("evaluated_at", -1)],
         background=True,
     )
 

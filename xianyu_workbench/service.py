@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -49,7 +50,9 @@ from .repo import (
     iso_utc,
     normalize_platform,
     parse_nonneg_float,
+    parse_optional_nonneg_float,
     parse_positive_price,
+    resolve_product_commission,
 )
 from .upstream_guard import evaluate_upstream_health, resolve_upstream_state
 
@@ -81,6 +84,61 @@ def _normalize_image_url(raw: Any) -> str:
 def _normalize_status(raw_status: Any) -> str:
     s = str(raw_status or "draft").strip().lower()
     return s if s in ALLOWED_STATUSES else "draft"
+
+
+def _sort_num_desc(val: Any) -> float:
+    """将数值字段规范为降序排序键，缺失值排在 0 之后。"""
+    if val is None or isinstance(val, bool):
+        return -1.0
+    try:
+        num = float(val.to_decimal() if hasattr(val, "to_decimal") else val)
+        return num if math.isfinite(num) else -1.0
+    except (TypeError, ValueError, OverflowError):
+        return -1.0
+
+
+def _parse_filter_num(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        num = float(raw.to_decimal() if hasattr(raw, "to_decimal") else raw)
+        return num if math.isfinite(num) and num >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _matches_selection_filters(
+    item: Dict[str, Any],
+    *,
+    min_commission: Optional[float] = None,
+    min_commission_rate: Optional[float] = None,
+    min_ratio: Optional[float] = None,
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    price_val: Any = None,
+) -> bool:
+    """统一选品数值筛选门禁（SSOT）：最低佣金、最低佣金比例、最低性价比与价格区间。"""
+    if min_commission is not None:
+        comm_amt = _parse_filter_num(item.get("commission_amount"))
+        if comm_amt is None or comm_amt < min_commission:
+            return False
+    if min_commission_rate is not None:
+        comm_rate = _parse_filter_num(item.get("commission_rate"))
+        if comm_rate is None or comm_rate < min_commission_rate:
+            return False
+    if min_ratio is not None:
+        ratio_val = _parse_filter_num(item.get("cost_performance_ratio"))
+        if ratio_val is None or ratio_val < min_ratio:
+            return False
+    if min_price is not None or max_price is not None:
+        eff_price = _parse_filter_num(price_val if price_val is not None else item.get("price"))
+        if eff_price is None:
+            return False
+        if min_price is not None and eff_price < min_price:
+            return False
+        if max_price is not None and eff_price > max_price:
+            return False
+    return True
 
 
 def _collect_product_media(
@@ -206,6 +264,11 @@ class WorkbenchService:
         self,
         owner: str,
         *,
+        sort_by: str = "recent",
+        min_commission: Optional[float] = None,
+        min_commission_rate: Optional[float] = None,
+        min_price: Optional[float] = None,
+        max_price: Optional[float] = None,
         page: int = 1,
         page_size: int = 20,
         include_off: bool = False,
@@ -216,6 +279,13 @@ class WorkbenchService:
         bound_uid = str(user.get("bound_shop_uid") or "").strip()
         safe_page = max(1, int(page or 1))
         safe_size = max(1, min(100, int(page_size or 20)))
+        clean_sort = str(sort_by or "recent").strip().lower()
+        if clean_sort not in ("recent", "commission", "commission_rate"):
+            clean_sort = "recent"
+        min_comm_f = _parse_filter_num(min_commission)
+        min_rate_f = _parse_filter_num(min_commission_rate)
+        min_price_f = _parse_filter_num(min_price)
+        max_price_f = _parse_filter_num(max_price)
         if not bound_uid:
             return {
                 "items": [],
@@ -225,6 +295,7 @@ class WorkbenchService:
                 "has_more": False,
                 "needs_binding": True,
                 "bound_shop_uid": "",
+                "sort_by": clean_sort,
             }
 
         fav_docs = self.repo.list_favorites_by_uid(bound_uid)
@@ -254,6 +325,7 @@ class WorkbenchService:
             official_imgs, deal_imgs = _collect_product_media(prod, fallback_image=str(snap.get("image_url") or ""))
             name = str((prod or {}).get("name") or snap.get("name") or "未命名商品").strip()
             ref_price = live_price if live_price is not None else collected_price
+            comm = resolve_product_commission(prod, fallback_doc=snap, ref_price=ref_price)
             gsign = str((prod or {}).get("goods_sign") or snap.get("goods_sign") or "").strip()
             site_refs = build_product_site_refs(
                 plat,
@@ -262,7 +334,7 @@ class WorkbenchService:
                 base_url=self.config.main_site_base_url,
             )
 
-            filtered.append({
+            entry = {
                 "source_origin": "favorite",
                 "platform": plat,
                 "product_id": pid,
@@ -272,6 +344,8 @@ class WorkbenchService:
                 "image_url": official_imgs[0] if official_imgs else "",
                 "price": ref_price,
                 "collected_price": collected_price,
+                "commission_amount": comm["commission_amount"],
+                "commission_rate": comm["commission_rate"],
                 "live_status": live_status,
                 "is_deal_tip": is_active_deal,
                 "deal_highlight": str(di.get("card_highlight") or "").strip(),
@@ -279,7 +353,35 @@ class WorkbenchService:
                 "deal_image_count": len(deal_imgs),
                 "was_dismissed": existing_lst is not None,
                 "created_at": iso_utc(fav.get("created_at")),
-            })
+            }
+            if not _matches_selection_filters(
+                entry,
+                min_commission=min_comm_f,
+                min_commission_rate=min_rate_f,
+                min_price=min_price_f,
+                max_price=max_price_f,
+            ):
+                continue
+            filtered.append(entry)
+
+        if clean_sort == "commission":
+            filtered.sort(
+                key=lambda item: (
+                    _sort_num_desc(item.get("commission_amount")),
+                    _sort_num_desc(item.get("commission_rate")),
+                    str(item.get("created_at") or ""),
+                ),
+                reverse=True,
+            )
+        elif clean_sort == "commission_rate":
+            filtered.sort(
+                key=lambda item: (
+                    _sort_num_desc(item.get("commission_rate")),
+                    _sort_num_desc(item.get("commission_amount")),
+                    str(item.get("created_at") or ""),
+                ),
+                reverse=True,
+            )
 
         total = len(filtered)
         start = (safe_page - 1) * safe_size
@@ -291,6 +393,7 @@ class WorkbenchService:
             "has_more": (start + safe_size) < total,
             "needs_binding": False,
             "bound_shop_uid": bound_uid,
+            "sort_by": clean_sort,
         }
 
     def list_evaluation_candidates(
@@ -301,6 +404,11 @@ class WorkbenchService:
         sort_by: str = "want",
         include_all_winners: bool = False,
         include_off: bool = False,
+        min_commission: Optional[float] = None,
+        min_commission_rate: Optional[float] = None,
+        min_ratio: Optional[float] = None,
+        min_price: Optional[float] = None,
+        max_price: Optional[float] = None,
         page: int = 1,
         page_size: int = 20,
     ) -> Dict[str, Any]:
@@ -310,22 +418,32 @@ class WorkbenchService:
         if clean_source not in ("all", "deal_tip", "official"):
             clean_source = "all"
         clean_sort = str(sort_by or "want").strip().lower()
-        if clean_sort not in ("want", "ratio"):
+        if clean_sort not in ("want", "ratio", "commission", "commission_rate"):
             clean_sort = "want"
 
+        min_comm_f = _parse_filter_num(min_commission)
+        min_rate_f = _parse_filter_num(min_commission_rate)
+        min_ratio_f = _parse_filter_num(min_ratio)
+        min_price_f = _parse_filter_num(min_price)
+        max_price_f = _parse_filter_num(max_price)
+
+        effective_include_all = bool(include_all_winners or (min_ratio_f is not None))
         query: Dict[str, Any] = {}
-        if include_all_winners:
+        if effective_include_all:
             query["final_winner"] = {"$in": ["my_product", "tie", "xianyu_product"]}
         else:
             query["is_my_product_better"] = True
         if clean_source in ("deal_tip", "official"):
             query["source_type"] = clean_source
 
-        sort_spec = (
-            [("best_xianyu_product.want_cnt", -1), ("cost_performance_ratio", -1), ("evaluated_at", -1)]
-            if clean_sort == "want"
-            else [("cost_performance_ratio", -1), ("evaluated_at", -1)]
-        )
+        if clean_sort == "want":
+            sort_spec = [("best_xianyu_product.want_cnt", -1), ("cost_performance_ratio", -1), ("evaluated_at", -1)]
+        elif clean_sort == "commission":
+            sort_spec = [("candidate_product.commission_amount", -1), ("cost_performance_ratio", -1), ("evaluated_at", -1)]
+        elif clean_sort == "commission_rate":
+            sort_spec = [("candidate_product.commission_rate", -1), ("candidate_product.commission_amount", -1), ("evaluated_at", -1)]
+        else:
+            sort_spec = [("cost_performance_ratio", -1), ("evaluated_at", -1)]
         raw_evals = self.repo.list_evaluations(
             query,
             sort_spec,
@@ -375,6 +493,24 @@ class WorkbenchService:
 
             eval_price = parse_positive_price(ev.get("activity_price"))
             ref_price = live_price if live_price is not None else eval_price
+            comm = resolve_product_commission(prod, fallback_doc=cand, ref_price=ref_price)
+
+            pre_entry = {
+                "price": ref_price,
+                "commission_amount": comm["commission_amount"],
+                "commission_rate": comm["commission_rate"],
+                "cost_performance_ratio": ev.get("cost_performance_ratio"),
+            }
+            if not _matches_selection_filters(
+                pre_entry,
+                min_commission=min_comm_f,
+                min_commission_rate=min_rate_f,
+                min_ratio=min_ratio_f,
+                min_price=min_price_f,
+                max_price=max_price_f,
+            ):
+                continue
+
             official_imgs, deal_imgs = _collect_product_media(
                 prod,
                 fallback_image=str(cand.get("image_url") or ""),
@@ -425,6 +561,8 @@ class WorkbenchService:
                 "name": str((prod or {}).get("name") or ev.get("name") or "未命名商品").strip(),
                 "image_url": official_imgs[0] if official_imgs else "",
                 "price": ref_price,
+                "commission_amount": comm["commission_amount"],
+                "commission_rate": comm["commission_rate"],
                 "live_status": live_status,
                 "is_deal_tip": is_active_deal,
                 "deal_highlight": str(di.get("card_highlight") or cand.get("deal_highlight_text") or "").strip(),
@@ -447,17 +585,33 @@ class WorkbenchService:
                 },
             })
 
-        def _sort_num(val: Any) -> float:
-            try:
-                return float(val) if val is not None else -1.0
-            except (TypeError, ValueError):
-                return -1.0
-
         if clean_sort == "want":
             filtered.sort(
                 key=lambda item: (
-                    _sort_num((item.get("xianyu_ref") or {}).get("want_cnt")),
-                    _sort_num(item.get("cost_performance_ratio")),
+                    _sort_num_desc((item.get("xianyu_ref") or {}).get("want_cnt")),
+                    _sort_num_desc(item.get("cost_performance_ratio")),
+                    str(item.get("evaluated_at") or ""),
+                ),
+                reverse=True,
+            )
+        elif clean_sort == "commission":
+            filtered.sort(
+                key=lambda item: (
+                    _sort_num_desc(item.get("commission_amount")),
+                    _sort_num_desc(item.get("commission_rate")),
+                    _sort_num_desc((item.get("xianyu_ref") or {}).get("want_cnt")),
+                    _sort_num_desc(item.get("cost_performance_ratio")),
+                    str(item.get("evaluated_at") or ""),
+                ),
+                reverse=True,
+            )
+        elif clean_sort == "commission_rate":
+            filtered.sort(
+                key=lambda item: (
+                    _sort_num_desc(item.get("commission_rate")),
+                    _sort_num_desc(item.get("commission_amount")),
+                    _sort_num_desc((item.get("xianyu_ref") or {}).get("want_cnt")),
+                    _sort_num_desc(item.get("cost_performance_ratio")),
                     str(item.get("evaluated_at") or ""),
                 ),
                 reverse=True,
@@ -465,8 +619,8 @@ class WorkbenchService:
         else:
             filtered.sort(
                 key=lambda item: (
-                    _sort_num(item.get("cost_performance_ratio")),
-                    _sort_num((item.get("xianyu_ref") or {}).get("want_cnt")),
+                    _sort_num_desc(item.get("cost_performance_ratio")),
+                    _sort_num_desc((item.get("xianyu_ref") or {}).get("want_cnt")),
                     str(item.get("evaluated_at") or ""),
                 ),
                 reverse=True,
@@ -593,6 +747,11 @@ class WorkbenchService:
                         copy_error = "后台生成已中断，请点击重试"
 
         display_price = parse_nonneg_float(doc.get("price"), 0.0)
+        comm = resolve_product_commission(
+            product_doc,
+            fallback_doc=cand,
+            ref_price=health["live_price"] or display_price,
+        )
         raw_images = doc.get("images") if isinstance(doc.get("images"), list) else []
         clean_images: List[Dict[str, str]] = []
         for entry in raw_images:
@@ -632,6 +791,8 @@ class WorkbenchService:
             "copy_error": copy_error,
             "images": clean_images,
             "price": display_price,
+            "commission_amount": comm["commission_amount"],
+            "commission_rate": comm["commission_rate"],
             "xianyu_ref_url": xianyu_ref_url,
             "last_publish_error": publish_failure,
             "live_status": health["live_status"],
@@ -1228,35 +1389,91 @@ class WorkbenchService:
         *,
         status: str = "active",
         q: str = "",
+        sort_by: str = "updated",
+        min_commission: Optional[float] = None,
+        min_commission_rate: Optional[float] = None,
+        min_price: Optional[float] = None,
+        max_price: Optional[float] = None,
         page: int = 1,
         page_size: int = 30,
     ) -> Dict[str, Any]:
         eff = str(status or "active").strip().lower()
         if eff not in ("active", "ready", "draft", "dismissed", "all"):
             raise HTTPException(status_code=400, detail=f"不支持的筛选状态: {eff}")
-        rows, total = self.repo.list_listings(owner, status=eff, q=q, page=page, page_size=page_size)
+        clean_sort = str(sort_by or "updated").strip().lower()
+        if clean_sort not in ("updated", "commission", "commission_rate"):
+            clean_sort = "updated"
+        safe_page = max(1, int(page or 1))
+        safe_size = max(1, min(100, int(page_size or 30)))
+
+        min_comm_f = _parse_filter_num(min_commission)
+        min_rate_f = _parse_filter_num(min_commission_rate)
+        min_price_f = _parse_filter_num(min_price)
+        max_price_f = _parse_filter_num(max_price)
+        has_post_filter = any(v is not None for v in (min_comm_f, min_rate_f, min_price_f, max_price_f))
+        needs_full_pass = clean_sort in ("commission", "commission_rate") or has_post_filter
+
+        if needs_full_pass:
+            rows = self.repo.list_all_matching_listings(owner, status=eff, q=q, limit=2000)
+            total = len(rows)
+        else:
+            rows, total = self.repo.list_listings(owner, status=eff, q=q, page=safe_page, page_size=safe_size)
+
         keys = [(r.get("platform"), r.get("product_id")) for r in rows]
         prod_map = self.repo.batch_get_products(keys)
         eval_map = self.repo.batch_get_best_evaluations(keys)
-        items = self._enrich_hydrated_items(
-            owner,
-            [
-                self._hydrate_item(
-                    r,
-                    prod_map.get((normalize_platform(r.get("platform")), clean_id(r.get("product_id")))),
-                    eval_map.get((normalize_platform(r.get("platform")), clean_id(r.get("product_id")))),
+        items = [
+            self._hydrate_item(
+                r,
+                prod_map.get((normalize_platform(r.get("platform")), clean_id(r.get("product_id")))),
+                eval_map.get((normalize_platform(r.get("platform")), clean_id(r.get("product_id")))),
+            )
+            for r in rows
+        ]
+        if has_post_filter:
+            items = [
+                it
+                for it in items
+                if _matches_selection_filters(
+                    it,
+                    min_commission=min_comm_f,
+                    min_commission_rate=min_rate_f,
+                    min_price=min_price_f,
+                    max_price=max_price_f,
+                    price_val=(it.get("price") if (it.get("price") or 0) > 0 else it.get("live_price")),
                 )
-                for r in rows
-            ],
-        )
-        safe_page = max(1, int(page or 1))
-        safe_size = max(1, min(100, int(page_size or 30)))
+            ]
+            total = len(items)
+        if clean_sort == "commission":
+            items.sort(
+                key=lambda it: (
+                    _sort_num_desc(it.get("commission_amount")),
+                    _sort_num_desc(it.get("commission_rate")),
+                    str(it.get("updated_at") or ""),
+                ),
+                reverse=True,
+            )
+        elif clean_sort == "commission_rate":
+            items.sort(
+                key=lambda it: (
+                    _sort_num_desc(it.get("commission_rate")),
+                    _sort_num_desc(it.get("commission_amount")),
+                    str(it.get("updated_at") or ""),
+                ),
+                reverse=True,
+            )
+        if needs_full_pass:
+            start = (safe_page - 1) * safe_size
+            items = items[start : start + safe_size]
+
+        items = self._enrich_hydrated_items(owner, items)
         return {
             "items": items,
             "total": total,
             "page": safe_page,
             "page_size": safe_size,
             "has_more": (safe_page * safe_size) < total,
+            "sort_by": clean_sort,
             "item_counts": self.repo.get_item_counts(owner),
         }
 
