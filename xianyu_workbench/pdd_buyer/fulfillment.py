@@ -234,6 +234,7 @@ class PddFulfillmentService:
             "shipping_count": sum(1 for r in all_owner_rows if r.get("state") == "shipping_xianyu"),
             "shipped_count": sum(1 for r in all_owner_rows if r.get("state") == "shipped"),
             "paused_count": sum(1 for r in all_owner_rows if r.get("state") == "paused_error"),
+            "ignored_count": sum(1 for r in all_owner_rows if r.get("state") == "ignored"),
         }
         return {"fulfillments": serialized, "summary": summary}
 
@@ -351,6 +352,92 @@ class PddFulfillmentService:
                 raise HTTPException(status_code=409, detail="存在并发重复绑定，请刷新重试") from exc
 
         self.wake()
+        return self._serialize(doc)
+
+    def ignore_order(
+        self,
+        owner: str,
+        *,
+        channel: str = "xianyu",
+        external_item_id: str,
+        cid: str = "",
+        xianyu_order_id: str = "",
+    ) -> Dict[str, Any]:
+        """将某笔订单或商品标记为『无需拼多多代拍/已手动处理』，不再出现在待代拍强提醒队列。"""
+        self.ensure_indexes()
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "xianyu").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        clean_cid = str(cid or "").strip()
+        explicit_oid = str(xianyu_order_id or "").strip()
+        if not ext_id:
+            raise HTTPException(status_code=400, detail="缺少渠道商品 ID")
+
+        ctx: Optional[Dict[str, Any]] = None
+        if clean_cid and callable(self._get_conv_context_fn):
+            try:
+                ctx = self._get_conv_context_fn(clean_owner, clean_ch, ext_id, clean_cid, refresh=False)
+            except Exception:
+                ctx = None
+
+        ti = ctx.get("trade_info") if isinstance(ctx, dict) and isinstance(ctx.get("trade_info"), dict) else {}
+        resolved_oid = explicit_oid or str(ti.get("order_id") or "").strip()
+        # 无真实订单号时使用非冲突隔离键，避免同一店铺多件忽略商品触发 (owner, channel, xianyu_order_id) 唯一索引冲突
+        storage_oid = resolved_oid or (
+            f"__ignored_cid__:{ext_id}:{clean_cid}" if clean_cid else f"__ignored_item__:{ext_id}"
+        )
+
+        now = _now_utc()
+        with self._op_lock:
+            existing = self.col.find_one(
+                {
+                    "owner": clean_owner,
+                    "channel": clean_ch,
+                    "xianyu_order_id": storage_oid,
+                },
+                {"_id": 0},
+            )
+            if existing and existing.get("state") in ("shipped", "shipping_xianyu"):
+                raise HTTPException(status_code=409, detail="该订单正在或已完成自动发货，无需忽略")
+
+            fid = str((existing or {}).get("fulfillment_id") or f"pf_{uuid.uuid4().hex[:14]}")
+            doc = {
+                "fulfillment_id": fid,
+                "owner": clean_owner,
+                "channel": clean_ch,
+                "external_item_id": ext_id,
+                "cid": clean_cid or str((existing or {}).get("cid") or ""),
+                "peer_nick": str((ctx or {}).get("peer_nick") or (existing or {}).get("peer_nick") or ""),
+                "item_title": str((ctx or {}).get("item_title") or (existing or {}).get("item_title") or ""),
+                "xianyu_order_id": storage_oid,
+                "pdd_order_sn": str((existing or {}).get("pdd_order_sn") or ""),
+                "state": "ignored",
+                "pdd_status_prompt": "无需拼多多代拍（已忽略）",
+                "pdd_goods_name": str((existing or {}).get("pdd_goods_name") or ""),
+                "pdd_spec": str((existing or {}).get("pdd_spec") or ""),
+                "pdd_tracking_number": str((existing or {}).get("pdd_tracking_number") or ""),
+                "pdd_shipping_id": str((existing or {}).get("pdd_shipping_id") or ""),
+                "pdd_courier_name": str((existing or {}).get("pdd_courier_name") or ""),
+                "xianyu_cp_code": str((existing or {}).get("xianyu_cp_code") or ""),
+                "xianyu_cp_name": str((existing or {}).get("xianyu_cp_name") or ""),
+                "last_error_code": "",
+                "last_message": "已设为无需拼多多代拍，不再弹出绑单提醒（可在买家对话内恢复）",
+                "poll_count": int((existing or {}).get("poll_count") or 0),
+                "last_checked_at": (existing or {}).get("last_checked_at"),
+                "next_poll_at": None,
+                "shipped_at": None,
+                "created_at": (existing or {}).get("created_at") or now,
+                "updated_at": now,
+            }
+            try:
+                self.col.update_one(
+                    {"owner": clean_owner, "channel": clean_ch, "xianyu_order_id": storage_oid},
+                    {"$set": doc},
+                    upsert=True,
+                )
+            except DuplicateKeyError as exc:
+                raise HTTPException(status_code=409, detail="存在并发更新，请刷新重试") from exc
+
         return self._serialize(doc)
 
     def unbind_order(self, owner: str, fulfillment_id: str) -> Dict[str, Any]:

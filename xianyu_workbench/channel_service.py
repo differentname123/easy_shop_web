@@ -282,6 +282,69 @@ def _default_batch_upstream_verifier(
     return results
 
 
+_MSG_SHIPPED_TOKENS = (
+    "你已发货",
+    "卖家已发货",
+    "等待买家确认收货",
+    "买家已确认收货",
+    "交易成功",
+    "我完成了评价",
+    "快给ta一个评价",
+    "已确认收货",
+    "快递已完成取件",
+)
+_MSG_CLOSED_TOKENS = (
+    "交易关闭",
+    "已取消订单",
+    "退款成功",
+    "已退款",
+    "退款关闭",
+)
+_MSG_ACTIVE_ORDER_TOKENS = (
+    "已付款",
+    "我已付款",
+    "等待卖家发货",
+    "待付款",
+    "我已拍下",
+)
+
+
+def _parse_utc_dt(val: Any) -> Optional[datetime]:
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+    raw = str(val or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _detect_conv_msg_trade_stage(conv: Dict[str, Any]) -> Tuple[str, Optional[datetime]]:
+    """按时间逆序识别会话中最新的系统/卡片交易里程碑，返回 (stage, created_at_dt)。"""
+    msgs = conv.get("messages") if isinstance(conv, dict) else None
+    if not isinstance(msgs, list) or not msgs:
+        return "", None
+    for m in reversed(msgs):
+        if not isinstance(m, dict):
+            continue
+        if m.get("sender") != "system" and m.get("msg_type") != "card":
+            continue
+        txt = str(m.get("text") or "").strip().lower()
+        if not txt:
+            continue
+        ts = _parse_utc_dt(m.get("created_at"))
+        if any(tok in txt for tok in _MSG_CLOSED_TOKENS):
+            return "closed", ts
+        if any(tok in txt for tok in _MSG_SHIPPED_TOKENS):
+            return "shipped", ts
+        if any(tok in txt for tok in _MSG_ACTIVE_ORDER_TOKENS):
+            return "active", ts
+    return "", None
+
+
 class ChannelService:
     """隔离具体销售平台的账户绑定、状态检测、在售同步、手动上下架与选品库对齐。"""
 
@@ -387,17 +450,24 @@ class ChannelService:
         fulfill_by_cid: Dict[Tuple[str, str, str], Dict[str, Any]],
         fulfill_by_oid: Dict[Tuple[str, str], Dict[str, Any]],
         fulfill_by_item: Dict[Tuple[str, str], List[Dict[str, Any]]],
+        linked_platform: str = "",
     ) -> Dict[str, Any]:
-        """判定渠道商品是否处于『已付款/拍下但未代拍绑单』或自动化发货进度状态。"""
+        """判定渠道商品是否处于『已付款/拍下但未代拍绑单』或自动化发货进度状态（Fail-Closed 防历史误报）。"""
         sold_oid = str(raw_entry.get("sold_order_id") or "").strip()
         paid_unshipped: List[Tuple[Dict[str, Any], Dict[str, Any], str]] = []
         shipped_convs: List[Tuple[Dict[str, Any], Dict[str, Any], str]] = []
+        msg_shipped_convs: List[Tuple[Dict[str, Any], str]] = []
         unpaid_convs: List[Tuple[Dict[str, Any], Dict[str, Any], str]] = []
         any_refund_or_closed = False
 
         for c in raw_convs:
             ti = c.get("trade_info") if isinstance(c.get("trade_info"), dict) else {}
+            msg_stage, msg_dt = _detect_conv_msg_trade_stage(c)
             if not ti.get("verified") or not ti.get("has_order"):
+                if msg_stage == "shipped":
+                    msg_shipped_convs.append((c, ""))
+                elif msg_stage == "closed":
+                    any_refund_or_closed = True
                 continue
             oid = str(ti.get("order_id") or "").strip()
             tstate = str(ti.get("trade_state") or "").strip().lower()
@@ -407,10 +477,12 @@ class ChannelService:
             is_paid = bool(ti.get("is_paid")) or tstate in ("paid", "shipped", "completed") or (
                 bool(sold_oid) and oid == sold_oid
             )
-            if is_refunding or is_closed:
+            checked_dt = _parse_utc_dt(ti.get("checked_at"))
+            msg_newer_than_ti = bool(msg_dt is not None and (checked_dt is None or msg_dt > checked_dt))
+            if is_refunding or is_closed or (msg_stage == "closed" and msg_newer_than_ti):
                 any_refund_or_closed = True
                 continue
-            if is_shipped:
+            if is_shipped or (msg_stage == "shipped" and msg_newer_than_ti):
                 shipped_convs.append((c, ti, oid))
             elif is_paid:
                 paid_unshipped.append((c, ti, oid))
@@ -448,47 +520,70 @@ class ChannelService:
                 "pdd_fulfillment_message": str(fd.get("last_message") or ""),
             }
 
-        item_fdocs = fulfill_by_item.get((ch_key, ext_id)) or []
+        def _map_fdoc(
+            fdoc: Dict[str, Any],
+            *,
+            cid_v: str = "",
+            nick_v: str = "",
+            oid_v: str = "",
+        ) -> Dict[str, Any]:
+            fst = str(fdoc.get("state") or "")
+            if fst == "ignored":
+                return _fdoc_payload("", fdoc, cid_v=cid_v, nick_v=nick_v, oid_v=oid_v)
+            todo = "fulfillment_paused" if fst == "paused_error" else (fst or "waiting_pdd_ship")
+            return _fdoc_payload(todo, fdoc, cid_v=cid_v, nick_v=nick_v, oid_v=oid_v)
 
-        # 1. 明确有已付款且未发货订单：优先核对是否已绑拼多多单号
+        item_fdocs = fulfill_by_item.get((ch_key, ext_id)) or []
+        item_ignored_f = next(
+            (
+                f
+                for f in item_fdocs
+                if f.get("state") == "ignored"
+                and str(f.get("xianyu_order_id") or "").startswith("__ignored_item__:")
+            ),
+            None,
+        )
+        # 明确非拼多多货源（京东/淘宝）不强制纳入「去拼多多代拍绑单」队列（已主动绑定过拼多多单的仍继续跟踪）
+        clean_plat = str(linked_platform or "").strip().lower()
+        is_non_pdd = clean_plat in ("jd", "taobao", "tb")
+
+        # 1. 明确有已付款且未发货订单：优先核对是否已绑拼多多单号或已忽略
         for c, _ti, oid in paid_unshipped:
             cid_v, nick_v = _conv_peer(c)
             matched_f = fulfill_by_cid.get((ch_key, ext_id, cid_v)) or (
                 fulfill_by_oid.get((ch_key, oid)) if oid else None
-            )
-            if not matched_f:
+            ) or item_ignored_f
+            if matched_f:
+                return _map_fdoc(matched_f, cid_v=cid_v, nick_v=nick_v, oid_v=oid)
+            if not is_non_pdd:
                 return _fdoc_payload("needs_pdd_order", None, cid_v=cid_v, nick_v=nick_v, oid_v=oid)
-            fst = str(matched_f.get("state") or "")
-            todo = "fulfillment_paused" if fst == "paused_error" else (fst or "waiting_pdd_ship")
-            return _fdoc_payload(todo, matched_f, cid_v=cid_v, nick_v=nick_v, oid_v=oid)
 
-        # 2. 状态已标为 sold（如通过同步或 IM 实付流转）且闲鱼尚未发货、未退款关闭
+        # 2. 状态已标为 sold：仅在存在明确订单号 sold_oid 且未显示发货/完成/关闭/忽略时才触发待代拍（历史无验证旧单 Fail-Closed 不误报）
         if status == "sold" and not shipped_convs:
-            matched_f = (fulfill_by_oid.get((ch_key, sold_oid)) if sold_oid else None) or (
+            matched_f = (fulfill_by_oid.get((ch_key, sold_oid)) if sold_oid else None) or item_ignored_f or (
                 item_fdocs[0] if item_fdocs else None
             )
             if matched_f:
-                fst = str(matched_f.get("state") or "")
-                todo = "fulfillment_paused" if fst == "paused_error" else (fst or "waiting_pdd_ship")
-                return _fdoc_payload(todo, matched_f)
-            if not any_refund_or_closed or unpaid_convs:
-                cand_c = unpaid_convs[0][0] if unpaid_convs else (
-                    raw_convs[0] if len(raw_convs) == 1 else next(
-                        (
-                            c
-                            for c in raw_convs
-                            if any(
-                                isinstance(m, dict) and (m.get("sender") == "system" or m.get("msg_type") == "card")
-                                for m in (c.get("messages") or [])
-                            )
-                        ),
-                        raw_convs[0] if raw_convs else None,
-                    )
+                return _map_fdoc(matched_f)
+            if msg_shipped_convs:
+                cid_v, nick_v = _conv_peer(msg_shipped_convs[0][0])
+                return _fdoc_payload("shipped", None, cid_v=cid_v, nick_v=nick_v, oid_v=sold_oid)
+            if sold_oid and not any_refund_or_closed and not unpaid_convs and not is_non_pdd:
+                cand_c = raw_convs[0] if len(raw_convs) == 1 else next(
+                    (
+                        c
+                        for c in raw_convs
+                        if any(
+                            isinstance(m, dict) and (m.get("sender") == "system" or m.get("msg_type") == "card")
+                            for m in (c.get("messages") or [])
+                        )
+                    ),
+                    raw_convs[0] if raw_convs else None,
                 )
                 cid_v, nick_v = _conv_peer(cand_c)
                 return _fdoc_payload("needs_pdd_order", None, cid_v=cid_v, nick_v=nick_v, oid_v=sold_oid)
 
-        # 3. 其它已有绑定履约记录的帖子（paused / waiting / shipping / shipped）
+        # 3. 其它已有绑定履约记录的帖子（paused / waiting / shipping / shipped / ignored）
         paused_f = next((f for f in item_fdocs if f.get("state") == "paused_error"), None)
         if paused_f:
             return _fdoc_payload("fulfillment_paused", paused_f)
@@ -496,16 +591,26 @@ class ChannelService:
         if active_f:
             return _fdoc_payload(str(active_f.get("state") or ""), active_f)
         shipped_f = next((f for f in item_fdocs if f.get("state") == "shipped"), None)
-        if shipped_f or shipped_convs:
-            cid_v, nick_v = _conv_peer(shipped_convs[0][0]) if shipped_convs else ("", "")
+        if shipped_f or shipped_convs or msg_shipped_convs:
+            first_c = shipped_convs[0][0] if shipped_convs else (msg_shipped_convs[0][0] if msg_shipped_convs else None)
+            cid_v, nick_v = _conv_peer(first_c)
             oid_v = shipped_convs[0][2] if shipped_convs else sold_oid
             return _fdoc_payload("shipped", shipped_f, cid_v=cid_v, nick_v=nick_v, oid_v=oid_v)
+        ignored_f = item_ignored_f or next((f for f in item_fdocs if f.get("state") == "ignored"), None)
+        if ignored_f:
+            return _fdoc_payload("", ignored_f)
 
-        # 4. 在售状态下买家已拍下等待付款
+        # 4. 在售状态下买家已拍下等待付款（支持忽略）
         if status == "online" and unpaid_convs:
             c, _ti, oid = unpaid_convs[0]
             cid_v, nick_v = _conv_peer(c)
-            return _fdoc_payload("unpaid_order", None, cid_v=cid_v, nick_v=nick_v, oid_v=oid)
+            matched_unpaid_f = fulfill_by_cid.get((ch_key, ext_id, cid_v)) or (
+                fulfill_by_oid.get((ch_key, oid)) if oid else None
+            ) or item_ignored_f
+            if matched_unpaid_f:
+                return _map_fdoc(matched_unpaid_f, cid_v=cid_v, nick_v=nick_v, oid_v=oid)
+            if not is_non_pdd:
+                return _fdoc_payload("unpaid_order", None, cid_v=cid_v, nick_v=nick_v, oid_v=oid)
 
         return _fdoc_payload("")
 
@@ -573,6 +678,12 @@ class ChannelService:
             raw_convs = [c for c in (raw_entry.get("conversations") or []) if isinstance(c, dict)]
             latest_conv = raw_convs[0] if raw_convs else None
             ch_item_key = str(channel_code or raw_entry.get("channel") or "xianyu").strip().lower()
+            pair = matched_pairs.get(ext_id)
+            linked_plat = (
+                normalize_platform(pair[0].get("platform"), default="")
+                if (pair and isinstance(pair[0], dict))
+                else ""
+            )
             fulfill_fields = self._resolve_item_fulfillment_todo(
                 raw_entry,
                 ch_key=ch_item_key,
@@ -582,6 +693,7 @@ class ChannelService:
                 fulfill_by_cid=fulfill_by_cid,
                 fulfill_by_oid=fulfill_by_oid,
                 fulfill_by_item=fulfill_by_item,
+                linked_platform=linked_plat,
             )
             item: Dict[str, Any] = {
                 "item_id": ext_id,
@@ -955,13 +1067,17 @@ class ChannelService:
                 last_msg_at = iso_utc(conv.get("last_message_at") or (msgs[-1].get("created_at") if msgs else ""))
                 last_preview = str(conv.get("last_message_preview") or (msgs[-1].get("text") if msgs else "") or "")
                 ti = conv.get("trade_info") if isinstance(conv.get("trade_info"), dict) else {}
+                msg_stage, _msg_dt = _detect_conv_msg_trade_stage(conv) if not ti.get("verified") else ("", None)
                 order_id = str(ti.get("order_id") or "").strip()
                 trade_state = str(ti.get("trade_state") or "").strip().lower()
                 is_refunding = bool(ti.get("is_refunding"))
-                is_closed = bool(ti.get("is_closed"))
-                is_shipped = bool(ti.get("is_shipped"))
-                is_paid = bool(ti.get("is_paid")) or trade_state in ("paid", "shipped", "completed") or (
-                    bool(sold_oid) and order_id == sold_oid
+                is_closed = bool(ti.get("is_closed")) or msg_stage == "closed"
+                is_shipped = bool(ti.get("is_shipped")) or msg_stage == "shipped"
+                is_paid = (
+                    bool(ti.get("is_paid"))
+                    or is_shipped
+                    or trade_state in ("paid", "shipped", "completed")
+                    or (bool(sold_oid) and order_id == sold_oid)
                 )
 
                 if is_refunding:

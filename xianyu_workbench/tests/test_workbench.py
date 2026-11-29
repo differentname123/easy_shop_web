@@ -7084,6 +7084,261 @@ def test_pending_pdd_order_alert_and_lifecycle_transitions(tmp_path):
         jr.shutdown(wait=True)
 
 
+def test_fulfillment_excludes_history_non_pdd_and_supports_ignore_restore(tmp_path):
+    """验证历史已完结/无核验旧单、非拼多多货源不误报待代拍，且支持忽略与恢复绑单提醒。"""
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from xianyu_workbench.api import create_app
+    from xianyu_workbench.auth import COOKIE_NAME, create_token
+    from xianyu_workbench.channel_service import ChannelService
+    from xianyu_workbench.channels import ChannelRegistry
+    from xianyu_workbench.channels.base import ChannelCapabilities
+    from xianyu_workbench.config import WorkbenchConfig
+    from xianyu_workbench.im_service import ChannelIMService
+    from xianyu_workbench.job_runner import ChannelJobRunner
+    from xianyu_workbench.repo import WorkbenchRepository
+
+    db = _MemoryDB()
+    repo = WorkbenchRepository(db)
+    cfg = WorkbenchConfig(
+        data_dir=tmp_path / "data",
+        screenshot_dir=tmp_path / "shots",
+        upload_dir=tmp_path / "up",
+        publish_fail_dir=tmp_path / "fail",
+        channel_profiles_dir=tmp_path / "profiles",
+    )
+    adapter = _FakeChannelAdapter(cfg.channel_profiles_dir, auto_publish=True, auto_downshelf=True)
+    adapter.capabilities = ChannelCapabilities(
+        qr_login=True,
+        status_check=True,
+        sync_selling=True,
+        auto_publish=True,
+        auto_downshelf=True,
+        im_messaging=True,
+    )
+    adapter.online_state = True
+    registry = ChannelRegistry()
+    registry.register(adapter)
+    owner = "pdd_ignore_u"
+    repo.upsert_channel_account(
+        owner,
+        "xianyu",
+        {"bound": True, "online": True, "account_id": adapter.account_id, "nickname": adapter.nickname},
+    )
+
+    now = datetime.now(timezone.utc)
+    older = now - timedelta(hours=2)
+
+    # 1. 历史已完结旧单（trade_info=None，仅对话系统卡有「你已发货 / 买家已确认收货，交易成功」）
+    repo.listings_col.insert_one({
+        "owner": owner,
+        "listing_id": "xyl_hist_done",
+        "platform": "pdd",
+        "product_id": "p_hd_1",
+        "status": "ready",
+        "title": "历史薯条",
+        "price": 11.0,
+        "images": [],
+        "created_at": older,
+        "updated_at": now,
+    })
+    repo._upsert_channel_item(
+        owner,
+        "xianyu",
+        "ext_hist_done",
+        set_fields={"status": "sold", "is_online": False, "title": "历史薯条", "price": "11.00", "listing_id": "xyl_hist_done"},
+    )
+    repo.upsert_channel_item_conversations(
+        owner,
+        "xianyu",
+        "ext_hist_done",
+        conversations=[{
+            "cid": "cid_hist",
+            "peer_user_id": "u_hist",
+            "peer_nick": "老买家",
+            "last_message_at": older,
+            "messages": [
+                {"message_id": "m_h1", "sender": "system", "msg_type": "system", "text": "你已发货", "created_at": older},
+                {"message_id": "m_h2", "sender": "system", "msg_type": "system", "text": "买家已确认收货，交易成功", "created_at": older},
+            ],
+        }],
+    )
+
+    # 2. 缓存 trade_info 过期但对话后续已有「你已发货」系统消息 -> 不可误报待代拍
+    repo._upsert_channel_item(
+        owner,
+        "xianyu",
+        "ext_stale_shipped",
+        set_fields={"status": "sold", "is_online": False, "title": "手发可乐", "price": "29.40", "sold_order_id": "ord_stale_1"},
+    )
+    repo.upsert_channel_item_conversations(
+        owner,
+        "xianyu",
+        "ext_stale_shipped",
+        conversations=[{
+            "cid": "cid_stale",
+            "peer_user_id": "u_stale",
+            "peer_nick": "手发哥",
+            "last_message_at": now,
+            "messages": [
+                {"message_id": "m_s1", "sender": "system", "msg_type": "card", "text": "[我已付款，等待你发货]", "created_at": older - timedelta(minutes=10)},
+                {"message_id": "m_s2", "sender": "system", "msg_type": "system", "text": "你已发货", "created_at": now},
+            ],
+        }],
+    )
+    repo.update_conv_trade_info(
+        owner,
+        "xianyu",
+        "ext_stale_shipped",
+        "cid_stale",
+        {
+            "verified": True,
+            "has_order": True,
+            "order_id": "ord_stale_1",
+            "trade_state": "paid_to_ship",
+            "is_paid": True,
+            "is_shipped": False,
+            "checked_at": older,
+        },
+    )
+
+    # 3. 京东非拼多多商品即使已付款也绝不进入「待去拼多多代拍」红警
+    repo.listings_col.insert_one({
+        "owner": owner,
+        "listing_id": "xyl_jd_paid",
+        "platform": "jd",
+        "product_id": "p_jd_1",
+        "status": "ready",
+        "title": "京造7号电池40节",
+        "price": 29.99,
+        "images": [],
+        "created_at": older,
+        "updated_at": now,
+    })
+    repo._upsert_channel_item(
+        owner,
+        "xianyu",
+        "ext_jd_paid",
+        set_fields={"status": "sold", "is_online": False, "title": "京造7号电池40节", "price": "29.99", "listing_id": "xyl_jd_paid", "sold_order_id": "ord_jd_1"},
+    )
+    repo.upsert_channel_item_conversations(
+        owner,
+        "xianyu",
+        "ext_jd_paid",
+        conversations=[{"cid": "cid_jd", "peer_user_id": "u_jd", "peer_nick": "京东买家", "last_message_at": now, "messages": []}],
+    )
+    repo.update_conv_trade_info(
+        owner,
+        "xianyu",
+        "ext_jd_paid",
+        "cid_jd",
+        {"verified": True, "has_order": True, "order_id": "ord_jd_1", "trade_state": "paid_to_ship", "is_paid": True, "is_shipped": False},
+    )
+
+    # 4. 拼多多已付款待代拍商品（支持忽略与恢复，即使未绑拼多多买手号也可忽略）
+    repo.listings_col.insert_one({
+        "owner": owner,
+        "listing_id": "xyl_pdd_paid",
+        "platform": "pdd",
+        "product_id": "p_pdd_1",
+        "status": "ready",
+        "title": "可口可乐500ml*18瓶",
+        "price": 30.40,
+        "images": [],
+        "created_at": older,
+        "updated_at": now,
+    })
+    repo._upsert_channel_item(
+        owner,
+        "xianyu",
+        "ext_pdd_paid",
+        set_fields={"status": "sold", "is_online": False, "title": "可口可乐500ml*18瓶", "price": "30.40", "listing_id": "xyl_pdd_paid", "sold_order_id": "ord_pdd_1"},
+    )
+    repo.upsert_channel_item_conversations(
+        owner,
+        "xianyu",
+        "ext_pdd_paid",
+        conversations=[{"cid": "cid_pdd", "peer_user_id": "u_pdd", "peer_nick": "可乐买家", "last_message_at": now, "messages": []}],
+    )
+    repo.update_conv_trade_info(
+        owner,
+        "xianyu",
+        "ext_pdd_paid",
+        "cid_pdd",
+        {"verified": True, "has_order": True, "order_id": "ord_pdd_1", "trade_state": "paid_to_ship", "is_paid": True, "is_shipped": False},
+    )
+
+    # 5. 已自动发货订单不可被忽略
+    db.get_collection("xy_pdd_fulfillments").insert_one({
+        "fulfillment_id": "pf_already_shipped",
+        "owner": owner,
+        "channel": "xianyu",
+        "external_item_id": "ext_shipped_locked",
+        "cid": "cid_locked",
+        "xianyu_order_id": "ord_shipped_locked",
+        "pdd_order_sn": "261129-77788899900",
+        "state": "shipped",
+    })
+
+    ch_svc = ChannelService(repo, registry)
+    jr = ChannelJobRunner(repo, ch_svc)
+    im = ChannelIMService(repo, registry, auto_start=False)
+    app = create_app(cfg, db=db, channel_registry=registry, channel_service=ch_svc, job_runner=jr, im_service=im)
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(COOKIE_NAME, create_token(owner, cfg.auth_secret))
+
+            s1 = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert s1["pending_pdd_order_count"] == 1
+            sold_map = {x["item_id"]: x for x in s1["sold_items"]}
+            assert sold_map["ext_hist_done"]["fulfillment_todo"] == "shipped"
+            assert sold_map["ext_stale_shipped"]["fulfillment_todo"] == "shipped"
+            assert sold_map["ext_jd_paid"]["fulfillment_todo"] == ""
+            assert sold_map["ext_pdd_paid"]["fulfillment_todo"] == "needs_pdd_order"
+
+            # 验证单品历史对无 trade_info 但有已发货/成功消息的旧单也能准确识别为已成交
+            hist_res = client.get("/api/items/xyl_hist_done/history").json()["data"]
+            assert hist_res["summary"]["paid_count"] == 1
+
+            # 已自动发货订单不可忽略
+            locked_res = client.post(
+                "/api/pdd-buyer/fulfillments/ignore",
+                json={"channel": "xianyu", "external_item_id": "ext_shipped_locked", "cid": "cid_locked", "xianyu_order_id": "ord_shipped_locked"},
+            )
+            assert locked_res.status_code == 409
+
+            # 忽略拼多多待代拍提醒（无需绑定拼多多账号即可生效）
+            ign_res = client.post(
+                "/api/pdd-buyer/fulfillments/ignore",
+                json={"channel": "xianyu", "external_item_id": "ext_pdd_paid", "cid": "cid_pdd", "xianyu_order_id": "ord_pdd_1"},
+            )
+            assert ign_res.status_code == 200
+            fid = ign_res.json()["data"]["fulfillment_id"]
+            assert ign_res.json()["data"]["state"] == "ignored"
+
+            # 无单号连续忽略两件商品不会触发唯一索引冲突
+            ign_no_oid_1 = client.post("/api/pdd-buyer/fulfillments/ignore", json={"channel": "xianyu", "external_item_id": "ext_no_oid_a"})
+            ign_no_oid_2 = client.post("/api/pdd-buyer/fulfillments/ignore", json={"channel": "xianyu", "external_item_id": "ext_no_oid_b"})
+            assert ign_no_oid_1.status_code == 200 and ign_no_oid_2.status_code == 200
+
+            s2 = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert s2["pending_pdd_order_count"] == 0
+            assert s2["pending_fulfillment_attention_count"] == 0
+            pdd_after_ign = next(x for x in s2["sold_items"] if x["item_id"] == "ext_pdd_paid")
+            assert pdd_after_ign["fulfillment_todo"] == ""
+            assert pdd_after_ign["pdd_fulfillment_state"] == "ignored"
+
+            # 恢复绑单提醒
+            del_res = client.delete(f"/api/pdd-buyer/fulfillments/{fid}")
+            assert del_res.status_code == 200
+            s3 = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert s3["pending_pdd_order_count"] == 1
+    finally:
+        im.shutdown()
+        jr.shutdown(wait=True)
+
+
+
 
 
 

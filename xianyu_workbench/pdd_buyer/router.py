@@ -35,6 +35,13 @@ class PddFulfillmentBindRequest(BaseModel):
     pdd_order_sn: str = Field(..., min_length=6, max_length=64)
 
 
+class PddFulfillmentIgnoreRequest(BaseModel):
+    channel: str = Field("xianyu", max_length=32)
+    external_item_id: str = Field(..., min_length=1, max_length=64)
+    cid: str = Field("", max_length=128)
+    xianyu_order_id: str = Field("", max_length=64)
+
+
 def _iso_utc(val: Any) -> str:
     if isinstance(val, datetime):
         dt = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
@@ -346,7 +353,7 @@ def create_pdd_buyer_router(
     def list_pdd_fulfillments(
         request: Request,
         external_item_id: str = Query("", max_length=64),
-        state: str = Query("all", pattern="^(all|waiting_pdd_ship|shipping_xianyu|shipped|paused_error)$"),
+        state: str = Query("all", pattern="^(all|waiting_pdd_ship|shipping_xianyu|shipped|paused_error|ignored)$"),
     ):
         owner = require_owner(request)
         return {
@@ -363,6 +370,18 @@ def create_pdd_buyer_router(
             external_item_id=req.external_item_id,
             cid=req.cid,
             pdd_order_sn=req.pdd_order_sn,
+        )
+        return {"status": "success", "data": rec}
+
+    @router.post("/fulfillments/ignore")
+    def ignore_pdd_fulfillment(req: PddFulfillmentIgnoreRequest, request: Request):
+        owner = require_owner(request)
+        rec = _fsvc().ignore_order(
+            owner,
+            channel=req.channel,
+            external_item_id=req.external_item_id,
+            cid=req.cid,
+            xianyu_order_id=req.xianyu_order_id,
         )
         return {"status": "success", "data": rec}
 

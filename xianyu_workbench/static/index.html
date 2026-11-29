@@ -1293,6 +1293,48 @@
             >
               已移除 ({{ itemCounts.dismissed || 0 }})
             </button>
+            <button
+              v-if="upstreamAlertLocalItems.length > 0 || itemFilter === 'upstream_alert'"
+              class="btn btn-xs"
+              :class="itemFilter === 'upstream_alert' ? 'btn-dark' : 'btn-soft'"
+              style="color: var(--red);"
+              @click="setItemFilter('upstream_alert')"
+            >
+              ⚠️ 倒挂/失效 ({{ upstreamAlertLocalItems.length }})
+            </button>
+          </div>
+
+          <div
+            v-if="upstreamAlertLocalItems.length > 0 && itemFilter !== 'upstream_alert'"
+            class="card card-alert"
+            style="display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;"
+          >
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="font-size: 13px; color: var(--red); font-weight: 700;">
+                ⚠️ 选品库中有 {{ upstreamAlertLocalItems.length }} 件上游失效或涨价倒挂商品
+              </div>
+              <button class="btn btn-danger-soft btn-xs" @click="setItemFilter('upstream_alert')">
+                只看这 {{ upstreamAlertLocalItems.length }} 件 ›
+              </button>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 4px;">
+              <div
+                v-for="al in upstreamAlertLocalItems"
+                :key="'lal_' + al.listing_id"
+                style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 8px; background: #fff; border: 1px solid #fee4e2; font-size: 12px; cursor: pointer;"
+                @click="openEditor(al)"
+              >
+                <div style="min-width: 0; flex: 1;">
+                  <div style="font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                    {{ al.title || al.product_name || '未填标题' }}
+                  </div>
+                  <div style="font-size: 11px; color: var(--red); margin-top: 1px;">
+                    {{ platformLabel(al.platform) }} · 售价 ¥{{ al.price }} · {{ al.off_promotion_alert ? '上游活动已失效' : (al.upstream_alert_reason || ('上游 ¥' + al.live_price)) }}
+                  </div>
+                </div>
+                <span style="font-size: 11px; color: var(--blue); flex-shrink: 0;">查看 ›</span>
+              </div>
+            </div>
           </div>
 
           <div v-if="itemsLoading && localItems.length === 0" class="empty-state">加载中...</div>
@@ -1521,20 +1563,68 @@
             >{{ autoReplyBusy ? '开启中' : '立即开启' }}</button>
           </div>
 
-          <!-- 上游失效/涨价倒挂异常品一键清理条 -->
+          <!-- 上游失效/涨价倒挂异常品明细与一键清理卡 -->
           <div
-            v-if="upstreamAlertOnlineItems.length > 0 && activeChannel.capabilities && activeChannel.capabilities.auto_downshelf"
-            class="status-banner card-alert"
+            v-if="upstreamAlertOnlineItems.length > 0"
+            class="card card-alert"
+            style="display: flex; flex-direction: column; gap: 8px; padding: 12px 14px;"
           >
-            <div style="font-size: 13px; color: var(--red); font-weight: 600;">
-              ⚠️ 检测到 {{ upstreamAlertOnlineItems.length }} 件异常在售品
-              <span style="font-weight: 400; font-size: 12px;">
-                (<template v-if="offPromoOnlineItems.length > 0">失效 {{ offPromoOnlineItems.length }}</template><template v-if="offPromoOnlineItems.length > 0 && priceInvertedOnlineItems.length > 0"> · </template><template v-if="priceInvertedOnlineItems.length > 0">涨价倒挂 {{ priceInvertedOnlineItems.length }}</template>)
-              </span>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+              <div style="font-size: 13px; color: var(--red); font-weight: 700;">
+                ⚠️ 检测到 {{ upstreamAlertOnlineItems.length }} 件异常在售品
+                <span style="font-weight: 400; font-size: 12px;">
+                  (<template v-if="offPromoOnlineItems.length > 0">失效 {{ offPromoOnlineItems.length }}</template><template v-if="offPromoOnlineItems.length > 0 && priceInvertedOnlineItems.length > 0"> · </template><template v-if="priceInvertedOnlineItems.length > 0">涨价倒挂 {{ priceInvertedOnlineItems.length }}</template>)
+                </span>
+              </div>
+              <div style="display: flex; gap: 6px; align-items: center;">
+                <button
+                  v-if="sellingFilter !== 'upstream_alert'"
+                  class="btn btn-soft btn-xs"
+                  @click="sellingFilter = 'upstream_alert'"
+                >仅看异常</button>
+                <button
+                  v-if="activeChannel.capabilities && activeChannel.capabilities.auto_downshelf"
+                  class="btn btn-danger-soft btn-sm"
+                  @click="confirmDownshelfOffPromo"
+                >⚡ 全部一键下架</button>
+              </div>
             </div>
-            <button class="btn btn-danger-soft btn-sm" @click="confirmDownshelfOffPromo">
-              ⚡ 一键下架异常品
-            </button>
+            <div style="display: flex; flex-direction: column; gap: 6px;">
+              <div
+                v-for="ua in upstreamAlertOnlineItems"
+                :key="'ualert_' + ua.item_id"
+                style="display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 10px; background: #fff; border: 1px solid #fee4e2;"
+              >
+                <img
+                  :src="ua.pic_url || ''"
+                  alt=""
+                  style="width: 38px; height: 38px; border-radius: 8px; object-fit: cover; background: #f3f4f6; flex-shrink: 0; cursor: pointer;"
+                  @click="openItemActionSheet(ua)"
+                />
+                <div style="min-width: 0; flex: 1; cursor: pointer;" @click="openItemActionSheet(ua)">
+                  <div style="font-size: 13px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                    {{ ua.title || ('商品 ' + ua.item_id) }}
+                  </div>
+                  <div style="font-size: 11px; color: var(--red); margin-top: 2px;">
+                    <span v-if="ua.linked_platform" style="color: var(--sub);">{{ platformLabel(ua.linked_platform) }} · </span>
+                    售价 ¥{{ ua.price }}
+                    · {{ ua.off_promotion_alert ? '上游活动已失效' : (ua.upstream_alert_reason || ('上游现价 ¥' + ua.upstream_live_price)) }}
+                  </div>
+                </div>
+                <button
+                  class="btn btn-soft btn-xs"
+                  style="flex-shrink: 0;"
+                  @click="openItemActionSheet(ua)"
+                >操作</button>
+                <button
+                  v-if="activeChannel.capabilities && activeChannel.capabilities.auto_downshelf"
+                  class="btn btn-danger-soft btn-xs"
+                  style="flex-shrink: 0;"
+                  :disabled="isItemDownshelving(ua.item_id)"
+                  @click="confirmDownshelf(ua.item_id, ua.title)"
+                >{{ isItemDownshelving(ua.item_id) ? '下架中' : '⬇️ 下架' }}</button>
+              </div>
+            </div>
           </div>
 
           <div v-if="!activeChannel.bound && sellingData.online_items.length === 0 && (sellingData.sold_items || []).length === 0 && sellingData.abnormal_items.length === 0 && (sellingData.downshelf_items || []).length === 0" class="empty-state">
@@ -1546,6 +1636,15 @@
             <div class="filter-chips">
               <button class="btn btn-xs" :class="sellingFilter === 'online' ? 'btn-dark' : 'btn-soft'" @click="sellingFilter = 'online'">
                 在售 ({{ sellingData.online_count || sellingData.online_items.length || 0 }})
+              </button>
+              <button
+                v-if="upstreamAlertOnlineItems.length > 0 || sellingFilter === 'upstream_alert'"
+                class="btn btn-xs"
+                :class="sellingFilter === 'upstream_alert' ? 'btn-dark' : 'btn-soft'"
+                style="color: var(--red);"
+                @click="sellingFilter = 'upstream_alert'"
+              >
+                ⚠️ 倒挂/失效 ({{ upstreamAlertOnlineItems.length }})
               </button>
               <button
                 class="btn btn-xs"
@@ -1636,9 +1735,14 @@
                   <button
                     class="btn btn-sm"
                     :class="pf.fulfillment_todo === 'needs_pdd_order' || pf.fulfillment_todo === 'fulfillment_paused' ? 'btn-primary' : 'btn-soft'"
-                    style="flex: 1.5;"
+                    style="flex: 1.4;"
                     @click="openPendingPddChat(pf)"
                   >{{ pf.fulfillment_todo === 'needs_pdd_order' ? '🛒 绑定拼多多单号' : (pf.fulfillment_todo === 'fulfillment_paused' ? '🔧 去处理发货异常' : '💬 查看买家订单') }}</button>
+                  <button
+                    class="btn btn-soft btn-sm"
+                    :disabled="pddFulfillBusyOrderId && pddFulfillBusyOrderId === (pf.pending_pdd_order_id || pf.item_id)"
+                    @click="ignorePendingPdd(pf)"
+                  >🙈 无需代拍</button>
                   <a v-if="pf.item_url" class="btn btn-blue-soft btn-sm" :href="pf.item_url" target="_blank" rel="noopener">🔗 帖子</a>
                   <button class="btn btn-soft btn-sm btn-icon-more" title="更多操作" @click="openItemActionSheet(pf)">⋯</button>
                 </div>
@@ -1806,10 +1910,10 @@
               </div>
             </template>
 
-            <!-- 正常在售 & 有咨询（共用统一卡片视图） -->
+            <!-- 正常在售 / 有咨询 / 倒挂失效（共用统一卡片视图） -->
             <template v-else>
               <div
-                v-for="on in (sellingFilter === 'has_msg' ? hasMsgSellingItems : sellingData.online_items)"
+                v-for="on in visibleOnlineItems"
                 :key="'on_' + on.item_id"
                 class="card"
                 :class="{ 'card-alert': on.off_promotion_alert || on.price_inverted_alert || on.link_mode === 'removed' || on.fulfillment_todo === 'needs_pdd_order' || on.fulfillment_todo === 'fulfillment_paused' }"
@@ -1910,11 +2014,11 @@
               </div>
 
               <div
-                v-if="(sellingFilter === 'has_msg' ? hasMsgSellingItems.length : sellingData.online_items.length) === 0"
+                v-if="visibleOnlineItems.length === 0"
                 class="empty-state"
               >
-                <p>{{ sellingFilter === 'has_msg' ? '暂无收到买家咨询或复盘记录的在售商品' : ('当前' + activeChannel.name + '暂无在售商品') }}</p>
-                <button v-if="sellingFilter === 'has_msg'" class="btn btn-soft btn-sm" @click="sellingFilter = 'online'">查看全部在售</button>
+                <p>{{ sellingFilter === 'upstream_alert' ? '当前没有倒挂或失效的在售商品' : (sellingFilter === 'has_msg' ? '暂无收到买家咨询或复盘记录的在售商品' : ('当前' + activeChannel.name + '暂无在售商品')) }}</p>
+                <button v-if="sellingFilter === 'has_msg' || sellingFilter === 'upstream_alert'" class="btn btn-soft btn-sm" @click="sellingFilter = 'online'">查看全部在售</button>
                 <button v-else class="btn btn-soft btn-sm" :disabled="isChannelSyncing" @click="syncActiveChannel()">刷新同步</button>
               </div>
             </template>
@@ -2511,8 +2615,21 @@
           </template>
         </template>
 
-        <div v-if="reconcileModal.preview.skipped_off_promotion.length > 0" style="font-size: 12px; color: var(--amber);">
-          ⚠️ 另有 {{ reconcileModal.preview.skipped_off_promotion.length }} 件选品因上游失效或涨价倒挂，本次不会新上架
+        <div v-if="reconcileModal.preview.skipped_off_promotion.length > 0" style="display: flex; flex-direction: column; gap: 6px;">
+          <div style="font-size: 12px; color: var(--amber); font-weight: 600;">
+            ⚠️ 另有 {{ reconcileModal.preview.skipped_off_promotion.length }} 件选品因上游失效或涨价倒挂，本次不会新上架：
+          </div>
+          <div
+            v-for="sk in reconcileModal.preview.skipped_off_promotion"
+            :key="'skip_' + sk.listing_id"
+            style="display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 10px; border: 1px solid #fedf89; background: #fffaeb; font-size: 12px;"
+          >
+            <img :src="sk.pic_url || ''" style="width: 34px; height: 34px; border-radius: 6px; object-fit: cover; background: #eee; flex-shrink: 0;" alt="" />
+            <div style="flex: 1; min-width: 0;">
+              <div style="font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{ sk.title }}</div>
+              <div style="color: var(--red); font-size: 11px;">售价 ¥{{ sk.price }} · {{ sk.reason }}</div>
+            </div>
+          </div>
         </div>
 
         <button
@@ -2851,6 +2968,11 @@
           @click="toggleListingAutoRepublish(itemActionSheet.item)"
         >🔄 售罄自动补架：{{ itemActionSheet.item.listing_auto_republish_enabled !== false ? '开启中（点此排除）' : '已暂停（点此恢复）' }}</button>
         <button
+          v-if="itemActionSheet.item.fulfillment_todo === 'needs_pdd_order' || itemActionSheet.item.fulfillment_todo === 'unpaid_order' || itemActionSheet.item.fulfillment_todo === 'fulfillment_paused'"
+          class="btn btn-soft action-sheet-btn"
+          @click="closeItemActionSheet(); ignorePendingPdd(itemActionSheet.item)"
+        >🙈 无需拼多多代拍（忽略绑单提醒）</button>
+        <button
           v-if="itemActionSheet.item.status === 'online' && activeChannel.capabilities && activeChannel.capabilities.auto_downshelf"
           class="btn btn-danger-soft action-sheet-btn"
           :disabled="isItemDownshelving(itemActionSheet.item.item_id)"
@@ -2994,10 +3116,28 @@
       </div>
 
       <div
-        v-if="activeChatConv && activeChatConv.trade_info && activeChatConv.trade_info.verified && activeChatConv.trade_info.has_order && activeChatConv.trade_info.order_id && (activeChatFulfillment || activeChatConv.trade_info.trade_state === 'paid_to_ship')"
+        v-if="activeChatConv && (activeChatFulfillment || (activeChatConv.trade_info && activeChatConv.trade_info.verified && activeChatConv.trade_info.has_order && activeChatConv.trade_info.order_id && activeChatConv.trade_info.trade_state === 'paid_to_ship'))"
         class="pdd-fulfill-bar"
       >
-        <template v-if="activeChatFulfillment">
+        <template v-if="activeChatFulfillment && activeChatFulfillment.state === 'ignored'">
+          <div class="pdd-fulfill-top">
+            <div style="display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap;">
+              <span style="font-weight: 700; color: var(--sub);">🙈 已设为无需拼多多代拍</span>
+              <span class="pill pill-gray">已忽略</span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-soft btn-sm"
+              style="padding: 2px 8px; font-size: 11px; flex-shrink: 0;"
+              :disabled="pddFulfillBusyOrderId === (activeChatFulfillment.xianyu_order_id || (chatDrawer.item && chatDrawer.item.item_id))"
+              @click="unbindFulfillment(activeChatFulfillment)"
+            >恢复绑单提醒</button>
+          </div>
+          <div style="font-size: 11px; color: var(--muted); line-height: 1.4;">
+            已不再提示拼多多代拍绑单；如改走拼多多代拍，可点右上角「恢复绑单提醒」。
+          </div>
+        </template>
+        <template v-else-if="activeChatFulfillment">
           <div class="pdd-fulfill-top">
             <div style="display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap;">
               <span style="font-weight: 700; color: var(--ink);">代拍自动发货</span>
@@ -3050,16 +3190,41 @@
             <span v-if="activeChatFulfillment.last_checked_at" style="color: var(--muted);"> · 查于 {{ formatTime(activeChatFulfillment.last_checked_at) }}</span>
           </div>
         </template>
-        <template v-else>
+        <template v-else-if="isNonPddLinkedItem(chatDrawer.item) && !showManualPddBindInChat">
           <div class="pdd-fulfill-top">
-            <span style="font-weight: 700; color: var(--ink);">绑定拼多多单号自动发货</span>
+            <span style="font-weight: 700; color: var(--ink);">
+              🛒 非拼多多货源（{{ platformLabel(chatDrawer.item.linked_platform) }}）
+            </span>
             <button
-              v-if="!pddBuyer.bound"
               type="button"
               class="btn btn-soft btn-sm"
               style="padding: 2px 8px; font-size: 11px;"
-              @click="closeItemChat(); openMeTab();"
-            >去绑定拼多多账号 ›</button>
+              @click="showManualPddBindInChat = true"
+            >仍需绑拼多多单 ›</button>
+          </div>
+          <div style="font-size: 11px; color: var(--sub); line-height: 1.4;">
+            该商品来源于{{ platformLabel(chatDrawer.item.linked_platform) }}，无需强制绑定拼多多单号，请在对应平台下单后于闲鱼手工发货。
+          </div>
+        </template>
+        <template v-else>
+          <div class="pdd-fulfill-top">
+            <span style="font-weight: 700; color: var(--ink);">绑定拼多多单号自动发货</span>
+            <div style="display: flex; gap: 6px; align-items: center; flex-shrink: 0;">
+              <button
+                type="button"
+                class="btn btn-soft btn-sm"
+                style="padding: 2px 8px; font-size: 11px;"
+                :disabled="pddFulfillBusyOrderId === (activeChatConv.trade_info.order_id || (chatDrawer.item && chatDrawer.item.item_id))"
+                @click="ignoreCurrentChatFulfillment"
+              >🙈 无需代拍/忽略</button>
+              <button
+                v-if="!pddBuyer.bound"
+                type="button"
+                class="btn btn-soft btn-sm"
+                style="padding: 2px 8px; font-size: 11px;"
+                @click="closeItemChat(); openMeTab();"
+              >去绑定拼多多账号 ›</button>
+            </div>
           </div>
           <div class="pdd-fulfill-input-row">
             <input
