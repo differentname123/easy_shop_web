@@ -19,7 +19,7 @@ from .config import WORKBENCH_DIR, WorkbenchConfig, load_config
 from .copy_templates import DEFAULT_TEMPLATE_ID, DEFAULT_TEMPLATE_IDS, list_copy_templates
 from .im_service import ChannelIMService
 from .job_runner import ChannelJobRunner
-from .pdd_buyer import PddBuyerService, create_pdd_buyer_router
+from .pdd_buyer import PddBuyerService, PddFulfillmentService, create_pdd_buyer_router
 from .repo import WorkbenchRepository
 from .service import WorkbenchService
 
@@ -78,6 +78,7 @@ class DownshelfRequest(BaseModel):
 
 class ReconcilePreviewRequest(BaseModel):
     refresh: bool = False
+    scan_upstream: bool = False
 
 
 class ReconcileApplyRequest(BaseModel):
@@ -115,6 +116,7 @@ def create_app(
     job_runner: Optional[ChannelJobRunner] = None,
     im_service: Optional[ChannelIMService] = None,
     pdd_buyer_service: Optional[PddBuyerService] = None,
+    pdd_fulfillment_service: Optional[PddFulfillmentService] = None,
 ) -> FastAPI:
     cfg = config or load_config()
     registry = channel_registry or build_default_channel_registry(cfg)
@@ -124,6 +126,7 @@ def create_app(
         "job_runner": job_runner,
         "im_service": im_service,
         "pdd_buyer_service": pdd_buyer_service,
+        "pdd_fulfillment_service": pdd_fulfillment_service,
         "repo": None,
         "close_db": None,
     }
@@ -132,10 +135,19 @@ def create_app(
         cs = state.get("channel_service")
         jr = state.get("job_runner")
         ims = state.get("im_service")
+        psvc = state.get("pdd_buyer_service")
+        pfs = state.get("pdd_fulfillment_service")
         if cs is not None and jr is not None:
             cs.set_auto_republish_trigger(jr.trigger_auto_republish)
         if ims is not None and jr is not None:
             ims.set_auto_republish_trigger(jr.trigger_auto_republish)
+        if pfs is not None and ims is not None:
+            pfs.set_channel_hooks(
+                get_conv_context_fn=ims.get_conversation_trade_context,
+                ship_order_fn=ims.ship_conversation_order,
+            )
+        if pfs is not None and psvc is not None:
+            psvc.add_on_bound_listener(pfs.resume_pdd_offline_for)
 
     if db is not None:
         repo = WorkbenchRepository(db)
@@ -151,6 +163,8 @@ def create_app(
             state["im_service"] = ChannelIMService(repo, registry)
         if state["pdd_buyer_service"] is None:
             state["pdd_buyer_service"] = PddBuyerService(db, cfg.data_dir / "pdd_buyer_profiles")
+        if state["pdd_fulfillment_service"] is None:
+            state["pdd_fulfillment_service"] = PddFulfillmentService(db, state["pdd_buyer_service"])
         _wire_runtime_links()
         state["job_runner"].recover_stale_jobs()
 
@@ -162,6 +176,7 @@ def create_app(
             or state["job_runner"] is None
             or state["im_service"] is None
             or state["pdd_buyer_service"] is None
+            or state["pdd_fulfillment_service"] is None
         ):
             repo = state.get("repo")
             if repo is None:
@@ -180,6 +195,8 @@ def create_app(
                 state["im_service"] = ChannelIMService(repo, registry)
             if state["pdd_buyer_service"] is None:
                 state["pdd_buyer_service"] = PddBuyerService(repo.db, cfg.data_dir / "pdd_buyer_profiles")
+            if state["pdd_fulfillment_service"] is None:
+                state["pdd_fulfillment_service"] = PddFulfillmentService(repo.db, state["pdd_buyer_service"])
             _wire_runtime_links()
             state["job_runner"].recover_stale_jobs()
         im_obj = state.get("im_service")
@@ -188,9 +205,21 @@ def create_app(
                 im_obj.start_all_bound_accounts()
             except Exception:
                 pass
+        pfs_obj = state.get("pdd_fulfillment_service")
+        if pfs_obj is not None:
+            try:
+                pfs_obj.start()
+            except Exception:
+                pass
         try:
             yield
         finally:
+            pfs_end = state.get("pdd_fulfillment_service")
+            if pfs_end is not None:
+                try:
+                    pfs_end.shutdown()
+                except Exception:
+                    pass
             im_obj_end = state.get("im_service")
             if im_obj_end is not None:
                 try:
@@ -261,10 +290,16 @@ def create_app(
             raise HTTPException(status_code=503, detail="拼多多账号服务尚未就绪")
         return psvc
 
+    def _pdd_fulfill_svc() -> PddFulfillmentService:
+        pfs = state.get("pdd_fulfillment_service")
+        if pfs is None:
+            raise HTTPException(status_code=503, detail="拼多多自动发货服务尚未就绪")
+        return pfs
+
     def _uid(request: Request) -> str:
         return require_current_username(request, cfg.auth_secret)
 
-    app.include_router(create_pdd_buyer_router(_pdd_svc, _uid))
+    app.include_router(create_pdd_buyer_router(_pdd_svc, _uid, get_fulfillment_service=_pdd_fulfill_svc))
 
     # =========================================================================
     # 一、账号登录与主站收藏绑定
@@ -380,6 +415,11 @@ def create_app(
     def get_item_detail(listing_id: str, request: Request):
         username = _uid(request)
         return {"status": "success", "data": _svc().get_item_detail(username, listing_id)}
+
+    @app.get("/api/items/{listing_id}/history")
+    def get_item_history(listing_id: str, request: Request):
+        username = _uid(request)
+        return {"status": "success", "data": _ch_svc().get_listing_history(username, listing_id)}
 
     @app.patch("/api/items/{listing_id}")
     def update_item(listing_id: str, req: ItemUpdateRequest, request: Request):
@@ -604,6 +644,12 @@ def create_app(
         data = _ch_svc().link_selling_item(username, channel, external_item_id, req.listing_id)
         return {"status": "success", "data": data}
 
+    @app.post("/api/channels/{channel}/selling/{external_item_id}/retry-republish", status_code=202)
+    def retry_selling_item_republish(channel: str, external_item_id: str, request: Request):
+        username = _uid(request)
+        data = _job_runner().retry_auto_republish(username, channel, external_item_id)
+        return {"status": "success", "data": data}
+
     @app.post("/api/channels/{channel}/publish", status_code=202)
     def publish_channel_item(channel: str, req: PublishRequest, request: Request):
         username = _uid(request)
@@ -624,7 +670,16 @@ def create_app(
     ):
         username = _uid(request)
         refresh = bool(req.refresh) if req is not None else False
-        return {"status": "success", "data": _ch_svc().preview_reconcile(username, channel, refresh=refresh)}
+        scan_upstream = bool(req.scan_upstream) if req is not None else False
+        return {
+            "status": "success",
+            "data": _ch_svc().preview_reconcile(
+                username,
+                channel,
+                refresh=refresh,
+                scan_upstream=scan_upstream,
+            ),
+        }
 
     @app.post("/api/channels/{channel}/reconcile/apply", status_code=202)
     def apply_channel_reconcile(channel: str, req: ReconcileApplyRequest, request: Request):

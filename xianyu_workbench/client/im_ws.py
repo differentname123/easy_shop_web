@@ -59,6 +59,9 @@ GOOFISH_IM_IMAGE_UPLOAD_URL = (
     "?floderId=0&appkey=xy_chat&_input_charset=utf-8"
 )
 GOOFISH_HEADINFO_MTOP_URL = "https://h5api.m.goofish.com/h5/mtop.idle.trade.pc.message.headinfo/1.0/"
+GOOFISH_CONSIGN_RENDER_URL = "https://h5api.m.goofish.com/h5/mtop.taobao.idle.logistic.consign.render/1.0/"
+GOOFISH_GUESS_MAILNO_URL = "https://h5api.m.goofish.com/h5/mtop.cainiao.tdtradebusiness.guess.mailno/1.0/"
+GOOFISH_CONSIGN_OFFLINE_URL = "https://h5api.m.goofish.com/h5/mtop.taobao.idle.logistic.consign.offline/1.0/"
 GOOFISH_H5_APP_KEY = "34839810"
 DEFAULT_IM_APP_KEY = "444e9908a51d1cb236a27862abc769c9"
 DEFAULT_MAX_UINT64_CURSOR = 9007199254740991
@@ -633,6 +636,119 @@ def parse_trade_headinfo(data: Any) -> Dict[str, Any]:
     }
 
 
+def _call_goofish_mtop(
+    api_name: str,
+    url: str,
+    req_data: Dict[str, Any],
+    *,
+    cookies: Optional[Dict[str, str]],
+    desktop_ua: str = "",
+    method: str = "GET",
+    origin: str = "https://www.goofish.com",
+    referer: str = "https://www.goofish.com/im",
+    err_prefix: str = "MTOP",
+    err_label: str = "接口",
+    include_session_option: bool = False,
+    timeout_sec: float = 10.0,
+) -> Dict[str, Any]:
+    """共享闲鱼 MTOP HTTP 签名请求、_m_h5_tk 刷新重试与 Fail-Closed 异常分类器。"""
+    if not cookies:
+        return {"ok": False, "auth_expired": True, "error_code": "NO_MTOP_COOKIE", "message": "查询凭证未就绪"}
+
+    cookie_jar = dict(cookies)
+    ua = desktop_ua or _resolve_desktop_user_agent()
+    data_str = json.dumps(req_data, separators=(",", ":"), ensure_ascii=False)
+    headers = {
+        "Accept": "application/json",
+        "Origin": origin,
+        "Referer": referer,
+        "User-Agent": ua,
+    }
+    upper_method = str(method or "GET").strip().upper()
+
+    for attempt in range(2):
+        h5_tk = str(cookie_jar.get("_m_h5_tk") or "").strip()
+        token = h5_tk.split("_", 1)[0] if h5_tk else ""
+        t_ms = str(int(time.time() * 1000))
+        sign = hashlib.md5(f"{token}&{t_ms}&{GOOFISH_H5_APP_KEY}&{data_str}".encode("utf-8")).hexdigest()
+        params: Dict[str, str] = {
+            "jsv": "2.7.2",
+            "appKey": GOOFISH_H5_APP_KEY,
+            "t": t_ms,
+            "sign": sign,
+            "v": "1.0",
+            "type": "originaljson",
+            "dataType": "json",
+            "timeout": "15000",
+            "api": api_name,
+        }
+        if include_session_option:
+            params["sessionOption"] = "AutoLoginOnly"
+
+        try:
+            if upper_method == "POST":
+                resp = requests.post(
+                    url,
+                    params=params,
+                    data={"data": data_str},
+                    cookies=cookie_jar,
+                    headers=headers,
+                    timeout=timeout_sec,
+                )
+            else:
+                params["data"] = data_str
+                resp = requests.get(
+                    url,
+                    params=params,
+                    cookies=cookie_jar,
+                    headers=headers,
+                    timeout=timeout_sec,
+                )
+            for ck_name in ("_m_h5_tk", "_m_h5_tk_enc"):
+                ck_val = resp.cookies.get(ck_name)
+                if ck_val:
+                    cookie_jar[ck_name] = ck_val
+            body = resp.json()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error_code": f"{err_prefix}_NETWORK_ERROR",
+                "message": f"{err_label}请求异常: {exc}",
+            }
+
+        if not isinstance(body, dict):
+            return {
+                "ok": False,
+                "error_code": f"{err_prefix}_INVALID_BODY",
+                "message": f"{err_label}响应格式异常",
+            }
+
+        ret_str = " | ".join(str(x) for x in (body.get("ret") or []))
+        if "SUCCESS" in ret_str and isinstance(body.get("data"), dict):
+            return {"ok": True, "body": body, "updated_cookies": cookie_jar}
+
+        if attempt == 0 and any(k in ret_str for k in ("TOKEN_EXPIRED", "TOKEN_EMPTY")) and resp.cookies.get("_m_h5_tk"):
+            continue
+
+        auth_exp = any(
+            k in ret_str
+            for k in ("SESSION_EXPIRED", "FAIL_SYS_USER_VALIDATE", "RGV587", "TOKEN_EXPIRED", "TOKEN_EMPTY")
+        )
+        return {
+            "ok": False,
+            "auth_expired": auth_exp,
+            "error_code": f"{err_prefix}_API_ERROR",
+            "message": ret_str or f"{err_label}返回失败",
+        }
+
+    return {
+        "ok": False,
+        "auth_expired": True,
+        "error_code": f"{err_prefix}_TOKEN_RETRY_FAILED",
+        "message": f"{err_label}令牌重试失败",
+    }
+
+
 def fetch_im_trade_headinfo(
     item_id: str,
     cid: str,
@@ -646,79 +762,218 @@ def fetch_im_trade_headinfo(
     clean_sid = _strip_domain(cid)
     if not clean_item or not clean_sid:
         return {"ok": False, "error_code": "INVALID_TRADE_QUERY", "message": "缺少商品或会话 ID"}
-    if not cookies:
-        return {"ok": False, "auth_expired": True, "error_code": "NO_MTOP_COOKIE", "message": "查询凭证未就绪"}
-
-    cookie_jar = dict(cookies)
-    ua = desktop_ua or _resolve_desktop_user_agent()
     req_data: Dict[str, Any] = {
         "itemId": int(clean_item) if clean_item.isdigit() else clean_item,
         "sessionId": int(clean_sid) if clean_sid.isdigit() else clean_sid,
         "sessionType": 1,
     }
-    data_str = json.dumps(req_data, separators=(",", ":"), ensure_ascii=False)
-    headers = {
-        "Accept": "application/json",
-        "Origin": "https://www.goofish.com",
-        "Referer": "https://www.goofish.com/im",
-        "User-Agent": ua,
-    }
+    res = _call_goofish_mtop(
+        "mtop.idle.trade.pc.message.headinfo",
+        GOOFISH_HEADINFO_MTOP_URL,
+        req_data,
+        cookies=cookies,
+        desktop_ua=desktop_ua,
+        method="GET",
+        origin="https://www.goofish.com",
+        referer="https://www.goofish.com/im",
+        err_prefix="HEADINFO",
+        err_label="订单状态核验",
+        include_session_option=True,
+        timeout_sec=timeout_sec,
+    )
+    if not res.get("ok"):
+        return res
+    parsed = parse_trade_headinfo(res["body"]["data"])
+    parsed["checked_at"] = _now_utc()
+    return {"ok": True, "trade_info": parsed, "updated_cookies": res["updated_cookies"]}
 
-    for attempt in range(2):
-        h5_tk = str(cookie_jar.get("_m_h5_tk") or "").strip()
-        token = h5_tk.split("_", 1)[0] if h5_tk else ""
-        t_ms = str(int(time.time() * 1000))
-        sign = hashlib.md5(f"{token}&{t_ms}&{GOOFISH_H5_APP_KEY}&{data_str}".encode("utf-8")).hexdigest()
-        params = {
-            "jsv": "2.7.2",
-            "appKey": GOOFISH_H5_APP_KEY,
-            "t": t_ms,
-            "sign": sign,
-            "v": "1.0",
-            "type": "originaljson",
-            "dataType": "json",
-            "timeout": "15000",
-            "api": "mtop.idle.trade.pc.message.headinfo",
-            "sessionOption": "AutoLoginOnly",
-            "data": data_str,
-        }
-        try:
-            resp = requests.get(
-                GOOFISH_HEADINFO_MTOP_URL,
-                params=params,
-                cookies=cookie_jar,
-                headers=headers,
-                timeout=timeout_sec,
-            )
-            for ck_name in ("_m_h5_tk", "_m_h5_tk_enc"):
-                ck_val = resp.cookies.get(ck_name)
-                if ck_val:
-                    cookie_jar[ck_name] = ck_val
-            body = resp.json()
-        except Exception as exc:
-            return {"ok": False, "error_code": "HEADINFO_NETWORK_ERROR", "message": f"订单状态核验请求异常: {exc}"}
 
-        if not isinstance(body, dict):
-            return {"ok": False, "error_code": "HEADINFO_INVALID_BODY", "message": "订单接口响应格式异常"}
+_COURIER_FAMILY_TOKENS: Tuple[Tuple[str, ...], ...] = (
+    ("邮政", "ems", "中国邮政"),
+    ("中通", "zto"),
+    ("圆通", "yto"),
+    ("申通", "sto"),
+    ("韵达", "yunda"),
+    ("极兔", "百世", "j&t", "htky"),
+    ("顺丰", "sf"),
+    ("德邦", "deppon"),
+    ("京东", "jd"),
+    ("丹鸟", "菜鸟"),
+)
 
-        ret_str = " | ".join(str(x) for x in (body.get("ret") or []))
-        if "SUCCESS" in ret_str and isinstance(body.get("data"), dict):
-            parsed = parse_trade_headinfo(body["data"])
-            parsed["checked_at"] = _now_utc()
-            return {"ok": True, "trade_info": parsed, "updated_cookies": cookie_jar}
 
-        if attempt == 0 and any(k in ret_str for k in ("TOKEN_EXPIRED", "TOKEN_EMPTY")) and resp.cookies.get("_m_h5_tk"):
-            continue
+def _normalize_courier_text(name: str) -> str:
+    s = str(name or "").strip().lower()
+    for pat in ("有限公司", "集团", "股份", "电商标快", "标准快递", "快递包裹", "快递", "速递", "速运", "快运", "物流", "中国", " "):
+        s = s.replace(pat, "")
+    return s
 
-        auth_exp = any(k in ret_str for k in ("SESSION_EXPIRED", "FAIL_SYS_USER_VALIDATE", "RGV587", "TOKEN_EXPIRED", "TOKEN_EMPTY"))
+
+def match_courier_names(expected_name: str, candidate_name: str) -> bool:
+    """比对上下游快递公司名称是否同源；任一为空返回 True 以便采用菜鸟识别权威结果。"""
+    exp = str(expected_name or "").strip()
+    cand = str(candidate_name or "").strip()
+    if not exp or not cand:
+        return True
+    exp_low, cand_low = exp.lower(), cand.lower()
+    exp_fam = next((idx for idx, fam in enumerate(_COURIER_FAMILY_TOKENS) if any(k in exp_low for k in fam)), None)
+    cand_fam = next((idx for idx, fam in enumerate(_COURIER_FAMILY_TOKENS) if any(k in cand_low for k in fam)), None)
+    if exp_fam is not None or cand_fam is not None:
+        return exp_fam == cand_fam
+    n1, n2 = _normalize_courier_text(exp), _normalize_courier_text(cand)
+    return not n1 or not n2 or n1 in n2 or n2 in n1
+
+
+def fetch_consign_render(
+    order_id: str,
+    *,
+    cookies: Optional[Dict[str, str]] = None,
+    desktop_ua: str = "",
+    timeout_sec: float = 10.0,
+) -> Dict[str, Any]:
+    """查询闲鱼订单发货配置（退货寄件 `addressId` 与是否允许 `OFFLINE_CONSIGN` 自填运单号）。"""
+    clean_oid = str(order_id or "").strip()
+    if not clean_oid:
+        return {"ok": False, "error_code": "INVALID_ORDER_ID", "message": "缺少闲鱼订单号"}
+    res = _call_goofish_mtop(
+        "mtop.taobao.idle.logistic.consign.render",
+        GOOFISH_CONSIGN_RENDER_URL,
+        {"orderId": clean_oid, "pageSource": "idleDelivery"},
+        cookies=cookies,
+        desktop_ua=desktop_ua,
+        method="POST",
+        origin="https://h5.m.goofish.com",
+        referer="https://h5.m.goofish.com/",
+        err_prefix="CONSIGN_RENDER",
+        err_label="闲鱼发货页配置查询",
+        timeout_sec=timeout_sec,
+    )
+    if not res.get("ok"):
+        return res
+    inner = (res["body"].get("data") or {}).get("data")
+    if not isinstance(inner, dict):
+        return {"ok": False, "error_code": "CONSIGN_RENDER_EMPTY", "message": "闲鱼发货配置返回为空"}
+    types = [str(x or "").strip() for x in (inner.get("idleLogisticTypes") or []) if str(x or "").strip()]
+    if types and "OFFLINE_CONSIGN" not in types:
         return {
             "ok": False,
-            "auth_expired": auth_exp,
-            "error_code": "HEADINFO_API_ERROR",
-            "message": ret_str or "订单核验返回失败",
+            "error_code": "OFFLINE_CONSIGN_UNSUPPORTED",
+            "message": f"该闲鱼订单不支持自行填写快递单号发货（支持类型: {','.join(types)}）",
         }
+    sender = inner.get("senderAddressInfo") if isinstance(inner.get("senderAddressInfo"), dict) else {}
+    addr_id = str(sender.get("addressId") or "").strip()
+    if not addr_id or addr_id == "0":
+        return {
+            "ok": False,
+            "error_code": "NO_SENDER_ADDRESS",
+            "message": "请先在闲鱼配置至少一个默认退货寄件地址，否则无法提交线下发货",
+        }
+    return {
+        "ok": True,
+        "address_id": addr_id,
+        "idle_logistic_types": types,
+        "updated_cookies": res["updated_cookies"],
+    }
 
-    return {"ok": False, "auth_expired": True, "error_code": "HEADINFO_TOKEN_RETRY_FAILED", "message": "订单核验令牌重试失败"}
+
+def guess_mailno_company(
+    mail_no: str,
+    *,
+    cookies: Optional[Dict[str, str]] = None,
+    desktop_ua: str = "",
+    timeout_sec: float = 10.0,
+) -> Dict[str, Any]:
+    """调用闲鱼菜鸟单号识别接口 `mtop.cainiao.tdtradebusiness.guess.mailno` 解析标准快递编码。"""
+    clean_no = str(mail_no or "").strip()
+    if not clean_no:
+        return {"ok": False, "error_code": "EMPTY_MAILNO", "message": "快递单号为空"}
+    res = _call_goofish_mtop(
+        "mtop.cainiao.tdtradebusiness.guess.mailno",
+        GOOFISH_GUESS_MAILNO_URL,
+        {"mailNo": clean_no},
+        cookies=cookies,
+        desktop_ua=desktop_ua,
+        method="GET",
+        origin="https://h5.m.goofish.com",
+        referer="https://h5.m.goofish.com/",
+        err_prefix="GUESS_MAILNO",
+        err_label="快递单号识别",
+        timeout_sec=timeout_sec,
+    )
+    if not res.get("ok"):
+        return res
+    data = res["body"].get("data") if isinstance(res["body"].get("data"), dict) else {}
+    cp_code = str(data.get("cpCode") or "").strip()
+    cp_name = str(data.get("cpName") or "").strip()
+    brand_code = str(data.get("brandCode") or cp_code).strip()
+    if not cp_code:
+        return {
+            "ok": False,
+            "error_code": "COURIER_UNRECOGNIZED",
+            "message": f"无法根据运单号 {clean_no} 自动识别快递公司，已暂停等待人工处理",
+        }
+    return {
+        "ok": True,
+        "cp_code": cp_code,
+        "brand_code": brand_code,
+        "cp_name": cp_name,
+        "updated_cookies": res["updated_cookies"],
+    }
+
+
+def submit_offline_consign(
+    order_id: str,
+    *,
+    mail_no: str,
+    cp_code: str,
+    brand_code: str,
+    address_id: str,
+    cookies: Optional[Dict[str, str]] = None,
+    desktop_ua: str = "",
+    timeout_sec: float = 12.0,
+) -> Dict[str, Any]:
+    """调用闲鱼 `mtop.taobao.idle.logistic.consign.offline` 提交线下快递单号完成发货。"""
+    clean_oid = str(order_id or "").strip()
+    clean_no = str(mail_no or "").strip()
+    clean_cp = str(cp_code or "").strip()
+    clean_addr = str(address_id or "").strip()
+    clean_brand = str(brand_code or clean_cp).strip()
+    if not (clean_oid and clean_no and clean_cp and clean_addr):
+        return {"ok": False, "error_code": "INVALID_CONSIGN_PARAMS", "message": "闲鱼发货缺少必要参数"}
+
+    res = _call_goofish_mtop(
+        "mtop.taobao.idle.logistic.consign.offline",
+        GOOFISH_CONSIGN_OFFLINE_URL,
+        {
+            "orderId": clean_oid,
+            "mailNo": clean_no,
+            "cpCode": clean_cp,
+            "addressId": clean_addr,
+            "brandCode": clean_brand,
+        },
+        cookies=cookies,
+        desktop_ua=desktop_ua,
+        method="POST",
+        origin="https://h5.m.goofish.com",
+        referer="https://h5.m.goofish.com/",
+        err_prefix="CONSIGN_OFFLINE",
+        err_label="闲鱼提交发货",
+        timeout_sec=timeout_sec,
+    )
+    if not res.get("ok"):
+        return res
+    inner = (res["body"].get("data") or {}).get("data")
+    if isinstance(inner, dict) and inner.get("orderId"):
+        return {
+            "ok": True,
+            "order_id": str(inner["orderId"]),
+            "updated_cookies": res["updated_cookies"],
+        }
+    return {
+        "ok": True,
+        "order_id": clean_oid,
+        "updated_cookies": res["updated_cookies"],
+    }
 
 
 def mint_im_credentials(
@@ -848,6 +1103,7 @@ class _AccountRuntime:
     channel: str
     on_conversations: Callable[[str, List[Dict[str, Any]]], None]
     on_state_change: Callable[[str, Dict[str, Any]], None]
+    on_maintenance_tick: Optional[Callable[[str], None]] = None
 
     state: str = "stopped"  # stopped | recovering | online | attention | paused_risk | offline
     message: str = "尚未启动"
@@ -880,11 +1136,15 @@ class XianyuIMHub:
         ws_connect_fn: Callable[[Dict[str, str]], Any] = _connect_goofish_ws,
         upload_image_fn: Callable[..., Dict[str, Any]] = upload_im_image,
         headinfo_fn: Callable[..., Dict[str, Any]] = fetch_im_trade_headinfo,
+        consign_render_fn: Callable[..., Dict[str, Any]] = fetch_consign_render,
+        guess_mailno_fn: Callable[..., Dict[str, Any]] = guess_mailno_company,
+        consign_offline_fn: Callable[..., Dict[str, Any]] = submit_offline_consign,
         heartbeat_interval_sec: float = 20.0,
         heartbeat_timeout_sec: float = 10.0,
         delta_sync_interval_sec: float = 120.0,
         token_refresh_interval_sec: float = 14 * 3600.0,
         max_recovering_sec: float = 180.0,
+        slow_recover_interval_sec: float = 180.0,
         send_delay_range: Tuple[float, float] = (0.0, 0.0),
         min_send_interval_sec: float = 0.8,
         max_sends_per_minute: int = 15,
@@ -893,11 +1153,15 @@ class XianyuIMHub:
         self._ws_connect_fn = ws_connect_fn
         self._upload_image_fn = upload_image_fn
         self._headinfo_fn = headinfo_fn
+        self._consign_render_fn = consign_render_fn
+        self._guess_mailno_fn = guess_mailno_fn
+        self._consign_offline_fn = consign_offline_fn
         self._heartbeat_interval_sec = max(1.0, float(heartbeat_interval_sec))
         self._heartbeat_timeout_sec = max(1.0, float(heartbeat_timeout_sec))
         self._delta_sync_interval_sec = max(5.0, float(delta_sync_interval_sec))
         self._token_refresh_interval_sec = max(60.0, float(token_refresh_interval_sec))
-        self._max_recovering_sec = max(5.0, float(max_recovering_sec))
+        self._max_recovering_sec = max(1.0, float(max_recovering_sec))
+        self._slow_recover_interval_sec = max(0.0, float(slow_recover_interval_sec))
         lo, hi = send_delay_range
         self._send_delay_range = (max(0.0, float(lo)), max(0.0, float(hi)))
         self._min_send_interval_sec = max(0.0, float(min_send_interval_sec))
@@ -949,6 +1213,7 @@ class XianyuIMHub:
         channel: str,
         on_conversations: Callable[[str, List[Dict[str, Any]]], None],
         on_state_change: Callable[[str, Dict[str, Any]], None],
+        on_maintenance_tick: Optional[Callable[[str], None]] = None,
         force_refresh: bool = False,
     ) -> Dict[str, Any]:
         loop = self._ensure_loop()
@@ -960,6 +1225,7 @@ class XianyuIMHub:
                 channel=channel,
                 on_conversations=on_conversations,
                 on_state_change=on_state_change,
+                on_maintenance_tick=on_maintenance_tick,
                 force_refresh=force_refresh,
             ),
             loop,
@@ -1089,12 +1355,12 @@ class XianyuIMHub:
         )
         return fut.result(timeout=timeout_sec)
 
-    async def _async_query_trade_headinfo(
+    async def _async_call_mtop_with_refresh(
         self,
         rt: _AccountRuntime,
-        *,
-        item_id: str,
-        cid: str,
+        fn: Callable[..., Dict[str, Any]],
+        *args: Any,
+        **kwargs: Any,
     ) -> Dict[str, Any]:
         if rt.state in ("offline", "paused_risk"):
             return {"ok": False, "error_code": rt.error_code or "IM_NOT_ONLINE", "message": rt.message or "账号未在线"}
@@ -1102,30 +1368,154 @@ class XianyuIMHub:
         if not creds:
             ensured = await self._ensure_credentials(rt, force=False)
             if not ensured.get("ok"):
-                return {"ok": False, "error_code": str(ensured.get("error_code") or "CREDS_MISSING"), "message": str(ensured.get("message") or "凭证未就绪")}
+                return {
+                    "ok": False,
+                    "error_code": str(ensured.get("error_code") or "CREDS_MISSING"),
+                    "message": str(ensured.get("message") or "凭证未就绪"),
+                }
             creds = rt.credentials or {}
         cookies = dict(creds.get("cookies") or {})
         desktop_ua = str(creds.get("desktop_ua") or "")
-        res = await asyncio.to_thread(
-            self._headinfo_fn,
-            item_id,
-            cid,
-            cookies=cookies,
-            desktop_ua=desktop_ua,
-        )
+        res = await asyncio.to_thread(fn, *args, cookies=cookies, desktop_ua=desktop_ua, **kwargs)
         if not res.get("ok") and res.get("auth_expired"):
             refreshed = await self._ensure_credentials(rt, force=True)
             if refreshed.get("ok"):
                 res = await asyncio.to_thread(
-                    self._headinfo_fn,
-                    item_id,
-                    cid,
+                    fn,
+                    *args,
                     cookies=dict(refreshed.get("cookies") or {}),
                     desktop_ua=str(refreshed.get("desktop_ua") or ""),
+                    **kwargs,
                 )
         if res.get("ok") and isinstance(res.get("updated_cookies"), dict) and isinstance(rt.credentials, dict):
             rt.credentials["cookies"] = dict(res["updated_cookies"])
         return res
+
+    async def _async_query_trade_headinfo(
+        self,
+        rt: _AccountRuntime,
+        *,
+        item_id: str,
+        cid: str,
+    ) -> Dict[str, Any]:
+        return await self._async_call_mtop_with_refresh(rt, self._headinfo_fn, item_id, cid)
+
+    def consign_offline_order(
+        self,
+        account_key: str,
+        *,
+        item_id: str,
+        cid: str,
+        order_id: str,
+        mail_no: str,
+        expected_courier_name: str = "",
+        timeout_sec: float = 30.0,
+    ) -> Dict[str, Any]:
+        """自动完成闲鱼线下快递发货：实时复核待发态 -> 读寄件地址 -> 识快递编码 -> 提交 -> 回查确认。"""
+        with self._guard:
+            loop = self._loop
+            rt = self._accounts.get(account_key)
+        if loop is None or rt is None or loop.is_closed():
+            return {"ok": False, "error_code": "IM_NOT_RUNNING", "message": "闲鱼实时消息监控未启动，无法自动发货"}
+        fut = asyncio.run_coroutine_threadsafe(
+            self._async_consign_offline_order(
+                rt,
+                item_id=item_id,
+                cid=cid,
+                order_id=order_id,
+                mail_no=mail_no,
+                expected_courier_name=expected_courier_name,
+            ),
+            loop,
+        )
+        return fut.result(timeout=timeout_sec)
+
+    async def _async_consign_offline_order(
+        self,
+        rt: _AccountRuntime,
+        *,
+        item_id: str,
+        cid: str,
+        order_id: str,
+        mail_no: str,
+        expected_courier_name: str = "",
+    ) -> Dict[str, Any]:
+        clean_oid = str(order_id or "").strip()
+        clean_no = str(mail_no or "").strip()
+        if not clean_oid or not clean_no:
+            return {"ok": False, "error_code": "INVALID_CONSIGN_PARAMS", "message": "缺少闲鱼订单号或运单号"}
+
+        head = await self._async_query_trade_headinfo(rt, item_id=item_id, cid=cid)
+        if not head.get("ok"):
+            return head
+        ti = head.get("trade_info") if isinstance(head.get("trade_info"), dict) else {}
+        if not ti.get("verified") or not ti.get("has_order"):
+            return {"ok": False, "error_code": "ORDER_NOT_FOUND", "message": "未查到有效的闲鱼交易订单"}
+        if str(ti.get("order_id") or "") != clean_oid:
+            return {
+                "ok": False,
+                "error_code": "ORDER_ID_MISMATCH",
+                "message": f"闲鱼订单号已变化（当前 {ti.get('order_id') or '-'}），已熔断自动发货",
+                "trade_info": ti,
+            }
+        if ti.get("is_refunding"):
+            return {"ok": False, "error_code": "XIANYU_REFUNDING", "message": "买家已申请退款/售后，已熔断自动发货", "trade_info": ti}
+        if ti.get("is_closed"):
+            return {"ok": False, "error_code": "XIANYU_CLOSED", "message": "闲鱼订单已关闭，已中止自动发货", "trade_info": ti}
+        if ti.get("is_shipped"):
+            return {"ok": False, "error_code": "XIANYU_ALREADY_SHIPPED", "message": "闲鱼订单此前已发货（可能已手工操作），跳过重复提交", "trade_info": ti}
+        if not ti.get("is_paid"):
+            return {"ok": False, "error_code": "XIANYU_UNPAID", "message": "闲鱼订单尚未付款，已中止自动发货", "trade_info": ti}
+
+        render_res = await self._async_call_mtop_with_refresh(rt, self._consign_render_fn, clean_oid)
+        if not render_res.get("ok"):
+            return render_res
+        address_id = str(render_res.get("address_id") or "").strip()
+
+        guess_res = await self._async_call_mtop_with_refresh(rt, self._guess_mailno_fn, clean_no)
+        if not guess_res.get("ok"):
+            return guess_res
+        cp_code = str(guess_res.get("cp_code") or "").strip()
+        brand_code = str(guess_res.get("brand_code") or cp_code).strip()
+        cp_name = str(guess_res.get("cp_name") or "").strip()
+        if expected_courier_name and not match_courier_names(expected_courier_name, cp_name):
+            return {
+                "ok": False,
+                "error_code": "COURIER_MISMATCH",
+                "message": f"拼多多快递（{expected_courier_name}）与运单号识别结果（{cp_name}）不一致，已暂停待人工确认",
+            }
+
+        ship_res = await self._async_call_mtop_with_refresh(
+            rt,
+            self._consign_offline_fn,
+            clean_oid,
+            mail_no=clean_no,
+            cp_code=cp_code,
+            brand_code=brand_code,
+            address_id=address_id,
+        )
+        if not ship_res.get("ok"):
+            return ship_res
+
+        post_ti = ti
+        try:
+            verify_head = await self._async_query_trade_headinfo(rt, item_id=item_id, cid=cid)
+            if verify_head.get("ok") and isinstance(verify_head.get("trade_info"), dict):
+                post_ti = verify_head["trade_info"]
+        except Exception:
+            pass
+
+        return {
+            "ok": True,
+            "order_id": clean_oid,
+            "mail_no": clean_no,
+            "cp_code": cp_code,
+            "brand_code": brand_code,
+            "cp_name": cp_name,
+            "address_id": address_id,
+            "trade_info": post_ti,
+            "message": f"闲鱼已自动发货（{cp_name or cp_code} {clean_no}）",
+        }
 
     def get_status(self, account_key: str) -> Dict[str, Any]:
         with self._guard:
@@ -1210,6 +1600,7 @@ class XianyuIMHub:
         channel: str,
         on_conversations: Callable[[str, List[Dict[str, Any]]], None],
         on_state_change: Callable[[str, Dict[str, Any]], None],
+        on_maintenance_tick: Optional[Callable[[str], None]] = None,
         force_refresh: bool,
     ) -> Dict[str, Any]:
         rt = self._accounts.get(account_key)
@@ -1221,6 +1612,7 @@ class XianyuIMHub:
                 channel=channel,
                 on_conversations=on_conversations,
                 on_state_change=on_state_change,
+                on_maintenance_tick=on_maintenance_tick,
                 send_lock=asyncio.Lock(),
                 mint_lock=asyncio.Lock(),
             )
@@ -1229,6 +1621,7 @@ class XianyuIMHub:
             rt.profile_dir = profile_dir
             rt.on_conversations = on_conversations
             rt.on_state_change = on_state_change
+            rt.on_maintenance_tick = on_maintenance_tick
 
         if force_refresh:
             await self._async_stop_account(rt)
@@ -1521,6 +1914,11 @@ class XianyuIMHub:
             if time.monotonic() - last_delta >= self._delta_sync_interval_sec:
                 last_delta = time.monotonic()
                 await self._async_sync_conversations(rt)
+                if callable(rt.on_maintenance_tick):
+                    try:
+                        await asyncio.to_thread(rt.on_maintenance_tick, rt.account_key)
+                    except Exception:
+                        pass
 
     async def _async_sync_conversations(self, rt: _AccountRuntime, *, force_all: bool = False) -> Dict[str, Any]:
         if rt.ws is None:
@@ -1836,13 +2234,28 @@ class XianyuIMHub:
 
             elapsed = time.monotonic() - recovering_since
             if elapsed >= self._max_recovering_sec or mint_fail_streak >= 3:
+                if self._slow_recover_interval_sec <= 0:
+                    self._emit_state(
+                        rt,
+                        "offline",
+                        "实时消息重连或换证连续失败，已自动暂停监控（请检查网络或重新扫码）",
+                        error_code="IM_RECONNECT_EXHAUSTED",
+                    )
+                    return
+                wait_slow = self._slow_recover_interval_sec * random.uniform(0.9, 1.1)
                 self._emit_state(
                     rt,
-                    "offline",
-                    "实时消息重连或换证连续失败，已自动暂停监控（请检查网络或重新扫码）",
-                    error_code="IM_RECONNECT_EXHAUSTED",
+                    "recovering",
+                    f"网络/消息专线暂未恢复，后台每 {max(1, int(round(self._slow_recover_interval_sec)))} 秒自动重试重连...",
+                    error_code="IM_SLOW_RECOVERING",
                 )
-                return
+                await asyncio.sleep(wait_slow)
+                if rt.stop_requested:
+                    return
+                attempt = 0
+                mint_fail_streak = 0
+                recovering_since = time.monotonic()
+                continue
 
             base_delay = backoffs[min(attempt, len(backoffs) - 1)]
             wait_sec = base_delay * random.uniform(0.8, 1.2)

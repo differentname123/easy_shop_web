@@ -13,7 +13,8 @@ import re
 import shutil
 import threading
 import time
-from typing import Any, Dict, Generator, Optional, Tuple
+from typing import Any, Callable, Dict, Generator, Optional, Sequence, Tuple
+import urllib.parse
 import uuid
 
 from ..client.session import (
@@ -25,11 +26,15 @@ from ..client.session import (
 from .contracts import (
     DEFAULT_VIEWPORT_HEIGHT,
     DEFAULT_VIEWPORT_WIDTH,
+    PDD_EXPRESS_URL,
     PDD_LOGIN_URL,
     PDD_ORDERS_URL,
+    PDD_ORDER_DETAIL_URL,
     PddAccountStatus,
     PddInteractiveLoginSnapshot,
     PddOfflineError,
+    PddOrderLogistics,
+    normalize_pdd_order_sn,
 )
 
 logger = logging.getLogger("xianyu_workbench.pdd_buyer")
@@ -45,11 +50,11 @@ def _now_iso() -> str:
 
 def _default_headless() -> bool:
     raw = str(os.environ.get("XY_PDD_HEADLESS", "") or "").strip().lower()
-    if raw in ("1", "true", "yes", "on"):
-        return True
     if raw in ("0", "false", "no", "off"):
         return False
-    return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return True
 
 
 def _rename_with_retry(src: Path, dst: Path, attempts: int = 8, delay_sec: float = 0.25) -> None:
@@ -91,7 +96,7 @@ def _launch_pdd_context(
     playwright_obj: Any,
     user_data_dir: str,
     *,
-    headless: bool = False,
+    headless: bool = True,
     viewport_width: int = DEFAULT_VIEWPORT_WIDTH,
     viewport_height: int = DEFAULT_VIEWPORT_HEIGHT,
 ) -> Any:
@@ -168,6 +173,101 @@ def _extract_pdd_identity(cookies: Dict[str, str], page: Any) -> Tuple[str, str]
     return uid, nick
 
 
+_COURIER_LINE_RE = re.compile(
+    r"([^\s|｜:：/]{2,16}(?:快递|速递|物流|速运|快运|邮政(?:电商标快|标准快递|快递包裹)?|EMS))"
+)
+
+
+def extract_courier_name_from_text(text: str, tracking_number: str = "") -> str:
+    """从物流页或列表摘要文本中提取快递公司名称。"""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    clean_tn = str(tracking_number or "").strip()
+    if clean_tn:
+        m_near = re.search(rf"([^\n:：]{{2,20}})\s*[:：]\s*{re.escape(clean_tn)}", raw)
+        if m_near:
+            cand = m_near.group(1).strip()
+            if cand and "单号" not in cand and "订单" not in cand:
+                return cand
+    m_re = _COURIER_LINE_RE.search(raw)
+    return m_re.group(1).strip() if m_re else ""
+
+
+def parse_pdd_order_record(
+    od: Dict[str, Any],
+    *,
+    courier_name: str = "",
+    checked_at: str = "",
+) -> Optional[PddOrderLogistics]:
+    """将拼多多 `order_list_v4` 单笔订单 JSON 归一化为 `PddOrderLogistics`。"""
+    if not isinstance(od, dict):
+        return None
+    sn = normalize_pdd_order_sn(od.get("order_sn"))
+    if not sn:
+        return None
+
+    status = int(od.get("status") or 0)
+    order_status = int(od.get("order_status") or 0)
+    pay_status = int(od.get("pay_status") or 0)
+    shipping_status = int(od.get("shipping_status") or 0)
+    prompt = str(od.get("order_status_prompt") or "").strip()
+    raw_tn = str(od.get("tracking_number") or "").strip()
+    tracking_number = "" if raw_tn in ("", "0", "None", "null") else raw_tn
+    raw_sid = str(od.get("shipping_id") or "").strip()
+    shipping_id = "" if raw_sid in ("", "0", "None", "null") else raw_sid
+    after_sales = od.get("after_sales")
+
+    is_refund_or_closed = (
+        pay_status == 4
+        or status in (5, 6)
+        or (isinstance(after_sales, dict) and bool(after_sales))
+        or any(k in prompt for k in ("退款", "取消", "关闭"))
+    )
+    is_shipped = (
+        bool(tracking_number)
+        and len(tracking_number) >= 6
+        and not is_refund_or_closed
+        and (shipping_status >= 1 or status in (3, 4))
+    )
+
+    goods_list = od.get("order_goods") if isinstance(od.get("order_goods"), list) else []
+    first_goods = goods_list[0] if goods_list and isinstance(goods_list[0], dict) else {}
+
+    resolved_courier = str(courier_name or "").strip()
+    if not resolved_courier:
+        hint = od.get("express_hint") if isinstance(od.get("express_hint"), dict) else {}
+        rich = hint.get("rich_context") if isinstance(hint.get("rich_context"), dict) else {}
+        contents = rich.get("content") if isinstance(rich.get("content"), list) else []
+        hint_text = " ".join(
+            str((item.get("text") or {}).get("content") or "")
+            for item in contents
+            if isinstance(item, dict)
+        )
+        resolved_courier = extract_courier_name_from_text(hint_text, tracking_number)
+
+    return PddOrderLogistics(
+        order_sn=sn,
+        found=True,
+        status=status,
+        order_status=order_status,
+        pay_status=pay_status,
+        shipping_status=shipping_status,
+        order_status_prompt=prompt,
+        tracking_number=tracking_number,
+        shipping_id=shipping_id,
+        courier_name=resolved_courier,
+        is_shipped=is_shipped,
+        is_refund_or_closed=is_refund_or_closed,
+        goods_name=str(first_goods.get("goods_name") or "").strip(),
+        spec=str(first_goods.get("spec") or "").strip(),
+        order_amount_fen=int(od.get("display_amount") or od.get("order_amount") or 0),
+        order_time=int(od.get("order_time") or 0),
+        shipping_time=int(od.get("shipping_time") or 0),
+        checked_at=checked_at or _now_iso(),
+    )
+
+
 class _PddInteractiveLoginWorker:
     """单线程独占 Playwright 生命周期的拼多多交互式远程登录工作器。"""
 
@@ -177,7 +277,7 @@ class _PddInteractiveLoginWorker:
         session_id: str,
         owner: str,
         profile_dir: Path,
-        headless: bool = False,
+        headless: bool = True,
         timeout_sec: float = INTERACTIVE_LOGIN_TIMEOUT_SEC,
         viewport_width: int = DEFAULT_VIEWPORT_WIDTH,
         viewport_height: int = DEFAULT_VIEWPORT_HEIGHT,
@@ -707,7 +807,12 @@ class PddBuyerClient:
             )
 
     @contextmanager
-    def open_authenticated_session(self, owner: str) -> Generator[Tuple[Any, Any, str], None, None]:
+    def open_authenticated_session(
+        self,
+        owner: str,
+        *,
+        before_goto: Optional[Callable[[Any], None]] = None,
+    ) -> Generator[Tuple[Any, Any, str], None, None]:
         """供当前检测及未来下游模块使用的唯一安全会话入口，未登录立即抛 PddOfflineError。"""
         if sync_playwright is None:
             raise PddOfflineError("", "未安装 patchright", error_code="PLAYWRIGHT_MISSING")
@@ -730,6 +835,8 @@ class PddBuyerClient:
                     context.set_default_timeout(20_000)
                     context.set_default_navigation_timeout(20_000)
                     page = context.pages[0] if context.pages else context.new_page()
+                    if callable(before_goto):
+                        before_goto(page)
                     page.goto(PDD_ORDERS_URL, wait_until="domcontentloaded")
                     ok_orders, cookies, _ = _wait_and_verify_orders_page(context, page)
                     if not ok_orders:
@@ -746,6 +853,141 @@ class PddBuyerClient:
                             context.close()
                         except Exception:
                             pass
+
+    def query_orders_logistics(
+        self,
+        owner: str,
+        order_sns: Sequence[str],
+        *,
+        resolve_courier_names: bool = True,
+    ) -> Dict[str, PddOrderLogistics]:
+        """无头静默查询指定拼多多订单号的发货状态、快递公司与运单号（Fail-Closed）。"""
+        targets: list[str] = []
+        seen = set()
+        for raw_sn in order_sns:
+            clean_sn = normalize_pdd_order_sn(raw_sn)
+            if clean_sn and clean_sn not in seen:
+                seen.add(clean_sn)
+                targets.append(clean_sn)
+        if not targets:
+            return {}
+
+        target_set = set(targets)
+        raw_orders: Dict[str, Dict[str, Any]] = {}
+        now_iso = _now_iso()
+
+        def _attach_listener(pg: Any) -> None:
+            def _on_resp(resp: Any) -> None:
+                try:
+                    url = str(getattr(resp, "url", "") or "")
+                    if "order_list" not in url:
+                        return
+                    body = resp.json()
+                    if isinstance(body, dict):
+                        for od in body.get("orders") or []:
+                            if isinstance(od, dict):
+                                sn = normalize_pdd_order_sn(od.get("order_sn"))
+                                if sn:
+                                    raw_orders[sn] = od
+                except Exception:
+                    pass
+
+            pg.on("response", _on_resp)
+
+        with self.open_authenticated_session(owner, before_goto=_attach_listener) as (_ctx, page, _uid):
+            page.wait_for_timeout(1200)
+            missing = [sn for sn in targets if sn not in raw_orders]
+            for tab_name in ("待发货", "待收货"):
+                if not missing:
+                    break
+                try:
+                    tab = page.get_by_text(tab_name, exact=True).first
+                    if tab.count() > 0:
+                        tab.click()
+                        page.wait_for_timeout(2000)
+                        missing = [sn for sn in targets if sn not in raw_orders]
+                except Exception:
+                    pass
+
+            results: Dict[str, PddOrderLogistics] = {}
+            for sn in targets:
+                od = raw_orders.get(sn)
+                if od is not None:
+                    parsed = parse_pdd_order_record(od, checked_at=now_iso)
+                    if parsed is not None:
+                        results[sn] = parsed
+
+            # 对仅存在列表外（例如已退款/交易关闭/已完成较久）的目标按需打开订单详情页一次确认真实状态
+            remaining = [sn for sn in targets if sn not in results][:5]
+            for sn in remaining:
+                try:
+                    detail_url = f"{PDD_ORDER_DETAIL_URL}?order_sn={urllib.parse.quote(sn)}"
+                    page.goto(detail_url, wait_until="domcontentloaded")
+                    page.wait_for_timeout(2400)
+                    if _is_login_url(str(getattr(page, "url", "") or "")):
+                        raise PddOfflineError("", "拼多多登录态已失效，请重新扫码绑定", error_code="ACCOUNT_OFFLINE")
+                    dom_txt = str(
+                        page.evaluate("() => (document.body && document.body.innerText) || ''") or ""
+                    )
+                    head_lines = [ln.strip() for ln in dom_txt.splitlines()[:12] if ln.strip()]
+                    prompt = head_lines[0] if head_lines else ""
+                    if any(k in dom_txt[:350] for k in ("退款成功", "拼单未成功，已退款", "交易关闭", "已取消", "退款")):
+                        results[sn] = PddOrderLogistics(
+                            order_sn=sn,
+                            found=True,
+                            order_status_prompt=prompt or "已退款或关闭",
+                            is_refund_or_closed=True,
+                            checked_at=now_iso,
+                        )
+                    elif any(k in dom_txt[:350] for k in ("待发货", "拼单成功，待发货")):
+                        results[sn] = PddOrderLogistics(
+                            order_sn=sn,
+                            found=True,
+                            pay_status=2,
+                            order_status_prompt=prompt or "拼单成功，待发货",
+                            checked_at=now_iso,
+                        )
+                except PddOfflineError:
+                    raise
+                except Exception:
+                    pass
+
+            # 若目标已出单号但尚未拿到快递公司名，仅针对该单号读一次 goods_express.html 补充
+            if resolve_courier_names:
+                for sn, rec in list(results.items()):
+                    if rec.is_shipped and rec.tracking_number and not rec.courier_name:
+                        try:
+                            qs = urllib.parse.urlencode(
+                                {
+                                    "order_sn": sn,
+                                    "tracking_number": rec.tracking_number,
+                                    "shipping_id": rec.shipping_id or "0",
+                                }
+                            )
+                            page.goto(f"{PDD_EXPRESS_URL}?{qs}", wait_until="domcontentloaded")
+                            page.wait_for_timeout(2400)
+                            if _is_login_url(str(getattr(page, "url", "") or "")):
+                                raise PddOfflineError("", "拼多多登录态已失效，请重新扫码绑定", error_code="ACCOUNT_OFFLINE")
+                            exp_txt = str(
+                                page.evaluate("() => (document.body && document.body.innerText) || ''") or ""
+                            )
+                            cname = extract_courier_name_from_text(exp_txt, rec.tracking_number)
+                            if cname:
+                                od = raw_orders.get(sn)
+                                if od is not None:
+                                    updated = parse_pdd_order_record(od, courier_name=cname, checked_at=now_iso)
+                                    if updated is not None:
+                                        results[sn] = updated
+                        except PddOfflineError:
+                            raise
+                        except Exception:
+                            pass
+
+            for sn in targets:
+                if sn not in results and sn in target_set:
+                    results[sn] = PddOrderLogistics(order_sn=sn, found=False, checked_at=now_iso)
+
+        return results
 
     def clear_profile(self, owner: str) -> None:
         self.cancel_login(owner)

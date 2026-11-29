@@ -157,6 +157,12 @@ createApp({
       abnormal_count: 0,
       downshelf_count: 0,
       off_promotion_alert_count: 0,
+      price_inverted_alert_count: 0,
+      upstream_alert_count: 0,
+      pending_pdd_order_count: 0,
+      unpaid_order_count: 0,
+      fulfillment_paused_count: 0,
+      pending_fulfillment_attention_count: 0,
       auto_republish_enabled: false,
       synced_at: '',
     });
@@ -174,8 +180,15 @@ createApp({
     const imReconnecting = ref(false);
     const autoReplyBusy = ref(false);
     const autoRepublishBusy = ref(false);
+    const retryRepublishBusyId = ref('');
     const itemAutoReplyBusyMap = ref({});
     const itemActionSheet = ref({ visible: false, item: null });
+    const itemHistoryModal = ref({
+      visible: false,
+      loading: false,
+      tab: 'posts', // posts | sold | inquirers
+      data: null,
+    });
     const chatDrawer = ref({
       visible: false,
       channel: 'xianyu',
@@ -197,6 +210,13 @@ createApp({
       const convs = chatDrawer.value.conversations || [];
       if (!convs.length) return null;
       return convs.find((c) => c.cid === chatDrawer.value.activeCid) || convs[0];
+    });
+    const activeChatFulfillment = computed(() => {
+      const conv = activeChatConv.value;
+      const ti = conv && conv.trade_info;
+      const oid = ti && ti.order_id ? String(ti.order_id) : '';
+      if (!oid) return null;
+      return (pddFulfillments.value || []).find((f) => f && String(f.xianyu_order_id || '') === oid) || null;
     });
     const currentChatDraft = computed({
       get() {
@@ -306,6 +326,48 @@ createApp({
       return (sellingData.value.online_items || []).filter(
         (x) => x.off_promotion_alert && x.link_mode !== 'removed'
       );
+    });
+
+    const priceInvertedOnlineItems = computed(() => {
+      return (sellingData.value.online_items || []).filter(
+        (x) => x.price_inverted_alert && !x.off_promotion_alert && x.link_mode !== 'removed'
+      );
+    });
+
+    const upstreamAlertOnlineItems = computed(() => {
+      return (sellingData.value.online_items || []).filter(
+        (x) => (x.upstream_alert || x.off_promotion_alert || x.price_inverted_alert) && x.link_mode !== 'removed'
+      );
+    });
+
+    const blockedRepublishSoldItems = computed(() => {
+      return (sellingData.value.sold_items || []).filter(
+        (x) =>
+          x.status === 'sold' &&
+          x.auto_republish_status &&
+          (x.auto_republish_status.startsWith('blocked') || x.auto_republish_status === 'failed')
+      );
+    });
+
+    const needsPddOrderItems = computed(() => {
+      const all = [
+        ...(sellingData.value.sold_items || []),
+        ...(sellingData.value.online_items || []),
+        ...(sellingData.value.abnormal_items || []),
+      ];
+      return all.filter((x) => x.fulfillment_todo === 'needs_pdd_order');
+    });
+
+    const pendingFulfillmentAttentionItems = computed(() => {
+      const rank = { needs_pdd_order: 0, fulfillment_paused: 1, unpaid_order: 2 };
+      const all = [
+        ...(sellingData.value.sold_items || []),
+        ...(sellingData.value.online_items || []),
+        ...(sellingData.value.abnormal_items || []),
+      ];
+      return all
+        .filter((x) => Object.prototype.hasOwnProperty.call(rank, x.fulfillment_todo))
+        .sort((a, b) => (rank[a.fulfillment_todo] ?? 9) - (rank[b.fulfillment_todo] ?? 9));
     });
 
     const hasMsgSellingItems = computed(() => {
@@ -532,6 +594,16 @@ createApp({
       checked_at: '',
     });
     const pddStatusBusy = ref(false);
+    const pddFulfillSummary = ref({
+      total: 0,
+      waiting_count: 0,
+      shipping_count: 0,
+      shipped_count: 0,
+      paused_count: 0,
+    });
+    const pddFulfillments = ref([]);
+    const pddFulfillInputByOrderId = ref({});
+    const pddFulfillBusyOrderId = ref('');
     const pddLoginModal = ref({
       visible: false,
       sessionId: '',
@@ -629,14 +701,18 @@ createApp({
     }
 
     async function refreshMeAndChannels() {
-      const [me, chData, pddData] = await Promise.all([
+      const [me, chData, pddData, pddFulfillData] = await Promise.all([
         api('/api/auth/me'),
         api('/api/channels'),
         api('/api/pdd-buyer/status').catch(() => null),
+        api('/api/pdd-buyer/fulfillments').catch(() => null),
       ]);
       user.value = { username: me.username, bound_shop_uid: me.bound_shop_uid };
       if (pddData && typeof pddData === 'object') {
         pddBuyer.value = pddData;
+      }
+      if (pddFulfillData && pddFulfillData.summary) {
+        pddFulfillSummary.value = pddFulfillData.summary;
       }
       itemCounts.value = me.item_counts || itemCounts.value;
       mainSiteCfg.value = {
@@ -713,6 +789,10 @@ createApp({
         message: '尚未绑定拼多多网页版账号',
         checked_at: '',
       };
+      pddFulfillSummary.value = { total: 0, waiting_count: 0, shipping_count: 0, shipped_count: 0, paused_count: 0 };
+      pddFulfillments.value = [];
+      pddFulfillInputByOrderId.value = {};
+      pddFulfillBusyOrderId.value = '';
       candidates.value = [];
       localItems.value = [];
       channelJobs.value = { active_jobs: [], recent_jobs: [], latest_job: null };
@@ -728,6 +808,12 @@ createApp({
         abnormal_count: 0,
         downshelf_count: 0,
         off_promotion_alert_count: 0,
+        price_inverted_alert_count: 0,
+        upstream_alert_count: 0,
+        pending_pdd_order_count: 0,
+        unpaid_order_count: 0,
+        fulfillment_paused_count: 0,
+        pending_fulfillment_attention_count: 0,
         auto_republish_enabled: false,
         synced_at: '',
       };
@@ -1027,11 +1113,16 @@ createApp({
       if (!silent) chatDrawer.value.loading = true;
       try {
         const prevCount = ((activeChatConv.value && activeChatConv.value.messages) || []).length;
-        const data = await api(
-          `/api/channels/${encodeURIComponent(chCode)}/items/${encodeURIComponent(item.item_id)}/conversations`
-        );
+        const [data, fulfillData] = await Promise.all([
+          api(`/api/channels/${encodeURIComponent(chCode)}/items/${encodeURIComponent(item.item_id)}/conversations`),
+          api(`/api/pdd-buyer/fulfillments?external_item_id=${encodeURIComponent(item.item_id)}`).catch(() => null),
+        ]);
         const convs = data.conversations || [];
         chatDrawer.value.conversations = convs;
+        if (fulfillData) {
+          pddFulfillments.value = fulfillData.fulfillments || [];
+          if (fulfillData.summary) pddFulfillSummary.value = fulfillData.summary;
+        }
         chatDrawer.value.activeCid = selectDefaultChatCid(convs, chatDrawer.value.activeCid);
         chatDrawer.value.imState = data.im_state || '';
         chatDrawer.value.imMessage = data.im_message || '';
@@ -1086,16 +1177,16 @@ createApp({
       };
     }
 
-    function openItemChat(item, initialTab = 'chat') {
+    function openItemChat(item, initialTab = 'chat', preferredCid = '') {
       if (!item || !item.item_id) return;
       itemActionSheet.value.visible = false;
       chatDrawer.value = {
         visible: true,
-        channel: activeChannelCode.value,
+        channel: item.channel || activeChannelCode.value,
         tab: initialTab === 'logs' ? 'logs' : 'chat',
         item: { ...item },
         conversations: [],
-        activeCid: '',
+        activeCid: preferredCid || '',
         imState: sellingData.value.im_state || (activeChannel.value && activeChannel.value.im_state) || '',
         imMessage: sellingData.value.im_message || (activeChannel.value && activeChannel.value.im_message) || '',
         loading: true,
@@ -1106,8 +1197,67 @@ createApp({
         logsLoading: false,
         logsOutcome: 'all',
       };
+      pddFulfillments.value = [];
       refreshItemChat({ silent: false });
       loadItemAutoReplyLogs({ silent: initialTab !== 'logs' });
+    }
+
+    async function openListingHistory(listingId, initialTab = 'posts') {
+      const lid = String(listingId || '').trim();
+      if (!lid) return;
+      itemActionSheet.value.visible = false;
+      itemHistoryModal.value = {
+        visible: true,
+        loading: true,
+        tab: initialTab || 'posts',
+        data: null,
+      };
+      try {
+        const data = await api(`/api/items/${encodeURIComponent(lid)}/history`);
+        itemHistoryModal.value.data = data;
+      } catch (e) {
+        showToast(e.message);
+        itemHistoryModal.value.visible = false;
+      } finally {
+        itemHistoryModal.value.loading = false;
+      }
+    }
+
+    function closeListingHistory() {
+      itemHistoryModal.value.visible = false;
+    }
+
+    function openHistoryBuyerChat(channel, itemId, cid = '', postMeta = null) {
+      if (!itemId) return;
+      const base = postMeta && typeof postMeta === 'object' ? postMeta : {};
+      openItemChat(
+        {
+          channel: channel || base.channel || activeChannelCode.value || 'xianyu',
+          item_id: itemId,
+          title: base.title || base.post_title || ('商品 ' + itemId),
+          price: base.price || '',
+          pic_url: base.pic_url || '',
+          item_url: base.item_url || '',
+        },
+        'chat',
+        cid || ''
+      );
+    }
+
+    function openPendingPddChat(item) {
+      if (!item || !item.item_id) return;
+      openItemChat(item, 'chat', item.pending_pdd_cid || '');
+    }
+
+    function goHandlePendingPdd() {
+      const list = pendingFulfillmentAttentionItems.value;
+      if (list.length === 1 && list[0].item_id && list[0].pending_pdd_cid) {
+        openPendingPddChat(list[0]);
+        return;
+      }
+      mainTab.value = 'items';
+      itemsSubTab.value = 'selling';
+      sellingFilter.value = 'pending_pdd';
     }
 
     function switchChatDrawerTab(tab) {
@@ -1373,6 +1523,34 @@ createApp({
       }
     }
 
+    async function retrySoldAutoRepublish(sellingItem, channelCode = activeChannelCode.value) {
+      if (!sellingItem || !sellingItem.item_id || retryRepublishBusyId.value) return;
+      const code = channelCode || activeChannelCode.value;
+      retryRepublishBusyId.value = sellingItem.item_id;
+      try {
+        const res = await api(
+          `/api/channels/${encodeURIComponent(code)}/selling/${encodeURIComponent(sellingItem.item_id)}/retry-republish`,
+          { method: 'POST' }
+        );
+        if (res && res.auto_republish_status === 'queued') {
+          showToast('已提交重新补架任务，正在发布中…');
+          await Promise.all([
+            loadChannelJobs(code).catch(() => {}),
+            loadChannelSelling(code, { silent: true }).catch(() => {}),
+            refreshMeAndChannels().catch(() => {}),
+          ]);
+        } else {
+          const reason = (res && res.auto_republish_reason) || '未满足补架条件';
+          showToast(reason);
+          await loadChannelSelling(code, { silent: true }).catch(() => {});
+        }
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        retryRepublishBusyId.value = '';
+      }
+    }
+
     async function toggleListingAutoRepublish(sellingItem) {
       const lid = sellingItem && (sellingItem.linked_listing_id || sellingItem.listing_id);
       if (!lid) return;
@@ -1502,8 +1680,10 @@ createApp({
       if (!item.linked_listing_id || item.link_mode === 'unlinked' || item.link_mode === 'removed') {
         return '该商品未关联有效选品库记录，为防误报价已跳过自动回复。';
       }
-      if (item.off_promotion_alert || (item.upstream_status && item.upstream_status !== 'online')) {
-        return '上游货源活动失效或暂不可用，AI 已自动停回保护安全。';
+      if (item.off_promotion_alert || item.price_inverted_alert || (item.upstream_status && item.upstream_status !== 'online')) {
+        return item.price_inverted_alert && !item.off_promotion_alert
+          ? '上游现价高于闲鱼售价（涨价倒挂），AI 已自动停回保护安全。'
+          : '上游货源活动失效或暂不可用，AI 已自动停回保护安全。';
       }
       return '';
     }
@@ -2258,6 +2438,114 @@ createApp({
       });
     }
 
+    function fulfillStateLabel(st) {
+      const map = {
+        waiting_pdd_ship: '待出单号',
+        shipping_xianyu: '自动发货中',
+        shipped: '已自动发货',
+        paused_error: '需处理',
+      };
+      return map[st] || st || '-';
+    }
+
+    function fulfillStateClass(st) {
+      if (st === 'shipped') return 'pill-green';
+      if (st === 'shipping_xianyu') return 'pill-blue';
+      if (st === 'paused_error') return 'pill-red';
+      return 'pill-amber';
+    }
+
+    async function loadItemFulfillments(itemId) {
+      if (!itemId) return;
+      try {
+        const res = await api(`/api/pdd-buyer/fulfillments?external_item_id=${encodeURIComponent(itemId)}`);
+        if (chatDrawer.value.item && chatDrawer.value.item.item_id === itemId) {
+          pddFulfillments.value = res.fulfillments || [];
+        }
+        if (res.summary) pddFulfillSummary.value = res.summary;
+      } catch (_) {}
+    }
+
+    async function bindPddFulfillment() {
+      const conv = activeChatConv.value;
+      const item = chatDrawer.value.item;
+      const oid = conv && conv.trade_info && conv.trade_info.order_id ? String(conv.trade_info.order_id) : '';
+      if (!conv || !item || !oid) return;
+      const sn = String(pddFulfillInputByOrderId.value[oid] || '').trim();
+      if (!sn) {
+        showToast('请先填写拼多多订单号');
+        return;
+      }
+      pddFulfillBusyOrderId.value = oid;
+      try {
+        await api('/api/pdd-buyer/fulfillments/bind', {
+          method: 'POST',
+          body: JSON.stringify({
+            channel: chatDrawer.value.channel || activeChannelCode.value || 'xianyu',
+            external_item_id: item.item_id,
+            cid: conv.cid,
+            pdd_order_sn: sn,
+          }),
+        });
+        pddFulfillInputByOrderId.value = { ...pddFulfillInputByOrderId.value, [oid]: '' };
+        showToast('已绑定拼多多单号，后台将自动查物流并闲鱼发货');
+        await loadItemFulfillments(item.item_id);
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        pddFulfillBusyOrderId.value = '';
+      }
+    }
+
+    async function _triggerFulfillmentAction(f, actionPath) {
+      if (!f || !f.fulfillment_id) return;
+      const oid = String(f.xianyu_order_id || '');
+      pddFulfillBusyOrderId.value = oid;
+      try {
+        const res = await api(`/api/pdd-buyer/fulfillments/${encodeURIComponent(f.fulfillment_id)}/${actionPath}`, {
+          method: 'POST',
+        });
+        if (res && res.state === 'shipped') {
+          showToast(`已自动发货：${res.xianyu_cp_name || res.pdd_courier_name || ''} ${res.pdd_tracking_number || ''}`);
+          await refreshItemChat({ silent: true });
+        } else if (res && res.last_message) {
+          showToast(res.last_message);
+        }
+        if (chatDrawer.value.item && chatDrawer.value.item.item_id) {
+          await loadItemFulfillments(chatDrawer.value.item.item_id);
+        }
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        pddFulfillBusyOrderId.value = '';
+      }
+    }
+
+    function syncFulfillmentNow(f) {
+      return _triggerFulfillmentAction(f, 'sync');
+    }
+
+    function retryFulfillment(f) {
+      return _triggerFulfillmentAction(f, 'retry');
+    }
+
+    async function unbindFulfillment(f) {
+      if (!f || !f.fulfillment_id) return;
+      const oid = String(f.xianyu_order_id || '');
+      pddFulfillBusyOrderId.value = oid;
+      try {
+        await api(`/api/pdd-buyer/fulfillments/${encodeURIComponent(f.fulfillment_id)}`, { method: 'DELETE' });
+        showToast('已解除拼多多单号绑定');
+        if (chatDrawer.value.item && chatDrawer.value.item.item_id) {
+          await loadItemFulfillments(chatDrawer.value.item.item_id);
+        }
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        pddFulfillBusyOrderId.value = '';
+      }
+    }
+
     async function syncActiveChannel(codeArg) {
       const code = typeof codeArg === 'string' && codeArg ? codeArg : activeChannelCode.value;
       try {
@@ -2356,11 +2644,16 @@ createApp({
     }
 
     function confirmDownshelfOffPromo() {
-      const items = offPromoOnlineItems.value;
+      const items = upstreamAlertOnlineItems.value;
       if (items.length === 0) return;
+      const offCnt = items.filter((x) => x.off_promotion_alert).length;
+      const invCnt = items.filter((x) => x.price_inverted_alert && !x.off_promotion_alert).length;
+      const detailParts = [];
+      if (offCnt > 0) detailParts.push(`${offCnt} 件上游失效`);
+      if (invCnt > 0) detailParts.push(`${invCnt} 件涨价倒挂`);
       openConfirmModal({
-        title: '一键下架失效品',
-        message: `确认将 ${items.length} 件上游活动已失效的在售商品提交后台批量下架吗？`,
+        title: '一键下架异常商品',
+        message: `确认将 ${items.length} 件异常在售商品（${detailParts.join('、') || '上游异常'}）提交后台批量下架吗？`,
         confirmText: '确认批量下架',
         confirmClass: 'btn-danger-soft',
         onConfirm: async () => {
@@ -2373,7 +2666,7 @@ createApp({
               }),
             });
             trackSubmittedJob(res.job);
-            showToast(`已提交后台下架 ${items.length} 件失效商品`);
+            showToast(`已提交后台下架 ${items.length} 件异常商品`);
           } catch (e) {
             showToast(e.message);
           }
@@ -2381,7 +2674,39 @@ createApp({
       });
     }
 
-    async function openReconcilePreview(refresh = false) {
+    async function scanUpstreamNow() {
+      if (reconcilePreviewLoading.value) return;
+      const code = activeChannelCode.value || 'xianyu';
+      reconcilePreviewLoading.value = true;
+      try {
+        const preview = await api(`/api/channels/${encodeURIComponent(code)}/reconcile/preview`, {
+          method: 'POST',
+          body: JSON.stringify({ refresh: false, scan_upstream: true }),
+        });
+        if (preview.selling) sellingData.value = preview.selling;
+        await Promise.all([
+          loadItems({ reset: true, silent: true }).catch(() => {}),
+          refreshMeAndChannels().catch(() => {}),
+        ]);
+        const s = preview.scan_summary || {};
+        const offN = Number(s.off_promotion_count || 0);
+        const invN = Number(s.price_inverted_count || 0);
+        const failN = Number(s.failed_count || 0);
+        if (offN + invN > 0) {
+          showToast(`扫描完成：发现 ${offN} 件失效、${invN} 件涨价倒挂，已高亮标出！`);
+        } else if (failN > 0) {
+          showToast(`已扫描 ${s.scanned_count || 0} 件（${failN} 个商品拉取超时未覆盖）`);
+        } else {
+          showToast(`已扫描 ${s.scanned_count || 0} 件上游商品，价格均正常`);
+        }
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        reconcilePreviewLoading.value = false;
+      }
+    }
+
+    async function openReconcilePreview(refresh = false, scanUpstream = false) {
       if (!activeChannel.value.bound) {
         showToast(`请先扫码绑定${activeChannel.value.name}账号`);
         startQrLogin(activeChannelCode.value);
@@ -2392,17 +2717,20 @@ createApp({
       try {
         const preview = await api(`/api/channels/${encodeURIComponent(activeChannelCode.value)}/reconcile/preview`, {
           method: 'POST',
-          body: JSON.stringify({ refresh: !!refresh }),
+          body: JSON.stringify({ refresh: !!refresh, scan_upstream: !!scanUpstream }),
         });
         if (preview.selling) sellingData.value = preview.selling;
-        if (refresh) await refreshMeAndChannels();
+        if (scanUpstream) {
+          await loadItems({ reset: true, silent: true }).catch(() => {});
+        }
+        if (refresh || scanUpstream) await refreshMeAndChannels();
         reconcileModal.value = {
           visible: true,
           submitting: false,
           showExternal: false,
           preview,
           publishIds: (preview.to_publish || []).map((x) => x.listing_id),
-          // 仅默认勾选工作台建议下架的（已删选品/上游失效），外部未关联商品默认不勾选防误杀
+          // 默认勾选全部工作台建议下架的（已删选品/上游失效/涨价倒挂），外部未关联商品默认不勾选防误杀
           downshelfIds: (preview.to_downshelf || []).filter((x) => !!x.recommended).map((x) => x.item_id),
         };
       } catch (e) {
@@ -2469,6 +2797,7 @@ createApp({
       if (zoomImageUrl.value) { zoomImageUrl.value = ''; return; }
       if (itemActionSheet.value.visible) { closeItemActionSheet(); return; }
       if (chatDrawer.value.visible) { closeItemChat(); return; }
+      if (itemHistoryModal.value.visible) { closeListingHistory(); return; }
       if (confirmModal.value.visible) { closeConfirmModal(); return; }
       if (jobDetailModal.value.visible) { jobDetailModal.value.visible = false; return; }
       if (reconcileModal.value.visible) { reconcileModal.value.visible = false; return; }
@@ -2534,15 +2863,26 @@ createApp({
       autoReplyBusy,
       autoRepublishEnabled,
       autoRepublishBusy,
+      retryRepublishBusyId,
+      blockedRepublishSoldItems,
+      needsPddOrderItems,
+      pendingFulfillmentAttentionItems,
       itemAutoReplyBusyMap,
       itemActionSheet,
+      itemHistoryModal,
       hasMsgSellingItems,
       toggleAutoReply,
       toggleAutoRepublish,
+      retrySoldAutoRepublish,
       toggleListingAutoRepublish,
       toggleItemAutoReply,
       openItemActionSheet,
       closeItemActionSheet,
+      openListingHistory,
+      closeListingHistory,
+      openHistoryBuyerChat,
+      openPendingPddChat,
+      goHandlePendingPdd,
       switchChatDrawerTab,
       loadItemAutoReplyLogs,
       itemAutoReplySkipHint,
@@ -2557,6 +2897,8 @@ createApp({
       sellingFilter,
       sellingData,
       offPromoOnlineItems,
+      priceInvertedOnlineItems,
+      upstreamAlertOnlineItems,
       onlineItemFor,
       isListingPublishing,
       isItemDownshelving,
@@ -2596,6 +2938,17 @@ createApp({
       qrModal,
       pddBuyer,
       pddStatusBusy,
+      pddFulfillSummary,
+      pddFulfillments,
+      pddFulfillInputByOrderId,
+      pddFulfillBusyOrderId,
+      activeChatFulfillment,
+      fulfillStateLabel,
+      fulfillStateClass,
+      bindPddFulfillment,
+      syncFulfillmentNow,
+      retryFulfillment,
+      unbindFulfillment,
       pddLoginModal,
       startPddInteractiveLogin,
       closePddLoginModal,
@@ -2652,6 +3005,7 @@ createApp({
       clearEditingFailure,
       confirmDownshelf,
       confirmDownshelfOffPromo,
+      scanUpstreamNow,
       openReconcilePreview,
       applyReconcile,
       chatMessagesRef,

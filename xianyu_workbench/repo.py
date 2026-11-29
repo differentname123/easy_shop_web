@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
+import math
 import re
 import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -32,8 +33,50 @@ def clean_http_url(raw: Any) -> str:
     return s if s.startswith(("http://", "https://")) else ""
 
 
+def parse_positive_price(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        num = float(raw.to_decimal() if hasattr(raw, "to_decimal") else raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return round(num, 2) if math.isfinite(num) and num > 0 else None
+
+
+def parse_nonneg_float(raw: Any, default: float = 0.0) -> float:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        num = float(raw.to_decimal() if hasattr(raw, "to_decimal") else raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return round(num, 2) if math.isfinite(num) and num >= 0 else default
+
+
+def iso_utc(val: Any) -> str:
+    if isinstance(val, datetime):
+        dt = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+        return dt.isoformat().replace("+00:00", "Z")
+    return str(val or "")
+
+
+def listing_sell_price(doc: Optional[Dict[str, Any]]) -> float:
+    if not isinstance(doc, dict):
+        return 0.0
+    raw = doc.get("price") if doc.get("price") is not None else doc.get("sell_price")
+    return parse_positive_price(raw) or 0.0
+
+
 def _parse_utc_dt(value: Any) -> Optional[datetime]:
     """将 datetime 或 ISO 时间字符串规范化为 UTC datetime，无效时返回 None。"""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        ts = float(value)
+        if ts > 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, tz=timezone.utc) if ts > 0 else None
+        except (ValueError, OSError, OverflowError):
+            return None
     if isinstance(value, datetime):
         return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
     raw = str(value or "").strip()
@@ -44,6 +87,187 @@ def _parse_utc_dt(value: Any) -> Optional[datetime]:
         return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
     except ValueError:
         return None
+
+
+def resolve_product_live_state(
+    product_doc: Optional[Dict[str, Any]],
+    *,
+    scan_doc: Optional[Dict[str, Any]] = None,
+    live_result: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    全工作台唯一真源（SSOT）：解析上游商品实况状态、有效成本价与有效未过期线报。
+    任何模块（选品展示、手动/同步体检、自动补架）均不得另起炉灶重算价格与线报口径。
+    """
+    pdoc = product_doc if isinstance(product_doc, dict) else None
+    di = pdoc.get("deal_info") if (pdoc and isinstance(pdoc.get("deal_info"), dict)) else {}
+
+    prod_dts = [
+        dt
+        for dt in (
+            _parse_utc_dt(pdoc.get("updated_at")) if pdoc else None,
+            _parse_utc_dt(di.get("updated_at")) if di else None,
+        )
+        if dt is not None
+    ]
+    newest_prod_dt = max(prod_dts) if prod_dts else None
+    scan_dt = _parse_utc_dt(scan_doc.get("scanned_at")) if isinstance(scan_doc, dict) else None
+    use_scan = bool(isinstance(scan_doc, dict) and scan_dt is not None and (newest_prod_dt is None or scan_dt >= newest_prod_dt))
+
+    if isinstance(live_result, dict) and live_result.get("off_promotion"):
+        live_status = "off_promotion"
+    elif isinstance(live_result, dict) and live_result.get("ok"):
+        live_status = "online"
+    elif use_scan and scan_doc.get("is_off_promotion") is True:
+        live_status = "off_promotion"
+    elif pdoc is None:
+        live_status = "missing"
+    elif pdoc.get("is_off_promotion") is True:
+        live_status = "off_promotion"
+    else:
+        live_status = "online"
+
+    api_official = (
+        parse_positive_price(live_result.get("live_price"))
+        if isinstance(live_result, dict) and live_result.get("ok")
+        else None
+    )
+    scan_official = parse_positive_price(scan_doc.get("official_live_price")) if use_scan else None
+    db_official = (
+        parse_positive_price(pdoc.get("activity_price")) or parse_positive_price(pdoc.get("price"))
+        if pdoc is not None
+        else None
+    )
+    official_live = api_official or scan_official or db_official
+
+    has_deal = bool(di.get("is_deal_tip") is True)
+    is_expired = bool(di.get("expired_at"))
+    exp_dt = _parse_utc_dt(di.get("expire_time"))
+    if exp_dt is not None and exp_dt <= datetime.now(timezone.utc):
+        is_expired = True
+    deal_price = parse_positive_price(di.get("deal_price"))
+    ref_official = parse_positive_price(di.get("official_price")) or (
+        parse_positive_price(pdoc.get("activity_price")) if pdoc is not None else None
+    )
+    official_inflated = bool(
+        official_live is not None and ref_official is not None and official_live > ref_official + 0.01
+    )
+    is_active_deal = bool(
+        live_status == "online"
+        and has_deal
+        and not is_expired
+        and not official_inflated
+        and deal_price is not None
+    )
+    if live_status != "online":
+        effective_price = None
+    elif is_active_deal and deal_price is not None:
+        effective_price = deal_price
+    else:
+        effective_price = official_live
+
+    return {
+        "live_status": live_status,
+        "live_price": effective_price,
+        "official_live_price": official_live,
+        "is_active_deal": is_active_deal,
+        "deal_price": deal_price if is_active_deal else None,
+        "deal_info": di,
+        "scanned_at": iso_utc(scan_dt) if use_scan and scan_dt is not None else "",
+    }
+
+
+def evaluate_listing_upstream_health(
+    listing_doc: Optional[Dict[str, Any]],
+    product_doc: Optional[Dict[str, Any]],
+    *,
+    live_result: Optional[Dict[str, Any]] = None,
+    require_live_ok: bool = False,
+) -> Dict[str, Any]:
+    """
+    全工作台唯一真源（SSOT）：判定单个选品相对于上游实时状态/价格的健康度与倒挂预警。
+    选品页、在售列表、同步对账与自动补架全部共用此函数输出。
+    """
+    lst = listing_doc if isinstance(listing_doc, dict) else {}
+    plat = normalize_platform(lst.get("platform"))
+    pid = clean_id(lst.get("product_id"))
+    sell_price = listing_sell_price(lst)
+    scan_doc = lst.get("upstream_scan") if isinstance(lst.get("upstream_scan"), dict) else None
+    state = resolve_product_live_state(product_doc, scan_doc=scan_doc, live_result=live_result)
+
+    live_status = state["live_status"]
+    live_p = state["live_price"]
+    official_p = state["official_live_price"]
+    off_alert = live_status == "off_promotion"
+    inverted_alert = bool(not off_alert and live_p is not None and sell_price > 0 and live_p > sell_price)
+    upstream_alert = bool(off_alert or inverted_alert)
+
+    if off_alert:
+        alert_type = "off_promotion"
+        alert_reason = "上游活动已失效"
+    elif inverted_alert and live_p is not None:
+        alert_type = "price_inverted"
+        if state["is_active_deal"] and official_p is not None:
+            alert_reason = f"上游最新线报价(官价¥{official_p:.2f}) ¥{live_p:.2f} > 售价 ¥{sell_price:.2f}"
+        else:
+            alert_reason = f"上游涨价（现价¥{live_p:.2f} > 售价¥{sell_price:.2f}）"
+    else:
+        alert_type = ""
+        alert_reason = ""
+
+    base = {
+        **state,
+        "sell_price": sell_price,
+        "off_promotion_alert": off_alert,
+        "price_inverted_alert": inverted_alert,
+        "upstream_alert": upstream_alert,
+        "alert_type": alert_type,
+        "alert_reason": alert_reason,
+    }
+    if not require_live_ok:
+        return {**base, "ok": not upstream_alert, "status": "ok" if not upstream_alert else alert_type, "reason": alert_reason}
+
+    if not (plat and pid):
+        return {**base, "ok": False, "status": "blocked_no_upstream", "reason": "未绑定上游电商商品，跳过自动补架"}
+    if off_alert:
+        err_msg = str((live_result or {}).get("error_msg") or "").strip()
+        return {
+            **base,
+            "ok": False,
+            "status": "blocked_off_promotion",
+            "reason": f"上游活动已失效或下架（{err_msg}）" if err_msg else "上游商品已在库中标记失效，停止自动补架",
+        }
+    if not isinstance(live_result, dict) or not live_result.get("ok"):
+        err_msg = str((live_result or {}).get("error_msg") or "上游实时状态未确认")
+        return {
+            **base,
+            "ok": False,
+            "status": "blocked_upstream_unverified",
+            "reason": f"上游实时核验未通过（{err_msg}），保守中止自动补架",
+        }
+    if live_p is None or live_p <= 0:
+        return {**base, "ok": False, "status": "blocked_upstream_unverified", "reason": "未取得有效上游实时价格，保守中止补架"}
+    if sell_price <= 0:
+        return {**base, "ok": False, "status": "blocked_invalid_listing", "reason": "闲鱼商品售价无效，中止自动补架"}
+    if inverted_alert:
+        price_desc = (
+            f"上游最新线报价(官价¥{official_p:.2f})"
+            if state["is_active_deal"] and official_p is not None
+            else "上游实时价"
+        )
+        return {
+            **base,
+            "ok": False,
+            "status": "blocked_price_inverted",
+            "reason": f"{price_desc} ¥{live_p:.2f} 高于闲鱼售价 ¥{sell_price:.2f}，已拦截防亏损",
+        }
+    return {
+        **base,
+        "ok": True,
+        "status": "ok",
+        "reason": "",
+        "official_live_price": official_p or live_p,
+    }
 
 
 class WorkbenchRepository:
@@ -452,6 +676,29 @@ class WorkbenchRepository:
         counts["active"] = counts["draft"] + counts["ready"]
         return counts
 
+    def batch_update_listing_upstream_scans(
+        self,
+        owner: str,
+        scans_by_listing_id: Dict[str, Dict[str, Any]],
+    ) -> int:
+        """批量将上游实盘扫描结果保存至用户自有选品文档，绝不污染共享 products 表。"""
+        clean_owner = str(owner or "").strip()
+        if not clean_owner or not scans_by_listing_id:
+            return 0
+        self.ensure_indexes()
+        updated = 0
+        for lid, scan_doc in scans_by_listing_id.items():
+            clean_lid = str(lid or "").strip()
+            if not clean_lid or not isinstance(scan_doc, dict):
+                continue
+            res = self.listings_col.update_one(
+                {"owner": clean_owner, "listing_id": clean_lid},
+                {"$set": {"upstream_scan": dict(scan_doc)}},
+            )
+            if int(getattr(res, "matched_count", 0) or 0) > 0:
+                updated += 1
+        return updated
+
     # =========================================================================
     # 可插拔销售渠道账号状态 (xy_channels: 仅保留账号绑定与同步状态)
     # =========================================================================
@@ -825,15 +1072,17 @@ class WorkbenchRepository:
     def list_channel_items(
         self,
         owner: str,
-        channel: str,
+        channel: Optional[str] = None,
         *,
         status: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         self.ensure_indexes()
         query: Dict[str, Any] = {
             "owner": str(owner or "").strip(),
-            "channel": str(channel or "").strip().lower(),
         }
+        clean_ch = str(channel or "").strip().lower()
+        if clean_ch:
+            query["channel"] = clean_ch
         eff = str(status or "").strip().lower()
         if eff and eff != "all":
             query["status"] = eff
@@ -1226,6 +1475,39 @@ class WorkbenchRepository:
             {"$set": set_fields},
         )
         return int(getattr(res, "matched_count", 0) or 0) > 0
+
+    def reset_sold_item_auto_republish_for_retry(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+    ) -> bool:
+        """将此前被拦截或失败的已售商品重置为可重入状态（严禁重置已发布/进行中记录）。"""
+        self.ensure_indexes()
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        if not (clean_owner and clean_ch and ext_id):
+            return False
+        now = datetime.now(timezone.utc)
+        res = self.channel_items_col.update_one(
+            {
+                "owner": clean_owner,
+                "channel": clean_ch,
+                "external_item_id": ext_id,
+                "status": "sold",
+                "auto_republish_status": {"$nin": ["checking", "queued", "published"]},
+            },
+            {
+                "$set": {
+                    "auto_republish_handled": False,
+                    "auto_republish_status": "",
+                    "auto_republish_reason": "",
+                    "updated_at": now,
+                }
+            },
+        )
+        return int(getattr(res, "modified_count", 0) or 0) > 0
 
     def list_all_bound_channel_accounts(self, channel: str) -> List[Dict[str, Any]]:
         self.ensure_indexes()

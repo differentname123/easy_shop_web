@@ -4,12 +4,23 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass
+import re
 from typing import Any, Dict, Protocol, Tuple
 
 PDD_LOGIN_URL = "https://mobile.yangkeduo.com/login.html"
 PDD_ORDERS_URL = "https://mobile.yangkeduo.com/orders.html"
+PDD_ORDER_DETAIL_URL = "https://mobile.yangkeduo.com/order.html"
+PDD_EXPRESS_URL = "https://mobile.yangkeduo.com/goods_express.html"
 DEFAULT_VIEWPORT_WIDTH = 430
 DEFAULT_VIEWPORT_HEIGHT = 844
+
+_PDD_ORDER_SN_RE = re.compile(r"^\d{6}-\d{10,24}$")
+
+
+def normalize_pdd_order_sn(raw: Any) -> str:
+    """校验并规范化拼多多订单号，非法格式返回空串。"""
+    clean = str(raw or "").strip()
+    return clean if _PDD_ORDER_SN_RE.fullmatch(clean) else ""
 
 
 class PddOfflineError(RuntimeError):
@@ -56,6 +67,33 @@ class PddInteractiveLoginSnapshot:
     nickname: str = ""
     error_code: str = ""
     expires_in_sec: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PddOrderLogistics:
+    """拼多多采购订单物流与状态只读契约。"""
+
+    order_sn: str
+    found: bool
+    status: int = 0
+    order_status: int = 0
+    pay_status: int = 0
+    shipping_status: int = 0
+    order_status_prompt: str = ""
+    tracking_number: str = ""
+    shipping_id: str = ""
+    courier_name: str = ""
+    is_shipped: bool = False
+    is_refund_or_closed: bool = False
+    goods_name: str = ""
+    spec: str = ""
+    order_amount_fen: int = 0
+    order_time: int = 0
+    shipping_time: int = 0
+    checked_at: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

@@ -9,7 +9,6 @@ from datetime import datetime, timezone
 import io
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
@@ -38,7 +37,17 @@ from .copy_templates import (
     resolve_listing_template_ids,
     strip_platform_names,
 )
-from .repo import WorkbenchRepository, clean_http_url, clean_id, normalize_platform
+from .repo import (
+    WorkbenchRepository,
+    clean_http_url,
+    clean_id,
+    evaluate_listing_upstream_health,
+    iso_utc,
+    normalize_platform,
+    parse_nonneg_float,
+    parse_positive_price,
+    resolve_product_live_state,
+)
 
 Image.MAX_IMAGE_PIXELS = 25_000_000
 
@@ -52,33 +61,6 @@ _PLATFORM_READABLE = {"jd": "京东", "taobao": "淘宝", "pdd": "拼多多"}
 _COPY_STALE_SECONDS = 150
 TITLE_MAX_LEN = 30
 LOGGER = logging.getLogger("xianyu_workbench.copy")
-
-
-def _positive_float(val: Any) -> Optional[float]:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        num = float(val.to_decimal() if hasattr(val, "to_decimal") else val)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return round(num, 2) if math.isfinite(num) and num > 0 else None
-
-
-def _nonneg_float(val: Any, default: float = 0.0) -> float:
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        num = float(val.to_decimal() if hasattr(val, "to_decimal") else val)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    return round(num, 2) if math.isfinite(num) and num >= 0 else default
-
-
-def _iso_utc(val: Any) -> str:
-    if isinstance(val, datetime):
-        dt = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
-        return dt.isoformat().replace("+00:00", "Z")
-    return str(val or "")
 
 
 def _normalize_image_url(raw: Any) -> str:
@@ -135,23 +117,6 @@ def _collect_product_media(
     if fb and fb not in seen_official:
         official.append(fb)
     return official, deal
-
-
-def _resolve_live_product_state(
-    product_doc: Optional[Dict[str, Any]],
-) -> Tuple[str, Optional[float], bool, Dict[str, Any]]:
-    """返回 `(live_status, live_price, is_active_deal, deal_info)`。"""
-    if not isinstance(product_doc, dict):
-        return "missing", None, False, {}
-    di = product_doc.get("deal_info") if isinstance(product_doc.get("deal_info"), dict) else {}
-    is_active_deal = bool(di.get("is_deal_tip") is True)
-    if product_doc.get("is_off_promotion") is True:
-        return "off_promotion", None, is_active_deal, di
-
-    deal_price = _positive_float(di.get("deal_price")) if is_active_deal else None
-    official_price = _positive_float(product_doc.get("activity_price")) or _positive_float(product_doc.get("price"))
-    live_price = deal_price if deal_price is not None else official_price
-    return "online", live_price, is_active_deal, di
 
 
 class WorkbenchService:
@@ -276,12 +241,16 @@ class WorkbenchService:
                 continue
 
             prod = prod_map.get((plat, pid))
-            live_status, live_price, is_active_deal, di = _resolve_live_product_state(prod)
+            st = resolve_product_live_state(prod)
+            live_status = st["live_status"]
+            live_price = st["live_price"]
+            is_active_deal = st["is_active_deal"]
+            di = st["deal_info"]
             if not include_off and live_status == "off_promotion":
                 continue
 
             snap = fav.get("snapshot") if isinstance(fav.get("snapshot"), dict) else {}
-            collected_price = _positive_float(fav.get("collected_price"))
+            collected_price = parse_positive_price(fav.get("collected_price"))
             official_imgs, deal_imgs = _collect_product_media(prod, fallback_image=str(snap.get("image_url") or ""))
             name = str((prod or {}).get("name") or snap.get("name") or "未命名商品").strip()
             ref_price = live_price if live_price is not None else collected_price
@@ -303,7 +272,7 @@ class WorkbenchService:
                 "official_image_count": len(official_imgs),
                 "deal_image_count": len(deal_imgs),
                 "was_dismissed": existing_lst is not None,
-                "created_at": _iso_utc(fav.get("created_at")),
+                "created_at": iso_utc(fav.get("created_at")),
             })
 
         total = len(filtered)
@@ -386,7 +355,11 @@ class WorkbenchService:
                 continue
 
             prod = prod_map.get((plat, pid))
-            live_status, live_price, is_active_deal, di = _resolve_live_product_state(prod)
+            st = resolve_product_live_state(prod)
+            live_status = st["live_status"]
+            live_price = st["live_price"]
+            is_active_deal = st["is_active_deal"]
+            di = st["deal_info"]
             if not include_off and live_status == "off_promotion":
                 continue
 
@@ -394,7 +367,7 @@ class WorkbenchService:
             bxy = ev.get("best_xianyu_product") if isinstance(ev.get("best_xianyu_product"), dict) else {}
             cr = ev.get("comparison_result") if isinstance(ev.get("comparison_result"), dict) else {}
 
-            eval_price = _positive_float(ev.get("activity_price"))
+            eval_price = parse_positive_price(ev.get("activity_price"))
             ref_price = live_price if live_price is not None else eval_price
             official_imgs, deal_imgs = _collect_product_media(
                 prod,
@@ -454,7 +427,7 @@ class WorkbenchService:
                     "item_id": xy_id,
                     "item_url": xy_item_url,
                     "title": str(bxy.get("title") or "").strip(),
-                    "comparable_price": _positive_float(bxy.get("comparable_price")),
+                    "comparable_price": parse_positive_price(bxy.get("comparable_price")),
                     "spec_description": str(bxy.get("spec_description") or "").strip(),
                     "want_cnt": bxy.get("want_cnt"),
                     "screenshot_url": shot_url,
@@ -561,7 +534,8 @@ class WorkbenchService:
         product_doc: Optional[Dict[str, Any]],
         eval_doc: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        live_status, live_price, is_active_deal, di = _resolve_live_product_state(product_doc)
+        health = evaluate_listing_upstream_health(doc, product_doc)
+        di = health["deal_info"]
         official_imgs, deal_imgs = _collect_product_media(product_doc)
         plat = normalize_platform(doc.get("platform"))
         pid = clean_id(doc.get("product_id"))
@@ -601,7 +575,7 @@ class WorkbenchService:
 
         # 向后兼容读取老文档的 sell_price / rejected
         raw_price = doc.get("price") if doc.get("price") is not None else doc.get("sell_price")
-        display_price = _nonneg_float(raw_price, 0.0)
+        display_price = parse_nonneg_float(raw_price, 0.0)
         raw_images = doc.get("images") if isinstance(doc.get("images"), list) else []
         clean_images: List[Dict[str, str]] = []
         for entry in raw_images:
@@ -642,18 +616,23 @@ class WorkbenchService:
             "price": display_price,
             "xianyu_ref_url": xianyu_ref_url,
             "publish_failure": publish_failure,
-            "live_status": live_status,
-            "live_price": live_price,
-            "off_promotion_alert": live_status == "off_promotion",
+            "live_status": health["live_status"],
+            "live_price": health["live_price"],
+            "official_live_price": health["official_live_price"],
+            "off_promotion_alert": health["off_promotion_alert"],
+            "price_inverted_alert": health["price_inverted_alert"],
+            "upstream_alert": health["upstream_alert"],
+            "upstream_alert_reason": health["alert_reason"],
+            "upstream_scanned_at": health["scanned_at"],
             "auto_republish_enabled": self.repo.is_listing_auto_republish_enabled(doc),
-            "is_deal_tip": is_active_deal,
+            "is_deal_tip": health["is_active_deal"],
             "deal_highlight": str(di.get("card_highlight") or "").strip(),
             "product_name": str((product_doc or {}).get("name") or doc.get("title") or "").strip(),
             "available_official_images": official_imgs,
             "available_deal_images": deal_imgs,
-            "created_at": _iso_utc(doc.get("created_at")),
-            "updated_at": _iso_utc(doc.get("updated_at")),
-            "confirmed_at": _iso_utc(doc.get("confirmed_at")) if doc.get("confirmed_at") else "",
+            "created_at": iso_utc(doc.get("created_at")),
+            "updated_at": iso_utc(doc.get("updated_at")),
+            "confirmed_at": iso_utc(doc.get("confirmed_at")) if doc.get("confirmed_at") else "",
         }
 
     def _claim_copy_slot(self, owner: str, listing_id: str) -> str:
@@ -729,11 +708,13 @@ class WorkbenchService:
                 seen_urls.add(u)
                 default_images.append({"url": u, "origin": "deal"})
 
-        _live_status, live_price, _is_deal, di = _resolve_live_product_state(prod)
+        st = resolve_product_live_state(prod)
+        live_price = st["live_price"]
+        di = st["deal_info"]
         default_price = (
             live_price
-            or _positive_float((fav or {}).get("collected_price"))
-            or _positive_float((ev or {}).get("activity_price"))
+            or parse_positive_price((fav or {}).get("collected_price"))
+            or parse_positive_price((ev or {}).get("activity_price"))
             or 0.0
         )
 
@@ -769,7 +750,7 @@ class WorkbenchService:
             if _normalize_status(existing.get("status")) == "dismissed":
                 updates["status"] = "draft"
                 cur_imgs = existing.get("images") if isinstance(existing.get("images"), list) else []
-                cur_price = _positive_float(existing.get("price") if existing.get("price") is not None else existing.get("sell_price"))
+                cur_price = parse_positive_price(existing.get("price") if existing.get("price") is not None else existing.get("sell_price"))
                 cur_title = str(existing.get("title") or "").strip()
                 if not cur_imgs or cur_price is None or not cur_title:
                     def_title, def_imgs, def_price = self._build_default_draft_material(owner, plat, pid, prod, ev)
@@ -941,7 +922,7 @@ class WorkbenchService:
         if "images" in updates and updates["images"] is not None:
             set_fields["images"] = self._sanitize_images(updates["images"])
         if "price" in updates and updates["price"] is not None:
-            pr = _nonneg_float(updates["price"], -1.0)
+            pr = parse_nonneg_float(updates["price"], -1.0)
             if pr < 0:
                 raise HTTPException(status_code=400, detail="标价不能为负数")
             set_fields["price"] = pr
@@ -962,7 +943,7 @@ class WorkbenchService:
                     set_fields["copy_status"] = ""
 
         merged = {**existing, **set_fields}
-        eff_price = _nonneg_float(
+        eff_price = parse_nonneg_float(
             merged.get("price") if merged.get("price") is not None else merged.get("sell_price"),
             0.0,
         )
@@ -991,9 +972,9 @@ class WorkbenchService:
     def _build_copy_prompt(self, doc: Dict[str, Any], prod: Dict[str, Any]) -> Tuple[str, str]:
         di = prod.get("deal_info") if isinstance(prod.get("deal_info"), dict) else {}
         raw_price = doc.get("price") if doc.get("price") is not None else doc.get("sell_price")
-        display_price = _nonneg_float(raw_price, 0.0)
+        display_price = parse_nonneg_float(raw_price, 0.0)
         if display_price <= 0:
-            _, live_p, _, _ = _resolve_live_product_state(prod)
+            live_p = resolve_product_live_state(prod)["live_price"]
             if live_p:
                 display_price = live_p
         fallback_name = strip_platform_names(prod.get("name") or doc.get("title") or "")

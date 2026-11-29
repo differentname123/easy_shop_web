@@ -14,11 +14,10 @@ from fastapi import HTTPException
 
 from .channel_service import (
     ChannelService,
-    _listing_price,
     _normalize_listing_status,
     resolve_channel_item_context,
 )
-from .repo import WorkbenchRepository
+from .repo import WorkbenchRepository, iso_utc, listing_sell_price
 
 LOGGER = logging.getLogger("xianyu_workbench.jobs")
 
@@ -27,17 +26,10 @@ TERMINAL_JOB_STATUSES = frozenset({"completed", "partial", "failed", "cancelled"
 MAX_PENDING_JOBS_PER_CHANNEL = 20
 
 
-def _iso_utc(val: Any) -> str:
-    if isinstance(val, datetime):
-        dt = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
-        return dt.isoformat().replace("+00:00", "Z")
-    return str(val or "")
-
-
 def _serialize_job(doc: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(doc)
     for key in ("created_at", "started_at", "finished_at", "updated_at"):
-        out[key] = _iso_utc(out.get(key)) if out.get(key) else ""
+        out[key] = iso_utc(out.get(key)) if out.get(key) else ""
     out["target_listing_ids"] = list(out.get("target_listing_ids") or [])
     out["target_item_ids"] = list(out.get("target_item_ids") or [])
     out["published"] = list(out.get("published") or [])
@@ -290,7 +282,7 @@ class ChannelJobRunner:
 
         title = str(lst.get("title") or lid).strip()
         images = lst.get("images") if isinstance(lst.get("images"), list) else []
-        if not title or _listing_price(lst) <= 0 or not images:
+        if not title or listing_sell_price(lst) <= 0 or not images:
             _claim_and_mark("blocked_invalid_listing", "选品缺少标题、图片或有效售价，无法自动补架")
             return None
 
@@ -330,6 +322,37 @@ class ChannelJobRunner:
             job_id=str(job.get("job_id") or ""),
         )
         return job
+
+    def retry_auto_republish(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+    ) -> Dict[str, Any]:
+        """人工点击重试被拦截/失败的已售商品自动补架。"""
+        clean_owner = str(owner or "").strip()
+        adapter = self.channel_service._adapter(channel)
+        ext_id = str(external_item_id or "").strip()
+        if not ext_id:
+            raise HTTPException(status_code=400, detail="无效的商品 ID")
+        item_doc = self.repo.get_channel_item(clean_owner, adapter.channel_code, ext_id)
+        if not item_doc or item_doc.get("status") != "sold":
+            raise HTTPException(status_code=404, detail="未找到该已卖出商品")
+        cur_st = str(item_doc.get("auto_republish_status") or "").strip()
+        if cur_st in ("checking", "queued", "published"):
+            raise HTTPException(status_code=409, detail="该商品已完成或正在自动补架中")
+        if not self.repo.is_auto_republish_enabled(clean_owner, adapter.channel_code):
+            raise HTTPException(status_code=409, detail="自动补架总开关未开启，请先开启后再试")
+        if not self.repo.reset_sold_item_auto_republish_for_retry(clean_owner, adapter.channel_code, ext_id):
+            raise HTTPException(status_code=409, detail="当前商品状态不允许重试自动补架")
+        job = self.trigger_auto_republish(clean_owner, adapter.channel_code, ext_id)
+        latest = self.repo.get_channel_item(clean_owner, adapter.channel_code, ext_id) or {}
+        return {
+            "external_item_id": ext_id,
+            "auto_republish_status": str(latest.get("auto_republish_status") or ""),
+            "auto_republish_reason": str(latest.get("auto_republish_reason") or ""),
+            "job": job,
+        }
 
     def submit_reconcile(
         self,

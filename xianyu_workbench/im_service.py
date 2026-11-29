@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import io
 import logging
 import threading
@@ -312,8 +312,72 @@ class ChannelIMService:
             channel=adapter.channel_code,
             on_conversations=self._on_conversations_sync,
             on_state_change=self._on_im_state_change,
+            on_maintenance_tick=self._on_im_maintenance_tick,
             force_refresh=force_refresh,
         )
+
+    def _on_im_maintenance_tick(self, key: str) -> None:
+        """定期兜底复核待付款或未核验的在线商品订单，防首轮超时或拍下后秒付漏触发补架。"""
+        owner, channel = _parse_account_key(key)
+        if not owner or not channel:
+            return
+        with self._order_probe_lock:
+            if self._shutting_down:
+                return
+        if not self.repo.is_auto_republish_enabled(owner, channel):
+            return
+        now = datetime.now(timezone.utc)
+        recheck_cutoff = now - timedelta(seconds=60)
+        stale_cutoff = now - timedelta(hours=48)
+        candidates: List[Tuple[str, str]] = []
+        for doc in self.repo.list_channel_items(owner, channel, status="online"):
+            ext_id = str(doc.get("external_item_id") or "").strip()
+            if not (ext_id and str(doc.get("listing_id") or "").strip()):
+                continue
+            for c in doc.get("conversations") or []:
+                if not isinstance(c, dict):
+                    continue
+                cid_val = str(c.get("cid") or "").strip()
+                if not cid_val:
+                    continue
+                has_trade_msg = any(
+                    isinstance(m, dict) and (m.get("sender") == "system" or m.get("msg_type") == "card")
+                    for m in (c.get("messages") or [])
+                )
+                if not has_trade_msg:
+                    continue
+                ti = c.get("trade_info") if isinstance(c.get("trade_info"), dict) else {}
+                checked_raw = ti.get("checked_at")
+                checked_dt: Optional[datetime] = None
+                if isinstance(checked_raw, datetime):
+                    checked_dt = checked_raw.replace(tzinfo=timezone.utc) if checked_raw.tzinfo is None else checked_raw.astimezone(timezone.utc)
+                elif isinstance(checked_raw, str) and checked_raw.strip():
+                    try:
+                        checked_dt = datetime.fromisoformat(checked_raw.strip().replace("Z", "+00:00"))
+                        if checked_dt.tzinfo is None:
+                            checked_dt = checked_dt.replace(tzinfo=timezone.utc)
+                    except ValueError:
+                        checked_dt = None
+
+                needs_probe = not ti or not ti.get("verified")
+                if not needs_probe and ti.get("trade_state") == "unpaid":
+                    last_msg_raw = c.get("last_message_at")
+                    last_msg_dt = (
+                        (last_msg_raw.replace(tzinfo=timezone.utc) if last_msg_raw.tzinfo is None else last_msg_raw.astimezone(timezone.utc))
+                        if isinstance(last_msg_raw, datetime)
+                        else checked_dt
+                    )
+                    recent_enough = last_msg_dt is None or last_msg_dt >= stale_cutoff
+                    if recent_enough and (checked_dt is None or checked_dt <= recheck_cutoff):
+                        needs_probe = True
+                if needs_probe:
+                    candidates.append((ext_id, cid_val))
+                    if len(candidates) >= 5:
+                        break
+            if len(candidates) >= 5:
+                break
+        for ext_id, cid_val in candidates:
+            self._schedule_order_probe(owner, channel, ext_id, cid_val)
 
     def stop_account_monitoring(self, owner: str, channel_code: str) -> None:
         clean_ch = str(channel_code or "").strip().lower()
@@ -467,6 +531,76 @@ class ChannelIMService:
         except Exception as exc:
             logger.debug("[实时订单核验失败] item=%s cid=%s: %s", ext_id, clean_cid, exc)
         return {"verified": False}
+
+    def get_conversation_trade_context(
+        self,
+        owner: str,
+        channel_code: str,
+        external_item_id: str,
+        cid: str,
+        *,
+        refresh: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """供外围履约模块读取买家会话与实时交易状态（可选主动刷新 headinfo）。"""
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel_code or "").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        clean_cid = str(cid or "").strip()
+        doc = self.repo.get_channel_item(clean_owner, clean_ch, ext_id)
+        if not doc or doc.get("status") == "pending":
+            return None
+        conv = next(
+            (c for c in (doc.get("conversations") or []) if isinstance(c, dict) and str(c.get("cid") or "") == clean_cid),
+            None,
+        )
+        if conv is None:
+            return None
+        if refresh or not isinstance(conv.get("trade_info"), dict) or not conv["trade_info"].get("verified"):
+            live_ti = self.query_conversation_trade_info(clean_owner, clean_ch, ext_id, clean_cid)
+            if live_ti.get("verified"):
+                conv = dict(conv)
+                conv["trade_info"] = live_ti
+        return {
+            "channel": clean_ch,
+            "external_item_id": ext_id,
+            "cid": clean_cid,
+            "peer_user_id": str(conv.get("peer_user_id") or ""),
+            "peer_nick": sanitize_peer_nick(conv.get("peer_nick"), str(conv.get("peer_user_id") or "")),
+            "item_title": str(doc.get("title") or ""),
+            "trade_info": _serialize_trade_info(conv.get("trade_info")),
+        }
+
+    def ship_conversation_order(
+        self,
+        owner: str,
+        channel_code: str,
+        external_item_id: str,
+        cid: str,
+        *,
+        order_id: str,
+        mail_no: str,
+        expected_courier_name: str = "",
+    ) -> Dict[str, Any]:
+        """供外围履约模块执行闲鱼线下单号自动发货并回写会话交易状态。"""
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel_code or "").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        clean_cid = str(cid or "").strip()
+        key = _account_key(clean_owner, clean_ch)
+        res = self.hub.consign_offline_order(
+            key,
+            item_id=ext_id,
+            cid=clean_cid,
+            order_id=order_id,
+            mail_no=mail_no,
+            expected_courier_name=expected_courier_name,
+        )
+        if isinstance(res.get("trade_info"), dict) and res["trade_info"].get("verified"):
+            try:
+                self.repo.update_conv_trade_info(clean_owner, clean_ch, ext_id, clean_cid, dict(res["trade_info"]))
+            except Exception:
+                pass
+        return res
 
     def get_item_conversations(
         self,

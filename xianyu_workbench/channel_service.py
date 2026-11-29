@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from .bridge import encode_main_site_item_code, ensure_mobile_web_on_path
 from .channels import ChannelRegistry
 from .channels.base import SellingChannel
+from .client.im_ws import sanitize_peer_nick
 from .copy_templates import (
     DEFAULT_TEMPLATE_ID,
     compose_full_description,
@@ -21,20 +22,21 @@ from .copy_templates import (
     resolve_listing_template_ids,
     strip_platform_names,
 )
-from .repo import WorkbenchRepository, clean_id, normalize_platform
+from .repo import (
+    WorkbenchRepository,
+    clean_id,
+    evaluate_listing_upstream_health,
+    iso_utc,
+    listing_sell_price,
+    normalize_platform,
+    parse_positive_price,
+)
 
 _NORM_TITLE_RE = re.compile(r"[\W_]+", re.UNICODE)
 
 
 def _norm_title(text: Any) -> str:
     return _NORM_TITLE_RE.sub("", str(text or "").lower())
-
-
-def _iso_utc(val: Any) -> str:
-    if isinstance(val, datetime):
-        dt = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
-        return dt.isoformat().replace("+00:00", "Z")
-    return str(val or "")
 
 
 def _normalize_listing_status(raw: Any) -> str:
@@ -44,31 +46,6 @@ def _normalize_listing_status(raw: Any) -> str:
     if s == "rejected":
         return "dismissed"
     return s
-
-
-def _listing_price(doc: Dict[str, Any]) -> float:
-    raw = doc.get("price") if doc.get("price") is not None else doc.get("sell_price")
-    try:
-        val = float(raw.to_decimal() if hasattr(raw, "to_decimal") else raw)
-        return round(val, 2) if val > 0 else 0.0
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _live_price_of(product_doc: Optional[Dict[str, Any]]) -> Tuple[str, Optional[float]]:
-    if not isinstance(product_doc, dict):
-        return "missing", None
-    if product_doc.get("is_off_promotion") is True:
-        return "off_promotion", None
-    di = product_doc.get("deal_info") if isinstance(product_doc.get("deal_info"), dict) else {}
-    raw_price = (
-        di.get("deal_price") if di.get("is_deal_tip") is True else None
-    ) or product_doc.get("activity_price") or product_doc.get("price")
-    try:
-        num = float(raw_price.to_decimal() if hasattr(raw_price, "to_decimal") else raw_price)
-        return "online", (round(num, 2) if num > 0 else None)
-    except (TypeError, ValueError):
-        return "online", None
 
 
 def build_listing_lookup(
@@ -156,14 +133,19 @@ def resolve_channel_item_context(
     plat = normalize_platform(linked_lst.get("platform"))
     pid = clean_id(linked_lst.get("product_id"))
     prod = repo.get_product_one(plat, pid) if (plat and pid) else None
-    up_status, up_price = _live_price_of(prod)
+    health = evaluate_listing_upstream_health(linked_lst, prod)
     return {
         "listing": linked_lst,
         "listing_id": resolved_lid,
         "link_mode": link_mode,
         "product": prod,
-        "upstream_status": up_status,
-        "upstream_live_price": up_price,
+        "upstream_status": health["live_status"],
+        "upstream_live_price": health["live_price"],
+        "upstream_official_price": health["official_live_price"],
+        "off_promotion_alert": health["off_promotion_alert"],
+        "price_inverted_alert": health["price_inverted_alert"],
+        "upstream_alert": health["upstream_alert"],
+        "upstream_alert_reason": health["alert_reason"],
     }
 
 
@@ -178,28 +160,8 @@ _OFF_PROMO_ERR_CODES = frozenset({
 })
 
 
-def _default_upstream_verifier(platform: str, product_id: str, goods_sign: str = "") -> Dict[str, Any]:
-    """只读调用官方商品详情接口，实证核验上游活动仍在推且拿到当前实时价（不动底层适配器）。"""
-    plat = normalize_platform(platform)
-    pid = clean_id(product_id)
-    gs = str(goods_sign or "").strip()
-    if not plat or not pid:
-        return {"ok": False, "off_promotion": False, "error_code": "NO_UPSTREAM", "error_msg": "缺少上游商品标识"}
-    try:
-        ensure_mobile_web_on_path()
-        from adapters import get_adapter
-        from infrastructure.api_governance import api_caller_context
-
-        adapter = get_adapter(plat)
-        with api_caller_context("background"):
-            res = adapter.get_goods_detail(
-                goods_id_or_sign=gs or pid,
-                goods_id=pid,
-                goods_sign=gs or None,
-            )
-    except Exception as exc:
-        return {"ok": False, "off_promotion": False, "error_code": "UPSTREAM_CALL_ERROR", "error_msg": str(exc)}
-
+def _parse_upstream_detail_result(res: Any) -> Dict[str, Any]:
+    """统一归一化官方单品或批量详情响应，绝不在异常时误判下架。"""
     if not isinstance(res, dict):
         return {"ok": False, "off_promotion": False, "error_code": "INVALID_RESPONSE", "error_msg": "上游返回格式异常"}
     err_code = str(res.get("error_code") or "").strip().upper()
@@ -221,14 +183,103 @@ def _default_upstream_verifier(platform: str, product_id: str, goods_sign: str =
             "error_msg": str(res.get("error_msg") or err_code or "上游实时核验未返回成功"),
         }
     data = res["data"]
-    raw_p = data.get("activity_price") or data.get("price")
-    try:
-        live_p = round(float(raw_p.to_decimal() if hasattr(raw_p, "to_decimal") else raw_p), 2)
-    except (TypeError, ValueError):
-        live_p = 0.0
-    if live_p <= 0:
+    live_p = parse_positive_price(data.get("activity_price")) or parse_positive_price(data.get("price"))
+    if live_p is None:
         return {"ok": False, "off_promotion": False, "error_code": "MISSING_LIVE_PRICE", "error_msg": "未获取到上游实时价格"}
     return {"ok": True, "live_price": live_p, "data": data}
+
+
+def _default_upstream_verifier(
+    platform: str,
+    product_id: str,
+    goods_sign: str = "",
+    *,
+    caller_mode: str = "background",
+) -> Dict[str, Any]:
+    """只读调用官方商品详情接口，实证核验上游活动仍在推且拿到当前实时价（不动底层适配器）。"""
+    plat = normalize_platform(platform)
+    pid = clean_id(product_id)
+    gs = str(goods_sign or "").strip()
+    if not plat or not pid:
+        return {"ok": False, "off_promotion": False, "error_code": "NO_UPSTREAM", "error_msg": "缺少上游商品标识"}
+    try:
+        ensure_mobile_web_on_path()
+        from adapters import get_adapter
+        from infrastructure.api_governance import api_caller_context
+
+        adapter = get_adapter(plat)
+        with api_caller_context(caller_mode):
+            res = adapter.get_goods_detail(
+                goods_id_or_sign=gs or pid,
+                goods_id=pid,
+                goods_sign=gs or None,
+            )
+    except Exception as exc:
+        return {"ok": False, "off_promotion": False, "error_code": "UPSTREAM_CALL_ERROR", "error_msg": str(exc)}
+    return _parse_upstream_detail_result(res)
+
+
+def _default_batch_upstream_verifier(
+    entries: Sequence[Tuple[str, str, str]],
+    *,
+    caller_mode: str = "foreground",
+) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """按平台合并每批 <=20 条只读调用官方 batch_get_goods_details 扫价（不动底层适配器）。"""
+    results: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    grouped: Dict[str, List[Tuple[str, str]]] = {}
+    for plat_raw, pid_raw, gs_raw in entries:
+        plat = normalize_platform(plat_raw)
+        pid = clean_id(pid_raw)
+        gs = str(gs_raw or "").strip()
+        if not (plat and pid):
+            continue
+        key = (plat, pid)
+        if key not in results:
+            results[key] = {"ok": False, "off_promotion": False, "error_code": "PENDING", "error_msg": "尚未核验"}
+            grouped.setdefault(plat, []).append((pid, gs))
+
+    if not grouped:
+        return {}
+
+    try:
+        ensure_mobile_web_on_path()
+        from adapters import ProductRef, get_adapter
+        from infrastructure.api_governance import api_caller_context
+    except Exception as exc:
+        for key in list(results.keys()):
+            results[key] = {"ok": False, "off_promotion": False, "error_code": "UPSTREAM_IMPORT_ERROR", "error_msg": str(exc)}
+        return results
+
+    for plat, pairs in grouped.items():
+        try:
+            adapter = get_adapter(plat)
+        except Exception as exc:
+            for pid, _gs in pairs:
+                results[(plat, pid)] = {"ok": False, "off_promotion": False, "error_code": "ADAPTER_ERROR", "error_msg": str(exc)}
+            continue
+
+        batch_fn = getattr(adapter, "batch_get_goods_details", None)
+        if not callable(batch_fn):
+            for pid, gs in pairs:
+                results[(plat, pid)] = _default_upstream_verifier(plat, pid, gs, caller_mode=caller_mode)
+            continue
+
+        for idx in range(0, len(pairs), 20):
+            chunk = pairs[idx:idx + 20]
+            refs = [ProductRef(plat, pid, gs or None) for pid, gs in chunk]
+            try:
+                with api_caller_context(caller_mode):
+                    batch_map = batch_fn(refs) or {}
+            except Exception as exc:
+                for pid, _gs in chunk:
+                    results[(plat, pid)] = {"ok": False, "off_promotion": False, "error_code": "UPSTREAM_BATCH_ERROR", "error_msg": str(exc)}
+                continue
+
+            for (pid, _gs), ref in zip(chunk, refs):
+                raw_res = batch_map.get(ref.key) or batch_map.get(pid)
+                results[(plat, pid)] = _parse_upstream_detail_result(raw_res)
+
+    return results
 
 
 class ChannelService:
@@ -246,6 +297,7 @@ class ChannelService:
         self.registry = registry
         lo, hi = inter_item_delay_range
         self._inter_item_delay_range = (max(0.0, float(lo)), max(0.0, float(hi)))
+        self._custom_upstream_verifier = upstream_verifier
         self._upstream_verifier = upstream_verifier or _default_upstream_verifier
         self._auto_republish_trigger: Optional[Callable[[str, str, str], Any]] = None
 
@@ -290,6 +342,173 @@ class ChannelService:
             },
         )
 
+    def _load_owner_fulfillment_index(
+        self,
+        owner: str,
+    ) -> Tuple[
+        Dict[Tuple[str, str, str], Dict[str, Any]],
+        Dict[Tuple[str, str], Dict[str, Any]],
+        Dict[Tuple[str, str], List[Dict[str, Any]]],
+    ]:
+        """只读批量加载用户拼多多代拍履约记录，按会话/订单号/渠道商品建立索引。"""
+        by_cid: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        by_oid: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        by_item: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        clean_owner = str(owner or "").strip()
+        if not clean_owner:
+            return by_cid, by_oid, by_item
+        try:
+            fcol = self.repo.db.get_collection("xy_pdd_fulfillments")
+            for fdoc in fcol.find({"owner": clean_owner}, {"_id": 0}):
+                if not isinstance(fdoc, dict):
+                    continue
+                fch = str(fdoc.get("channel") or "xianyu").strip().lower()
+                feid = str(fdoc.get("external_item_id") or "").strip()
+                fcid = str(fdoc.get("cid") or "").strip()
+                foid = str(fdoc.get("xianyu_order_id") or "").strip()
+                if fch and feid and fcid:
+                    by_cid[(fch, feid, fcid)] = fdoc
+                if fch and foid:
+                    by_oid[(fch, foid)] = fdoc
+                if fch and feid:
+                    by_item.setdefault((fch, feid), []).append(fdoc)
+        except Exception:
+            pass
+        return by_cid, by_oid, by_item
+
+    @staticmethod
+    def _resolve_item_fulfillment_todo(
+        raw_entry: Dict[str, Any],
+        *,
+        ch_key: str,
+        ext_id: str,
+        status: str,
+        raw_convs: Sequence[Dict[str, Any]],
+        fulfill_by_cid: Dict[Tuple[str, str, str], Dict[str, Any]],
+        fulfill_by_oid: Dict[Tuple[str, str], Dict[str, Any]],
+        fulfill_by_item: Dict[Tuple[str, str], List[Dict[str, Any]]],
+    ) -> Dict[str, Any]:
+        """判定渠道商品是否处于『已付款/拍下但未代拍绑单』或自动化发货进度状态。"""
+        sold_oid = str(raw_entry.get("sold_order_id") or "").strip()
+        paid_unshipped: List[Tuple[Dict[str, Any], Dict[str, Any], str]] = []
+        shipped_convs: List[Tuple[Dict[str, Any], Dict[str, Any], str]] = []
+        unpaid_convs: List[Tuple[Dict[str, Any], Dict[str, Any], str]] = []
+        any_refund_or_closed = False
+
+        for c in raw_convs:
+            ti = c.get("trade_info") if isinstance(c.get("trade_info"), dict) else {}
+            if not ti.get("verified") or not ti.get("has_order"):
+                continue
+            oid = str(ti.get("order_id") or "").strip()
+            tstate = str(ti.get("trade_state") or "").strip().lower()
+            is_refunding = bool(ti.get("is_refunding"))
+            is_closed = bool(ti.get("is_closed"))
+            is_shipped = bool(ti.get("is_shipped"))
+            is_paid = bool(ti.get("is_paid")) or tstate in ("paid", "shipped", "completed") or (
+                bool(sold_oid) and oid == sold_oid
+            )
+            if is_refunding or is_closed:
+                any_refund_or_closed = True
+                continue
+            if is_shipped:
+                shipped_convs.append((c, ti, oid))
+            elif is_paid:
+                paid_unshipped.append((c, ti, oid))
+            else:
+                unpaid_convs.append((c, ti, oid))
+
+        def _conv_peer(conv_obj: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+            if not isinstance(conv_obj, dict):
+                return "", ""
+            cid_v = str(conv_obj.get("cid") or "").strip()
+            uid_v = str(conv_obj.get("peer_user_id") or "").strip()
+            return cid_v, sanitize_peer_nick(conv_obj.get("peer_nick"), uid_v)
+
+        def _fdoc_payload(
+            todo: str,
+            fdoc: Optional[Dict[str, Any]] = None,
+            *,
+            cid_v: str = "",
+            nick_v: str = "",
+            oid_v: str = "",
+        ) -> Dict[str, Any]:
+            fd = fdoc if isinstance(fdoc, dict) else {}
+            fstate = str(fd.get("state") or "")
+            return {
+                "fulfillment_todo": todo,
+                "needs_pdd_order_alert": todo == "needs_pdd_order",
+                "unpaid_order_alert": todo == "unpaid_order",
+                "pending_pdd_cid": cid_v or str(fd.get("cid") or ""),
+                "pending_pdd_peer_nick": nick_v or str(fd.get("peer_nick") or ""),
+                "pending_pdd_order_id": oid_v or str(fd.get("xianyu_order_id") or sold_oid),
+                "pdd_fulfillment_state": fstate,
+                "pdd_order_sn": str(fd.get("pdd_order_sn") or ""),
+                "pdd_tracking_number": str(fd.get("pdd_tracking_number") or ""),
+                "pdd_courier_name": str(fd.get("pdd_courier_name") or ""),
+                "pdd_fulfillment_message": str(fd.get("last_message") or ""),
+            }
+
+        item_fdocs = fulfill_by_item.get((ch_key, ext_id)) or []
+
+        # 1. 明确有已付款且未发货订单：优先核对是否已绑拼多多单号
+        for c, _ti, oid in paid_unshipped:
+            cid_v, nick_v = _conv_peer(c)
+            matched_f = fulfill_by_cid.get((ch_key, ext_id, cid_v)) or (
+                fulfill_by_oid.get((ch_key, oid)) if oid else None
+            )
+            if not matched_f:
+                return _fdoc_payload("needs_pdd_order", None, cid_v=cid_v, nick_v=nick_v, oid_v=oid)
+            fst = str(matched_f.get("state") or "")
+            todo = "fulfillment_paused" if fst == "paused_error" else (fst or "waiting_pdd_ship")
+            return _fdoc_payload(todo, matched_f, cid_v=cid_v, nick_v=nick_v, oid_v=oid)
+
+        # 2. 状态已标为 sold（如通过同步或 IM 实付流转）且闲鱼尚未发货、未退款关闭
+        if status == "sold" and not shipped_convs:
+            matched_f = (fulfill_by_oid.get((ch_key, sold_oid)) if sold_oid else None) or (
+                item_fdocs[0] if item_fdocs else None
+            )
+            if matched_f:
+                fst = str(matched_f.get("state") or "")
+                todo = "fulfillment_paused" if fst == "paused_error" else (fst or "waiting_pdd_ship")
+                return _fdoc_payload(todo, matched_f)
+            if not any_refund_or_closed or unpaid_convs:
+                cand_c = unpaid_convs[0][0] if unpaid_convs else (
+                    raw_convs[0] if len(raw_convs) == 1 else next(
+                        (
+                            c
+                            for c in raw_convs
+                            if any(
+                                isinstance(m, dict) and (m.get("sender") == "system" or m.get("msg_type") == "card")
+                                for m in (c.get("messages") or [])
+                            )
+                        ),
+                        raw_convs[0] if raw_convs else None,
+                    )
+                )
+                cid_v, nick_v = _conv_peer(cand_c)
+                return _fdoc_payload("needs_pdd_order", None, cid_v=cid_v, nick_v=nick_v, oid_v=sold_oid)
+
+        # 3. 其它已有绑定履约记录的帖子（paused / waiting / shipping / shipped）
+        paused_f = next((f for f in item_fdocs if f.get("state") == "paused_error"), None)
+        if paused_f:
+            return _fdoc_payload("fulfillment_paused", paused_f)
+        active_f = next((f for f in item_fdocs if f.get("state") in ("waiting_pdd_ship", "shipping_xianyu")), None)
+        if active_f:
+            return _fdoc_payload(str(active_f.get("state") or ""), active_f)
+        shipped_f = next((f for f in item_fdocs if f.get("state") == "shipped"), None)
+        if shipped_f or shipped_convs:
+            cid_v, nick_v = _conv_peer(shipped_convs[0][0]) if shipped_convs else ("", "")
+            oid_v = shipped_convs[0][2] if shipped_convs else sold_oid
+            return _fdoc_payload("shipped", shipped_f, cid_v=cid_v, nick_v=nick_v, oid_v=oid_v)
+
+        # 4. 在售状态下买家已拍下等待付款
+        if status == "online" and unpaid_convs:
+            c, _ti, oid = unpaid_convs[0]
+            cid_v, nick_v = _conv_peer(c)
+            return _fdoc_payload("unpaid_order", None, cid_v=cid_v, nick_v=nick_v, oid_v=oid)
+
+        return _fdoc_payload("")
+
     def _decorate_channel_items(
         self,
         owner: str,
@@ -299,6 +518,7 @@ class ChannelService:
     ) -> List[Dict[str, Any]]:
         listings = self.repo.list_all_active_listings(owner)
         by_id, by_norm_title, listing_norms = build_listing_lookup(listings)
+        fulfill_by_cid, fulfill_by_oid, fulfill_by_item = self._load_owner_fulfillment_index(owner)
 
         missing_explicit_lids: List[str] = []
         for entry in raw_items:
@@ -342,7 +562,7 @@ class ChannelService:
                 formatted = dict(summary)
                 if isinstance(formatted.get("last_log"), dict):
                     last = dict(formatted["last_log"])
-                    last["created_at"] = _iso_utc(last.get("created_at"))
+                    last["created_at"] = iso_utc(last.get("created_at"))
                     formatted["last_log"] = last
                 ar_summaries[eid] = formatted
 
@@ -352,6 +572,17 @@ class ChannelService:
             status = str(raw_entry.get("status") or ("online" if raw_entry.get("is_online") else "abnormal")).strip().lower()
             raw_convs = [c for c in (raw_entry.get("conversations") or []) if isinstance(c, dict)]
             latest_conv = raw_convs[0] if raw_convs else None
+            ch_item_key = str(channel_code or raw_entry.get("channel") or "xianyu").strip().lower()
+            fulfill_fields = self._resolve_item_fulfillment_todo(
+                raw_entry,
+                ch_key=ch_item_key,
+                ext_id=ext_id,
+                status=status,
+                raw_convs=raw_convs,
+                fulfill_by_cid=fulfill_by_cid,
+                fulfill_by_oid=fulfill_by_oid,
+                fulfill_by_item=fulfill_by_item,
+            )
             item: Dict[str, Any] = {
                 "item_id": ext_id,
                 "external_item_id": ext_id,
@@ -367,16 +598,16 @@ class ChannelService:
                 "pic_url": str(raw_entry.get("pic_url") or ""),
                 "item_url": str(raw_entry.get("item_url") or ""),
                 "link_source": str(raw_entry.get("link_source") or ""),
-                "published_at": _iso_utc(raw_entry.get("published_at")),
-                "downshelved_at": _iso_utc(raw_entry.get("downshelved_at")),
-                "last_synced_at": _iso_utc(raw_entry.get("last_synced_at")),
+                "published_at": iso_utc(raw_entry.get("published_at")),
+                "downshelved_at": iso_utc(raw_entry.get("downshelved_at")),
+                "last_synced_at": iso_utc(raw_entry.get("last_synced_at")),
                 "conversation_count": int(
                     raw_entry.get("conversation_count")
                     if raw_entry.get("conversation_count") is not None
                     else len(raw_convs)
                 ),
                 "unread_message_count": int(raw_entry.get("unread_message_count") or 0),
-                "last_message_at": _iso_utc(
+                "last_message_at": iso_utc(
                     raw_entry.get("last_message_at") or (latest_conv or {}).get("last_message_at")
                 ),
                 "last_message_preview": str((latest_conv or {}).get("last_message_preview") or ""),
@@ -386,7 +617,7 @@ class ChannelService:
                 "auto_republish_status": str(raw_entry.get("auto_republish_status") or ""),
                 "auto_republish_reason": str(raw_entry.get("auto_republish_reason") or ""),
                 "auto_republish_new_item_id": str(raw_entry.get("auto_republish_new_item_id") or ""),
-                "auto_republish_at": _iso_utc(raw_entry.get("auto_republish_at")),
+                "auto_republish_at": iso_utc(raw_entry.get("auto_republish_at")),
                 "auto_reply_summary": ar_summaries.get(ext_id) or {
                     "total_count": 0,
                     "sent_count": 0,
@@ -395,6 +626,7 @@ class ChannelService:
                     "blocked_count": 0,
                     "last_log": None,
                 },
+                **fulfill_fields,
             }
             pair = matched_pairs.get(ext_id)
             if not pair:
@@ -408,7 +640,12 @@ class ChannelService:
                     "linked_main_item_code": "",
                     "upstream_status": "unlinked",
                     "upstream_live_price": None,
+                    "upstream_official_price": None,
                     "off_promotion_alert": False,
+                    "price_inverted_alert": False,
+                    "upstream_alert": False,
+                    "upstream_alert_reason": "",
+                    "upstream_scanned_at": "",
                     "listing_auto_republish_enabled": False,
                 })
                 decorated.append(item)
@@ -426,7 +663,12 @@ class ChannelService:
                     "linked_main_item_code": "",
                     "upstream_status": "removed",
                     "upstream_live_price": None,
+                    "upstream_official_price": None,
                     "off_promotion_alert": False,
+                    "price_inverted_alert": False,
+                    "upstream_alert": False,
+                    "upstream_alert_reason": "",
+                    "upstream_scanned_at": "",
                     "listing_auto_republish_enabled": False,
                 })
                 decorated.append(item)
@@ -435,8 +677,7 @@ class ChannelService:
             plat = normalize_platform(lst.get("platform"))
             pid = clean_id(lst.get("product_id"))
             prod = prod_map.get((plat, pid))
-            up_status, up_price = _live_price_of(prod)
-            is_off = up_status == "off_promotion"
+            health = evaluate_listing_upstream_health(lst, prod)
             gsign = str((prod or {}).get("goods_sign") or "").strip()
             item.update({
                 "link_mode": mode,
@@ -446,9 +687,14 @@ class ChannelService:
                 "linked_platform": plat,
                 "linked_product_id": pid,
                 "linked_main_item_code": encode_main_site_item_code(plat, pid, gsign),
-                "upstream_status": up_status,
-                "upstream_live_price": up_price,
-                "off_promotion_alert": is_off,
+                "upstream_status": health["live_status"],
+                "upstream_live_price": health["live_price"],
+                "upstream_official_price": health["official_live_price"],
+                "off_promotion_alert": health["off_promotion_alert"],
+                "price_inverted_alert": health["price_inverted_alert"],
+                "upstream_alert": health["upstream_alert"],
+                "upstream_alert_reason": health["alert_reason"],
+                "upstream_scanned_at": health["scanned_at"],
                 "listing_auto_republish_enabled": self.repo.is_listing_auto_republish_enabled(lst),
             })
             decorated.append(item)
@@ -510,6 +756,28 @@ class ChannelService:
             for item in online_items
             if item.get("off_promotion_alert") and item.get("link_mode") != "removed"
         )
+        price_inverted_count = sum(
+            1
+            for item in online_items
+            if item.get("price_inverted_alert") and item.get("link_mode") != "removed"
+        )
+        upstream_alert_count = sum(
+            1
+            for item in online_items
+            if item.get("upstream_alert") and item.get("link_mode") != "removed"
+        )
+        pending_pdd_order_count = sum(
+            1 for item in decorated if item.get("fulfillment_todo") == "needs_pdd_order"
+        )
+        unpaid_order_count = sum(
+            1 for item in decorated if item.get("fulfillment_todo") == "unpaid_order"
+        )
+        fulfillment_paused_count = sum(
+            1 for item in decorated if item.get("fulfillment_todo") == "fulfillment_paused"
+        )
+        pending_fulfillment_attention_count = (
+            pending_pdd_order_count + unpaid_order_count + fulfillment_paused_count
+        )
         total_unread_messages = sum(int(item.get("unread_message_count") or 0) for item in decorated)
         return {
             "online_items": online_items,
@@ -522,9 +790,15 @@ class ChannelService:
             "abnormal_count": len(abnormal_items),
             "downshelf_count": len(downshelf_items),
             "off_promotion_alert_count": off_promotion_count,
+            "price_inverted_alert_count": price_inverted_count,
+            "upstream_alert_count": upstream_alert_count,
+            "pending_pdd_order_count": pending_pdd_order_count,
+            "unpaid_order_count": unpaid_order_count,
+            "fulfillment_paused_count": fulfillment_paused_count,
+            "pending_fulfillment_attention_count": pending_fulfillment_attention_count,
             "total_unread_messages": total_unread_messages,
             "group_counts": dict((account_doc or {}).get("group_counts") or {}),
-            "synced_at": _iso_utc((account_doc or {}).get("synced_at")),
+            "synced_at": iso_utc((account_doc or {}).get("synced_at")),
         }
 
     @staticmethod
@@ -532,7 +806,7 @@ class ChannelService:
         im_state = str(doc.get("im_state") or "stopped")
         im_message = str(doc.get("im_message") or "")
         im_error_code = str(doc.get("im_error_code") or "")
-        im_last_sync_at = _iso_utc(doc.get("im_last_sync_at"))
+        im_last_sync_at = iso_utc(doc.get("im_last_sync_at"))
         probe = getattr(adapter, "_live_status_probe_cb", None)
         if doc.get("bound") and callable(probe):
             try:
@@ -542,7 +816,7 @@ class ChannelService:
                     im_message = str(live.get("im_message") or im_message)
                     im_error_code = str(live.get("im_error_code") or "")
                     if live.get("im_last_sync_at"):
-                        im_last_sync_at = _iso_utc(live["im_last_sync_at"])
+                        im_last_sync_at = iso_utc(live["im_last_sync_at"])
             except Exception:
                 pass
         return {
@@ -578,7 +852,7 @@ class ChannelService:
             "online": bool(doc.get("online")),
             "account_id": str(doc.get("account_id") or ""),
             "nickname": str(doc.get("nickname") or ""),
-            "last_checked_at": _iso_utc(doc.get("last_checked_at")),
+            "last_checked_at": iso_utc(doc.get("last_checked_at")),
             **self._live_im_fields(owner, adapter, doc),
             **enriched,
         }
@@ -601,17 +875,263 @@ class ChannelService:
                 "nickname": str(doc.get("nickname") or ""),
                 "error_code": str(doc.get("error_code") or ""),
                 "message": str(doc.get("message") or ("未绑定账号" if not doc.get("bound") else "")),
-                "last_checked_at": _iso_utc(doc.get("last_checked_at")),
+                "last_checked_at": iso_utc(doc.get("last_checked_at")),
                 **self._live_im_fields(owner, adapter, doc),
                 "online_count": enriched["online_count"],
                 "sold_count": enriched["sold_count"],
                 "abnormal_count": enriched["abnormal_count"],
                 "downshelf_count": enriched["downshelf_count"],
                 "off_promotion_alert_count": enriched["off_promotion_alert_count"],
+                "price_inverted_alert_count": enriched["price_inverted_alert_count"],
+                "upstream_alert_count": enriched["upstream_alert_count"],
+                "pending_pdd_order_count": enriched["pending_pdd_order_count"],
+                "unpaid_order_count": enriched["unpaid_order_count"],
+                "fulfillment_paused_count": enriched["fulfillment_paused_count"],
+                "pending_fulfillment_attention_count": enriched["pending_fulfillment_attention_count"],
                 "total_unread_messages": enriched["total_unread_messages"],
                 "synced_at": enriched["synced_at"],
             })
         return out
+
+    def get_listing_history(self, owner: str, listing_id: str) -> Dict[str, Any]:
+        """聚合单件本地选品的全部历史渠道上架帖、标价、买家咨询记录及最终成交/代拍履约去向。"""
+        clean_owner = str(owner or "").strip()
+        lid = str(listing_id or "").strip()
+        lst = self.repo.get_listing_by_id(clean_owner, lid)
+        if not lst:
+            raise HTTPException(status_code=404, detail="商品素材不存在或无权查看")
+
+        raw_items = self.repo.list_channel_items(clean_owner, None, status="all")
+        by_id, by_norm_title, listing_norms = build_listing_lookup([lst])
+        hist_by_id = {lid: lst}
+
+        matched_docs: List[Tuple[Dict[str, Any], str]] = []
+        for entry in raw_items:
+            linked_lst, link_mode, resolved_lid = match_channel_item_listing(
+                entry,
+                by_id=by_id,
+                by_norm_title=by_norm_title,
+                listing_norms=listing_norms,
+                hist_by_id=hist_by_id,
+            )
+            if resolved_lid == lid:
+                matched_docs.append((entry, link_mode))
+
+        # 可选读取拼多多代拍履约单信息（只读，按会话或订单号补充快递追踪）
+        fulfill_by_cid, fulfill_by_oid, _ = self._load_owner_fulfillment_index(clean_owner)
+
+        posts: List[Dict[str, Any]] = []
+        sold_buyers: List[Dict[str, Any]] = []
+        inquirers_map: Dict[str, Dict[str, Any]] = {}
+        status_counts = {"online": 0, "sold": 0, "downshelf": 0, "abnormal": 0}
+        total_inquiries = 0
+
+        for doc, link_mode in matched_docs:
+            ch_code = str(doc.get("channel") or "xianyu").strip().lower()
+            ext_id = str(doc.get("external_item_id") or doc.get("item_id") or "").strip()
+            st = str(doc.get("status") or ("online" if doc.get("is_online") else "abnormal")).strip().lower()
+            if st in status_counts:
+                status_counts[st] += 1
+            sold_oid = str(doc.get("sold_order_id") or "").strip()
+            pub_at = iso_utc(doc.get("published_at"))
+            sold_at = iso_utc(doc.get("sold_at"))
+            dw_at = iso_utc(doc.get("downshelved_at"))
+            sync_at = iso_utc(doc.get("last_synced_at"))
+            upd_at = iso_utc(doc.get("updated_at"))
+            sort_ts = max(
+                (t for t in (sold_at, dw_at, pub_at, sync_at) if t),
+                default=upd_at,
+            )
+
+            raw_convs = [c for c in (doc.get("conversations") or []) if isinstance(c, dict) and c.get("cid")]
+            total_inquiries += len(raw_convs)
+
+            buyers: List[Dict[str, Any]] = []
+            for conv in raw_convs:
+                cid = str(conv.get("cid") or "").strip()
+                peer_uid = str(conv.get("peer_user_id") or "").strip()
+                peer_nick = sanitize_peer_nick(conv.get("peer_nick"), peer_uid)
+                msgs = [m for m in (conv.get("messages") or []) if isinstance(m, dict)]
+                last_msg_at = iso_utc(conv.get("last_message_at") or (msgs[-1].get("created_at") if msgs else ""))
+                last_preview = str(conv.get("last_message_preview") or (msgs[-1].get("text") if msgs else "") or "")
+                ti = conv.get("trade_info") if isinstance(conv.get("trade_info"), dict) else {}
+                order_id = str(ti.get("order_id") or "").strip()
+                trade_state = str(ti.get("trade_state") or "").strip().lower()
+                is_refunding = bool(ti.get("is_refunding"))
+                is_closed = bool(ti.get("is_closed"))
+                is_shipped = bool(ti.get("is_shipped"))
+                is_paid = bool(ti.get("is_paid")) or trade_state in ("paid", "shipped", "completed") or (
+                    bool(sold_oid) and order_id == sold_oid
+                )
+
+                if is_refunding:
+                    outcome, outcome_label = "refunding", "退款/售后中"
+                elif is_closed:
+                    outcome, outcome_label = "closed", "交易关闭"
+                elif is_shipped:
+                    outcome, outcome_label = "paid", "已发货"
+                elif is_paid:
+                    outcome, outcome_label = "paid", "已付款"
+                elif ti.get("has_order"):
+                    outcome, outcome_label = "unpaid", "拍下待付款"
+                else:
+                    outcome, outcome_label = "inquired", "仅咨询"
+
+                fdoc = fulfill_by_cid.get((ch_code, ext_id, cid)) or (
+                    fulfill_by_oid.get((ch_code, order_id)) if order_id else None
+                )
+                buyer_row = {
+                    "cid": cid,
+                    "peer_user_id": peer_uid,
+                    "peer_nick": peer_nick,
+                    "outcome": outcome,
+                    "outcome_label": outcome_label,
+                    "order_id": order_id,
+                    "status_name": str(ti.get("status_name") or ""),
+                    "is_paid": is_paid and not is_refunding and not is_closed,
+                    "is_shipped": is_shipped,
+                    "is_refunding": is_refunding,
+                    "message_count": len(msgs),
+                    "unread_count": int(conv.get("unread_count") or 0),
+                    "last_message_preview": last_preview,
+                    "last_message_at": last_msg_at,
+                    "pdd_order_sn": str((fdoc or {}).get("pdd_order_sn") or ""),
+                    "pdd_tracking_number": str((fdoc or {}).get("pdd_tracking_number") or ""),
+                    "pdd_courier_name": str((fdoc or {}).get("pdd_courier_name") or ""),
+                    "fulfillment_state": str((fdoc or {}).get("state") or ""),
+                }
+                buyers.append(buyer_row)
+
+                inq_key = peer_uid or cid
+                existing_inq = inquirers_map.get(inq_key)
+                if existing_inq is None:
+                    inquirers_map[inq_key] = {
+                        "peer_user_id": peer_uid,
+                        "peer_nick": peer_nick,
+                        "post_count": 1,
+                        "post_item_ids": [ext_id],
+                        "message_count": len(msgs),
+                        "has_paid": outcome == "paid",
+                        "latest_at": last_msg_at or sort_ts,
+                        "latest_channel": ch_code,
+                        "latest_item_id": ext_id,
+                        "latest_cid": cid,
+                        "latest_preview": last_preview,
+                        "latest_price": str(doc.get("price") or ""),
+                    }
+                else:
+                    if ext_id not in existing_inq["post_item_ids"]:
+                        existing_inq["post_item_ids"].append(ext_id)
+                        existing_inq["post_count"] += 1
+                    existing_inq["message_count"] += len(msgs)
+                    if outcome == "paid":
+                        existing_inq["has_paid"] = True
+                    cand_ts = last_msg_at or sort_ts
+                    if cand_ts >= (existing_inq.get("latest_at") or ""):
+                        existing_inq["latest_at"] = cand_ts
+                        existing_inq["latest_channel"] = ch_code
+                        existing_inq["latest_item_id"] = ext_id
+                        existing_inq["latest_cid"] = cid
+                        existing_inq["latest_preview"] = last_preview
+                        existing_inq["latest_price"] = str(doc.get("price") or "")
+
+            # Paid first, within same group newest message first
+            paid_group = sorted((b for b in buyers if b["outcome"] == "paid"), key=lambda b: b.get("last_message_at") or "", reverse=True)
+            other_group = sorted((b for b in buyers if b["outcome"] != "paid"), key=lambda b: b.get("last_message_at") or "", reverse=True)
+            buyers = [*paid_group, *other_group]
+
+            sold_to = [dict(b) for b in paid_group]
+            if st == "sold" and not sold_to:
+                fdoc = fulfill_by_oid.get((ch_code, sold_oid)) if sold_oid else None
+                fallback_nick = str((fdoc or {}).get("peer_nick") or "").strip() or "已成交买家"
+                sold_to.append({
+                    "cid": str((fdoc or {}).get("cid") or ""),
+                    "peer_user_id": "",
+                    "peer_nick": fallback_nick,
+                    "outcome": "paid",
+                    "outcome_label": "已成交",
+                    "order_id": sold_oid,
+                    "status_name": "已卖出",
+                    "is_paid": True,
+                    "is_shipped": (fdoc or {}).get("state") == "shipped",
+                    "is_refunding": False,
+                    "message_count": 0,
+                    "unread_count": 0,
+                    "last_message_preview": "",
+                    "last_message_at": sold_at or sort_ts,
+                    "pdd_order_sn": str((fdoc or {}).get("pdd_order_sn") or ""),
+                    "pdd_tracking_number": str((fdoc or {}).get("pdd_tracking_number") or ""),
+                    "pdd_courier_name": str((fdoc or {}).get("pdd_courier_name") or ""),
+                    "fulfillment_state": str((fdoc or {}).get("state") or ""),
+                })
+
+            for sb in sold_to:
+                sold_buyers.append({
+                    "channel": ch_code,
+                    "item_id": ext_id,
+                    "post_title": str(doc.get("title") or ""),
+                    "price": str(doc.get("price") or ""),
+                    "item_url": str(doc.get("item_url") or ""),
+                    "sold_at": sold_at or sort_ts,
+                    **sb,
+                })
+
+            posts.append({
+                "channel": ch_code,
+                "item_id": ext_id,
+                "external_item_id": ext_id,
+                "title": str(doc.get("title") or lst.get("title") or ""),
+                "price": str(doc.get("price") or ""),
+                "pic_url": str(doc.get("pic_url") or ""),
+                "item_url": str(doc.get("item_url") or ""),
+                "status": st,
+                "status_label": str(doc.get("status_label") or ""),
+                "link_mode": link_mode,
+                "link_source": str(doc.get("link_source") or ""),
+                "published_at": pub_at,
+                "sold_at": sold_at,
+                "downshelved_at": dw_at,
+                "last_synced_at": sync_at,
+                "sort_ts": sort_ts,
+                "sold_order_id": sold_oid,
+                "auto_republish_status": str(doc.get("auto_republish_status") or ""),
+                "auto_republish_reason": str(doc.get("auto_republish_reason") or ""),
+                "auto_republish_new_item_id": str(doc.get("auto_republish_new_item_id") or ""),
+                "conversation_count": len(raw_convs),
+                "unread_message_count": int(doc.get("unread_message_count") or 0),
+                "buyers": buyers,
+                "sold_to": sold_to,
+            })
+
+        posts.sort(key=lambda p: p.get("sort_ts") or "", reverse=True)
+        posts.sort(key=lambda p: 0 if p["status"] == "online" else 1)
+        sold_buyers.sort(key=lambda s: s.get("sold_at") or "", reverse=True)
+        raw_inq = list(inquirers_map.values())
+        paid_inq = sorted((x for x in raw_inq if x.get("has_paid")), key=lambda x: x.get("latest_at") or "", reverse=True)
+        other_inq = sorted((x for x in raw_inq if not x.get("has_paid")), key=lambda x: x.get("latest_at") or "", reverse=True)
+        inquirers = [*paid_inq, *other_inq]
+
+        return {
+            "listing_id": lid,
+            "title": str(lst.get("title") or "").strip(),
+            "platform": normalize_platform(lst.get("platform")),
+            "product_id": clean_id(lst.get("product_id")),
+            "current_price": listing_sell_price(lst),
+            "listing_status": _normalize_listing_status(lst.get("status")),
+            "summary": {
+                "total_posts": len(posts),
+                "online_count": status_counts["online"],
+                "sold_count": status_counts["sold"],
+                "downshelf_count": status_counts["downshelf"],
+                "abnormal_count": status_counts["abnormal"],
+                "total_inquiries": total_inquiries,
+                "unique_inquirers": len(inquirers),
+                "paid_count": len(sold_buyers),
+            },
+            "sold_buyers": sold_buyers,
+            "inquirers": inquirers,
+            "posts": posts,
+        }
 
     # =========================================================================
     # 扫码登录绑定、状态检测、在售同步与手动关联
@@ -703,7 +1223,7 @@ class ChannelService:
             "nickname": str(acct.get("nickname") or ""),
             "error_code": str(acct.get("error_code") or ""),
             "message": str(acct.get("message") or ""),
-            "last_checked_at": _iso_utc(acct.get("last_checked_at")),
+            "last_checked_at": iso_utc(acct.get("last_checked_at")),
         }
 
     def sync_selling(self, owner: str, channel_code: str) -> Dict[str, Any]:
@@ -801,43 +1321,147 @@ class ChannelService:
         }
 
     def verify_live_upstream_for_listing(self, owner: str, lst: Dict[str, Any]) -> Dict[str, Any]:
-        """自动补架前强制官方实时验价与有效性检查（Fail-Closed：未明确通过绝不补架）。"""
+        """自动补架前强制官方实时验价与有效性检查（复用全站唯一 SSOT 健康判定，Fail-Closed）。"""
         plat = normalize_platform(lst.get("platform"))
         pid = clean_id(lst.get("product_id"))
         if not (plat and pid):
-            return {"ok": False, "status": "blocked_no_upstream", "reason": "未绑定上游电商商品，跳过自动补架"}
+            return evaluate_listing_upstream_health(lst, None, require_live_ok=True)
         prod = self.repo.get_product_one(plat, pid)
         if isinstance(prod, dict) and prod.get("is_off_promotion") is True:
-            return {"ok": False, "status": "blocked_off_promotion", "reason": "上游商品已在库中标记失效，停止自动补架"}
-
+            return evaluate_listing_upstream_health(lst, prod, require_live_ok=True)
         gs = str((prod or {}).get("goods_sign") or "").strip()
         live = self._upstream_verifier(plat, pid, gs)
-        if not isinstance(live, dict) or not live.get("ok"):
-            is_off = bool(isinstance(live, dict) and live.get("off_promotion"))
-            err_msg = str((live or {}).get("error_msg") or "上游实时状态未确认")
+        return evaluate_listing_upstream_health(lst, prod, live_result=live, require_live_ok=True)
+
+    def scan_upstream_listings(
+        self,
+        owner: str,
+        channel_code: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """批量实时扫一遍活跃选品（及当前渠道在线关联品）的官网现价与状态，安全写回用户自有选品快照。"""
+        clean_owner = str(owner or "").strip()
+        all_active = self.repo.list_all_active_listings(clean_owner)
+        target_listings: Dict[str, Dict[str, Any]] = {
+            str(d.get("listing_id") or "").strip(): d
+            for d in all_active
+            if d.get("listing_id") and _normalize_listing_status(d.get("status")) == "ready"
+        }
+        if channel_code:
+            adapter = self._adapter(channel_code)
+            raw_items = self.repo.list_channel_items(clean_owner, adapter.channel_code, status="online")
+            by_id = {str(d.get("listing_id") or "").strip(): d for d in all_active if d.get("listing_id")}
+            for entry in raw_items:
+                lid = str((entry or {}).get("listing_id") or "").strip()
+                if lid and lid in by_id and _normalize_listing_status(by_id[lid].get("status")) == "ready":
+                    target_listings[lid] = by_id[lid]
+
+        listings_list = list(target_listings.values())
+        if not listings_list:
             return {
-                "ok": False,
-                "status": "blocked_off_promotion" if is_off else "blocked_upstream_unverified",
-                "reason": (
-                    f"上游活动已失效或下架（{err_msg}）"
-                    if is_off
-                    else f"上游实时核验未通过（{err_msg}），保守中止自动补架"
-                ),
+                "scanned_count": 0,
+                "checked_products": 0,
+                "off_promotion_count": 0,
+                "price_inverted_count": 0,
+                "alert_count": 0,
+                "failed_count": 0,
+                "scanned_at": iso_utc(datetime.now(timezone.utc)),
             }
 
-        live_price = float(live.get("live_price") or 0.0)
-        sell_price = _listing_price(lst)
-        if live_price <= 0:
-            return {"ok": False, "status": "blocked_upstream_unverified", "reason": "未取得有效上游实时价格，保守中止补架"}
-        if sell_price <= 0:
-            return {"ok": False, "status": "blocked_invalid_listing", "reason": "闲鱼商品售价无效，中止自动补架"}
-        if live_price > sell_price:
+        keys = [(d.get("platform"), d.get("product_id")) for d in listings_list]
+        prod_map = self.repo.batch_get_products(keys) if keys else {}
+
+        entries_by_prod: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+        for d in listings_list:
+            plat = normalize_platform(d.get("platform"))
+            pid = clean_id(d.get("product_id"))
+            if not (plat and pid):
+                continue
+            key = (plat, pid)
+            if key not in entries_by_prod:
+                prod = prod_map.get(key)
+                gs = str((prod or {}).get("goods_sign") or "").strip()
+                entries_by_prod[key] = (plat, pid, gs)
+
+        if not entries_by_prod:
             return {
-                "ok": False,
-                "status": "blocked_price_inverted",
-                "reason": f"上游实时价 ¥{live_price:.2f} 高于闲鱼售价 ¥{sell_price:.2f}，已拦截防亏损",
+                "scanned_count": 0,
+                "checked_products": 0,
+                "off_promotion_count": 0,
+                "price_inverted_count": 0,
+                "alert_count": 0,
+                "failed_count": 0,
+                "scanned_at": iso_utc(datetime.now(timezone.utc)),
             }
-        return {"ok": True, "live_price": live_price, "sell_price": sell_price}
+
+        if self._custom_upstream_verifier is not None:
+            live_map = {
+                key: self._custom_upstream_verifier(plat, pid, gs)
+                for key, (plat, pid, gs) in entries_by_prod.items()
+            }
+        else:
+            live_map = _default_batch_upstream_verifier(list(entries_by_prod.values()), caller_mode="foreground")
+
+        now_dt = datetime.now(timezone.utc)
+        now_iso = iso_utc(now_dt)
+        scans_to_save: Dict[str, Dict[str, Any]] = {}
+        off_count = 0
+        inverted_count = 0
+        failed_products: set[Tuple[str, str]] = set()
+
+        for lid, lst in target_listings.items():
+            plat = normalize_platform(lst.get("platform"))
+            pid = clean_id(lst.get("product_id"))
+            if not (plat and pid):
+                continue
+            key = (plat, pid)
+            live = live_map.get(key)
+            if not isinstance(live, dict):
+                failed_products.add(key)
+                continue
+            if live.get("off_promotion"):
+                scans_to_save[lid] = {
+                    "is_off_promotion": True,
+                    "official_live_price": None,
+                    "scanned_at": now_dt,
+                }
+                off_count += 1
+                continue
+            if not live.get("ok"):
+                failed_products.add(key)
+                continue
+
+            official_p = parse_positive_price(live.get("live_price"))
+            if official_p is None:
+                failed_products.add(key)
+                continue
+
+            prod = prod_map.get(key)
+            scan_payload = {
+                "is_off_promotion": False,
+                "official_live_price": official_p,
+                "scanned_at": now_dt,
+            }
+            scans_to_save[lid] = scan_payload
+            health = evaluate_listing_upstream_health(
+                {**lst, "upstream_scan": scan_payload},
+                prod,
+                live_result=live,
+            )
+            if health["price_inverted_alert"]:
+                inverted_count += 1
+
+        if scans_to_save:
+            self.repo.batch_update_listing_upstream_scans(clean_owner, scans_to_save)
+
+        return {
+            "scanned_count": len(scans_to_save),
+            "checked_products": len(entries_by_prod),
+            "off_promotion_count": off_count,
+            "price_inverted_count": inverted_count,
+            "alert_count": off_count + inverted_count,
+            "failed_count": len(failed_products),
+            "scanned_at": now_iso,
+        }
 
     def get_selling_snapshot(self, owner: str, channel_code: str) -> Dict[str, Any]:
         adapter = self._adapter(channel_code)
@@ -878,7 +1502,7 @@ class ChannelService:
             "page_size": safe_size,
             "has_more": (safe_page * safe_size) < total,
             "counts": counts,
-            "synced_at": _iso_utc(account_doc.get("synced_at")),
+            "synced_at": iso_utc(account_doc.get("synced_at")),
         }
 
     def get_channel_item_detail(
@@ -931,7 +1555,7 @@ class ChannelService:
     ) -> Dict[str, Any]:
         lid = str(lst.get("listing_id") or "").strip()
         title = str(lst.get("title") or "").strip()
-        price = _listing_price(lst)
+        price = listing_sell_price(lst)
         images = lst.get("images") if isinstance(lst.get("images"), list) else []
 
         if not title:
@@ -943,8 +1567,7 @@ class ChannelService:
 
         if product_doc is None:
             product_doc = self.repo.get_product_one(lst.get("platform"), lst.get("product_id"))
-        up_status, _ = _live_price_of(product_doc)
-        if up_status == "off_promotion":
+        if evaluate_listing_upstream_health(lst, product_doc)["off_promotion_alert"]:
             raise ValueError("该商品上游活动已失效，暂不可上架")
 
         # 若为已完善好的草稿直接点上架，同步归入选品库 ready，避免对账误下架
@@ -978,7 +1601,7 @@ class ChannelService:
                     "error_code": err_code,
                     "message": str(res.get("message") or "上架失败"),
                     "screenshot_url": shot_url,
-                    "failed_at": _iso_utc(datetime.now(timezone.utc)),
+                    "failed_at": iso_utc(datetime.now(timezone.utc)),
                 },
             )
             if res.get("is_offline") or err_code in ("ACCOUNT_OFFLINE", "RISK_CONTROL_BLOCKED"):
@@ -1158,7 +1781,7 @@ class ChannelService:
                     detail=f"该商品已在{adapter.channel_name}上架（ID: {on.get('item_id')}），可直接点击查看",
                 )
         title = str(lst.get("title") or "").strip()
-        price = _listing_price(lst)
+        price = listing_sell_price(lst)
         images = lst.get("images") if isinstance(lst.get("images"), list) else []
         if not title:
             raise HTTPException(status_code=400, detail="商品标题不能为空")
@@ -1167,8 +1790,7 @@ class ChannelService:
         if not images:
             raise HTTPException(status_code=400, detail="至少需要保留 1 张商品图片")
         prod = self.repo.get_product_one(lst.get("platform"), lst.get("product_id"))
-        up_status, _ = _live_price_of(prod)
-        if up_status == "off_promotion":
+        if evaluate_listing_upstream_health(lst, prod)["off_promotion_alert"]:
             raise HTTPException(status_code=400, detail="该商品上游活动已失效，暂不可上架")
         return lst
 
@@ -1212,6 +1834,7 @@ class ChannelService:
         channel_code: str,
         *,
         refresh: bool = False,
+        scan_upstream: bool = False,
     ) -> Dict[str, Any]:
         adapter = self._adapter(channel_code)
         if not (adapter.capabilities.auto_publish and adapter.capabilities.auto_downshelf):
@@ -1220,6 +1843,7 @@ class ChannelService:
                 detail=f"{adapter.channel_name} 暂不支持选品库自动同步对齐",
             )
 
+        scan_summary = self.scan_upstream_listings(owner, adapter.channel_code) if scan_upstream else None
         selling = (
             self.sync_selling(owner, adapter.channel_code)
             if refresh
@@ -1245,8 +1869,8 @@ class ChannelService:
             if lid and lid in ready_map:
                 lst = ready_map[lid]
                 prod = prod_map.get((normalize_platform(lst.get("platform")), clean_id(lst.get("product_id"))))
-                up_status, _ = _live_price_of(prod)
-                if up_status == "off_promotion":
+                health = evaluate_listing_upstream_health(lst, prod)
+                if health["off_promotion_alert"]:
                     to_downshelf.append({
                         "item_id": ext_id,
                         "title": str(on.get("title") or ""),
@@ -1256,7 +1880,21 @@ class ChannelService:
                         "linked_listing_id": lid,
                         "downshelf_category": "off_promotion",
                         "recommended": True,
-                        "reason": "上游活动已失效",
+                        "reason": health["alert_reason"] or "上游活动已失效",
+                    })
+                elif health["price_inverted_alert"]:
+                    to_downshelf.append({
+                        "item_id": ext_id,
+                        "title": str(on.get("title") or ""),
+                        "price": str(on.get("price") or ""),
+                        "pic_url": str(on.get("pic_url") or ""),
+                        "item_url": str(on.get("item_url") or ""),
+                        "linked_listing_id": lid,
+                        "downshelf_category": "price_inverted",
+                        "live_price": health["live_price"],
+                        "official_live_price": health["official_live_price"],
+                        "recommended": True,
+                        "reason": health["alert_reason"],
                     })
                 else:
                     online_matched_lids.add(lid)
@@ -1301,18 +1939,22 @@ class ChannelService:
             if not lid or lid in online_matched_lids:
                 continue
             prod = prod_map.get((normalize_platform(lst.get("platform")), clean_id(lst.get("product_id"))))
-            up_status, _ = _live_price_of(prod)
+            health = evaluate_listing_upstream_health(lst, prod)
             imgs = lst.get("images") if isinstance(lst.get("images"), list) else []
             pic_url = str(imgs[0].get("url") or "") if imgs and isinstance(imgs[0], dict) else ""
             entry = {
                 "listing_id": lid,
                 "title": str(lst.get("title") or "").strip(),
-                "price": _listing_price(lst),
+                "price": listing_sell_price(lst),
                 "pic_url": pic_url,
                 "platform": normalize_platform(lst.get("platform")),
             }
-            if up_status == "off_promotion":
-                skipped_off_promotion.append({**entry, "reason": "上游活动已失效"})
+            if health["off_promotion_alert"] or health["price_inverted_alert"]:
+                skipped_off_promotion.append({
+                    **entry,
+                    "alert_type": health["alert_type"],
+                    "reason": health["alert_reason"] or "上游活动已失效",
+                })
             else:
                 to_publish.append(entry)
 
@@ -1327,6 +1969,7 @@ class ChannelService:
             "recommended_downshelf_count": sum(1 for x in to_downshelf if x.get("recommended")),
             "already_synced": already_synced,
             "skipped_off_promotion": skipped_off_promotion,
+            "scan_summary": scan_summary,
             "selling": selling,
         }
 

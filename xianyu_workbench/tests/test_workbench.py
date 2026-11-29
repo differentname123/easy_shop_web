@@ -5990,6 +5990,1101 @@ def test_auto_republish_on_sold_guards_upstream_and_im_payment(tmp_path):
         assert len(adapter.published_calls) == 2
 
 
+def test_auto_republish_deal_tip_retry_and_im_self_healing(monkeypatch, tmp_path):
+    """验证 4 项修复：线报补贴价保护防亏损、重试被拦截补架、IM 慢重试自愈及未付款定时复核。"""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    import json
+    import time
+    from fastapi.testclient import TestClient
+    from xianyu_workbench.api import create_app
+    from xianyu_workbench.auth import COOKIE_NAME, create_token
+    from xianyu_workbench.channel_service import ChannelService
+    from xianyu_workbench.channels import ChannelRegistry
+    from xianyu_workbench.channels.base import ChannelCapabilities
+    from xianyu_workbench.client import im_ws as im_ws_mod
+    from xianyu_workbench.client.im_ws import XianyuIMHub
+    from xianyu_workbench.config import WorkbenchConfig
+    from xianyu_workbench.im_service import ChannelIMService
+    from xianyu_workbench.job_runner import ChannelJobRunner
+    from xianyu_workbench.repo import WorkbenchRepository
+
+    db = _MemoryDB()
+    repo = WorkbenchRepository(db)
+    cfg = WorkbenchConfig(
+        data_dir=tmp_path / "data",
+        screenshot_dir=tmp_path / "shots",
+        upload_dir=tmp_path / "up",
+        publish_fail_dir=tmp_path / "fail",
+        channel_profiles_dir=tmp_path / "profiles",
+    )
+    adapter = _FakeChannelAdapter(cfg.channel_profiles_dir, auto_publish=True, auto_downshelf=True)
+    adapter.capabilities = ChannelCapabilities(
+        qr_login=True,
+        status_check=True,
+        sync_selling=True,
+        auto_publish=True,
+        auto_downshelf=True,
+        im_messaging=True,
+    )
+    adapter.online_state = True
+    registry = ChannelRegistry()
+    registry.register(adapter)
+
+    now = datetime.now(timezone.utc)
+    future_iso = (now + timedelta(hours=6)).isoformat()
+    past_iso = (now - timedelta(minutes=5)).isoformat()
+    repo.products_col.insert_one(
+        {
+            "product_id": "663508084573",
+            "platform": "pdd",
+            "title": "可口可乐 330ml*24罐",
+            "price": 33.4,
+            "activity_price": 33.4,
+            "is_off_promotion": False,
+            "main_image": "https://img.example.com/cola.jpg",
+            "images": ["https://img.example.com/cola.jpg"],
+            "deal_info": {
+                "is_deal_tip": True,
+                "deal_price": 29.4,
+                "official_price": 33.4,
+                "expire_time": future_iso,
+            },
+        }
+    )
+    listing_doc = {
+        "owner": "deal_u",
+        "listing_id": "xyl_deal_1",
+        "product_id": "663508084573",
+        "platform": "pdd",
+        "title": "可口可乐 330ml*24罐 整箱特价",
+        "description": "全新整箱包邮",
+        "sell_price": 30.40,
+        "images": ["https://img.example.com/cola.jpg"],
+        "status": "ready",
+        "auto_republish_enabled": True,
+        "created_at": now,
+        "updated_at": now,
+    }
+    repo.listings_col.insert_one(dict(listing_doc))
+
+    upstream_state = {"ok": True, "live_price": 33.4}
+    ch_svc = ChannelService(
+        repo,
+        registry,
+        upstream_verifier=lambda plat, pid, gs: dict(upstream_state),
+    )
+
+    # 1. 有效未过期线报且官方现价未涨超参考官价：采用线报价 ¥29.40 放行补架
+    v_ok = ch_svc.verify_live_upstream_for_listing("deal_u", listing_doc)
+    assert v_ok["ok"] is True
+    assert v_ok["live_price"] == 29.4
+    assert v_ok["official_live_price"] == 33.4
+
+    # 2. 官方基础价涨超参考官价(¥35.00 > ¥33.40+0.01)：拒绝采信旧线报，按¥35.00拦截防亏损
+    upstream_state["live_price"] = 35.0
+    v_hike = ch_svc.verify_live_upstream_for_listing("deal_u", listing_doc)
+    assert v_hike["ok"] is False
+    assert v_hike["status"] == "blocked_price_inverted"
+
+    # 3. 线报已过期：回落到官方价 ¥33.40 > ¥30.40 严格拦截
+    upstream_state["live_price"] = 33.4
+    repo.products_col.update_one(
+        {"platform": "pdd", "product_id": "663508084573"},
+        {"$set": {"deal_info.expire_time": past_iso}},
+    )
+    v_exp = ch_svc.verify_live_upstream_for_listing("deal_u", listing_doc)
+    assert v_exp["ok"] is False
+    assert v_exp["status"] == "blocked_price_inverted"
+
+    # 4. 恢复有效线报后，人工点击重试补架端点：从 blocked_price_inverted 解锁并成功补架
+    repo.products_col.update_one(
+        {"platform": "pdd", "product_id": "663508084573"},
+        {"$set": {"deal_info.expire_time": future_iso}},
+    )
+    repo.upsert_channel_account(
+        "deal_u",
+        "xianyu",
+        {
+            "bound": True,
+            "online": True,
+            "account_id": adapter.account_id,
+            "nickname": adapter.nickname,
+        },
+    )
+    repo.set_auto_republish_enabled("deal_u", "xianyu", True)
+    adapter.sold_items = [
+        {
+            "item_id": "ext_blocked_1",
+            "title": "可口可乐 330ml*24罐 整箱特价",
+            "price": "30.40",
+            "pic_url": "https://img.example.com/cola.jpg",
+            "item_url": "https://www.goofish.com/item?id=ext_blocked_1",
+            "status_label": "已卖出",
+        }
+    ]
+    ch_svc.sync_selling("deal_u", "xianyu")
+    ch_svc.link_selling_item("deal_u", "xianyu", "ext_blocked_1", "xyl_deal_1")
+    repo.update_sold_item_auto_republish_outcome(
+        "deal_u",
+        "xianyu",
+        "ext_blocked_1",
+        status="blocked_price_inverted",
+        reason="上游实时价 ¥33.40 高于闲鱼售价 ¥30.40，已拦截防亏损",
+    )
+
+    class _NoopHub:
+        def ensure_started(self, *args, **kwargs):
+            return {"im_state": "online", "im_message": "ok", "im_error_code": ""}
+
+        def get_status(self, *args, **kwargs):
+            return {"im_state": "online", "im_message": "ok", "im_error_code": ""}
+
+        def stop_account(self, *args, **kwargs):
+            return None
+
+        def shutdown(self):
+            return None
+
+    jr = ChannelJobRunner(repo, ch_svc)
+    im_noop = ChannelIMService(repo, registry, hub=_NoopHub(), auto_start=False)
+    app = create_app(
+        cfg,
+        db=db,
+        channel_registry=registry,
+        channel_service=ch_svc,
+        job_runner=jr,
+        im_service=im_noop,
+    )
+    try:
+        with TestClient(app) as client:
+            tok = create_token("deal_u", cfg.auth_secret)
+            client.cookies.set(COOKIE_NAME, tok)
+            retry_resp = client.post("/api/channels/xianyu/selling/ext_blocked_1/retry-republish")
+            assert retry_resp.status_code == 202
+            dl = time.time() + 4.0
+            done_doc = None
+            while time.time() < dl:
+                cur = repo.get_channel_item("deal_u", "xianyu", "ext_blocked_1")
+                if cur and cur.get("auto_republish_status") == "published":
+                    done_doc = cur
+                    break
+                time.sleep(0.05)
+            assert done_doc is not None
+            assert done_doc.get("auto_republish_new_item_id")
+            assert "xyl_deal_1" in adapter.published_calls
+            # 已发布完成再点重试返回 409 拒绝重复补架
+            dup_resp = client.post("/api/channels/xianyu/selling/ext_blocked_1/retry-republish")
+            assert dup_resp.status_code == 409
+    finally:
+        im_noop.shutdown()
+        jr.shutdown(wait=True)
+
+    # 5. IM 守护协程：断网/换证失败后进入 IM_SLOW_RECOVERING 慢自愈并在网络恢复时自动回到 online；风控仍硬停
+    orig_sleep = asyncio.sleep
+    monkeypatch.setattr(im_ws_mod.asyncio, "sleep", lambda sec: orig_sleep(min(float(sec), 0.01)))
+
+    class _MinimalWs:
+        def __init__(self) -> None:
+            self._q: asyncio.Queue = asyncio.Queue()
+            self._closed = False
+
+        async def send(self, raw: str) -> None:
+            pkt = json.loads(raw)
+            lwp = pkt.get("lwp") or ""
+            mid = str((pkt.get("headers") or {}).get("mid") or "")
+            if lwp == "/reg":
+                await self._q.put(json.dumps({"code": 200, "headers": {"mid": mid, "sid": "sid_heal"}}))
+            elif lwp == "/r/SyncStatus/getState":
+                await self._q.put(json.dumps({"code": 200, "headers": {"mid": mid}, "body": {"pts": 1}}))
+            else:
+                await self._q.put(json.dumps({"code": 200, "headers": {"mid": mid}, "body": {"userConvs": []}}))
+
+        async def recv(self) -> str:
+            return await self._q.get()
+
+        async def close(self) -> None:
+            self._closed = True
+            await self._q.put("{}")
+
+    mint_calls = {"n": 0}
+    seen_codes: list[str] = []
+
+    def _heal_mint(_profile_dir: str) -> dict:
+        mint_calls["n"] += 1
+        if mint_calls["n"] <= 3:
+            return {"ok": False, "error_code": "NET_TEMP", "message": "temporary offline"}
+        return {
+            "ok": True,
+            "user_id": "uid_heal",
+            "nickname": "小王",
+            "access_token": "tok_heal",
+            "device_id": "dev_heal",
+            "cookies": {"unb": "uid_heal"},
+        }
+
+    async def _heal_connect(_creds: dict):
+        return _MinimalWs()
+
+    hub = XianyuIMHub(
+        mint_fn=_heal_mint,
+        ws_connect_fn=_heal_connect,
+        max_recovering_sec=1.0,
+        slow_recover_interval_sec=0.05,
+    )
+    try:
+        hub.ensure_started(
+            "xianyu::deal_u",
+            profile_dir=str(cfg.channel_profiles_dir / "xianyu" / "deal_u"),
+            owner="deal_u",
+            channel="xianyu",
+            on_conversations=lambda _k, _convs: None,
+            on_state_change=lambda _k, st: seen_codes.append(str(st.get("im_error_code") or st.get("im_state") or "")),
+        )
+        dl_heal = time.time() + 4.0
+        while time.time() < dl_heal:
+            if hub.get_status("xianyu::deal_u").get("im_state") == "online":
+                break
+            time.sleep(0.02)
+        assert hub.get_status("xianyu::deal_u").get("im_state") == "online"
+        assert "IM_SLOW_RECOVERING" in seen_codes
+        assert mint_calls["n"] >= 4
+    finally:
+        hub.shutdown()
+
+    # 风控账号仍必须 Fail-Closed 硬退出，不可死循环自愈
+    risk_hub = XianyuIMHub(
+        mint_fn=lambda _p: {"ok": False, "error_code": "RISK_CONTROL_BLOCKED", "message": "需要滑块验证"},
+        ws_connect_fn=_heal_connect,
+        max_recovering_sec=1.0,
+        slow_recover_interval_sec=0.05,
+    )
+    try:
+        risk_hub.ensure_started(
+            "xianyu::risk_u",
+            profile_dir=str(cfg.channel_profiles_dir / "xianyu" / "risk_u"),
+            owner="risk_u",
+            channel="xianyu",
+            on_conversations=lambda _k, _convs: None,
+            on_state_change=lambda _k, _st: None,
+        )
+        dl_risk = time.time() + 3.0
+        while time.time() < dl_risk:
+            if risk_hub.get_status("xianyu::risk_u").get("im_state") == "paused_risk":
+                break
+            time.sleep(0.02)
+        assert risk_hub.get_status("xianyu::risk_u").get("im_state") == "paused_risk"
+    finally:
+        risk_hub.shutdown()
+
+    # 6. IM 定时维护周期兜底复核未付款会话：买家延迟付款后自动捕获并转 sold
+    class _ProbeHub:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def ensure_started(self, *args, **kwargs):
+            return {"im_state": "online", "im_message": "ok", "im_error_code": ""}
+
+        def query_trade_headinfo(self, _key: str, *, item_id: str, cid: str, **_kwargs):
+            self.calls += 1
+            return {
+                "ok": True,
+                "trade_info": {
+                    "verified": True,
+                    "has_order": True,
+                    "order_id": "ord_maint_5566",
+                    "trade_state": "paid",
+                    "status_text": "等待卖家发货",
+                    "is_paid": True,
+                    "is_shipped": False,
+                    "is_refunding": False,
+                    "is_closed": False,
+                },
+            }
+
+        def shutdown(self):
+            return None
+
+    probe_hub = _ProbeHub()
+    triggered_maint: list[tuple[str, str, str]] = []
+    im_maint = ChannelIMService(repo, registry, hub=probe_hub, auto_start=False)
+    im_maint.set_auto_republish_trigger(lambda o, c, e: triggered_maint.append((o, c, e)))
+    try:
+        adapter.sold_items = []
+        adapter.online_items = [
+            {
+                "item_id": "ext_maint_1",
+                "title": "可口可乐 330ml*24罐 整箱特价",
+                "price": "30.40",
+                "pic_url": "https://img.example.com/cola.jpg",
+                "item_url": "https://www.goofish.com/item?id=ext_maint_1",
+            }
+        ]
+        ch_svc.sync_selling("deal_u", "xianyu")
+        ch_svc.link_selling_item("deal_u", "xianyu", "ext_maint_1", "xyl_deal_1")
+        repo.upsert_channel_item_conversations(
+            "deal_u",
+            "xianyu",
+            "ext_maint_1",
+            conversations=[
+                {
+                    "cid": "cid_maint_1",
+                    "peer_user_id": "buyer_9",
+                    "peer_nickname": "买家九",
+                    "unread_count": 0,
+                    "last_message": "[买家已拍下，待付款]",
+                    "last_message_at": now - timedelta(minutes=2),
+                    "messages": [
+                        {
+                            "message_id": "sys_m1",
+                            "sender": "system",
+                            "msg_type": "system",
+                            "text": "买家已拍下，待付款",
+                            "created_at": now - timedelta(minutes=2),
+                        }
+                    ],
+                }
+            ],
+        )
+        repo.update_conv_trade_info(
+            "deal_u",
+            "xianyu",
+            "ext_maint_1",
+            "cid_maint_1",
+            {
+                "verified": True,
+                "has_order": True,
+                "order_id": "ord_maint_5566",
+                "trade_state": "unpaid",
+                "is_paid": False,
+                "checked_at": (now - timedelta(seconds=120)).isoformat(),
+            },
+        )
+        im_maint._on_im_maintenance_tick("xianyu::deal_u")
+        dl_m = time.time() + 3.0
+        while time.time() < dl_m:
+            cur_m = repo.get_channel_item("deal_u", "xianyu", "ext_maint_1")
+            if cur_m and cur_m.get("status") == "sold":
+                break
+            time.sleep(0.03)
+        final_m = repo.get_channel_item("deal_u", "xianyu", "ext_maint_1")
+        assert probe_hub.calls >= 1
+        assert final_m is not None
+        assert final_m["status"] == "sold"
+        assert final_m["sold_order_id"] == "ord_maint_5566"
+        assert ("deal_u", "xianyu", "ext_maint_1") in triggered_maint
+    finally:
+        im_maint.shutdown()
+
+
+def test_unified_ssot_price_inversion_alert_scan_and_reconcile_downshelf(tmp_path):
+    """验证全站唯一 SSOT 价态判定、选品/在售/同步高亮预警、扫一遍上游及安全下架，且不污染共享 products。"""
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from xianyu_workbench.api import create_app
+    from xianyu_workbench.auth import COOKIE_NAME, create_token
+    from xianyu_workbench.channel_service import ChannelService
+    from xianyu_workbench.channels import ChannelRegistry
+    from xianyu_workbench.channels.base import ChannelCapabilities
+    from xianyu_workbench.config import WorkbenchConfig
+    from xianyu_workbench.im_service import ChannelIMService
+    from xianyu_workbench.job_runner import ChannelJobRunner
+    from xianyu_workbench.repo import WorkbenchRepository
+    from xianyu_workbench.service import WorkbenchService
+
+    db = _MemoryDB()
+    repo = WorkbenchRepository(db)
+    cfg = WorkbenchConfig(
+        data_dir=tmp_path / "data",
+        screenshot_dir=tmp_path / "shots",
+        upload_dir=tmp_path / "up",
+        publish_fail_dir=tmp_path / "fail",
+        channel_profiles_dir=tmp_path / "profiles",
+    )
+    adapter = _FakeChannelAdapter(cfg.channel_profiles_dir, auto_publish=True, auto_downshelf=True)
+    adapter.capabilities = ChannelCapabilities(
+        qr_login=True,
+        status_check=True,
+        sync_selling=True,
+        auto_publish=True,
+        auto_downshelf=True,
+        im_messaging=False,
+    )
+    adapter.online_state = True
+    registry = ChannelRegistry()
+    registry.register(adapter)
+
+    now = datetime.now(timezone.utc)
+    future_iso = (now + timedelta(hours=6)).isoformat()
+    past_iso = (now - timedelta(minutes=10)).isoformat()
+
+    # 3 个测试商品：线报正常(A)、稍后实时扫码涨价(B)、实时扫码瞬断但库态正常(C)
+    for _pdoc in (
+        {
+            "platform": "pdd",
+            "product_id": "p_deal_a",
+            "name": "可乐线报款",
+            "price": 33.4,
+            "activity_price": 33.4,
+            "is_off_promotion": False,
+            "updated_at": now - timedelta(minutes=30),
+            "deal_info": {
+                "is_deal_tip": True,
+                "deal_price": 29.4,
+                "official_price": 33.4,
+                "expire_time": future_iso,
+            },
+        },
+        {
+            "platform": "jd",
+            "product_id": "j_hike_b",
+            "name": "抽纸原好价",
+            "price": 45.0,
+            "activity_price": 24.0,
+            "is_off_promotion": False,
+            "updated_at": now - timedelta(minutes=30),
+        },
+        {
+            "platform": "taobao",
+            "product_id": "t_flaky_c",
+            "name": "巧克力稳定款",
+            "price": 35.0,
+            "activity_price": 25.0,
+            "is_off_promotion": False,
+            "updated_at": now - timedelta(minutes=30),
+        },
+    ):
+        repo.products_col.insert_one(_pdoc)
+    for _ldoc in (
+        {
+            "owner": "u_ssot",
+            "listing_id": "xyl_a_deal",
+            "platform": "pdd",
+            "product_id": "p_deal_a",
+            "status": "ready",
+            "title": "可乐线报款",
+            "description": "包邮直发",
+            "price": 30.40,
+            "images": [{"url": "https://img.example.com/a.jpg", "origin": "official"}],
+            "created_at": now,
+            "updated_at": now,
+        },
+        {
+            "owner": "u_ssot",
+            "listing_id": "xyl_b_hike",
+            "platform": "jd",
+            "product_id": "j_hike_b",
+            "status": "ready",
+            "title": "抽纸原好价",
+            "description": "包邮直发",
+            "price": 28.00,
+            "images": [{"url": "https://img.example.com/b.jpg", "origin": "official"}],
+            "created_at": now,
+            "updated_at": now,
+        },
+        {
+            "owner": "u_ssot",
+            "listing_id": "xyl_c_flaky",
+            "platform": "taobao",
+            "product_id": "t_flaky_c",
+            "status": "ready",
+            "title": "巧克力稳定款",
+            "description": "包邮直发",
+            "price": 29.00,
+            "images": [{"url": "https://img.example.com/c.jpg", "origin": "official"}],
+            "created_at": now,
+            "updated_at": now,
+        },
+    ):
+        repo.listings_col.insert_one(_ldoc)
+
+    live_responses = {
+        ("pdd", "p_deal_a"): {"ok": True, "live_price": 33.4},
+        ("jd", "j_hike_b"): {"ok": True, "live_price": 36.0},
+        ("taobao", "t_flaky_c"): {"ok": False, "off_promotion": False, "error_msg": "TIMEOUT"},
+    }
+    svc = WorkbenchService(repo, cfg)
+    ch_svc = ChannelService(
+        repo,
+        registry,
+        upstream_verifier=lambda plat, pid, _gs: dict(live_responses[(plat, pid)]),
+    )
+    repo.upsert_channel_account(
+        "u_ssot",
+        "xianyu",
+        {"bound": True, "online": True, "account_id": adapter.account_id, "nickname": adapter.nickname},
+    )
+    adapter.online_items = [
+        {"item_id": "ext_a", "title": "可乐线报款", "price": "30.40", "pic_url": "https://img.example.com/a.jpg", "item_url": "https://www.goofish.com/item?id=ext_a", "is_online": True},
+        {"item_id": "ext_b", "title": "抽纸原好价", "price": "28.00", "pic_url": "https://img.example.com/b.jpg", "item_url": "https://www.goofish.com/item?id=ext_b", "is_online": True},
+        {"item_id": "ext_c", "title": "巧克力稳定款", "price": "29.00", "pic_url": "https://img.example.com/c.jpg", "item_url": "https://www.goofish.com/item?id=ext_c", "is_online": True},
+    ]
+    ch_svc.sync_selling("u_ssot", "xianyu")
+    ch_svc.link_selling_item("u_ssot", "xianyu", "ext_a", "xyl_a_deal")
+    ch_svc.link_selling_item("u_ssot", "xianyu", "ext_b", "xyl_b_hike")
+    ch_svc.link_selling_item("u_ssot", "xianyu", "ext_c", "xyl_c_flaky")
+
+    jr = ChannelJobRunner(repo, ch_svc)
+    im = ChannelIMService(repo, registry, auto_start=False)
+    app = create_app(
+        cfg,
+        db=db,
+        service=svc,
+        channel_registry=registry,
+        channel_service=ch_svc,
+        job_runner=jr,
+        im_service=im,
+    )
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(COOKIE_NAME, create_token("u_ssot", cfg.auth_secret))
+
+            # 1. 扫价前：A 按有效线报 29.4 计算，A/B/C 全部健康
+            items_before = {x["listing_id"]: x for x in client.get("/api/items").json()["data"]["items"]}
+            assert items_before["xyl_a_deal"]["live_price"] == 29.4
+            assert items_before["xyl_a_deal"]["price_inverted_alert"] is False
+
+            # 2. 执行“扫一遍上游”(scan_upstream=True)：B 实时价 ¥36.0 > ¥28.0 倒挂；C 瞬断保持不误杀；products 原表不被篡改
+            scan_prev = client.post(
+                "/api/channels/xianyu/reconcile/preview",
+                json={"refresh": False, "scan_upstream": True},
+            ).json()["data"]
+            assert scan_prev["scan_summary"]["price_inverted_count"] == 1
+            assert scan_prev["scan_summary"]["failed_count"] == 1
+            # 共享 products 未被篡改
+            assert repo.get_product_one("jd", "j_hike_b")["activity_price"] == 24.0
+
+            # B 立刻进入建议下架清单 (recommended=True, downshelf_category='price_inverted')，A 与 C 仍在健康在售
+            dw_ids = [x["item_id"] for x in scan_prev["to_downshelf"] if x.get("recommended")]
+            assert dw_ids == ["ext_b"]
+            dw_b = scan_prev["to_downshelf"][0]
+            assert dw_b["downshelf_category"] == "price_inverted"
+            assert "36.00" in dw_b["reason"] and "28.00" in dw_b["reason"]
+
+            # 选品库与在售列表完全同源高亮（SSOT）
+            items_after = {x["listing_id"]: x for x in client.get("/api/items").json()["data"]["items"]}
+            assert items_after["xyl_b_hike"]["price_inverted_alert"] is True
+            assert items_after["xyl_b_hike"]["live_price"] == 36.0
+            assert items_after["xyl_a_deal"]["price_inverted_alert"] is False
+            assert items_after["xyl_c_flaky"]["price_inverted_alert"] is False
+
+            selling_after = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert selling_after["price_inverted_alert_count"] == 1
+            assert selling_after["upstream_alert_count"] == 1
+            on_by_id = {x["item_id"]: x for x in selling_after["online_items"]}
+            assert on_by_id["ext_b"]["price_inverted_alert"] is True
+            assert on_by_id["ext_b"]["upstream_live_price"] == 36.0
+            assert on_by_id["ext_c"]["price_inverted_alert"] is False
+
+            # 3. 线报 A 过期后，选品库、在售与同步三处同时自动识别倒挂 (¥33.4 > ¥30.4)
+            repo.products_col.update_one(
+                {"platform": "pdd", "product_id": "p_deal_a"},
+                {"$set": {"deal_info.expire_time": past_iso}},
+            )
+            items_exp = {x["listing_id"]: x for x in client.get("/api/items").json()["data"]["items"]}
+            assert items_exp["xyl_a_deal"]["price_inverted_alert"] is True
+            assert items_exp["xyl_a_deal"]["live_price"] == 33.4
+
+            # 若把未在售但价格倒挂的选品也放到 ready 校验，同步时不会进入 to_publish 而是进入 skipped_off_promotion
+            app_res = client.post(
+                "/api/channels/xianyu/reconcile/apply",
+                json={"publish_listing_ids": [], "downshelf_item_ids": ["ext_b"]},
+            )
+            assert app_res.status_code == 202
+            _wait_job(client, "xianyu", app_res.json()["data"]["job"]["job_id"])
+            prev_after_dw = client.post(
+                "/api/channels/xianyu/reconcile/preview",
+                json={"refresh": False, "scan_upstream": False},
+            ).json()["data"]
+            assert [x["listing_id"] for x in prev_after_dw["to_publish"]] == []
+            assert any(
+                x["listing_id"] == "xyl_b_hike" and x.get("alert_type") == "price_inverted"
+                for x in prev_after_dw["skipped_off_promotion"]
+            )
+
+            # 4. 运营手动把 xyl_b_hike 售价提高至 ¥39.0 > ¥36.0 后，倒挂预警自动解除并可同步上架
+            patch_b = client.patch("/api/items/xyl_b_hike", json={"price": 39.0}).json()["data"]
+            assert patch_b["price_inverted_alert"] is False
+            prev_recovered = client.post(
+                "/api/channels/xianyu/reconcile/preview",
+                json={"refresh": False, "scan_upstream": False},
+            ).json()["data"]
+            assert [x["listing_id"] for x in prev_recovered["to_publish"]] == ["xyl_b_hike"]
+    finally:
+        im.shutdown()
+        jr.shutdown(wait=True)
+
+
+def test_listing_full_history_posts_inquiries_and_sold_buyers(tmp_path):
+    """验证单品全周期历史档案 API：汇总同一商品历史上架的全部闲鱼帖、价格、咨询买家、成交对象与跨用户隔离。"""
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from xianyu_workbench.api import create_app
+    from xianyu_workbench.auth import COOKIE_NAME, create_token
+    from xianyu_workbench.channel_service import ChannelService
+    from xianyu_workbench.channels import ChannelRegistry
+    from xianyu_workbench.channels.base import ChannelCapabilities
+    from xianyu_workbench.config import WorkbenchConfig
+    from xianyu_workbench.im_service import ChannelIMService
+    from xianyu_workbench.job_runner import ChannelJobRunner
+    from xianyu_workbench.repo import WorkbenchRepository
+
+    db = _MemoryDB()
+    repo = WorkbenchRepository(db)
+    cfg = WorkbenchConfig(
+        data_dir=tmp_path / "data",
+        screenshot_dir=tmp_path / "shots",
+        upload_dir=tmp_path / "up",
+        publish_fail_dir=tmp_path / "fail",
+        channel_profiles_dir=tmp_path / "profiles",
+    )
+    adapter = _FakeChannelAdapter(cfg.channel_profiles_dir, auto_publish=True, auto_downshelf=True)
+    adapter.capabilities = ChannelCapabilities(
+        qr_login=True,
+        status_check=True,
+        sync_selling=True,
+        auto_publish=True,
+        auto_downshelf=True,
+        im_messaging=True,
+    )
+    adapter.online_state = True
+    registry = ChannelRegistry()
+    registry.register(adapter)
+
+    now = datetime.now(timezone.utc)
+    repo.listings_col.insert_one({
+        "owner": "hist_u",
+        "listing_id": "xyl_hist_cola",
+        "platform": "pdd",
+        "product_id": "p_hist_1",
+        "status": "ready",
+        "title": "可口可乐 330ml*24罐",
+        "description": "全新整箱",
+        "price": 30.40,
+        "images": [{"url": "https://img.example.com/cola.jpg", "origin": "official"}],
+        "created_at": now - timedelta(days=5),
+        "updated_at": now,
+    })
+    repo.listings_col.insert_one({
+        "owner": "hist_u",
+        "listing_id": "xyl_other",
+        "platform": "pdd",
+        "product_id": "p_other_2",
+        "status": "ready",
+        "title": "其他商品不混入",
+        "description": "其他描述",
+        "price": 19.90,
+        "images": [{"url": "https://img.example.com/other.jpg", "origin": "official"}],
+        "created_at": now - timedelta(days=2),
+        "updated_at": now,
+    })
+
+    # 1. 已售历史帖 ext_old_sold（两个买家咨询，其中李四实付成交，关联拼多多快递）
+    repo._upsert_channel_item(
+        "hist_u",
+        "xianyu",
+        "ext_old_sold",
+        set_fields={
+            "listing_id": "xyl_hist_cola",
+            "status": "sold",
+            "is_online": False,
+            "status_label": "已卖出",
+            "title": "可口可乐 330ml*24罐",
+            "price": "30.40",
+            "item_url": "https://www.goofish.com/item?id=ext_old_sold",
+            "link_source": "published",
+            "published_at": now - timedelta(days=3),
+            "sold_at": now - timedelta(days=2),
+            "sold_order_id": "xy_ord_1",
+        },
+    )
+    repo.upsert_channel_item_conversations(
+        "hist_u",
+        "xianyu",
+        "ext_old_sold",
+        conversations=[
+            {
+                "cid": "cid_z1",
+                "peer_user_id": "buyer_z",
+                "peer_nick": "张三",
+                "unread_count": 0,
+                "last_message_at": now - timedelta(days=2, hours=5),
+                "messages": [{"message_id": "m1", "sender": "peer", "msg_type": "text", "text": "能便宜吗", "created_at": now - timedelta(days=2, hours=5)}],
+            },
+            {
+                "cid": "cid_l1",
+                "peer_user_id": "buyer_l",
+                "peer_nick": "李四",
+                "unread_count": 0,
+                "last_message_at": now - timedelta(days=2, hours=1),
+                "messages": [
+                    {"message_id": "m2", "sender": "peer", "msg_type": "text", "text": "直接拍了", "created_at": now - timedelta(days=2, hours=1)},
+                    {"message_id": "m3", "sender": "me", "msg_type": "text", "text": "已安排发出", "created_at": now - timedelta(days=2)},
+                ],
+            },
+        ],
+    )
+    repo.update_conv_trade_info(
+        "hist_u",
+        "xianyu",
+        "ext_old_sold",
+        "cid_l1",
+        {
+            "verified": True,
+            "has_order": True,
+            "order_id": "xy_ord_1",
+            "trade_state": "shipped",
+            "is_paid": True,
+            "is_shipped": True,
+            "is_refunding": False,
+            "is_closed": False,
+        },
+    )
+    db.get_collection("xy_pdd_fulfillments").insert_one({
+        "owner": "hist_u",
+        "channel": "xianyu",
+        "external_item_id": "ext_old_sold",
+        "cid": "cid_l1",
+        "xianyu_order_id": "xy_ord_1",
+        "pdd_order_sn": "261129-111222",
+        "pdd_tracking_number": "SF123456",
+        "pdd_courier_name": "顺丰速运",
+        "state": "shipped",
+    })
+
+    # 2. 已下架历史帖 ext_old_dw（标价 32.00，张三再次来问）
+    repo._upsert_channel_item(
+        "hist_u",
+        "xianyu",
+        "ext_old_dw",
+        set_fields={
+            "listing_id": "xyl_hist_cola",
+            "status": "downshelf",
+            "is_online": False,
+            "status_label": "已下架",
+            "title": "可口可乐 330ml*24罐",
+            "price": "32.00",
+            "item_url": "https://www.goofish.com/item?id=ext_old_dw",
+            "published_at": now - timedelta(days=1, hours=6),
+            "downshelved_at": now - timedelta(days=1),
+        },
+    )
+    repo.upsert_channel_item_conversations(
+        "hist_u",
+        "xianyu",
+        "ext_old_dw",
+        conversations=[
+            {
+                "cid": "cid_z2",
+                "peer_user_id": "buyer_z",
+                "peer_nick": "张三",
+                "unread_count": 0,
+                "last_message_at": now - timedelta(days=1, hours=2),
+                "messages": [{"message_id": "m4", "sender": "peer", "msg_type": "text", "text": "涨价了吗", "created_at": now - timedelta(days=1, hours=2)}],
+            }
+        ],
+    )
+
+    # 3. 当前在售新帖 ext_cur_on
+    repo._upsert_channel_item(
+        "hist_u",
+        "xianyu",
+        "ext_cur_on",
+        set_fields={
+            "listing_id": "xyl_hist_cola",
+            "status": "online",
+            "is_online": True,
+            "status_label": "在售(正常)",
+            "title": "可口可乐 330ml*24罐",
+            "price": "30.40",
+            "item_url": "https://www.goofish.com/item?id=ext_cur_on",
+            "published_at": now - timedelta(hours=3),
+        },
+    )
+
+    # 4. 其他选品帖子绝不混入
+    repo._upsert_channel_item(
+        "hist_u",
+        "xianyu",
+        "ext_other",
+        set_fields={
+            "listing_id": "xyl_other",
+            "status": "sold",
+            "is_online": False,
+            "title": "其他商品",
+            "price": "19.90",
+        },
+    )
+
+    ch_svc = ChannelService(repo, registry)
+    jr = ChannelJobRunner(repo, ch_svc)
+    im = ChannelIMService(repo, registry, auto_start=False)
+    app = create_app(
+        cfg,
+        db=db,
+        channel_registry=registry,
+        channel_service=ch_svc,
+        job_runner=jr,
+        im_service=im,
+    )
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(COOKIE_NAME, create_token("hist_u", cfg.auth_secret))
+            resp = client.get("/api/items/xyl_hist_cola/history")
+            assert resp.status_code == 200
+            data = resp.json()["data"]
+            assert data["summary"]["total_posts"] == 3
+            assert data["summary"]["online_count"] == 1
+            assert data["summary"]["sold_count"] == 1
+            assert data["summary"]["downshelf_count"] == 1
+            assert data["summary"]["paid_count"] == 1
+            assert data["summary"]["total_inquiries"] == 3
+            assert data["summary"]["unique_inquirers"] == 2
+
+            # 当前在售帖排最前，其余历史帖按时间倒序且不混入 ext_other
+            assert [p["item_id"] for p in data["posts"]] == ["ext_cur_on", "ext_old_dw", "ext_old_sold"]
+            assert [p["price"] for p in data["posts"]] == ["30.40", "32.00", "30.40"]
+
+            # 成交买家明确记录“卖给了李四”、订单号与拼多多运单号
+            assert len(data["sold_buyers"]) == 1
+            sb = data["sold_buyers"][0]
+            assert sb["peer_nick"] == "李四"
+            assert sb["order_id"] == "xy_ord_1"
+            assert sb["pdd_order_sn"] == "261129-111222"
+            assert sb["pdd_tracking_number"] == "SF123456"
+            assert sb["pdd_courier_name"] == "顺丰速运"
+
+            # 历史咨询人按买家去重汇总（李四已成交排前，张三问过 2 篇帖共 2 条消息）
+            inq_by_uid = {x["peer_user_id"]: x for x in data["inquirers"]}
+            assert inq_by_uid["buyer_l"]["has_paid"] is True
+            assert inq_by_uid["buyer_l"]["post_count"] == 1
+            assert inq_by_uid["buyer_z"]["has_paid"] is False
+            assert inq_by_uid["buyer_z"]["post_count"] == 2
+            assert inq_by_uid["buyer_z"]["message_count"] == 2
+
+            # 其他用户无权访问
+            client.cookies.set(COOKIE_NAME, create_token("stranger_u", cfg.auth_secret))
+            assert client.get("/api/items/xyl_hist_cola/history").status_code == 404
+    finally:
+        im.shutdown()
+        jr.shutdown(wait=True)
+
+
+def test_pending_pdd_order_alert_and_lifecycle_transitions(tmp_path):
+    """验证买家下单/付款后未代拍绑单强提醒、待付款/暂停/已发货全流转，及退款/已手发不误报。"""
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from xianyu_workbench.api import create_app
+    from xianyu_workbench.auth import COOKIE_NAME, create_token
+    from xianyu_workbench.channel_service import ChannelService
+    from xianyu_workbench.channels import ChannelRegistry
+    from xianyu_workbench.channels.base import ChannelCapabilities
+    from xianyu_workbench.config import WorkbenchConfig
+    from xianyu_workbench.im_service import ChannelIMService
+    from xianyu_workbench.job_runner import ChannelJobRunner
+    from xianyu_workbench.repo import WorkbenchRepository
+
+    db = _MemoryDB()
+    repo = WorkbenchRepository(db)
+    cfg = WorkbenchConfig(
+        data_dir=tmp_path / "data",
+        screenshot_dir=tmp_path / "shots",
+        upload_dir=tmp_path / "up",
+        publish_fail_dir=tmp_path / "fail",
+        channel_profiles_dir=tmp_path / "profiles",
+    )
+    adapter = _FakeChannelAdapter(cfg.channel_profiles_dir, auto_publish=True, auto_downshelf=True)
+    adapter.capabilities = ChannelCapabilities(
+        qr_login=True,
+        status_check=True,
+        sync_selling=True,
+        auto_publish=True,
+        auto_downshelf=True,
+        im_messaging=True,
+    )
+    adapter.online_state = True
+    registry = ChannelRegistry()
+    registry.register(adapter)
+    repo.upsert_channel_account(
+        "pdd_alert_u",
+        "xianyu",
+        {"bound": True, "online": True, "account_id": adapter.account_id, "nickname": adapter.nickname},
+    )
+
+    now = datetime.now(timezone.utc)
+    # 1. 在售但买家已拍下待付款
+    repo._upsert_channel_item(
+        "pdd_alert_u",
+        "xianyu",
+        "ext_unpaid",
+        set_fields={"status": "online", "is_online": True, "title": "待付款商品", "price": "25.00"},
+    )
+    repo.upsert_channel_item_conversations(
+        "pdd_alert_u",
+        "xianyu",
+        "ext_unpaid",
+        conversations=[{
+            "cid": "cid_unpaid",
+            "peer_user_id": "u_wait",
+            "peer_nick": "犹豫买家",
+            "last_message_at": now,
+            "messages": [{"message_id": "m_u1", "sender": "system", "msg_type": "system", "text": "已拍下", "created_at": now}],
+        }],
+    )
+    repo.update_conv_trade_info(
+        "pdd_alert_u",
+        "xianyu",
+        "ext_unpaid",
+        "cid_unpaid",
+        {"verified": True, "has_order": True, "order_id": "ord_unpaid_1", "trade_state": "unpaid", "is_paid": False},
+    )
+
+    # 2. 已卖出且实付未绑拼多多单号
+    repo._upsert_channel_item(
+        "pdd_alert_u",
+        "xianyu",
+        "ext_need_pdd",
+        set_fields={"status": "sold", "is_online": False, "title": "已付款待代拍可乐", "price": "30.40", "sold_order_id": "ord_need_1"},
+    )
+    repo.upsert_channel_item_conversations(
+        "pdd_alert_u",
+        "xianyu",
+        "ext_need_pdd",
+        conversations=[{
+            "cid": "cid_paid",
+            "peer_user_id": "u_paid",
+            "peer_nick": "实付买家",
+            "last_message_at": now,
+            "messages": [{"message_id": "m_p1", "sender": "system", "msg_type": "system", "text": "已付款", "created_at": now}],
+        }],
+    )
+    repo.update_conv_trade_info(
+        "pdd_alert_u",
+        "xianyu",
+        "ext_need_pdd",
+        "cid_paid",
+        {"verified": True, "has_order": True, "order_id": "ord_need_1", "trade_state": "paid", "is_paid": True, "is_shipped": False},
+    )
+
+    # 3. 退款中 & 已手工发货订单绝不误报未代拍
+    repo._upsert_channel_item(
+        "pdd_alert_u",
+        "xianyu",
+        "ext_refunded",
+        set_fields={"status": "sold", "is_online": False, "title": "已退款商品", "price": "20.00"},
+    )
+    repo.upsert_channel_item_conversations(
+        "pdd_alert_u",
+        "xianyu",
+        "ext_refunded",
+        conversations=[{"cid": "cid_ref", "peer_user_id": "u_ref", "peer_nick": "退款人", "last_message_at": now, "messages": []}],
+    )
+    repo.update_conv_trade_info(
+        "pdd_alert_u",
+        "xianyu",
+        "ext_refunded",
+        "cid_ref",
+        {"verified": True, "has_order": True, "order_id": "ord_ref", "is_paid": True, "is_refunding": True},
+    )
+
+    repo._upsert_channel_item(
+        "pdd_alert_u",
+        "xianyu",
+        "ext_manual_ship",
+        set_fields={"status": "sold", "is_online": False, "title": "已手发商品", "price": "22.00"},
+    )
+    repo.upsert_channel_item_conversations(
+        "pdd_alert_u",
+        "xianyu",
+        "ext_manual_ship",
+        conversations=[{"cid": "cid_ms", "peer_user_id": "u_ms", "peer_nick": "手发买家", "last_message_at": now, "messages": []}],
+    )
+    repo.update_conv_trade_info(
+        "pdd_alert_u",
+        "xianyu",
+        "ext_manual_ship",
+        "cid_ms",
+        {"verified": True, "has_order": True, "order_id": "ord_ms", "trade_state": "shipped", "is_paid": True, "is_shipped": True},
+    )
+
+    ch_svc = ChannelService(repo, registry)
+    jr = ChannelJobRunner(repo, ch_svc)
+    im = ChannelIMService(repo, registry, auto_start=False)
+    app = create_app(cfg, db=db, channel_registry=registry, channel_service=ch_svc, job_runner=jr, im_service=im)
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(COOKIE_NAME, create_token("pdd_alert_u", cfg.auth_secret))
+
+            s1 = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert s1["pending_pdd_order_count"] == 1
+            assert s1["unpaid_order_count"] == 1
+            assert s1["pending_fulfillment_attention_count"] == 2
+
+            chs1 = client.get("/api/channels").json()["data"]["channels"]
+            assert chs1[0]["pending_pdd_order_count"] == 1
+
+            on_unpaid = next(x for x in s1["online_items"] if x["item_id"] == "ext_unpaid")
+            assert on_unpaid["fulfillment_todo"] == "unpaid_order"
+            assert on_unpaid["unpaid_order_alert"] is True
+            assert on_unpaid["pending_pdd_cid"] == "cid_unpaid"
+
+            sold_map = {x["item_id"]: x for x in s1["sold_items"]}
+            need_pdd = sold_map["ext_need_pdd"]
+            assert need_pdd["fulfillment_todo"] == "needs_pdd_order"
+            assert need_pdd["needs_pdd_order_alert"] is True
+            assert need_pdd["pending_pdd_cid"] == "cid_paid"
+            assert need_pdd["pending_pdd_peer_nick"] == "实付买家"
+            assert need_pdd["pending_pdd_order_id"] == "ord_need_1"
+            assert sold_map["ext_refunded"]["fulfillment_todo"] == ""
+            assert sold_map["ext_manual_ship"]["fulfillment_todo"] == "shipped"
+
+            # 绑定拼多多单号 waiting_pdd_ship -> 清除“未代拍”红警
+            fcol = db.get_collection("xy_pdd_fulfillments")
+            fcol.insert_one({
+                "fulfillment_id": "pf_test_1",
+                "owner": "pdd_alert_u",
+                "channel": "xianyu",
+                "external_item_id": "ext_need_pdd",
+                "cid": "cid_paid",
+                "peer_nick": "实付买家",
+                "xianyu_order_id": "ord_need_1",
+                "pdd_order_sn": "261129-888999",
+                "state": "waiting_pdd_ship",
+            })
+            s2 = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert s2["pending_pdd_order_count"] == 0
+            need_after_bind = next(x for x in s2["sold_items"] if x["item_id"] == "ext_need_pdd")
+            assert need_after_bind["fulfillment_todo"] == "waiting_pdd_ship"
+            assert need_after_bind["needs_pdd_order_alert"] is False
+            assert need_after_bind["pdd_order_sn"] == "261129-888999"
+
+            # 履约异常暂停 -> 转入 fulfillment_paused 提醒处理
+            fcol.update_one(
+                {"fulfillment_id": "pf_test_1"},
+                {"$set": {"state": "paused_error", "last_message": "快递识别不一致"}},
+            )
+            s3 = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert s3["fulfillment_paused_count"] == 1
+            paused_item = next(x for x in s3["sold_items"] if x["item_id"] == "ext_need_pdd")
+            assert paused_item["fulfillment_todo"] == "fulfillment_paused"
+
+            # 完成发货 -> shipped
+            fcol.update_one(
+                {"fulfillment_id": "pf_test_1"},
+                {"$set": {"state": "shipped", "pdd_tracking_number": "YT998877", "pdd_courier_name": "圆通速递"}},
+            )
+            s4 = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert s4["pending_pdd_order_count"] == 0
+            assert s4["fulfillment_paused_count"] == 0
+            shipped_item = next(x for x in s4["sold_items"] if x["item_id"] == "ext_need_pdd")
+            assert shipped_item["fulfillment_todo"] == "shipped"
+            assert shipped_item["pdd_tracking_number"] == "YT998877"
+    finally:
+        im.shutdown()
+        jr.shutdown(wait=True)
+
+
+
 
 
 

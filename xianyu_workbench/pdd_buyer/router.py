@@ -6,11 +6,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from .client import PddBuyerClient
 from .contracts import PddAccountStatus
+from .fulfillment import PddFulfillmentService
 
 
 class PddClickRequest(BaseModel):
@@ -25,6 +26,13 @@ class PddInputRequest(BaseModel):
 
 class PddCancelRequest(BaseModel):
     session_id: Optional[str] = Field(None, max_length=64)
+
+
+class PddFulfillmentBindRequest(BaseModel):
+    channel: str = Field("xianyu", max_length=32)
+    external_item_id: str = Field(..., min_length=1, max_length=64)
+    cid: str = Field(..., min_length=1, max_length=128)
+    pdd_order_sn: str = Field(..., min_length=6, max_length=64)
 
 
 def _iso_utc(val: Any) -> str:
@@ -48,12 +56,17 @@ class PddBuyerService:
     ) -> None:
         self.db = db
         self._indexes_ready = False
+        self._on_bound_callbacks: list[Callable[[str], Any]] = []
         self.client = client if client is not None else PddBuyerClient(
             profiles_root,
             on_account_bound=self._on_client_bound,
         )
         if getattr(self.client, "_on_account_bound", None) is None:
             self.client._on_account_bound = self._on_client_bound
+
+    def add_on_bound_listener(self, fn: Callable[[str], Any]) -> None:
+        if callable(fn) and fn not in self._on_bound_callbacks:
+            self._on_bound_callbacks.append(fn)
 
     @property
     def col(self):
@@ -82,6 +95,11 @@ class PddBuyerService:
                 checked_at=_iso_utc(datetime.now(timezone.utc)),
             ),
         )
+        for cb in list(self._on_bound_callbacks):
+            try:
+                cb(owner)
+            except Exception:
+                pass
 
     def save_status(self, owner: str, status: PddAccountStatus) -> Dict[str, Any]:
         self.ensure_indexes()
@@ -250,6 +268,7 @@ class PddBuyerService:
 def create_pdd_buyer_router(
     get_service: Callable[[], PddBuyerService],
     require_owner: Callable[[Request], str],
+    get_fulfillment_service: Optional[Callable[[], PddFulfillmentService]] = None,
 ) -> APIRouter:
     """构建完全独立的拼多多网页版账号绑定路由。"""
     router = APIRouter(prefix="/api/pdd-buyer", tags=["pdd-buyer"])
@@ -317,5 +336,49 @@ def create_pdd_buyer_router(
         owner = require_owner(request)
         sid = req.session_id if req else None
         return {"status": "success", "data": get_service().cancel_login(owner, sid)}
+
+    def _fsvc() -> PddFulfillmentService:
+        if not callable(get_fulfillment_service):
+            raise HTTPException(status_code=503, detail="拼多多自动发货服务未启用")
+        return get_fulfillment_service()
+
+    @router.get("/fulfillments")
+    def list_pdd_fulfillments(
+        request: Request,
+        external_item_id: str = Query("", max_length=64),
+        state: str = Query("all", pattern="^(all|waiting_pdd_ship|shipping_xianyu|shipped|paused_error)$"),
+    ):
+        owner = require_owner(request)
+        return {
+            "status": "success",
+            "data": _fsvc().list_fulfillments(owner, external_item_id=external_item_id, state=state),
+        }
+
+    @router.post("/fulfillments/bind")
+    def bind_pdd_fulfillment(req: PddFulfillmentBindRequest, request: Request):
+        owner = require_owner(request)
+        rec = _fsvc().bind_order(
+            owner,
+            channel=req.channel,
+            external_item_id=req.external_item_id,
+            cid=req.cid,
+            pdd_order_sn=req.pdd_order_sn,
+        )
+        return {"status": "success", "data": rec}
+
+    @router.post("/fulfillments/{fulfillment_id}/sync")
+    def sync_pdd_fulfillment(fulfillment_id: str, request: Request):
+        owner = require_owner(request)
+        return {"status": "success", "data": _fsvc().sync_one(owner, fulfillment_id, allow_retry_paused=False)}
+
+    @router.post("/fulfillments/{fulfillment_id}/retry")
+    def retry_pdd_fulfillment(fulfillment_id: str, request: Request):
+        owner = require_owner(request)
+        return {"status": "success", "data": _fsvc().sync_one(owner, fulfillment_id, allow_retry_paused=True)}
+
+    @router.delete("/fulfillments/{fulfillment_id}")
+    def unbind_pdd_fulfillment(fulfillment_id: str, request: Request):
+        owner = require_owner(request)
+        return {"status": "success", "data": _fsvc().unbind_order(owner, fulfillment_id)}
 
     return router
