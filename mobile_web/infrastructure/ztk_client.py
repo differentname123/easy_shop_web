@@ -483,7 +483,7 @@ class ZtkClient:
                 short_url2 = str(c.get("shorturl2") or "").strip()
                 if short_url2.startswith("//"):
                     short_url2 = "https:" + short_url2
-                title = str(c.get("title") or c.get("tao_title") or "").strip()
+                title = str(c.get("tao_title") or c.get("title") or "").strip()
                 tpwd = str(c.get("tkl") or "").strip()
                 return {
                     "status": "success",
@@ -797,7 +797,7 @@ class ZtkClient:
                     return _error("PROTOCOL_ERROR", "折淘客高佣转链未返回有效链接")
                 return {
                     "status": "success",
-                    "title": c.get("title") or c.get("tao_title") or "淘宝精选商品",
+                    "title": c.get("tao_title") or c.get("title") or "淘宝精选商品",
                     "final_price": str(c.get("quanhou_jiage") or c.get("size") or "0.00"),
                     "commission_rate": str(c.get("tkrate3") or "0"),
                     "commission_amount": str(c.get("tkfee3") or "0.00"),

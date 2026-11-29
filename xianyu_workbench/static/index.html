@@ -627,23 +627,35 @@
               买家：{{ f.peer_nick || '闲鱼买家' }} · 闲鱼单：{{ f.xianyu_order_id || '-' }}
               <span v-if="f.pdd_order_sn"> · PDD单：{{ f.pdd_order_sn }}</span>
             </div>
-            <div v-if="f.last_message && f.state !== 'needs_pdd_order'" style="font-size: 12px; margin-bottom: 6px;" :style="{ color: f.state === 'paused_error' ? 'var(--red)' : 'var(--sub)' }">
-              {{ f.last_message }}
+            <div v-if="f.pdd_order_sn || f.last_checked_at || f.pdd_tracking_number" style="font-size: 11px; color: var(--sub); margin-bottom: 4px; display: flex; flex-wrap: wrap; gap: 6px;">
+              <span>上次拉取：<strong>{{ f.last_checked_at ? formatDateTimeSec(f.last_checked_at) : '等待首次拉取' }}</strong></span>
+              <span v-if="f.state === 'waiting_pdd_ship' && f.next_poll_at">· 下次：{{ formatTimeOnly(f.next_poll_at) }}</span>
+              <span v-if="f.poll_count > 0">· 已查 {{ f.poll_count }} 次</span>
+              <span v-if="f.pdd_tracking_number" style="color: var(--blue); font-weight: 600;">· 🚚 {{ f.pdd_courier_name || f.xianyu_cp_name || '快递' }} {{ f.pdd_tracking_number }}</span>
+            </div>
+            <div v-if="(f.last_message || f.pdd_status_prompt) && f.state !== 'needs_pdd_order'" style="font-size: 12px; margin-bottom: 6px;" :style="{ color: f.state === 'paused_error' ? 'var(--red)' : 'var(--sub)' }">
+              {{ f.pdd_status_prompt || f.last_message }}<span v-if="f.pdd_spec"> · {{ f.pdd_spec }}</span>
             </div>
 
             <!-- 卡片内直接填拼多多单号 -->
-            <div v-if="f.state === 'needs_pdd_order'" class="row" style="gap: 6px;">
-              <input v-model.trim="pddSnInputs[f.cid]" class="input" style="padding: 7px 10px; font-size: 12px;" placeholder="填入拼多多单号，如 261129-..." @keyup.enter="bindPddSn(f)" />
+            <div v-if="f.state === 'needs_pdd_order'" class="row wrap" style="gap: 6px;">
+              <input v-model.trim="pddSnInputs[f.cid]" class="input" style="padding: 7px 10px; font-size: 12px; flex: 1; min-width: 170px;" placeholder="填入拼多多单号，如 261129-..." @keyup.enter="bindPddSn(f)" />
               <button class="btn btn-primary btn-sm" style="flex-shrink: 0;" @click="bindPddSn(f)">绑定发货</button>
               <button class="btn btn-soft btn-sm" style="flex-shrink: 0;" @click="ignoreFulfillment(f)">无需代拍</button>
+              <button class="btn btn-blue-soft btn-sm" style="flex-shrink: 0;" @click="openChatByItem(f.external_item_id, f.cid)">对话</button>
             </div>
-            <div v-else-if="f.state === 'waiting_pdd_ship'" class="row" style="gap: 6px;">
-              <button class="btn btn-blue-soft btn-sm" @click="syncFulfillment(f.fulfillment_id)">立即查物流</button>
+            <div v-else-if="f.state === 'waiting_pdd_ship'" class="row wrap" style="gap: 6px;">
+              <button class="btn btn-blue-soft btn-sm" :disabled="fulfillBusyId === f.fulfillment_id" @click="syncFulfillment(f.fulfillment_id)">{{ fulfillBusyId === f.fulfillment_id ? '查询中...' : '立即查物流' }}</button>
               <button class="btn btn-soft btn-sm" @click="unbindFulfillment(f.fulfillment_id)">解绑单号</button>
+              <button class="btn btn-soft btn-sm" @click="openChatByItem(f.external_item_id, f.cid)">进对话</button>
             </div>
-            <div v-else-if="f.state === 'paused_error'" class="row" style="gap: 6px;">
-              <button class="btn btn-primary btn-sm" @click="retryFulfillment(f.fulfillment_id)">重试处理</button>
+            <div v-else-if="f.state === 'paused_error'" class="row wrap" style="gap: 6px;">
+              <button class="btn btn-primary btn-sm" :disabled="fulfillBusyId === f.fulfillment_id" @click="retryFulfillment(f.fulfillment_id)">{{ fulfillBusyId === f.fulfillment_id ? '重试中...' : '重试处理' }}</button>
               <button class="btn btn-soft btn-sm" @click="unbindFulfillment(f.fulfillment_id)">解绑</button>
+              <button class="btn btn-soft btn-sm" @click="openChatByItem(f.external_item_id, f.cid)">进对话</button>
+            </div>
+            <div v-else class="row wrap" style="gap: 6px;">
+              <button class="btn btn-soft btn-sm" @click="openChatByItem(f.external_item_id, f.cid)">进对话</button>
             </div>
           </div>
         </div>
@@ -763,6 +775,7 @@
             <div class="row wrap" style="gap: 6px;">
               <button class="btn btn-soft btn-sm" @click="openEditor(it.listing_id)">编辑素材</button>
               <button class="btn btn-soft btn-sm" @click="openHistory(it.listing_id)">履约历史</button>
+              <button v-if="it.status !== 'dismissed'" class="btn btn-soft btn-sm" @click="dismissListing(it)">移出</button>
               <a v-if="it.cloud_detail_url" :href="it.cloud_detail_url" target="_blank" rel="noopener" class="btn btn-blue-soft btn-sm">原商品↗</a>
               <a v-if="it.xianyu_ref_url" :href="it.xianyu_ref_url" target="_blank" rel="noopener" class="btn btn-soft btn-sm">闲鱼参考↗</a>
             </div>
@@ -847,7 +860,6 @@
                 <span v-else-if="c.is_deal_tip" class="pill pill-orange">线报好价</span>
                 <span v-if="c.xianyu_ref && c.xianyu_ref.want_cnt" class="pill pill-red">🔥 {{ c.xianyu_ref.want_cnt }}人想要</span>
                 <span v-if="c.cost_performance_ratio" class="pill pill-green">性价比 {{ Number(c.cost_performance_ratio).toFixed(2) }}x</span>
-                <span v-if="c.was_dismissed" class="pill pill-gray">曾移出</span>
               </div>
               <div v-if="c.deal_highlight" style="font-size: 12px; color: var(--primary); margin-top: 3px;">{{ c.deal_highlight }}</div>
             </div>
@@ -907,57 +919,120 @@
     <div v-if="activeTab === 'shop'" class="page-body">
       <div class="row-between">
         <div class="filter-pills">
-          <button v-for="st in [['online','在售 ' + postsCounts.online],['sold','已售 ' + postsCounts.sold],['downshelf','已下架 ' + postsCounts.downshelf],['abnormal','异常 ' + postsCounts.abnormal]]" :key="st[0]" class="fpill" :class="{ active: postStatus === st[0] }" @click="postStatus = st[0]; loadPosts()">
+          <button v-for="st in [['online','在售 ' + postsCounts.online],['sold','已售 ' + postsCounts.sold],['downshelf','已下架 ' + postsCounts.downshelf],['abnormal','异常 ' + postsCounts.abnormal],['chats','全部对话']]" :key="st[0]" class="fpill" :class="{ active: postStatus === st[0] }" @click="postStatus = st[0]; loadPosts()">
             {{ st[1] }}
           </button>
         </div>
       </div>
 
       <div class="row" style="gap: 6px;">
-        <input v-model.trim="postSearch" class="input" style="padding: 7px 10px; font-size: 12px;" placeholder="🔍 搜索帖子标题 / 帖子ID" />
+        <input v-model.trim="postSearch" class="input" style="padding: 7px 10px; font-size: 12px;" :placeholder="postStatus === 'chats' ? '🔍 搜索买家昵称 / 商品标题 / 单号 / 消息' : '🔍 搜索帖子标题 / 帖子ID / 单号'" />
         <button v-if="postSearch" class="btn btn-soft btn-sm" style="flex-shrink: 0;" @click="postSearch = ''">清空</button>
       </div>
 
-      <div v-if="posts.length === 0" class="card" style="text-align: center; color: var(--muted); padding: 28px;">
-        该分类下暂无帖子记录，点击右上角「同步店铺」拉取闲鱼数据
-      </div>
-      <div v-else-if="filteredPosts.length === 0" class="card" style="text-align: center; color: var(--muted); padding: 24px;">
-        没有匹配「{{ postSearch }}」的帖子
-      </div>
-
-      <div v-for="p in filteredPosts" :key="p.external_item_id" class="card" style="display: flex; flex-direction: column; gap: 8px;">
-        <div class="row" style="align-items: flex-start;">
-          <img v-if="p.pic_url" :src="p.pic_url" class="thumb" @click="openZoom(p.pic_url)" />
-          <div style="min-width: 0; flex: 1;">
-            <div style="font-weight: 700;">{{ p.title || ('商品 ' + p.external_item_id) }}</div>
-            <div class="row wrap" style="gap: 5px; margin-top: 4px; font-size: 12px;">
-              <span style="color: var(--red); font-weight: 700;">¥{{ p.price }}</span>
-              <span v-if="p.link_state === 'linked'" class="pill pill-green">已纳管</span>
-              <span v-else-if="p.link_state === 'removed'" class="pill pill-amber">选品已删</span>
-              <span v-else class="pill pill-gray">外部老帖</span>
-              <span v-if="p.want_info" class="pill pill-orange">{{ p.want_info }}</span>
-              <span v-if="p.post_info" class="pill pill-gray">{{ p.post_info }}</span>
-              <span v-if="p.upstream_alert" class="pill pill-red">{{ p.upstream_alert_reason }}</span>
-              <span v-if="p.unread_count > 0" class="pill pill-red">未看 {{ p.unread_count }}</span>
-              <span v-if="p.latest_order_label" class="pill pill-blue">{{ p.latest_order_label }}</span>
+      <template v-if="postStatus === 'chats'">
+        <div v-if="shopChats.length === 0" class="card" style="text-align: center; color: var(--muted); padding: 28px;">
+          暂无买家对话记录
+        </div>
+        <div v-else-if="filteredShopChats.length === 0" class="card" style="text-align: center; color: var(--muted); padding: 24px;">
+          没有匹配「{{ postSearch }}」的对话
+        </div>
+        <div
+          v-for="ch in filteredShopChats"
+          :key="ch.cid"
+          class="card"
+          style="display: flex; flex-direction: column; gap: 6px; cursor: pointer;"
+          @click="openChatByItem(ch.external_item_id, ch.cid)"
+        >
+          <div class="row" style="align-items: flex-start;">
+            <img v-if="ch.item_pic_url" :src="ch.item_pic_url" class="thumb-sm" />
+            <div style="min-width: 0; flex: 1;">
+              <div class="row-between" style="gap: 6px;">
+                <span style="font-weight: 700;">{{ ch.peer_nick }}</span>
+                <span style="font-size: 11px; color: var(--muted); flex-shrink: 0;">{{ formatDateTimeSec(ch.last_message_at) }}</span>
+              </div>
+              <div class="row wrap" style="gap: 5px; margin-top: 3px;">
+                <span v-if="ch.ai_replied_unread" class="pill pill-blue">AI已回·待看</span>
+                <span v-else-if="ch.unread_count > 0" class="pill pill-red">待看 {{ ch.unread_count }}</span>
+                <span v-if="ch.order && ch.order.has_order" class="pill" :class="ch.order.is_refunding ? 'pill-red' : (ch.order.is_paid ? 'pill-green' : 'pill-amber')">
+                  {{ ch.order.status_name || ch.order.trade_state }}
+                </span>
+                <span v-if="ch.order && ch.order.pdd_order_sn" class="pill pill-blue">PDD {{ ch.order.pdd_order_sn }}</span>
+              </div>
+              <div style="font-size: 12px; color: var(--sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 3px;">
+                {{ ch.last_message_preview || '暂无文本预览' }}
+              </div>
+              <div style="font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                商品：{{ ch.item_title || ch.external_item_id }}<span v-if="ch.item_price"> (¥{{ ch.item_price }})</span>
+                <span v-if="ch.order && ch.order.last_checked_at"> · PDD拉取 {{ formatDateTimeSec(ch.order.last_checked_at) }}</span>
+              </div>
             </div>
           </div>
         </div>
-        <div v-if="p.last_downshelf_error" style="background: var(--red-soft); border-radius: 8px; padding: 7px 10px; font-size: 12px; color: var(--red); display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-          <span>下架失败：{{ p.last_downshelf_error.message }}</span>
-          <button class="link-btn" style="flex-shrink: 0;" @click="clearPostDownshelfError(p.external_item_id)">忽略</button>
+      </template>
+
+      <template v-else>
+        <div v-if="posts.length === 0" class="card" style="text-align: center; color: var(--muted); padding: 28px;">
+          该分类下暂无帖子记录，点击右上角「同步店铺」拉取闲鱼数据
         </div>
-        <div class="row wrap" style="gap: 6px; justify-content: flex-end;">
-          <a v-if="p.cloud_detail_url" :href="p.cloud_detail_url" target="_blank" rel="noopener" class="btn btn-blue-soft btn-sm">原商品↗</a>
-          <a v-if="p.item_url" :href="p.item_url" target="_blank" rel="noopener" class="btn btn-soft btn-sm">闲鱼原帖↗</a>
-          <button v-if="p.listing_id && p.link_state === 'linked'" class="btn btn-soft btn-sm" @click="openEditor(p.listing_id)">编素材</button>
-          <button class="btn btn-soft btn-sm" @click="openLinkModal(p)">{{ p.listing_id ? '改关联' : '关联选品' }}</button>
-          <button class="btn btn-blue-soft btn-sm" @click="openChatByItem(p.external_item_id)">
-            买家对话 ({{ p.conversation_count || 0 }})
-          </button>
-          <button v-if="p.status === 'online'" class="btn btn-danger-soft btn-sm" @click="downshelfPost(p.external_item_id, p.title)">下架</button>
+        <div v-else-if="filteredPosts.length === 0" class="card" style="text-align: center; color: var(--muted); padding: 24px;">
+          没有匹配「{{ postSearch }}」的帖子
         </div>
-      </div>
+
+        <div v-for="p in filteredPosts" :key="p.external_item_id" class="card" style="display: flex; flex-direction: column; gap: 8px;">
+          <div class="row" style="align-items: flex-start;">
+            <img v-if="p.pic_url" :src="p.pic_url" class="thumb" @click="openZoom(p.pic_url)" />
+            <div style="min-width: 0; flex: 1;">
+              <div style="font-weight: 700;">{{ p.title || ('商品 ' + p.external_item_id) }}</div>
+              <div class="row wrap" style="gap: 5px; margin-top: 4px; font-size: 12px;">
+                <span style="color: var(--red); font-weight: 700;">¥{{ p.price }}</span>
+                <span v-if="p.status === 'sold'" class="pill pill-orange">售出 {{ formatDateTimeSec(p.sold_at || p.updated_at) }}</span>
+                <span v-else-if="p.status === 'downshelf'" class="pill pill-gray">下架 {{ formatTime(p.updated_at) }}</span>
+                <span v-else-if="p.status === 'abnormal'" class="pill pill-red">异常 {{ formatTime(p.updated_at) }}</span>
+                <span v-else-if="p.first_seen_at" class="pill pill-gray">上架 {{ formatTime(p.first_seen_at) }}</span>
+                <span v-if="p.link_state === 'linked'" class="pill pill-green">已纳管</span>
+                <span v-else-if="p.link_state === 'removed'" class="pill pill-amber">选品已删</span>
+                <span v-else class="pill pill-gray">外部老帖</span>
+                <span v-if="p.want_info" class="pill pill-orange">{{ p.want_info }}</span>
+                <span v-if="p.post_info" class="pill pill-gray">{{ p.post_info }}</span>
+                <span v-if="p.upstream_alert" class="pill pill-red">{{ p.upstream_alert_reason }}</span>
+                <span v-if="p.unread_count > 0" class="pill pill-red">未看 {{ p.unread_count }}</span>
+                <span v-if="p.latest_order_label" class="pill pill-blue">{{ p.latest_order_label }}</span>
+              </div>
+              <div v-if="p.latest_order_id || p.latest_pdd_order_sn" style="font-size: 11px; color: var(--sub); margin-top: 4px; display: flex; flex-wrap: wrap; gap: 6px;">
+                <span v-if="p.latest_order_peer_nick">买家：{{ p.latest_order_peer_nick }}</span>
+                <span v-if="p.latest_order_id">· 闲鱼单 {{ p.latest_order_id }}</span>
+                <span v-if="p.latest_pdd_order_sn" style="color: var(--blue);">· PDD单 {{ p.latest_pdd_order_sn }}</span>
+                <span v-if="p.latest_pdd_checked_at">· 上次拉取 {{ formatDateTimeSec(p.latest_pdd_checked_at) }}</span>
+                <span v-if="p.latest_pdd_tracking_number">· 🚚 {{ p.latest_pdd_courier_name || '快递' }} {{ p.latest_pdd_tracking_number }}</span>
+              </div>
+              <div
+                v-if="p.status === 'sold' && (p.republish_new_item_id || p.republish_reason)"
+                style="font-size: 11px; margin-top: 4px; padding: 5px 8px; border-radius: 7px;"
+                :style="{ background: p.republish_state === 'published' ? 'var(--green-soft)' : ((p.republish_state === 'blocked' || p.republish_state === 'failed') ? 'var(--amber-soft)' : '#f3f4f6'), color: p.republish_state === 'published' ? '#065f46' : ((p.republish_state === 'blocked' || p.republish_state === 'failed') ? '#92400e' : 'var(--sub)') }"
+              >
+                🔄 {{ p.republish_reason || ('已自动补架：' + p.republish_new_item_id) }}
+                <a v-if="p.republish_new_item_id" :href="'https://www.goofish.com/item?id=' + p.republish_new_item_id" target="_blank" rel="noopener" class="link-btn" style="padding: 0 4px;">看新帖↗</a>
+                <button v-if="p.republish_state === 'blocked' || p.republish_state === 'failed'" class="link-btn" style="padding: 0 4px;" @click="retryRepublish(p.external_item_id)">重试补架</button>
+              </div>
+            </div>
+          </div>
+          <div v-if="p.last_downshelf_error" style="background: var(--red-soft); border-radius: 8px; padding: 7px 10px; font-size: 12px; color: var(--red); display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+            <span>下架失败：{{ p.last_downshelf_error.message }}</span>
+            <button class="link-btn" style="flex-shrink: 0;" @click="clearPostDownshelfError(p.external_item_id)">忽略</button>
+          </div>
+          <div class="row wrap" style="gap: 6px; justify-content: flex-end;">
+            <a v-if="p.cloud_detail_url" :href="p.cloud_detail_url" target="_blank" rel="noopener" class="btn btn-blue-soft btn-sm">原商品↗</a>
+            <a v-if="p.item_url" :href="p.item_url" target="_blank" rel="noopener" class="btn btn-soft btn-sm">闲鱼原帖↗</a>
+            <button v-if="p.listing_id && p.link_state === 'linked'" class="btn btn-soft btn-sm" @click="openEditor(p.listing_id)">编素材</button>
+            <button class="btn btn-soft btn-sm" @click="openLinkModal(p)">{{ p.listing_id ? '改关联' : '关联选品' }}</button>
+            <button class="btn btn-blue-soft btn-sm" @click="openChatByItem(p.external_item_id, p.latest_order_cid || '')">
+              买家对话 ({{ p.conversation_count || 0 }})
+            </button>
+            <button v-if="p.status === 'online'" class="btn btn-danger-soft btn-sm" @click="downshelfPost(p.external_item_id, p.title)">下架</button>
+          </div>
+        </div>
+      </template>
     </div>
 
     <!-- ==================== 页签 4：我的账号与系统日志 ==================== -->
@@ -1016,10 +1091,11 @@
         <div v-if="logs.length === 0" style="font-size: 12px; color: var(--muted); text-align: center; padding: 14px;">暂无流水记录</div>
         <div v-for="lg in logs" :key="lg.log_id" style="border-top: 1px solid var(--border); padding: 7px 0; font-size: 12px;">
           <div class="row-between">
-            <span style="font-weight: 700;">[{{ logKindText(lg.kind) }} · {{ logOutcomeText(lg.outcome) }}]</span>
-            <span style="color: var(--muted);">{{ formatTime(lg.created_at) }}</span>
+            <span style="font-weight: 700;">[{{ logKindText(lg.kind) }} · {{ logOutcomeText(lg.outcome) }}]<span v-if="lg.external_item_id" style="font-weight: 500; color: var(--sub);"> · {{ lg.external_item_id }}</span></span>
+            <span style="color: var(--muted);">{{ formatDateTimeSec(lg.created_at) }}</span>
           </div>
           <div style="color: var(--sub);">{{ lg.reason }}</div>
+          <div v-if="lg.detail && lg.detail.reply_text" style="color: var(--blue); margin-top: 2px;">回复：{{ lg.detail.reply_text }}</div>
         </div>
       </div>
 
@@ -1182,7 +1258,7 @@
 
       <div v-if="editorFormattedPreview">
         <div style="font-size: 12px; font-weight: 600; color: var(--sub);">完整发布排版预览（所见即所得，含模板）：</div>
-        <div class="preview-box">{{ editorFormattedPreview }}</div>
+        <div class="preview-box" style="max-height: 120px; overflow-y: auto;">{{ editorFormattedPreview }}</div>
       </div>
 
       <div>
@@ -1283,14 +1359,83 @@
         </button>
       </div>
 
-      <!-- 当前买家订单真相与已读状态条 -->
-      <div v-if="activeConv" style="background: var(--blue-soft); padding: 8px 12px; font-size: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-        <span>
-          🧾 订单状态：<strong>{{ (activeConv.order && activeConv.order.has_order) ? (activeConv.order.status_name || activeConv.order.trade_state) : '暂无订单' }}</strong>
-          <span v-if="activeConv.order && activeConv.order.order_id"> ({{ activeConv.order.order_id }})</span>
-        </span>
-        <button v-if="activeConv.unread_count > 0 || activeConv.ai_replied_unread" class="btn btn-soft btn-sm" @click="markChatRead(activeConv.cid)">✓ 标为已看</button>
-        <span v-else class="pill pill-green">✓ 已看</span>
+      <!-- 当前买家订单真相与拼多多绑单工作条 -->
+      <div v-if="activeConv" style="background: var(--blue-soft); border-bottom: 1px solid #dbeafe; padding: 8px 12px; font-size: 12px; display: flex; flex-direction: column; gap: 6px;">
+        <div class="row-between" style="gap: 8px;">
+          <span style="min-width: 0; flex: 1;">
+            🧾 订单状态：<strong>{{ (activeConv.order && activeConv.order.has_order) ? (activeConv.order.status_name || activeConv.order.trade_state) : '暂无订单' }}</strong>
+            <span v-if="activeConv.order && activeConv.order.order_id"> ({{ activeConv.order.order_id }})</span>
+            <span v-if="activeConv.order && activeConv.order.checked_at" style="color: var(--sub); font-size: 11px;"> · 核验 {{ formatDateTimeSec(activeConv.order.checked_at) }}</span>
+          </span>
+          <div class="row" style="gap: 5px; flex-shrink: 0;">
+            <button class="btn btn-soft btn-sm" style="padding: 4px 8px; font-size: 11px;" :disabled="orderRefreshing" @click="refreshConvOrder(activeConv.cid)">
+              {{ orderRefreshing ? '查单中...' : '↻ 查单' }}
+            </button>
+            <button v-if="activeConv.unread_count > 0 || activeConv.ai_replied_unread" class="btn btn-soft btn-sm" style="padding: 4px 8px; font-size: 11px;" @click="markChatRead(activeConv.cid)">✓ 标为已看</button>
+            <span v-else class="pill pill-green">✓ 已看</span>
+          </div>
+        </div>
+
+        <!-- 下单成功且未关闭：对话顶部直接绑定或查看拼多多单号与上次拉取时间 -->
+        <template v-if="activeConv.order && activeConv.order.has_order && !activeConv.order.is_closed">
+          <div v-if="activeConv.order.pdd_order_sn" style="background: rgba(255,255,255,0.88); border: 1px solid #bfdbfe; border-radius: 10px; padding: 7px 9px; display: flex; flex-direction: column; gap: 4px;">
+            <div class="row-between wrap" style="gap: 6px;">
+              <div class="row wrap" style="gap: 5px; min-width: 0; flex: 1;">
+                <span class="pill" :class="fulfillBadgeClass(activeConv.order.fulfillment_state)">{{ fulfillStateText(activeConv.order.fulfillment_state) }}</span>
+                <span style="font-weight: 700; color: var(--text);">PDD：{{ activeConv.order.pdd_order_sn }}</span>
+                <span v-if="activeConv.order.pdd_status_prompt || activeConv.order.last_message" style="color: var(--sub);">
+                  {{ activeConv.order.pdd_status_prompt || activeConv.order.last_message }}
+                </span>
+              </div>
+              <div class="row" style="gap: 5px; flex-shrink: 0;">
+                <button v-if="activeConv.order.fulfillment_state === 'waiting_pdd_ship'" class="btn btn-blue-soft btn-sm" style="padding: 4px 8px; font-size: 11px;" :disabled="fulfillBusyId === activeConv.order.fulfillment_id" @click="syncFulfillment(activeConv.order.fulfillment_id)">
+                  {{ fulfillBusyId === activeConv.order.fulfillment_id ? '查询中...' : '立即查物流' }}
+                </button>
+                <button v-else-if="activeConv.order.fulfillment_state === 'paused_error'" class="btn btn-primary btn-sm" style="padding: 4px 8px; font-size: 11px;" :disabled="fulfillBusyId === activeConv.order.fulfillment_id" @click="retryFulfillment(activeConv.order.fulfillment_id)">
+                  {{ fulfillBusyId === activeConv.order.fulfillment_id ? '重试中...' : '重试' }}
+                </button>
+                <button v-if="['waiting_pdd_ship','paused_error'].includes(activeConv.order.fulfillment_state)" class="btn btn-soft btn-sm" style="padding: 4px 8px; font-size: 11px;" @click="unbindFulfillment(activeConv.order.fulfillment_id)">解绑</button>
+              </div>
+            </div>
+            <div style="font-size: 11px; color: var(--sub); display: flex; flex-wrap: wrap; gap: 6px;">
+              <span>上次拉取订单数据：<strong>{{ activeConv.order.last_checked_at ? formatDateTimeSec(activeConv.order.last_checked_at) : '等待首次拉取' }}</strong></span>
+              <span v-if="activeConv.order.fulfillment_state === 'waiting_pdd_ship' && activeConv.order.next_poll_at">· 下次 {{ formatTimeOnly(activeConv.order.next_poll_at) }}</span>
+              <span v-if="activeConv.order.poll_count > 0">· 已查 {{ activeConv.order.poll_count }} 次</span>
+              <span v-if="activeConv.order.pdd_tracking_number" style="color: var(--blue); font-weight: 600;">· 🚚 {{ activeConv.order.pdd_courier_name || activeConv.order.xianyu_cp_name || '快递' }} {{ activeConv.order.pdd_tracking_number }}</span>
+              <span v-if="activeConv.order.shipped_at" style="color: var(--green);">· 已发货 {{ formatDateTimeSec(activeConv.order.shipped_at) }}</span>
+            </div>
+            <div v-if="activeConv.order.pdd_spec" style="font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+              PDD商品：{{ activeConv.order.pdd_goods_name }} {{ activeConv.order.pdd_spec ? ('· ' + activeConv.order.pdd_spec) : '' }}
+            </div>
+          </div>
+
+          <div v-else-if="activeConv.order.is_paid && !activeConv.order.is_shipped && !activeConv.order.is_refunding" class="row wrap" style="gap: 6px;">
+            <input
+              v-model.trim="pddSnInputs[activeConv.cid]"
+              class="input"
+              style="padding: 6px 9px; font-size: 12px; flex: 1; min-width: 170px;"
+              placeholder="在此直接填入拼多多单号绑定（如 261129-...）"
+              @keyup.enter="bindPddSn({ cid: activeConv.cid, external_item_id: activeConv.external_item_id, order_id: activeConv.order.order_id })"
+            />
+            <button class="btn btn-primary btn-sm" style="flex-shrink: 0;" @click="bindPddSn({ cid: activeConv.cid, external_item_id: activeConv.external_item_id, order_id: activeConv.order.order_id })">绑定单号</button>
+            <button v-if="activeConv.order.fulfillment_state === 'needs_pdd_order'" class="btn btn-soft btn-sm" style="flex-shrink: 0;" @click="ignoreFulfillment({ cid: activeConv.cid, external_item_id: activeConv.external_item_id, xianyu_order_id: activeConv.order.order_id })">无需代拍</button>
+          </div>
+        </template>
+      </div>
+
+      <!-- 同商品历史帖子关联切换（如自动补架新帖无对话时直达已售历史帖买家） -->
+      <div v-if="(chat.data.related_posts || []).length > 0" style="background: #f8fafc; border-bottom: 1px solid var(--border); padding: 6px 12px; font-size: 11px; display: flex; align-items: center; gap: 6px; overflow-x: auto;">
+        <span style="color: var(--sub); flex-shrink: 0;">同品他帖对话：</span>
+        <button
+          v-for="rp in chat.data.related_posts"
+          :key="rp.external_item_id"
+          type="button"
+          class="fpill"
+          style="padding: 3px 9px; font-size: 11px;"
+          @click="switchChatPost(rp.external_item_id)"
+        >
+          {{ postStatusText(rp.status) }} {{ rp.peer_nick || rp.external_item_id }}<span v-if="rp.has_paid_order"> · 已付</span> ({{ rp.conversation_count }})
+        </button>
       </div>
 
       <div ref="chatBodyRef" class="chat-body">
@@ -1446,12 +1591,15 @@
         暂无上架与订单记录
       </div>
       <div v-for="p in (historyModal.data.posts || [])" :key="p.external_item_id" style="border-top: 1px solid var(--border); padding-top: 6px; font-size: 12px;">
-        <div>帖子 {{ p.external_item_id }} · <strong>{{ postStatusText(p.status) }}</strong> · 售价 ¥{{ p.price }} <span v-if="p.updated_at" style="color: var(--muted);">· {{ formatTime(p.updated_at) }}</span></div>
+        <div>帖子 {{ p.external_item_id }} · <strong>{{ postStatusText(p.status) }}</strong> · 售价 ¥{{ p.price }} <span v-if="p.sold_at || p.updated_at" style="color: var(--muted);">· {{ p.status === 'sold' ? ('售于 ' + formatDateTimeSec(p.sold_at || p.updated_at)) : formatTime(p.updated_at) }}</span></div>
         <div v-if="p.republish_reason" style="color: var(--sub);">补架：{{ p.republish_reason }}</div>
       </div>
       <div v-for="o in (historyModal.data.orders || [])" :key="o.cid" style="border-top: 1px solid var(--border); padding-top: 6px; font-size: 12px;">
         <div>订单 {{ o.order_id || o.cid }} · {{ o.peer_nick }} · <strong>{{ o.status_name || o.trade_state }}</strong></div>
-        <div v-if="o.pdd_order_sn" style="color: var(--blue);">PDD: {{ o.pdd_order_sn }} | 运单: {{ o.pdd_tracking_number || '等待中' }}</div>
+        <div v-if="o.pdd_order_sn" style="color: var(--blue);">
+          PDD: {{ o.pdd_order_sn }} | 运单: {{ o.pdd_tracking_number || '等待中' }}
+          <span v-if="o.last_checked_at" style="color: var(--muted);"> · 拉取 {{ formatDateTimeSec(o.last_checked_at) }}</span>
+        </div>
       </div>
     </div>
   </div>

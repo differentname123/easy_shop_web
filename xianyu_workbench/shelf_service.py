@@ -383,7 +383,18 @@ class ShelfService:
                 "ai_replied_unread_count": ai_unread_cnt,
                 "latest_order_state": str((latest_order or {}).get("trade_state") or ""),
                 "latest_order_label": str((latest_order or {}).get("status_name") or ""),
+                "latest_order_id": str((latest_order or {}).get("order_id") or ""),
+                "latest_order_cid": str((latest_order or {}).get("cid") or ""),
+                "latest_order_peer_nick": str((latest_order or {}).get("peer_nick") or ""),
+                "latest_order_checked_at": iso_utc((latest_order or {}).get("checked_at")),
                 "fulfillment_state": str((latest_order or {}).get("fulfillment_state") or ""),
+                "latest_pdd_order_sn": str((latest_order or {}).get("pdd_order_sn") or ""),
+                "latest_pdd_status_prompt": str((latest_order or {}).get("pdd_status_prompt") or ""),
+                "latest_pdd_tracking_number": str((latest_order or {}).get("pdd_tracking_number") or ""),
+                "latest_pdd_courier_name": str((latest_order or {}).get("pdd_courier_name") or ""),
+                "latest_pdd_checked_at": iso_utc((latest_order or {}).get("last_checked_at")),
+                "latest_pdd_next_poll_at": iso_utc((latest_order or {}).get("next_poll_at")),
+                "latest_shipped_at": iso_utc((latest_order or {}).get("shipped_at")),
                 "first_seen_at": iso_utc(p.get("first_seen_at")),
                 "sold_at": iso_utc(p.get("sold_at")),
                 "updated_at": iso_utc(p.get("updated_at")),
@@ -424,6 +435,13 @@ class ShelfService:
             raise HTTPException(status_code=404, detail="商品素材不存在")
         posts = self.repo.list_posts(owner, channel_code, listing_id=listing_id, limit=200)
         decorated_posts = self._decorate_posts(owner, channel_code, posts)
+        decorated_posts.sort(
+            key=lambda p: (
+                1 if p.get("status") == "online" else 0,
+                str(p.get("sold_at") or p.get("updated_at") or p.get("first_seen_at") or ""),
+            ),
+            reverse=True,
+        )
         post_ids = {p["external_item_id"] for p in decorated_posts}
         all_orders = self.repo.list_orders(owner, channel_code, limit=500)
         orders = [
@@ -436,7 +454,12 @@ class ShelfService:
                 "status_name": str(o.get("status_name") or ""),
                 "fulfillment_state": str(o.get("fulfillment_state") or ""),
                 "pdd_order_sn": str(o.get("pdd_order_sn") or ""),
+                "pdd_status_prompt": str(o.get("pdd_status_prompt") or ""),
                 "pdd_tracking_number": str(o.get("pdd_tracking_number") or ""),
+                "pdd_courier_name": str(o.get("pdd_courier_name") or ""),
+                "checked_at": iso_utc(o.get("checked_at")),
+                "last_checked_at": iso_utc(o.get("last_checked_at")),
+                "shipped_at": iso_utc(o.get("shipped_at")),
                 "updated_at": iso_utc(o.get("updated_at")),
             }
             for o in all_orders

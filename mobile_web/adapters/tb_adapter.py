@@ -398,7 +398,7 @@ class TaobaoAdapter(BasePlatformAdapter):
             if item.get(k) not in (None, "")
         }
         summary.update({
-            "desc": html_lib.unescape(_text(item.get("tao_title") or item.get("item_description"))),
+            "desc": f["desc"],
             "carousel_images": f["carousel_images"],
             "detail_tags": tags,
             "service_guarantees": [],
@@ -1262,7 +1262,7 @@ class TaobaoAdapter(BasePlatformAdapter):
                     "commission_amount": comm_fee,
                     "sales_tip": sales_tip,
                     "mall_name": mall_name,
-                    "desc": _text(raw_c.get("jianjie") or title),
+                    "desc": ztk_fields["desc"] or title,
                     "carousel_images": gallery,
                     "product_url": raw_item_url,
                     "detail_tags": [],

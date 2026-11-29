@@ -320,6 +320,7 @@ class WorkbenchRepository:
 
             self.posts_col.create_index([("owner", 1), ("channel", 1), ("external_item_id", 1)], unique=True)
             self.posts_col.create_index([("owner", 1), ("channel", 1), ("status", 1), ("updated_at", -1)])
+            self.posts_col.create_index([("owner", 1), ("channel", 1), ("status", 1), ("sold_at", -1)])
             self.posts_col.create_index([("owner", 1), ("channel", 1), ("listing_id", 1)])
 
             self.convs_col.create_index([("owner", 1), ("channel", 1), ("cid", 1)], unique=True)
@@ -614,6 +615,7 @@ class WorkbenchRepository:
         owner: str,
         *,
         status: Optional[str] = None,
+        q: str = "",
         page: int = 1,
         page_size: int = 30,
     ) -> Tuple[List[Dict[str, Any]], int]:
@@ -627,6 +629,21 @@ class WorkbenchRepository:
 
         safe_page = max(1, int(page or 1))
         safe_size = max(1, min(100, int(page_size or 30)))
+        clean_q = str(q or "").strip().lower()
+        if clean_q:
+            matched = [
+                dict(d)
+                for d in self.listings_col.find(query, {"_id": 0}).sort([("updated_at", -1)])
+                if isinstance(d, dict)
+                and any(
+                    clean_q in str(d.get(k) or "").lower()
+                    for k in ("title", "product_id", "main_item_code", "listing_id")
+                )
+            ]
+            total = len(matched)
+            skip = (safe_page - 1) * safe_size
+            return matched[skip : skip + safe_size], total
+
         total = int(self.listings_col.count_documents(query))
         if total == 0:
             return [], 0
@@ -700,13 +717,15 @@ class WorkbenchRepository:
             "owner": str(owner or "").strip(),
             "channel": str(channel or "").strip().lower(),
         }
-        if status and status != "all":
-            q["status"] = str(status).strip().lower()
+        eff_status = str(status or "").strip().lower()
+        if eff_status and eff_status != "all":
+            q["status"] = eff_status
         if listing_id:
             q["listing_id"] = str(listing_id).strip()
+        sort_spec = [("sold_at", -1), ("updated_at", -1)] if eff_status == "sold" else [("updated_at", -1)]
         return [
             dict(d)
-            for d in self.posts_col.find(q, {"_id": 0}).sort([("updated_at", -1)]).limit(max(1, int(limit)))
+            for d in self.posts_col.find(q, {"_id": 0}).sort(sort_spec).limit(max(1, int(limit)))
             if isinstance(d, dict)
         ]
 
@@ -826,15 +845,32 @@ class WorkbenchRepository:
                 seen_ids.add(ext_id)
                 prev = existing_map.get(ext_id) or {}
                 was_online = prev.get("status") == "online"
+                new_title = str(entry.get("title") or prev.get("title") or "")
+                new_price = str(entry.get("price") or prev.get("price") or "")
+                new_pic = str(entry.get("pic_url") or prev.get("pic_url") or "")
+                new_url = str(entry.get("item_url") or prev.get("item_url") or "")
+                new_post_info = str(entry.get("post_info") or prev.get("post_info") or "")
+                new_want_info = str(entry.get("want_info") or prev.get("want_info") or "")
+                unchanged_sold = (
+                    target_status == "sold"
+                    and prev.get("status") == "sold"
+                    and prev.get("sold_at") is not None
+                    and new_title == str(prev.get("title") or "")
+                    and new_price == str(prev.get("price") or "")
+                    and new_pic == str(prev.get("pic_url") or "")
+                    and new_url == str(prev.get("item_url") or "")
+                    and new_post_info == str(prev.get("post_info") or "")
+                    and new_want_info == str(prev.get("want_info") or "")
+                )
                 fields: Dict[str, Any] = {
                     "status": target_status,
-                    "title": str(entry.get("title") or prev.get("title") or ""),
-                    "price": str(entry.get("price") or prev.get("price") or ""),
-                    "pic_url": str(entry.get("pic_url") or prev.get("pic_url") or ""),
-                    "item_url": str(entry.get("item_url") or prev.get("item_url") or ""),
-                    "post_info": str(entry.get("post_info") or prev.get("post_info") or ""),
-                    "want_info": str(entry.get("want_info") or prev.get("want_info") or ""),
-                    "updated_at": now,
+                    "title": new_title,
+                    "price": new_price,
+                    "pic_url": new_pic,
+                    "item_url": new_url,
+                    "post_info": new_post_info,
+                    "want_info": new_want_info,
+                    "updated_at": prev.get("updated_at") or now if unchanged_sold else now,
                 }
                 if target_status == "sold" and prev.get("sold_at") is None:
                     fields["sold_at"] = now

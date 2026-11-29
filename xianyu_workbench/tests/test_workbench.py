@@ -1718,3 +1718,358 @@ def test_listing_online_state_hydration_and_ux_state_cleanup(tmp_path):
     env["auto_reply"].shutdown()
     env["im"].shutdown()
     env["shelf"].shutdown()
+
+
+def test_auto_reply_zero_delay_and_low_model_first_two_turns(tmp_path):
+    from xianyu_workbench.auto_reply import count_buyer_turns, select_reply_model_group
+
+    # 1. 所有人为延迟默认值必须已清零（零故意等待）
+    hub = XianyuIMHub(
+        headinfo_fn=lambda *a, **kw: {
+            "ok": True,
+            "trade_info": {"verified": True, "has_order": False, "trade_state": "no_order", "is_paid": False, "is_shipped": False, "is_refunding": False, "is_closed": False},
+        }
+    )
+    assert hub._send_delay_range == (0.0, 0.0)
+    assert hub._min_send_interval_sec == 0.0
+    hub._ensure_loop()
+    rt = _AccountRuntime(
+        account_key="xianyu::alice",
+        profile_dir=str(tmp_path / "profiles" / "xianyu" / "alice"),
+        owner="alice",
+        channel="xianyu",
+        on_conversations=lambda *_: None,
+        on_state_change=lambda *_: None,
+        state="online",
+        credentials={"cookies": {"_m_h5_tk": "t"}, "desktop_ua": "UA"},
+    )
+    with hub._guard:
+        hub._accounts["xianyu::alice"] = rt
+
+    sent_texts: List[str] = []
+
+    async def fake_async_send(_rt, *, cid, peer_user_id, text, delay_range=None):
+        sent_texts.append(text)
+        return {"ok": True, "delivery_status": "sent", "message_id": f"m_{len(sent_texts)}"}
+
+    hub._async_send_message = fake_async_send
+
+    called_groups: List[str] = []
+
+    def ai_with_group(prompt: str, *, preset_model_group: str = "medium") -> Dict[str, Any]:
+        called_groups.append(preset_model_group)
+        turn = len(called_groups)
+        if turn == 2:
+            return {"status": "✅ 成功", "content": json.dumps({"reply": "", "send_product_link": True, "reason": "第2轮发链"}, ensure_ascii=False)}
+        return {"status": "✅ 成功", "content": json.dumps({"reply": f"第{turn}轮回复", "send_product_link": False, "reason": f"turn {turn}"}, ensure_ascii=False)}
+
+    env = _build_env(
+        tmp_path,
+        single_verifier=lambda *a, **kw: {"ok": True, "live_price": 19.0},
+        hub=hub,
+        reply_ai_fn=ai_with_group,
+    )
+    repo, db = env["repo"], env["db"]
+    env["auto_reply"].shutdown()
+    ar = AutoReplyService(repo, env["im"], env["orders"], env["guard"], env["bus"], ai_generator=ai_with_group)
+
+    assert ar.min_reply_delay_sec == 0.0
+    assert ar.ai_retry_delay_sec == 0.0
+    assert ar.multi_msg_gap_sec == 0.0
+
+    # 2. 轮次计数校验：连续买家消息合并为1轮、多条回复合并分隔、系统与失败消息不计轮
+    assert count_buyer_turns({"messages": [{"sender": "peer", "text": "你好"}, {"sender": "peer", "text": "在吗"}]}) == 1
+    assert select_reply_model_group({"messages": [{"sender": "peer", "text": "你好"}]}) == "low"
+    assert select_reply_model_group({
+        "messages": [
+            {"sender": "peer", "text": "1"},
+            {"sender": "me", "text": "失败记录", "delivery_status": "failed"},
+            {"sender": "system", "text": "[卡片]"},
+            {"sender": "peer", "text": "补充"},
+        ]
+    }) == "low"
+    assert select_reply_model_group({
+        "messages": [
+            {"sender": "peer", "text": "t1"},
+            {"sender": "me", "text": "r1", "delivery_status": "sent"},
+            {"sender": "peer", "text": "t2"},
+            {"sender": "me", "text": "r2a", "delivery_status": "sent"},
+            {"sender": "me", "text": "r2b", "delivery_status": "sent"},
+            {"sender": "peer", "text": "t3"},
+        ]
+    }) == "medium"
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    repo.create_user("alice", hash_password("pass123"))
+    repo.upsert_channel_account("alice", "xianyu", {"bound": True, "online": True, "im_state": "online"})
+    db.get_collection("products").insert_one({"platform": "jd", "product_id": "jd_g1", "activity_price": 19.0, "updated_at": now})
+    lst = repo.upsert_listing(
+        "alice",
+        "jd",
+        "jd_g1",
+        set_fields={"status": "ready", "title": "分层模型测试", "description": "全新包邮", "price": 29.0, "upstream_price": 19.0, "cloud_detail_url": "https://www.shop.easyeverything.cn/detail?item=p1_test", "images": [], "auto_reply_enabled": True},
+        set_on_insert={"listing_id": "xyl_g1"},
+    )
+    repo.upsert_post("alice", "xianyu", "item_g1", set_fields={"listing_id": lst["listing_id"], "status": "online", "title": "分层模型测试", "price": "29.00"})
+
+    base_ms = int(time.time() * 1000) - 5000
+
+    # 第 1 轮（含连发2条买家消息） -> low
+    repo.upsert_conversation_messages(
+        "alice", "xianyu", external_item_id="item_g1", cid="6001@goofish", peer_user_id="6001", peer_nick="买家",
+        incoming_messages=[
+            {"message_id": "g1a", "sender": "peer", "msg_type": "text", "text": "在吗", "created_at_ms": base_ms},
+            {"message_id": "g1b", "sender": "peer", "msg_type": "text", "text": "包邮吗", "created_at_ms": base_ms + 500},
+        ],
+    )
+    assert ar.process_conversation("alice", "xianyu", "item_g1", "6001@goofish") == "sent"
+    time.sleep(0.01)
+
+    # 第 2 轮（发了2条气泡回复，仍属第 2 轮） -> low
+    repo.upsert_conversation_messages(
+        "alice", "xianyu", external_item_id="item_g1", cid="6001@goofish", peer_user_id="6001", peer_nick="买家",
+        incoming_messages=[{"message_id": "g2", "sender": "peer", "msg_type": "text", "text": "链接发我", "created_at_ms": int(time.time() * 1000)}],
+    )
+    time.sleep(0.01)
+    assert ar.process_conversation("alice", "xianyu", "item_g1", "6001@goofish") == "sent"
+    time.sleep(0.01)
+
+    # 第 3 轮 -> 切换 medium
+    repo.upsert_conversation_messages(
+        "alice", "xianyu", external_item_id="item_g1", cid="6001@goofish", peer_user_id="6001", peer_nick="买家",
+        incoming_messages=[{"message_id": "g3", "sender": "peer", "msg_type": "text", "text": "怎么价格不一样", "created_at_ms": int(time.time() * 1000)}],
+    )
+    assert ar.process_conversation("alice", "xianyu", "item_g1", "6001@goofish") == "sent"
+
+    assert called_groups == ["low", "low", "medium"]
+
+    env["orders"].shutdown()
+    ar.shutdown()
+    env["im"].shutdown()
+    env["shelf"].shutdown()
+    hub.shutdown()
+
+
+def test_workbench_ux_sold_order_dismiss_and_chat_pdd_panel(tmp_path):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    headinfo_calls = []
+
+    def _headinfo(item_id: str, cid: str):
+        headinfo_calls.append((item_id, cid))
+        return {
+            "ok": True,
+            "trade_info": {
+                "verified": True,
+                "has_order": True,
+                "order_id": "3317038213120069782",
+                "trade_state": "paid_to_ship",
+                "status_name": "买家拍下了宝贝，并且已经付款",
+                "tips": "等待卖家发货",
+                "is_paid": True,
+                "is_shipped": False,
+                "is_refunding": False,
+                "is_closed": False,
+                "actions": [{"name": "去发货", "action": "LOGISTICS_SEND"}],
+            },
+        }
+
+    hub = XianyuIMHub(headinfo_fn=lambda item_id, cid, **kw: _headinfo(item_id, cid))
+    env = _build_env(tmp_path, hub=hub)
+    db, repo, app = env["db"], env["repo"], env["app"]
+    repo.create_user("alice", hash_password("pass123"))
+
+    # 1. 已售列表按 sold_at 倒序排列，且同步店铺不覆写未变更已售帖的 updated_at
+    t_old_sold = now - datetime.timedelta(hours=3)
+    t_new_sold = now - datetime.timedelta(minutes=5)
+    t_old_upd = now - datetime.timedelta(hours=3)
+    repo.upsert_post(
+        "alice",
+        "xianyu",
+        "post_sold_old",
+        set_fields={
+            "status": "sold",
+            "title": "较早卖出的老可乐",
+            "price": "8.90",
+            "sold_at": t_old_sold,
+            "updated_at": t_old_upd,
+        },
+    )
+    repo.upsert_post(
+        "alice",
+        "xianyu",
+        "post_sold_new",
+        set_fields={
+            "listing_id": "xyl_cola_5",
+            "status": "sold",
+            "title": "刚刚卖出的5瓶可乐",
+            "price": "8.90",
+            "sold_at": t_new_sold,
+            "updated_at": t_new_sold,
+            "republish_claimed": True,
+            "republish_state": "published",
+            "republish_new_item_id": "post_repub_online",
+            "republish_reason": "上游实价 ¥8.90 正常，已补架 post_repub_online",
+        },
+    )
+    repo.upsert_post(
+        "alice",
+        "xianyu",
+        "post_repub_online",
+        set_fields={
+            "listing_id": "xyl_cola_5",
+            "status": "online",
+            "title": "刚刚卖出的5瓶可乐",
+            "price": "8.90",
+            "first_seen_at": now - datetime.timedelta(minutes=4),
+            "updated_at": now - datetime.timedelta(minutes=4),
+        },
+    )
+    repo.upsert_synced_posts(
+        "alice",
+        "xianyu",
+        online_entries=[{"item_id": "post_repub_online", "title": "刚刚卖出的5瓶可乐", "price": "8.90", "pic_url": "", "item_url": "", "post_info": "", "want_info": ""}],
+        sold_entries=[
+            {"item_id": "post_sold_new", "title": "刚刚卖出的5瓶可乐", "price": "8.90", "pic_url": "", "item_url": "", "post_info": "", "want_info": ""},
+            {"item_id": "post_sold_old", "title": "较早卖出的老可乐", "price": "8.90", "pic_url": "", "item_url": "", "post_info": "", "want_info": ""},
+        ],
+        abnormal_entries=[],
+    )
+    old_doc_after = repo.get_post("alice", "xianyu", "post_sold_old")
+    assert old_doc_after is not None and old_doc_after["updated_at"] == t_old_upd
+
+    # 2. 订单与会话（含 PDD 上次拉取时间）
+    last_pdd_chk = now - datetime.timedelta(minutes=2)
+    next_pdd_poll = now + datetime.timedelta(minutes=1)
+    repo.upsert_conversation_messages(
+        "alice",
+        "xianyu",
+        external_item_id="post_sold_new",
+        cid="69856763234@goofish",
+        peer_user_id="3365",
+        peer_nick="Hsiaohuchu",
+        incoming_messages=[{"message_id": "m1", "sender": "peer", "msg_type": "text", "text": "发货了吗？", "created_at_ms": int(now.timestamp() * 1000)}],
+    )
+    repo.orders_col.insert_one({
+        "owner": "alice",
+        "channel": "xianyu",
+        "cid": "69856763234@goofish",
+        "external_item_id": "post_sold_new",
+        "listing_id": "xyl_cola_5",
+        "platform": "pdd",
+        "fulfillment_id": "pf_ux_1",
+        "order_id": "3317038213120069782",
+        "has_order": True,
+        "peer_nick": "Hsiaohuchu",
+        "trade_state": "paid_to_ship",
+        "status_name": "买家拍下了宝贝，并且已经付款",
+        "fulfillment_state": "waiting_pdd_ship",
+        "pdd_order_sn": "261129-436092322141111",
+        "pdd_status_prompt": "拼单成功，待发货",
+        "pdd_goods_name": "可口可乐500ML*5瓶",
+        "pdd_spec": "5瓶装",
+        "fulfillment_message": "拼单成功，待发货",
+        "is_paid": True,
+        "is_shipped": False,
+        "is_refunding": False,
+        "is_closed": False,
+        "verified": True,
+        "poll_count": 3,
+        "checked_at": now - datetime.timedelta(minutes=3),
+        "last_checked_at": last_pdd_chk,
+        "next_poll_at": next_pdd_poll,
+        "created_at": now - datetime.timedelta(minutes=5),
+        "updated_at": last_pdd_chk,
+    })
+
+    # 3. 选品与移出：移出后不在商品库展示，但也不永久拉黑，挑品池依然可选且支持恢复/再录用
+    db.get_collection("products").insert_one({"platform": "pdd", "product_id": "ux_keep_1", "name": "可重新选用商品", "activity_price": 12.9, "updated_at": now})
+    db.get_collection("products").insert_one({"platform": "pdd", "product_id": "ux_cola_5", "name": "刚刚卖出的5瓶可乐", "activity_price": 8.9, "updated_at": now})
+    db.get_collection("xianyu_deal_evaluations").insert_one({
+        "platform": "pdd",
+        "product_id": "ux_keep_1",
+        "source_type": "official",
+        "is_my_product_better": True,
+        "final_winner": "my_product",
+        "cost_performance_ratio": 1.8,
+        "evaluated_at": "2026-11-30T01:00:00Z",
+        "best_xianyu_product": {"item_id": "xy_u1", "comparable_price": 22.0, "want_cnt": 10},
+    })
+    repo.upsert_listing(
+        "alice",
+        "pdd",
+        "ux_cola_5",
+        set_fields={"status": "ready", "title": "刚刚卖出的5瓶可乐", "description": "官方直发", "price": 8.9, "images": [{"url": _make_jpeg_base64(), "origin": "manual"}]},
+        set_on_insert={"listing_id": "xyl_cola_5"},
+    )
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "alice", "password": "pass123"}).status_code == 200
+
+        sold_res = client.get("/api/channels/xianyu/posts?status=sold").json()["data"]["items"]
+        assert [p["external_item_id"] for p in sold_res] == ["post_sold_new", "post_sold_old"]
+        assert sold_res[0]["sold_at"]
+        assert sold_res[0]["republish_new_item_id"] == "post_repub_online"
+        assert sold_res[0]["latest_pdd_order_sn"] == "261129-436092322141111"
+        assert sold_res[0]["latest_pdd_checked_at"]
+
+        new_post_chat = client.get("/api/channels/xianyu/posts/post_repub_online/conversations").json()["data"]
+        assert new_post_chat["conversations"] == []
+        assert len(new_post_chat["related_posts"]) == 1
+        assert new_post_chat["related_posts"][0]["external_item_id"] == "post_sold_new"
+        assert new_post_chat["related_posts"][0]["has_paid_order"] is True
+
+        sold_chat = client.get("/api/channels/xianyu/posts/post_sold_new/conversations").json()["data"]
+        ord_view = sold_chat["conversations"][0]["order"]
+        assert ord_view["fulfillment_id"] == "pf_ux_1"
+        assert ord_view["pdd_order_sn"] == "261129-436092322141111"
+        assert ord_view["poll_count"] == 3
+        assert ord_view["last_checked_at"]
+        assert ord_view["next_poll_at"]
+
+        all_chats = client.get("/api/channels/xianyu/conversations?limit=20").json()["data"]["conversations"]
+        assert len(all_chats) == 1 and all_chats[0]["order"]["last_checked_at"]
+
+        ref_offline = client.post("/api/channels/xianyu/conversations/69856763234@goofish/order/refresh")
+        assert ref_offline.status_code == 409
+
+        hub._ensure_loop()
+        rt_ux = _AccountRuntime(
+            account_key="xianyu::alice",
+            profile_dir=str(tmp_path / "profiles" / "xianyu" / "alice"),
+            owner="alice",
+            channel="xianyu",
+            on_conversations=lambda *_: None,
+            on_state_change=lambda *_: None,
+            state="online",
+            credentials={"cookies": {"_m_h5_tk": "t"}, "desktop_ua": "UA"},
+        )
+        with hub._guard:
+            hub._accounts["xianyu::alice"] = rt_ux
+
+        ref_res = client.post("/api/channels/xianyu/conversations/69856763234@goofish/order/refresh")
+        assert ref_res.status_code == 200
+        assert headinfo_calls == [("post_sold_new", "69856763234@goofish")]
+
+        drafted = client.post("/api/items/draft", json={"platform": "pdd", "product_id": "ux_keep_1", "auto_generate_copy": False}).json()["data"]
+        assert client.get("/api/items?status=active&q=重新选用").json()["data"]["total"] == 1
+        assert client.delete(f"/api/items/{drafted['listing_id']}").status_code == 200
+        assert client.get("/api/items?status=active&q=重新选用").json()["data"]["total"] == 0
+
+        pool_after = client.get("/api/candidates/evaluations").json()["data"]["items"]
+        assert any(it["product_id"] == "ux_keep_1" for it in pool_after)
+        redrafted = client.post("/api/items/draft", json={"platform": "pdd", "product_id": "ux_keep_1", "auto_generate_copy": False}).json()["data"]
+        assert redrafted["status"] == "draft"
+
+        html = client.get("/").text
+        app_js = (REPO_ROOT / "xianyu_workbench" / "static" / "app.js").read_text(encoding="utf-8")
+        assert "曾移出" not in html
+        for tok in ("dismissListing", "上次拉取订单数据", "全部对话", "refreshConvOrder", "switchChatPost", "formatDateTimeSec", "看新帖↗"):
+            assert tok in html
+        for js_tok in ("dismissListing", "refreshConvOrder", "switchChatPost", "filteredShopChats", "fulfillBusyId", "formatDateTimeSec"):
+            assert js_tok in app_js
+
+    env["orders"].shutdown()
+    env["auto_reply"].shutdown()
+    env["im"].shutdown()
+    env["shelf"].shutdown()
+    hub.shutdown()

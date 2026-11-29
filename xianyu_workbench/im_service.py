@@ -75,10 +75,21 @@ def serialize_conversation(c: Dict[str, Any], order_doc: Optional[Dict[str, Any]
             "is_refunding": bool(order_doc.get("is_refunding")),
             "is_closed": bool(order_doc.get("is_closed")),
             "fulfillment_state": str(order_doc.get("fulfillment_state") or "not_required"),
+            "fulfillment_id": str(order_doc.get("fulfillment_id") or ""),
+            "platform": str(order_doc.get("platform") or ""),
             "pdd_order_sn": str(order_doc.get("pdd_order_sn") or ""),
+            "pdd_status_prompt": str(order_doc.get("pdd_status_prompt") or ""),
+            "pdd_goods_name": str(order_doc.get("pdd_goods_name") or ""),
+            "pdd_spec": str(order_doc.get("pdd_spec") or ""),
             "pdd_tracking_number": str(order_doc.get("pdd_tracking_number") or ""),
             "pdd_courier_name": str(order_doc.get("pdd_courier_name") or ""),
+            "xianyu_cp_name": str(order_doc.get("xianyu_cp_name") or ""),
+            "last_message": str(order_doc.get("fulfillment_message") or ""),
+            "poll_count": int(order_doc.get("poll_count") or 0),
             "checked_at": iso_utc(order_doc.get("checked_at")),
+            "last_checked_at": iso_utc(order_doc.get("last_checked_at")),
+            "next_poll_at": iso_utc(order_doc.get("next_poll_at")),
+            "shipped_at": iso_utc(order_doc.get("shipped_at")),
         }
     return {
         "cid": str(c.get("cid") or ""),
@@ -400,6 +411,49 @@ class ChannelIMService:
             for o in self.repo.list_orders(owner, adapter.channel_code, external_item_id=ext_id, limit=50)
         }
         im_st = self.get_im_status(owner, adapter.channel_code)
+        related_posts: List[Dict[str, Any]] = []
+        if lid:
+            siblings = [
+                sp for sp in self.repo.list_posts(owner, adapter.channel_code, listing_id=lid, limit=50)
+                if str(sp.get("external_item_id") or "") != ext_id
+            ]
+            if siblings:
+                all_convs = self.repo.list_conversations(owner, adapter.channel_code, limit=300)
+                all_orders = self.repo.list_orders(owner, adapter.channel_code, limit=300)
+                convs_by_ext: Dict[str, List[Dict[str, Any]]] = {}
+                for sc in all_convs:
+                    sext = str(sc.get("external_item_id") or "").strip()
+                    if sext:
+                        convs_by_ext.setdefault(sext, []).append(sc)
+                orders_by_ext: Dict[str, List[Dict[str, Any]]] = {}
+                for so in all_orders:
+                    sext = str(so.get("external_item_id") or "").strip()
+                    if sext:
+                        orders_by_ext.setdefault(sext, []).append(so)
+                siblings.sort(
+                    key=lambda sp: str(iso_utc(sp.get("sold_at")) or iso_utc(sp.get("updated_at")) or ""),
+                    reverse=True,
+                )
+                for sp in siblings:
+                    sext = str(sp.get("external_item_id") or "").strip()
+                    sconvs = convs_by_ext.get(sext) or []
+                    sorders = orders_by_ext.get(sext) or []
+                    if not sconvs and not sorders:
+                        continue
+                    paid_ord = next((o for o in sorders if o.get("is_paid") and not o.get("is_closed")), None)
+                    rep_ord = paid_ord or (sorders[0] if sorders else None)
+                    related_posts.append({
+                        "external_item_id": sext,
+                        "status": str(sp.get("status") or ""),
+                        "sold_at": iso_utc(sp.get("sold_at")),
+                        "updated_at": iso_utc(sp.get("updated_at")),
+                        "conversation_count": len(sconvs),
+                        "peer_nick": sanitize_peer_nick((sconvs[0] if sconvs else {}).get("peer_nick"), "") if sconvs else "",
+                        "latest_order_label": str((rep_ord or {}).get("status_name") or ""),
+                        "has_paid_order": bool(paid_ord),
+                    })
+                    if len(related_posts) >= 8:
+                        break
         return {
             "channel": adapter.channel_code,
             "external_item_id": ext_id,
@@ -413,8 +467,64 @@ class ChannelIMService:
             "auto_reply_enabled": bool((lst or {}).get("auto_reply_enabled", True)) if lst else False,
             "im_state": im_st["im_state"],
             "im_message": im_st["im_message"],
+            "related_posts": related_posts,
             "conversations": [serialize_conversation(c, order_map.get(str(c.get("cid") or ""))) for c in convs],
         }
+
+    def serialize_enriched_conversations(
+        self,
+        owner: str,
+        channel_code: str,
+        *,
+        convs: Optional[Sequence[Dict[str, Any]]] = None,
+        post_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+        order_by_cid: Optional[Dict[str, Dict[str, Any]]] = None,
+        limit: int = 80,
+    ) -> List[Dict[str, Any]]:
+        """聚合会话与帖子/选品/订单信息，供工作台首页待办与全部对话共用（SSOT）。"""
+        adapter = self._adapter(channel_code)
+        ch = adapter.channel_code
+        raw_convs = list(convs) if convs is not None else self.repo.list_conversations(owner, ch, limit=limit)
+        posts_map = post_by_id if post_by_id is not None else {
+            str(p.get("external_item_id") or ""): p
+            for p in self.repo.list_posts(owner, ch, status="all", limit=500)
+        }
+        orders_map = order_by_cid if order_by_cid is not None else {
+            str(o.get("cid") or ""): o
+            for o in self.repo.list_orders(owner, ch, limit=300)
+        }
+        lids = [
+            str((posts_map.get(str(c.get("external_item_id") or "")) or {}).get("listing_id") or "").strip()
+            for c in raw_convs
+        ]
+        listing_map = self.repo.batch_get_listings_by_ids(owner, [x for x in lids if x]) if any(lids) else {}
+        out: List[Dict[str, Any]] = []
+        for c in raw_convs:
+            ext_id = str(c.get("external_item_id") or "")
+            pinfo = posts_map.get(ext_id) or {}
+            lid = str(pinfo.get("listing_id") or "").strip()
+            lst = listing_map.get(lid) if lid else None
+            cloud_url = str(pinfo.get("cloud_detail_url") or (lst or {}).get("cloud_detail_url") or "").strip()
+            if not cloud_url and lst and lst.get("platform") and lst.get("product_id"):
+                cloud_url = self.repo.build_site_refs(
+                    lst.get("platform"),
+                    lst.get("product_id"),
+                    lst.get("goods_sign") or "",
+                )["cloud_detail_url"]
+            ser = serialize_conversation(c, orders_map.get(str(c.get("cid") or "")))
+            ser["item_title"] = pinfo.get("title") or (lst or {}).get("title") or ""
+            ser["item_pic_url"] = pinfo.get("pic_url") or ""
+            ser["item_price"] = pinfo.get("price") or ""
+            ser["post_status"] = pinfo.get("status") or ""
+            ser["listing_id"] = lid
+            ser["cloud_detail_url"] = cloud_url
+            ser["auto_reply_enabled"] = bool(
+                pinfo.get("auto_reply_enabled")
+                if "auto_reply_enabled" in pinfo
+                else ((lst or {}).get("auto_reply_enabled", True) if lid else False)
+            )
+            out.append(ser)
+        return out
 
     def mark_conversation_read(self, owner: str, channel_code: str, cid: str) -> Dict[str, Any]:
         adapter = self._adapter(channel_code)

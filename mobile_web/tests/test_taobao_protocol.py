@@ -1312,6 +1312,74 @@ def test_tb_channel_convert_never_fabricates_placeholder_and_auto_rescues_detail
     assert r_deg["product"] is None
 
 
+def test_ztk_tb_title_aligns_tao_title_and_demotes_short_title_to_desc():
+    from infrastructure.http_utils import extract_ztk_item_fields
+    from infrastructure.ztk_client import ZtkClient
+
+    canonical_title = "畅享优品猫条猫零食10g*3支成猫幼猫补水零食"
+    short_title = "畅享鱼油猫条猫草100支整箱"
+    raw_ztk_item = {
+        "tao_id": "0v7DKOgI5MYXqWvrtG",
+        "tao_title": canonical_title,
+        "title": short_title,
+        "jianjie": f"{canonical_title}补充说明",
+        "pict_url": "https://img.alicdn.com/main.jpg",
+        "small_images": "https://img.alicdn.com/main.jpg|https://img.alicdn.com/2.jpg",
+        "quanhou_jiage": "9.9",
+        "size": "29.9",
+        "coupon_info_money": "20",
+        "tkrate3": "10",
+        "shop_title": "畅享优品旗舰店",
+        "volume": "500",
+        "coupon_click_url": "https://s.click.taobao.com/demo",
+        "shorturl": "https://s.click.taobao.com/demo",
+        "tkl": "￥demo￥",
+    }
+
+    fields = extract_ztk_item_fields(raw_ztk_item)
+    assert fields["title"] == canonical_title
+    assert fields["desc"] == short_title
+
+    fallback_fields = extract_ztk_item_fields({
+        "tao_id": "0v7DKOgI5MYXqWvrtG",
+        "title": "批量口令仅返回title时的标题",
+        "jianjie": "原始简介",
+    })
+    assert fallback_fields["title"] == "批量口令仅返回title时的标题"
+    assert fallback_fields["desc"] == "原始简介"
+
+    mock_http = Mock()
+    mock_resp = Mock(status_code=200)
+    mock_resp.json.return_value = {"status": 200, "content": [raw_ztk_item]}
+    mock_http.get.return_value = mock_resp
+    real_ztk = ZtkClient("appk1", "sid1", http_session=mock_http)
+    ch_res = real_ztk.convert_channel_url("￥demo￥", "", "mm_1_2_3", allow_public=True)
+    assert ch_res["status"] == "success"
+    assert ch_res["title"] == canonical_title
+
+    ztk_mock = Mock()
+    ztk_mock.appkey_list = ("appk1",)
+    ztk_mock.sid = "sid1"
+    ztk_mock.convert_channel_url.return_value = {
+        "status": "success",
+        "final_link": "https://s.click.taobao.com/demo",
+        "short_url": "https://s.click.taobao.com/demo",
+        "tpwd": "￥demo￥",
+        "title": canonical_title,
+        "raw": raw_ztk_item,
+    }
+    adapter = make_adapter(Mock(), ztk=ztk_mock, tb_channel_pid="mm_1_2_3")
+    res = adapter.resolve_and_convert_universal("https://uland.taobao.com/coupon/edetail?e=raw1")
+    assert res["status"] == "success"
+    assert res["product"]["name"] == canonical_title
+    assert res["product"]["desc"] == short_title
+
+    detail = adapter._normalize_ztk_tb_detail(raw_ztk_item)
+    assert detail["name"] == canonical_title
+    assert detail["desc"] == short_title
+
+
+
 
 
 

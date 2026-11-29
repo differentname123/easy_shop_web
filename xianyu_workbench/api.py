@@ -254,6 +254,9 @@ def create_app(
     def _pdd_fulfill() -> PddFulfillmentService:
         return state["pdd_fulfillment_service"]
 
+    def _orders() -> OrderService:
+        return state["order_service"]
+
     def _uid(request: Request) -> str:
         return require_current_username(request, cfg.auth_secret)
 
@@ -313,20 +316,17 @@ def create_app(
         convs = repo.list_conversations(owner, channel, limit=200)
         orders = repo.list_orders(owner, channel, limit=300)
         order_by_cid = {str(o.get("cid") or ""): o for o in orders}
-        inbox_chats: List[Dict[str, Any]] = []
-        for c in convs:
-            if not (int(c.get("unread_count") or 0) > 0 or c.get("awaiting_reply") or c.get("ai_replied_unread")):
-                continue
-            ext_id = str(c.get("external_item_id") or "")
-            pinfo = post_by_id.get(ext_id) or {}
-            ser = serialize_conversation(c, order_by_cid.get(str(c.get("cid") or "")))
-            ser["item_title"] = pinfo.get("title") or ""
-            ser["item_pic_url"] = pinfo.get("pic_url") or ""
-            ser["item_price"] = pinfo.get("price") or ""
-            ser["listing_id"] = pinfo.get("listing_id") or ""
-            ser["cloud_detail_url"] = pinfo.get("cloud_detail_url") or ""
-            ser["auto_reply_enabled"] = bool(pinfo.get("auto_reply_enabled", True)) if pinfo.get("listing_id") else False
-            inbox_chats.append(ser)
+        attention_convs = [
+            c for c in convs
+            if (int(c.get("unread_count") or 0) > 0 or c.get("awaiting_reply") or c.get("ai_replied_unread"))
+        ]
+        inbox_chats = _im().serialize_enriched_conversations(
+            owner,
+            channel,
+            convs=attention_convs,
+            post_by_id=post_by_id,
+            order_by_cid=order_by_cid,
+        )
 
         fulfillment_todos: List[Dict[str, Any]] = []
         for o in orders:
@@ -433,10 +433,11 @@ def create_app(
     def list_items(
         request: Request,
         status: str = Query("active", pattern="^(active|ready|draft|dismissed|all)$"),
+        q: str = Query("", max_length=64),
         page: int = Query(1, ge=1, le=500),
         page_size: int = Query(30, ge=1, le=100),
     ):
-        return {"status": "success", "data": _svc().list_items(_uid(request), status=status, page=page, page_size=page_size)}
+        return {"status": "success", "data": _svc().list_items(_uid(request), status=status, q=q, page=page, page_size=page_size)}
 
     @app.get("/api/items/{listing_id}")
     def get_item_detail(listing_id: str, request: Request):
@@ -596,9 +597,33 @@ def create_app(
             "data": _im().reconnect_account(_uid(request), channel, force_refresh=bool(req.force_refresh) if req else False),
         }
 
+    @app.get("/api/channels/{channel}/conversations")
+    def list_channel_conversations(
+        channel: str,
+        request: Request,
+        limit: int = Query(60, ge=1, le=200),
+    ):
+        owner = _uid(request)
+        items = _im().serialize_enriched_conversations(owner, channel, limit=limit)
+        return {"status": "success", "data": {"channel": channel, "conversations": items}}
+
     @app.get("/api/channels/{channel}/posts/{external_item_id}/conversations")
     def get_post_conversations(channel: str, external_item_id: str, request: Request):
         return {"status": "success", "data": _im().get_post_conversations(_uid(request), channel, external_item_id)}
+
+    @app.post("/api/channels/{channel}/conversations/{cid}/order/refresh")
+    def refresh_conversation_order(channel: str, cid: str, request: Request):
+        owner = _uid(request)
+        clean_ch = str(channel or "xianyu").strip().lower()
+        clean_cid = str(cid or "").strip()
+        conv = _repo().get_conversation(owner, clean_ch, clean_cid)
+        if not conv:
+            raise HTTPException(status_code=404, detail="未找到对应买家会话")
+        ext_id = str(conv.get("external_item_id") or "").strip()
+        ok_live, order_doc, msg = _orders().refresh_order_with_status(owner, clean_ch, ext_id, clean_cid)
+        if not ok_live:
+            raise HTTPException(status_code=409, detail=msg or "实时查单暂不可用，请先确认闲鱼账号和消息通道在线")
+        return {"status": "success", "data": {"conversation": serialize_conversation(conv, order_doc), "message": msg}}
 
     @app.post("/api/channels/{channel}/conversations/{cid}/read")
     def mark_conversation_read(channel: str, cid: str, request: Request):

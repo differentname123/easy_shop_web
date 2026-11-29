@@ -156,6 +156,9 @@
   7. **【2026-11-24 2小时线上实跑压测与终态确认】**：
      - ✅ 连续 2 小时真实运行：`ztk_tb_universal` 3,537/3,645（97.04%、0 限流），HDK+TOP 推荐榜单 230/230（100%），订单同步 83/83（100%）；正式库 2,994 款淘宝商品 **0 假标题（`"渠道推广商品"`）、0 零价、0 缺图**。
      - ✅ 上层非联盟短链预解包注意：**禁止持久化第三方短链站点 Cookie**（实测部分三方短链站携带追踪 Cookie 多次访问后会概率劫持跳转至无关红包广告页，无 Cookie 重试一次即可稳定还原官方领券/CPS 页）；`wh_alimama=true` 与 `/wow/z/lianmeng/` 维持仅转链产出真实 `ali_trackid` 推广链后才确认为会场，防止漏佣。
+  8. **【2026-11-30 ZTK 与 TOP 标题语义对齐实证（`tao_title` vs `title`/`short_title`）】**：
+     - ❌ 陷阱实证：折淘客 `open_gaoyongzhuanlian_tkl`、`api_detail` 等接口返回的 `title` 实际对应淘宝 `short_title`（商家营销短标题，如 `"畅享鱼油猫条猫草100支整箱"`，常把最高配置/多支数塞入短标题制造低价锚点），而 `tao_title`（以及 `jianjie`）才与淘宝官方 TOP `tbk.item.info.upgrade.get` 的 `item_basic_info.title`（规范全称，无虚标规格前缀）一致（6/6 真实线上商品对照实测 100% 吻合）。
+     - ✅ 统一映射规则：`extract_ztk_item_fields`、`ZtkClient.convert_channel_url`、`ZtkClient.convert_gaoyong_url` 与 `TaobaoAdapter` 统一将 `tao_title` 优先映射为规范 `title`/`name`，将不同于 `tao_title` 的营销 `title`（`short_title`）沉降为 `desc`（与 TOP `clean_tb_goods_item` 映射完全同构）；缺失 `tao_title`（如部分 `tkl_piliang` 返回）时再回退 `title`。
 ================================================================================
 """
 
@@ -722,7 +725,8 @@ def convert_channel_url_by_ztk(target_url_or_id: str, relation_id: Optional[str]
             "short_url": _fix_url(item_info.get("shorturl") or final_link),
             "short_url2": _fix_url(item_info.get("shorturl2") or ""),
             "tpwd": item_info.get("tkl", ""),
-            "title": item_info.get("title", ""),
+            "title": item_info.get("tao_title") or item_info.get("title", ""),
+            "short_title": item_info.get("title", ""),
             "final_price": item_info.get("quanhou_jiage", ""),
             "commission_rate": item_info.get("tkrate3", ""),
             "raw_item": item_info,
@@ -1112,7 +1116,7 @@ def convert_and_resolve_universal_input(
     raw_item = conv_res.get("raw_item") or {}
     tao_id = str(raw_item.get("tao_id") or "")
     canonical_id = extract_tb_canonical_goods_id(tao_id) or tao_id
-    title = str(raw_item.get("title") or conv_res.get("title") or "淘宝精选商品")
+    title = str(raw_item.get("tao_title") or conv_res.get("title") or raw_item.get("title") or "淘宝精选商品")
     pict_url = _fix_url(raw_item.get("pict_url") or "")
     small_images_raw = raw_item.get("small_images") or ""
     if isinstance(small_images_raw, str):

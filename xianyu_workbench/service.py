@@ -1227,13 +1227,14 @@ class WorkbenchService:
         owner: str,
         *,
         status: str = "active",
+        q: str = "",
         page: int = 1,
         page_size: int = 30,
     ) -> Dict[str, Any]:
         eff = str(status or "active").strip().lower()
         if eff not in ("active", "ready", "draft", "dismissed", "all"):
             raise HTTPException(status_code=400, detail=f"不支持的筛选状态: {eff}")
-        rows, total = self.repo.list_listings(owner, status=eff, page=page, page_size=page_size)
+        rows, total = self.repo.list_listings(owner, status=eff, q=q, page=page, page_size=page_size)
         keys = [(r.get("platform"), r.get("product_id")) for r in rows]
         prod_map = self.repo.batch_get_products(keys)
         eval_map = self.repo.batch_get_best_evaluations(keys)

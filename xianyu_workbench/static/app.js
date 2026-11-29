@@ -1,4 +1,4 @@
-const { createApp, ref, reactive, computed, nextTick, onMounted, onBeforeUnmount } = Vue;
+const { createApp, ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } = Vue;
 
 createApp({
   setup() {
@@ -50,6 +50,8 @@ createApp({
       republish_alerts: [],
     });
     const pddSnInputs = reactive({});
+    const fulfillBusyId = ref('');
+    const orderRefreshing = ref(false);
     const syncing = ref(false);
 
     const todoTotalBadge = computed(() => (
@@ -86,16 +88,30 @@ createApp({
     const favNeedsBinding = ref(false);
     const expandedReasons = reactive({});
 
-    // Shop Posts
+    // Shop Posts & All Chats
     const postStatus = ref('online');
     const postSearch = ref('');
     const posts = ref([]);
+    const shopChats = ref([]);
     const postsCounts = reactive({ online: 0, sold: 0, downshelf: 0, abnormal: 0 });
     const filteredPosts = computed(() => {
       const q = postSearch.value.trim().toLowerCase();
       if (!q) return posts.value;
-      return posts.value.filter((p) => [p.title, p.external_item_id, p.listing_title, p.main_item_code]
-        .some((v) => String(v || '').toLowerCase().includes(q)));
+      return posts.value.filter((p) => [
+        p.title, p.external_item_id, p.listing_title, p.main_item_code,
+        p.latest_order_id, p.latest_pdd_order_sn, p.latest_order_peer_nick, p.latest_pdd_tracking_number,
+      ].some((v) => String(v || '').toLowerCase().includes(q)));
+    });
+    const filteredShopChats = computed(() => {
+      const q = postSearch.value.trim().toLowerCase();
+      if (!q) return shopChats.value;
+      return shopChats.value.filter((c) => {
+        const ord = c.order || {};
+        return [
+          c.peer_nick, c.item_title, c.last_message_preview, c.external_item_id,
+          ord.order_id, ord.pdd_order_sn, ord.pdd_tracking_number,
+        ].some((v) => String(v || '').toLowerCase().includes(q));
+      });
     });
 
     // Mine Logs
@@ -120,7 +136,7 @@ createApp({
       externalItemId: '',
       activeCid: '',
       tab: 'chat',
-      data: { conversations: [], title: '', price: '', pic_url: '', listing_id: '', auto_reply_enabled: true },
+      data: { conversations: [], related_posts: [], title: '', price: '', pic_url: '', listing_id: '', auto_reply_enabled: true },
       logs: [],
       replyText: '',
       sending: false,
@@ -178,6 +194,20 @@ createApp({
       const d = new Date(iso);
       if (Number.isNaN(d.getTime())) return String(iso);
       return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    };
+
+    const formatDateTimeSec = (iso) => {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+    };
+
+    const formatTimeOnly = (iso) => {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
     };
 
     const imStateText = (st) => ({
@@ -269,9 +299,11 @@ createApp({
       const keepPages = Boolean(opts && opts.keepPages);
       const targetPage = reset ? 1 : listingsPage.value + 1;
       const pageSize = reset && keepPages && listingsPage.value > 1 ? Math.min(100, listingsPage.value * 50) : 50;
+      const qParam = listingSearch.value.trim();
       listingsLoading.value = true;
       try {
-        const d = await api(`/api/items?status=${listingStatus.value}&page=${targetPage}&page_size=${pageSize}`);
+        const qSuffix = qParam ? `&q=${encodeURIComponent(qParam)}` : '';
+        const d = await api(`/api/items?status=${listingStatus.value}&page=${targetPage}&page_size=${pageSize}${qSuffix}`);
         const batch = d.items || [];
         listings.value = reset ? batch : listings.value.concat(batch);
         if (reset && keepPages && listingsPage.value > 1 && batch.length > 50) {
@@ -342,26 +374,35 @@ createApp({
     };
 
     const loadPosts = async () => {
+      if (postStatus.value === 'chats') {
+        const d = await api('/api/channels/xianyu/conversations?limit=80');
+        shopChats.value = d.conversations || [];
+        return;
+      }
       const d = await api(`/api/channels/xianyu/posts?status=${postStatus.value}`);
       posts.value = d.items || [];
       Object.assign(postsCounts, d.counts || {});
     };
 
     const loadLogs = async () => {
-      const d = await api(`/api/channels/xianyu/logs?kind=${logFilter.value}&limit=40`);
+      const d = await api(`/api/channels/xianyu/logs?kind=${logFilter.value}&limit=80`);
       logs.value = d.logs || [];
     };
 
-    const refreshCurrentView = async () => {
+    const refreshCurrentView = async (opts = {}) => {
+      const fromPoll = Boolean(opts && opts.fromPoll);
+      const modalBlocking = editor.visible || linkModal.visible || reconcileModal.visible;
       try {
         await loadOverview();
-        if (activeTab.value === 'listings') {
-          if (listingMode.value === 'mine') await loadListings(true, { keepPages: true });
-          else if (candidates.value.length === 0) await loadCandidates(true);
-        } else if (activeTab.value === 'shop') {
-          await loadPosts();
-        } else if (activeTab.value === 'mine') {
-          await loadLogs();
+        if (!fromPoll || !modalBlocking) {
+          if (activeTab.value === 'listings') {
+            if (listingMode.value === 'mine') await loadListings(true, { keepPages: true });
+            else if (candidates.value.length === 0) await loadCandidates(true);
+          } else if (activeTab.value === 'shop') {
+            await loadPosts();
+          } else if (activeTab.value === 'mine') {
+            await loadLogs();
+          }
         }
         if (editor.visible && editor.listingId) {
           api(`/api/items/${editor.listingId}`).then((latest) => {
@@ -469,6 +510,16 @@ createApp({
       } catch (e) { showToast(e.message, 4500); }
     };
 
+    const refreshAfterFulfillmentOp = async () => {
+      await loadOverview();
+      if (chat.visible && chat.externalItemId) {
+        await refreshChat(chat.activeCid || '', { preserveScroll: true });
+      }
+      if (activeTab.value === 'shop') {
+        await loadPosts();
+      }
+    };
+
     const bindPddSn = async (f) => {
       const sn = (pddSnInputs[f.cid] || '').trim();
       if (!sn) return showToast('请输入拼多多订单号');
@@ -479,8 +530,8 @@ createApp({
         });
         delete pddSnInputs[f.cid];
         showToast('已绑定！后台每180秒自动跟单发货');
-        await loadOverview();
-      } catch (e) { showToast(e.message); }
+        await refreshAfterFulfillmentOp();
+      } catch (e) { showToast(e.message, 4000); }
     };
 
     const ignoreFulfillment = async (f) => {
@@ -491,24 +542,36 @@ createApp({
           body: JSON.stringify({ channel: 'xianyu', external_item_id: f.external_item_id, cid: f.cid, xianyu_order_id: f.xianyu_order_id || '' }),
         });
         showToast('已设为无需拼多多代拍');
-        await loadOverview();
+        await refreshAfterFulfillmentOp();
       } catch (e) { showToast(e.message); }
     };
 
     const syncFulfillment = async (fid) => {
+      if (!fid || fulfillBusyId.value) return;
+      fulfillBusyId.value = fid;
       try {
         await api(`/api/pdd-buyer/fulfillments/${fid}/sync`, { method: 'POST' });
         showToast('已核查一次拼多多物流');
-        await loadOverview();
-      } catch (e) { showToast(e.message); }
+        await refreshAfterFulfillmentOp();
+      } catch (e) {
+        showToast(e.message, 4000);
+      } finally {
+        fulfillBusyId.value = '';
+      }
     };
 
     const retryFulfillment = async (fid) => {
+      if (!fid || fulfillBusyId.value) return;
+      fulfillBusyId.value = fid;
       try {
         await api(`/api/pdd-buyer/fulfillments/${fid}/retry`, { method: 'POST' });
         showToast('已触发重试');
-        await loadOverview();
-      } catch (e) { showToast(e.message); }
+        await refreshAfterFulfillmentOp();
+      } catch (e) {
+        showToast(e.message, 4000);
+      } finally {
+        fulfillBusyId.value = '';
+      }
     };
 
     const unbindFulfillment = async (fid) => {
@@ -516,7 +579,7 @@ createApp({
       try {
         await api(`/api/pdd-buyer/fulfillments/${fid}`, { method: 'DELETE' });
         showToast('已解绑单号');
-        await loadOverview();
+        await refreshAfterFulfillmentOp();
       } catch (e) { showToast(e.message); }
     };
 
@@ -764,12 +827,26 @@ createApp({
     const dismissEditingItem = async () => {
       const tip = (editor.item && editor.item.is_published_online)
         ? `⚠️「${editor.form.title || editor.listingId}」当前正在闲鱼在售！移出选品库后不会自动下架线上帖（可通过「对账同步」统一下架）。确定继续移出吗？`
-        : `确定将「${editor.form.title || editor.listingId}」移出选品库吗？`;
+        : `确定将「${editor.form.title || editor.listingId}」移出选品库吗？（之后仍可在挑品池重新选用）`;
       if (!window.confirm(tip)) return;
       try {
         await api(`/api/items/${editor.listingId}`, { method: 'DELETE' });
         showToast('已移出选品库');
         closeEditor();
+        await refreshCurrentView();
+      } catch (e) { showToast(e.message); }
+    };
+
+    const dismissListing = async (it) => {
+      if (!it || !it.listing_id) return;
+      if (it.is_published_online) {
+        const tip = `⚠️「${it.title || it.listing_id}」当前正在闲鱼在售！移出后不会自动下架线上帖（可通过「对账同步」统一下架）。确定继续移出吗？`;
+        if (!window.confirm(tip)) return;
+      }
+      try {
+        await api(`/api/items/${it.listing_id}`, { method: 'DELETE' });
+        listings.value = listings.value.filter((x) => x.listing_id !== it.listing_id);
+        showToast('已移出商品库，挑品池中仍可随时选用');
         await refreshCurrentView();
       } catch (e) { showToast(e.message); }
     };
@@ -997,6 +1074,33 @@ createApp({
         const d = await api(`/api/channels/xianyu/logs?external_item_id=${chat.externalItemId}&limit=40`);
         chat.logs = d.logs || [];
       } catch (_) {}
+    };
+
+    const refreshConvOrder = async (cid) => {
+      if (!cid || orderRefreshing.value) return;
+      orderRefreshing.value = true;
+      try {
+        const res = await api(`/api/channels/xianyu/conversations/${cid}/order/refresh`, { method: 'POST' });
+        if (res && res.conversation) {
+          const idx = (chat.data.conversations || []).findIndex((c) => c.cid === cid);
+          if (idx >= 0) chat.data.conversations.splice(idx, 1, res.conversation);
+        }
+        showToast('已拉取最新闲鱼订单状态');
+        await loadOverview();
+        if (activeTab.value === 'shop') await loadPosts();
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        orderRefreshing.value = false;
+      }
+    };
+
+    const switchChatPost = async (extId) => {
+      if (!extId) return;
+      chat.externalItemId = extId;
+      chat.activeCid = '';
+      chat.tab = 'chat';
+      await refreshChat('', { forceScroll: true });
     };
 
     const closeChat = () => { chat.visible = false; };
@@ -1259,18 +1363,28 @@ createApp({
       setTimeout(() => { allowExitNext = false; }, 500);
     };
 
+    let searchDebounceTimer = null;
+    watch(listingSearch, () => {
+      if (!authed.value || activeTab.value !== 'listings' || listingMode.value !== 'mine') return;
+      if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => {
+        loadListings(true);
+      }, 240);
+    });
+
     onMounted(async () => {
       window.addEventListener('popstate', onPopState);
       window.addEventListener('pointerdown', onUserGestureGuard, { passive: true });
       try { await bootstrap(); } catch (_) {}
       mainPollTimer = setInterval(() => {
-        if (authed.value) refreshCurrentView();
+        if (authed.value) refreshCurrentView({ fromPoll: true });
       }, 4500);
     });
 
     onBeforeUnmount(() => {
       window.removeEventListener('popstate', onPopState);
       window.removeEventListener('pointerdown', onUserGestureGuard);
+      if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
       if (mainPollTimer) clearInterval(mainPollTimer);
       if (qrPollTimer) clearInterval(qrPollTimer);
       if (pddPollTimer) clearInterval(pddPollTimer);
@@ -1281,24 +1395,24 @@ createApp({
 
     return {
       authed, activeTab, toast, loginForm, loginLoading, me, shopBindPhone,
-      overview, pddSnInputs, syncing, todoTotalBadge,
+      overview, pddSnInputs, fulfillBusyId, orderRefreshing, syncing, todoTotalBadge,
       listingMode, listingStatus, listingSearch, listings, listingsPage, listingsHasMore, listingsLoading, listingCounts, filteredListings,
       poolSource, evalSourceType, evalSortBy, poolIncludeAll,
       candidates, candidatesPage, candidatesTotal, candidatesHasMore, candidatesLoading, favNeedsBinding,
       platformLabel, isReasonExpanded, toggleReason, switchPoolSource, setEvalSourceType, toggleEvalSortBy, togglePoolIncludeAll,
-      postStatus, postSearch, posts, postsCounts, filteredPosts, logFilter, logs,
+      postStatus, postSearch, posts, shopChats, postsCounts, filteredPosts, filteredShopChats, logFilter, logs,
       editor, chatBodyRef, chat, activeConv,
       unusedPoolImages, addPoolImage, setEditorCover,
       attractTemplates, ruleTemplates, templateOrderIndex, clearEditorTemplates, selectedTemplateText, editorFormattedPreview, copyText,
       qrModal, pddModal, reconcileModal, linkModal, filteredLinkChoices, historyModal, zoomUrl, openZoom,
-      formatTime, imStateText, fulfillStateText, fulfillBadgeClass, logKindText, logOutcomeText, postStatusText, isListingPublishable, scrollToSection,
+      formatTime, formatDateTimeSec, formatTimeOnly, imStateText, fulfillStateText, fulfillBadgeClass, logKindText, logOutcomeText, postStatusText, isListingPublishable, scrollToSection,
       switchTab, doLogin, doLogout, triggerSync, downshelfPost, clearPostDownshelfError, downshelfAllAlerts,
       bindPddSn, ignoreFulfillment, syncFulfillment, retryFulfillment, unbindFulfillment, retryRepublish, disableItemRepublish,
       loadListings, loadCandidates, loadPosts, loadLogs,
       draftCandidate, dismissCandidate, openEditor, closeEditor, toggleTemplate, regenerateCopy,
-      onUploadImage, saveEditor, saveAndPublish, dismissEditingItem, restoreListing, clearEditorFailure, openChatFromEditor, downshelfFromEditor, publishListing, clearItemFailure,
+      onUploadImage, saveEditor, saveAndPublish, dismissEditingItem, dismissListing, restoreListing, clearEditorFailure, openChatFromEditor, downshelfFromEditor, publishListing, clearItemFailure,
       openReconcile, applyReconcile,
-      openChatByItem, refreshChat, selectChatConv, markChatRead, onChatEnter, sendChatText, onPickChatImg, toggleChatListingAi, openEditorFromChat, loadChatLogs, closeChat,
+      openChatByItem, refreshChat, selectChatConv, markChatRead, onChatEnter, sendChatText, onPickChatImg, toggleChatListingAi, openEditorFromChat, loadChatLogs, refreshConvOrder, switchChatPost, closeChat,
       openLinkModal, confirmLink, openHistory,
       startXianyuQr, closeQrModal, checkXianyuStatus, reconnectIm,
       startPddLogin, closePddModal, onClickPddScreen, sendPddInput, refreshPddShot, finishPddLogin, checkPddStatus, logoutPdd, saveShopBinding,

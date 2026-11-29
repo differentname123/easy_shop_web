@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import inspect
 import json
 import logging
 import math
@@ -146,11 +147,51 @@ def build_reply_context(
     }
 
 
-def _default_ai_caller(prompt: str) -> Dict[str, Any]:
+def count_buyer_turns(conv_doc: Optional[Dict[str, Any]]) -> int:
+    """统计有效对话中的买家发问轮次（连续买家气泡合并为 1 轮，忽略系统消息与发送失败记录）。"""
+    msgs = (conv_doc or {}).get("messages") or []
+    turns = 0
+    in_peer_burst = False
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        sender = str(m.get("sender") or "")
+        if sender == "system":
+            continue
+        if sender == "me":
+            if m.get("delivery_status") == "failed":
+                continue
+            in_peer_burst = False
+            continue
+        if sender == "peer":
+            if not in_peer_burst:
+                turns += 1
+                in_peer_burst = True
+    return turns
+
+
+def select_reply_model_group(conv_doc: Optional[Dict[str, Any]]) -> str:
+    """前 2 轮买家对话使用轻量高速 `low` 模型组，第 3 轮起切换 `medium`。"""
+    return "low" if count_buyer_turns(conv_doc) <= 2 else "medium"
+
+
+def _accepts_model_group(fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "preset_model_group"
+        for p in sig.parameters.values()
+    )
+
+
+def _default_ai_caller(prompt: str, *, preset_model_group: str = "medium") -> Dict[str, Any]:
+    group = preset_model_group if preset_model_group in ("low", "medium", "high") else "medium"
     return generate_ai_copy(
         prompt,
-        timeout=25.0,
-        preset_model_group="medium",
+        timeout=15.0 if group == "low" else 25.0,
+        preset_model_group=group,
         stop_on_timeout=False,
         max_retries_per_model=1,
     )
@@ -167,13 +208,13 @@ class AutoReplyService:
         upstream_guard: UpstreamGuard,
         event_bus: EventBus,
         *,
-        ai_generator: Optional[Callable[[str], Dict[str, Any]]] = None,
+        ai_generator: Optional[Callable[..., Dict[str, Any]]] = None,
         json_parser: Optional[Callable[[str], Any]] = None,
-        min_reply_delay_sec: float = 2.0,
+        min_reply_delay_sec: float = 0.0,
         max_message_age_sec: float = DEFAULT_MAX_MESSAGE_AGE_SEC,
         max_ai_attempts: int = 3,
-        ai_retry_delay_sec: float = 1.0,
-        multi_msg_gap_sec: float = 0.6,
+        ai_retry_delay_sec: float = 0.0,
+        multi_msg_gap_sec: float = 0.0,
     ) -> None:
         self.repo = repo
         self.im_service = im_service
@@ -181,6 +222,7 @@ class AutoReplyService:
         self.upstream_guard = upstream_guard
         self.event_bus = event_bus
         self._ai_generator = ai_generator or _default_ai_caller
+        self._ai_generator_accepts_group = _accepts_model_group(self._ai_generator)
         self._json_parser = json_parser or parse_ai_json
         self.min_reply_delay_sec = max(0.0, float(min_reply_delay_sec))
         self.max_message_age_sec = max(60.0, float(max_message_age_sec))
@@ -188,7 +230,7 @@ class AutoReplyService:
         self.ai_retry_delay_sec = max(0.0, float(ai_retry_delay_sec))
         self.multi_msg_gap_sec = max(0.0, float(multi_msg_gap_sec))
 
-        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="xy_ai_reply")
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="xy_ai_reply")
         self._lock = threading.Lock()
         self._inflight: Set[Tuple[str, str, str]] = set()
         self._shutting_down = False
@@ -235,6 +277,58 @@ class AutoReplyService:
         except RuntimeError:
             with self._lock:
                 self._inflight.discard(key)
+
+    def _record_sent(
+        self,
+        *,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+        listing_id: str,
+        cid: str,
+        reason: str,
+        reply_text: str,
+        buyer_text: str,
+        order_state: str,
+        sent_product_link: bool,
+        product_link_url: str,
+        message_count: int,
+        model_group: str,
+        model_used: str,
+        order_ms: int,
+        t_ai0: float,
+        t0: float,
+    ) -> str:
+        LOGGER.info(
+            "[AI自动回复完成] cid=%s group=%s model=%s order_ms=%d ai_ms=%d total_ms=%d link=%s",
+            cid,
+            model_group,
+            model_used or "-",
+            order_ms,
+            int((time.monotonic() - t_ai0) * 1000),
+            int((time.monotonic() - t0) * 1000),
+            sent_product_link,
+        )
+        self._log(
+            owner=owner,
+            channel=channel,
+            external_item_id=external_item_id,
+            listing_id=listing_id,
+            cid=cid,
+            outcome="sent",
+            reason=reason,
+            reply_text=reply_text,
+            buyer_text=buyer_text,
+            order_state=order_state,
+            extra_detail={
+                "sent_product_link": sent_product_link,
+                "product_link_url": product_link_url,
+                "message_count": message_count,
+                "model_group": model_group,
+                "model_used": model_used,
+            },
+        )
+        return "sent"
 
     def _log(
         self,
@@ -335,7 +429,9 @@ class AutoReplyService:
         buyer_text = ctx["buyer_text"]
 
         # ★ 每轮回复前必须向 OrderService 实时获取该买家关于此商品的真实订单态！
+        t_order0 = time.monotonic()
         order_doc = self.order_service.refresh_order(owner, channel, external_item_id, cid)
+        order_ms = int((time.monotonic() - t_order0) * 1000)
         if order_doc.get("is_refunding"):
             self.repo.mark_conversation_ai_handled(owner, channel, cid, tail_id)
             self._log(
@@ -352,6 +448,7 @@ class AutoReplyService:
             return "blocked_guard"
 
         prod = self.repo.get_product_one(lst.get("platform"), lst.get("product_id"))
+        model_group = select_reply_model_group(conv)
         prompt_ctx = build_reply_context(post, lst, prod, conv, order_doc)
         prompt_tpl = AUTO_REPLY_PROMPT_PATH.read_text(encoding="utf-8")
         full_prompt = (
@@ -366,6 +463,7 @@ class AutoReplyService:
         last_model_used = ""
         last_was_format_error = False
         attempts_made = 0
+        t_ai0 = time.monotonic()
 
         for attempt in range(1, self.max_ai_attempts + 1):
             if attempt > 1:
@@ -398,7 +496,11 @@ class AutoReplyService:
             last_was_format_error = False
             raw = ""
             try:
-                ai_res = self._ai_generator(attempt_prompt)
+                ai_res = (
+                    self._ai_generator(attempt_prompt, preset_model_group=model_group)
+                    if self._ai_generator_accepts_group
+                    else self._ai_generator(attempt_prompt)
+                )
                 if isinstance(ai_res, dict):
                     metrics = ai_res.get("metrics") if isinstance(ai_res.get("metrics"), dict) else {}
                     if metrics.get("model_used"):
@@ -452,6 +554,7 @@ class AutoReplyService:
                 order_state=str(order_doc.get("trade_state") or ""),
                 extra_detail={
                     "attempts": attempts_made,
+                    "model_group": model_group,
                     "model_used": last_model_used,
                     "raw_preview": last_raw_preview,
                 },
@@ -558,24 +661,25 @@ class AutoReplyService:
 
             combined_text = f"{cloud_url}\n{SELF_BUY_LINK_SUFFIX}"
             if res2.get("ok"):
-                self._log(
+                return self._record_sent(
                     owner=owner,
                     channel=channel,
                     external_item_id=external_item_id,
                     listing_id=lid,
                     cid=cid,
-                    outcome="sent",
                     reason=llm_reason or "已单独发送商品链接及固定引导话术",
                     reply_text=combined_text,
                     buyer_text=buyer_text,
                     order_state=str(latest_order.get("trade_state") or ""),
-                    extra_detail={
-                        "sent_product_link": True,
-                        "product_link_url": cloud_url,
-                        "message_count": 2,
-                    },
+                    sent_product_link=True,
+                    product_link_url=cloud_url,
+                    message_count=2,
+                    model_group=model_group,
+                    model_used=last_model_used,
+                    order_ms=order_ms,
+                    t_ai0=t_ai0,
+                    t0=t0,
                 )
-                return "sent"
 
             self._log(
                 owner=owner,
@@ -613,24 +717,25 @@ class AutoReplyService:
             send_res = {"ok": False, "message": str(exc)}
 
         if send_res.get("ok"):
-            self._log(
+            return self._record_sent(
                 owner=owner,
                 channel=channel,
                 external_item_id=external_item_id,
                 listing_id=lid,
                 cid=cid,
-                outcome="sent",
                 reason=llm_reason or "自动回复已发出",
                 reply_text=clean_reply,
                 buyer_text=buyer_text,
                 order_state=str(latest_order.get("trade_state") or ""),
-                extra_detail={
-                    "sent_product_link": False,
-                    "product_link_url": "",
-                    "message_count": 1,
-                },
+                sent_product_link=False,
+                product_link_url="",
+                message_count=1,
+                model_group=model_group,
+                model_used=last_model_used,
+                order_ms=order_ms,
+                t_ai0=t_ai0,
+                t0=t0,
             )
-            return "sent"
 
         self._log(
             owner=owner,

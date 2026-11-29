@@ -92,14 +92,14 @@ class OrderService:
             with self._lock:
                 self._inflight.discard(key)
 
-    def refresh_order(
+    def refresh_order_with_status(
         self,
         owner: str,
         channel: str,
         external_item_id: str,
         cid: str,
-    ) -> Dict[str, Any]:
-        """实时调用闲鱼 headinfo 刷新并落盘订单唯一真相，必要时广播 `order.paid`。"""
+    ) -> Tuple[bool, Dict[str, Any], str]:
+        """实时调用闲鱼 headinfo 刷新并落盘订单真相，返回 `(live_ok, order_doc, message)`。"""
         clean_owner = str(owner or "").strip()
         clean_ch = str(channel or "xianyu").strip().lower()
         ext_id = str(external_item_id or "").strip()
@@ -109,7 +109,7 @@ class OrderService:
         ti = res.get("trade_info") if isinstance(res, dict) and isinstance(res.get("trade_info"), dict) else None
         if not (isinstance(res, dict) and res.get("ok") and ti and ti.get("verified")):
             existing = self.repo.get_order(clean_owner, clean_ch, clean_cid)
-            return existing or {
+            fallback = existing or {
                 "verified": False,
                 "has_order": None,
                 "trade_state": "unknown",
@@ -119,7 +119,21 @@ class OrderService:
                 "is_refunding": False,
                 "is_closed": False,
             }
-        return self.record_verified_trade_info(clean_owner, clean_ch, ext_id, clean_cid, ti)
+            err_msg = str((res or {}).get("message") or "实时订单核验暂不可用").strip()
+            return False, fallback, err_msg
+        saved = self.record_verified_trade_info(clean_owner, clean_ch, ext_id, clean_cid, ti)
+        return True, saved, "已拉取最新闲鱼订单状态"
+
+    def refresh_order(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+        cid: str,
+    ) -> Dict[str, Any]:
+        """实时调用闲鱼 headinfo 刷新并落盘订单唯一真相，必要时广播 `order.paid`。"""
+        _, doc, _ = self.refresh_order_with_status(owner, channel, external_item_id, cid)
+        return doc
 
     def record_verified_trade_info(
         self,

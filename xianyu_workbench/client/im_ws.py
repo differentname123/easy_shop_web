@@ -1146,7 +1146,7 @@ class XianyuIMHub:
         max_recovering_sec: float = 180.0,
         slow_recover_interval_sec: float = 180.0,
         send_delay_range: Tuple[float, float] = (0.0, 0.0),
-        min_send_interval_sec: float = 0.8,
+        min_send_interval_sec: float = 0.0,
         max_sends_per_minute: int = 15,
     ) -> None:
         self._mint_fn = mint_fn

@@ -94,7 +94,14 @@ def extract_ztk_item_fields(
     """
     raw = raw_item if isinstance(raw_item, dict) else {}
     tao_id = clean_text(raw.get("tao_id") or raw.get("skuId") or raw.get("item_id"))
-    title = html_lib.unescape(clean_text(raw.get("title") or raw.get("tao_title") or raw.get("skuName")))
+    tao_title = html_lib.unescape(clean_text(raw.get("tao_title")))
+    short_title = html_lib.unescape(clean_text(raw.get("title")))
+    sku_name = html_lib.unescape(clean_text(raw.get("skuName")))
+    # 折淘客淘宝接口将营销短标题放在 title、完整官方长标题放在 tao_title；
+    # 与官方 TOP (title 为主标题、short_title 为补充描述) 保持唯一真源对齐。
+    title = tao_title or short_title or sku_name
+    raw_desc = html_lib.unescape(clean_text(raw.get("jianjie") or raw.get("item_description")))
+    desc = (short_title if tao_title and short_title and short_title != tao_title else "") or raw_desc
     image_url = normalize_http_url(
         raw.get("pict_url") or raw.get("pic") or raw.get("imageUrl") or raw.get("white_image")
     )
@@ -128,6 +135,7 @@ def extract_ztk_item_fields(
     return {
         "tao_id": tao_id,
         "title": title,
+        "desc": desc,
         "image_url": image_url,
         "carousel_images": carousel_images,
         "price": price,
