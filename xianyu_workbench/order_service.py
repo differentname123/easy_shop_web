@@ -208,6 +208,10 @@ class OrderService:
         }
         set_on_insert = {
             "paid_event_emitted": False,
+            "paid_notice_sent": False,
+            "paid_notice_sent_at": None,
+            "paid_notice_order_id": "",
+            "paid_notice_text": "",
             "pdd_order_sn": "",
             "pdd_status_prompt": "",
             "pdd_goods_name": "",

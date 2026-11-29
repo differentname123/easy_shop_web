@@ -24,7 +24,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from xianyu_workbench.api import create_app
 from xianyu_workbench.auth import hash_password
-from xianyu_workbench.auto_reply import AutoReplyService
+from xianyu_workbench.auto_reply import AutoReplyService, PAID_NOTICE_TEXT
 from xianyu_workbench.channels import ChannelRegistry
 from xianyu_workbench.channels.base import (
     ChannelAccountStatus,
@@ -34,7 +34,7 @@ from xianyu_workbench.channels.base import (
     SellingChannel,
 )
 from xianyu_workbench.client.im_ws import XianyuIMHub, _AccountRuntime, normalize_lwp_message
-from xianyu_workbench.client.seller import _prepare_local_image_files, sanitize_content
+from xianyu_workbench.client.seller import _prepare_local_image_files, sanitize_content, validate_reply_text
 from xianyu_workbench.config import WorkbenchConfig
 from xianyu_workbench.events import (
     EVENT_IM_CONVERSATIONS_SYNCED,
@@ -2067,6 +2067,211 @@ def test_workbench_ux_sold_order_dismiss_and_chat_pdd_panel(tmp_path):
             assert tok in html
         for js_tok in ("dismissListing", "refreshConvOrder", "switchChatPost", "filteredShopChats", "fulfillBusyId", "formatDateTimeSec"):
             assert js_tok in app_js
+
+    env["orders"].shutdown()
+    env["auto_reply"].shutdown()
+    env["im"].shutdown()
+    env["shelf"].shutdown()
+    hub.shutdown()
+
+
+def test_paid_order_fixed_notice_and_offline_recovery(tmp_path):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ok_txt, clean_notice = validate_reply_text(PAID_NOTICE_TEXT)
+    assert ok_txt is True and clean_notice == PAID_NOTICE_TEXT
+
+    head_by_cid: Dict[str, Dict[str, Any]] = {
+        "u1@goofish": {
+            "verified": True, "has_order": True, "order_id": "ord_u1",
+            "trade_state": "paid_to_ship", "status_name": "买家已付款", "tips": "等待卖家发货",
+            "is_paid": True, "is_shipped": False, "is_refunding": False, "is_closed": False,
+        },
+        "u_recover@goofish": {
+            "verified": True, "has_order": True, "order_id": "ord_rec_1",
+            "trade_state": "paid_to_ship", "status_name": "买家已付款", "tips": "等待卖家发货",
+            "is_paid": True, "is_shipped": False, "is_refunding": False, "is_closed": False,
+        },
+        "u_refund_off@goofish": {
+            "verified": True, "has_order": True, "order_id": "ord_ref_off",
+            "trade_state": "refunding", "status_name": "买家申请退款", "tips": "退款中",
+            "is_paid": True, "is_shipped": False, "is_refunding": True, "is_closed": False,
+        },
+        "u_human_pre@goofish": {
+            "verified": True, "has_order": True, "order_id": "ord_hum_pre",
+            "trade_state": "paid_to_ship", "status_name": "买家已付款", "tips": "等待卖家发货",
+            "is_paid": True, "is_shipped": False, "is_refunding": False, "is_closed": False,
+        },
+        "u_human_post@goofish": {
+            "verified": True, "has_order": True, "order_id": "ord_hum_post",
+            "trade_state": "paid_to_ship", "status_name": "买家已付款", "tips": "等待卖家发货",
+            "is_paid": True, "is_shipped": False, "is_refunding": False, "is_closed": False,
+        },
+        "u_human_legacy@goofish": {
+            "verified": True, "has_order": True, "order_id": "ord_hum_leg",
+            "trade_state": "paid_to_ship", "status_name": "买家已付款", "tips": "等待卖家发货",
+            "is_paid": True, "is_shipped": False, "is_refunding": False, "is_closed": False,
+        },
+    }
+
+    sent_records: List[tuple] = []
+    ai_calls: List[str] = []
+
+    def fake_headinfo(item_id, cid, *, cookies=None, desktop_ua=""):
+        ti = head_by_cid.get(str(cid)) or {"verified": True, "has_order": False, "trade_state": "no_order", "is_paid": False}
+        return {"ok": True, "trade_info": dict(ti)}
+
+    hub = XianyuIMHub(headinfo_fn=fake_headinfo)
+    hub._ensure_loop()
+    rt = _AccountRuntime(
+        account_key="xianyu::alice",
+        profile_dir=str(tmp_path / "profiles" / "xianyu" / "alice"),
+        owner="alice",
+        channel="xianyu",
+        on_conversations=lambda *_: None,
+        on_state_change=lambda *_: None,
+        state="online",
+        credentials={"cookies": {"_m_h5_tk": "tok"}, "desktop_ua": "UA"},
+    )
+    with hub._guard:
+        hub._accounts["xianyu::alice"] = rt
+
+    async def fake_async_send(_rt, *, cid, peer_user_id, text, delay_range=None):
+        sent_records.append((cid, text))
+        return {"ok": True, "delivery_status": "sent", "message_id": f"m_{len(sent_records)}"}
+
+    hub._async_send_message = fake_async_send
+    env = _build_env(
+        tmp_path,
+        single_verifier=lambda *a, **kw: {"ok": True, "live_price": 8.9},
+        hub=hub,
+        reply_ai_fn=lambda p: ai_calls.append(p) or {"status": "✅ 成功", "content": json.dumps({"reply": "在的", "reason": "ok"})},
+    )
+    db, repo, im_svc, order_svc = env["db"], env["repo"], env["im"], env["orders"]
+    repo.create_user("alice", hash_password("pass123"))
+    repo.upsert_channel_account("alice", "xianyu", {"bound": True, "online": True, "im_state": "online"})
+    db.get_collection("products").insert_one({"platform": "pdd", "product_id": "p_cola", "activity_price": 8.9, "updated_at": now})
+    lst = repo.upsert_listing(
+        "alice", "pdd", "p_cola",
+        set_fields={"status": "ready", "title": "可乐5瓶", "description": "好价", "price": 8.9, "upstream_price": 8.9, "images": [], "auto_reply_enabled": True},
+        set_on_insert={"listing_id": "xyl_cola"},
+    )
+    for pid in ("item_u1", "item_rec", "item_ref", "item_hp", "item_hpost", "item_hleg"):
+        repo.upsert_post("alice", "xianyu", pid, set_fields={"listing_id": lst["listing_id"], "status": "sold", "title": "可乐5瓶", "price": "8.90"})
+
+    now_ms = int(time.time() * 1000)
+
+    # 1. 正常付款（即使帖子已售且买家发过图片）-> 零延迟触发一次固定确认话术，不改变人工介入标记
+    im_svc._on_conversations_sync("xianyu::alice", [{
+        "cid": "u1@goofish", "external_item_id": "item_u1", "peer_user_id": "u1", "peer_nick": "买家1",
+        "messages": [
+            {"message_id": "u1_img", "sender": "peer", "msg_type": "image", "text": "[图片]", "created_at_ms": now_ms - 4000},
+            {"message_id": "u1_card", "sender": "system", "msg_type": "card", "text": "[我已付款，等待你发货]", "created_at_ms": now_ms - 2000},
+        ],
+    }])
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and not any(c == "u1@goofish" for c, _ in sent_records):
+        time.sleep(0.01)
+    assert [t for c, t in sent_records if c == "u1@goofish"] == [PAID_NOTICE_TEXT]
+    u1_order = repo.get_order("alice", "xianyu", "u1@goofish")
+    u1_conv = repo.get_conversation("alice", "xianyu", "u1@goofish")
+    assert u1_order is not None and u1_order.get("paid_notice_sent") is True
+    assert u1_conv is not None and u1_conv.get("human_intervened") is False
+
+    # 后续买家追问“发货了吗”，绝不重复发送确认话术
+    im_svc._on_conversations_sync("xianyu::alice", [{
+        "cid": "u1@goofish", "external_item_id": "item_u1", "peer_user_id": "u1", "peer_nick": "买家1",
+        "messages": [{"message_id": "u1_ask", "sender": "peer", "msg_type": "text", "text": "发货了吗？", "created_at_ms": now_ms}],
+    }])
+    time.sleep(0.15)
+    assert [t for c, t in sent_records if c == "u1@goofish"] == [PAID_NOTICE_TEXT]
+    assert ai_calls == []
+
+    # 2. 掉线重连 / 重启恢复（is_initial_sync=True）：
+    #    - u_recover：此前已付款但漏发确认信息 -> 重连核对 live headinfo 仍未退款 -> 补发一次
+    #    - u_refund_off：此前已付款、掉线期间买家已申请退款 -> 重连核对 live headinfo 发现退款中 -> Fail-Closed 绝不发送
+    #    - u_human_pre：付款前有人工聊过，但付款卡片之后无人工回复 -> 仍补发一次确认
+    #    - u_human_post：付款卡片之后真人已经回复过 -> 不再重复打扰
+    #    - u_human_legacy：无付款卡片且人工已深度介入的历史订单（如旧手工单）-> 安全跳过
+    repo.upsert_conversation_messages("alice", "xianyu", external_item_id="item_rec", cid="u_recover@goofish", peer_user_id="rec", peer_nick="重连买家", incoming_messages=[
+        {"message_id": "r1", "sender": "system", "msg_type": "card", "text": "[我已付款，等待你发货]", "created_at_ms": now_ms - 5000},
+        {"message_id": "r2", "sender": "peer", "msg_type": "text", "text": "怎么还没物流啊", "created_at_ms": now_ms - 1000},
+    ])
+    repo.orders_col.insert_one({
+        "owner": "alice", "channel": "xianyu", "cid": "u_recover@goofish", "external_item_id": "item_rec",
+        "order_id": "ord_rec_1", "trade_state": "paid_to_ship", "is_paid": True, "is_shipped": False,
+        "is_refunding": False, "is_closed": False, "paid_event_emitted": True, "paid_notice_sent": False, "created_at": now,
+    })
+
+    repo.upsert_conversation_messages("alice", "xianyu", external_item_id="item_ref", cid="u_refund_off@goofish", peer_user_id="ref", peer_nick="退单买家", incoming_messages=[
+        {"message_id": "rf1", "sender": "system", "msg_type": "card", "text": "[我已付款，等待你发货]", "created_at_ms": now_ms - 5000},
+    ])
+    repo.orders_col.insert_one({
+        "owner": "alice", "channel": "xianyu", "cid": "u_refund_off@goofish", "external_item_id": "item_ref",
+        "order_id": "ord_ref_off", "trade_state": "paid_to_ship", "is_paid": True, "is_shipped": False,
+        "is_refunding": False, "is_closed": False, "paid_event_emitted": True, "paid_notice_sent": False, "created_at": now,
+    })
+
+    repo.upsert_conversation_messages("alice", "xianyu", external_item_id="item_hp", cid="u_human_pre@goofish", peer_user_id="hp", peer_nick="售前人工", incoming_messages=[
+        {"message_id": "hp1", "sender": "peer", "msg_type": "text", "text": "能便宜吗", "created_at_ms": now_ms - 9000},
+        {"message_id": "hp2", "sender": "me", "msg_type": "text", "text": "底价了亲", "created_at_ms": now_ms - 8000},
+        {"message_id": "hp3", "sender": "system", "msg_type": "card", "text": "[我已付款，等待你发货]", "created_at_ms": now_ms - 3000},
+    ])
+    repo.orders_col.insert_one({
+        "owner": "alice", "channel": "xianyu", "cid": "u_human_pre@goofish", "external_item_id": "item_hp",
+        "order_id": "ord_hum_pre", "trade_state": "paid_to_ship", "is_paid": True, "is_shipped": False,
+        "is_refunding": False, "is_closed": False, "paid_event_emitted": True, "paid_notice_sent": False, "created_at": now,
+    })
+
+    repo.upsert_conversation_messages("alice", "xianyu", external_item_id="item_hpost", cid="u_human_post@goofish", peer_user_id="hpo", peer_nick="售后已回", incoming_messages=[
+        {"message_id": "ho1", "sender": "system", "msg_type": "card", "text": "[我已付款，等待你发货]", "created_at_ms": now_ms - 6000},
+        {"message_id": "ho2", "sender": "me", "msg_type": "text", "text": "刚帮你下好单了", "created_at_ms": now_ms - 4000},
+    ])
+    repo.orders_col.insert_one({
+        "owner": "alice", "channel": "xianyu", "cid": "u_human_post@goofish", "external_item_id": "item_hpost",
+        "order_id": "ord_hum_post", "trade_state": "paid_to_ship", "is_paid": True, "is_shipped": False,
+        "is_refunding": False, "is_closed": False, "paid_event_emitted": True, "paid_notice_sent": False, "created_at": now,
+    })
+
+    repo.upsert_conversation_messages("alice", "xianyu", external_item_id="item_hleg", cid="u_human_legacy@goofish", peer_user_id="hlg", peer_nick="老手工单", incoming_messages=[
+        {"message_id": "hl1", "sender": "me", "msg_type": "text", "text": "我帮你下单了等我发截图", "created_at_ms": now_ms - 9000},
+        {"message_id": "hl2", "sender": "peer", "msg_type": "text", "text": "好的谢谢", "created_at_ms": now_ms - 7000},
+    ])
+    repo.orders_col.insert_one({
+        "owner": "alice", "channel": "xianyu", "cid": "u_human_legacy@goofish", "external_item_id": "item_hleg",
+        "order_id": "ord_hum_leg", "trade_state": "paid_to_ship", "is_paid": True, "is_shipped": False,
+        "is_refunding": False, "is_closed": False, "paid_event_emitted": True, "paid_notice_sent": False, "created_at": now,
+    })
+
+    # 模拟短连接掉线后再上线恢复，触发一次 is_initial_sync=True 恢复扫描
+    im_svc._on_im_state_change("xianyu::alice", {"im_state": "recovering", "im_message": "重连中"})
+    im_svc._on_im_state_change("xianyu::alice", {"im_state": "online", "im_message": "实时消息监控中"})
+    im_svc._on_conversations_sync("xianyu::alice", [{
+        "cid": "u_recover@goofish", "external_item_id": "item_rec", "peer_user_id": "rec", "peer_nick": "重连买家", "messages": [],
+    }])
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        cids_sent = {c for c, _ in sent_records}
+        if {"u_recover@goofish", "u_human_pre@goofish"} <= cids_sent:
+            break
+        time.sleep(0.01)
+
+    assert [t for c, t in sent_records if c == "u_recover@goofish"] == [PAID_NOTICE_TEXT]
+    assert [t for c, t in sent_records if c == "u_human_pre@goofish"] == [PAID_NOTICE_TEXT]
+    assert not any(c == "u_refund_off@goofish" for c, _ in sent_records)
+    assert not any(c == "u_human_post@goofish" for c, _ in sent_records)
+    assert not any(c == "u_human_legacy@goofish" for c, _ in sent_records)
+    assert repo.get_order("alice", "xianyu", "u_refund_off@goofish")["is_refunding"] is True
+
+    # 再次重连同步也不重复发送（严格幂等）
+    im_svc._on_im_state_change("xianyu::alice", {"im_state": "recovering", "im_message": "重连中"})
+    im_svc._on_im_state_change("xianyu::alice", {"im_state": "online", "im_message": "实时消息监控中"})
+    im_svc._on_conversations_sync("xianyu::alice", [{
+        "cid": "u_recover@goofish", "external_item_id": "item_rec", "peer_user_id": "rec", "peer_nick": "重连买家", "messages": [],
+    }])
+    time.sleep(0.15)
+    assert [t for c, t in sent_records if c == "u_recover@goofish"] == [PAID_NOTICE_TEXT]
+    assert [t for c, t in sent_records if c == "u_human_pre@goofish"] == [PAID_NOTICE_TEXT]
 
     env["orders"].shutdown()
     env["auto_reply"].shutdown()

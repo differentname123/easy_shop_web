@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import inspect
 import json
 import logging
@@ -25,7 +25,7 @@ from .bridge import generate_ai_copy, parse_ai_json, sanitize_ecommerce_text
 from .client.seller import validate_reply_text
 from .config import WORKBENCH_DIR
 from .copy_templates import compose_full_description, resolve_listing_template_ids, strip_platform_names
-from .events import EVENT_IM_CONVERSATIONS_SYNCED, EventBus
+from .events import EVENT_IM_CONVERSATIONS_SYNCED, EVENT_ORDER_PAID, EventBus
 from .im_service import ChannelIMService
 from .order_service import OrderService
 from .repo import WorkbenchRepository, _parse_utc_dt, iso_utc
@@ -34,8 +34,40 @@ from .upstream_guard import UpstreamGuard
 LOGGER = logging.getLogger("xianyu_workbench.auto_reply")
 AUTO_REPLY_PROMPT_PATH = WORKBENCH_DIR / "prompts" / "auto_reply.txt"
 DEFAULT_MAX_MESSAGE_AGE_SEC = 86400.0
+PAID_NOTICE_MAX_AGE_SEC = 48 * 3600.0
+PAID_NOTICE_TEXT = "收到啦 已经帮你提交订单了 这边物流更新会稍微有点延迟 后续都会正常显示的 别担心"
 SELF_BUY_LINK_SUFFIX = "你看一下这个价格，看自己有没有这个优惠；如果没有的话，可以直接在这里下单让我帮你拍。"
 _ROLE_LABELS = {"peer": "买家", "me": "我", "system": "系统"}
+
+
+def _is_paid_notice_marked(order_doc: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(order_doc, dict) or not order_doc.get("paid_notice_sent"):
+        return False
+    notice_oid = str(order_doc.get("paid_notice_order_id") or "").strip()
+    cur_oid = str(order_doc.get("order_id") or "").strip()
+    return (not notice_oid) or (not cur_oid) or (notice_oid == cur_oid)
+
+
+def _check_paid_notice_conv_state(conv: Dict[str, Any], notice_text: str) -> str:
+    """检查会话消息是否已发送过付款确认或已有人工接手；返回 '' 表示可发送。"""
+    msgs = [m for m in (conv.get("messages") or []) if isinstance(m, dict)]
+    paid_card_idx = -1
+    for i, m in enumerate(msgs):
+        if m.get("msg_type") == "card" and "已付款" in str(m.get("text") or ""):
+            paid_card_idx = i
+
+    scope_msgs = msgs[paid_card_idx + 1 :] if paid_card_idx >= 0 else msgs
+    for m in scope_msgs:
+        if m.get("sender") != "me" or m.get("delivery_status") == "failed":
+            continue
+        if str(m.get("text") or "").strip() == notice_text:
+            return "already_sent"
+        if paid_card_idx >= 0 and m.get("reply_source") != "auto":
+            return "human_after_paid"
+
+    if paid_card_idx < 0 and conv.get("human_intervened"):
+        return "human_history"
+    return ""
 
 
 def _clean_text(raw: Any, *, preserve_newlines: bool = True) -> str:
@@ -233,9 +265,12 @@ class AutoReplyService:
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="xy_ai_reply")
         self._lock = threading.Lock()
         self._inflight: Set[Tuple[str, str, str]] = set()
+        self._paid_inflight: Set[Tuple[str, str, str]] = set()
+        self._paid_stripes: List[threading.Lock] = [threading.Lock() for _ in range(64)]
         self._shutting_down = False
 
         self.event_bus.subscribe(EVENT_IM_CONVERSATIONS_SYNCED, self._on_conversations_synced)
+        self.event_bus.subscribe(EVENT_ORDER_PAID, self._on_order_paid)
 
     def shutdown(self, wait: bool = True) -> None:
         with self._lock:
@@ -245,9 +280,42 @@ class AutoReplyService:
         except TypeError:
             self._executor.shutdown(wait=wait)
 
+    def _paid_lock_for(self, owner: str, channel: str, cid: str) -> threading.Lock:
+        return self._paid_stripes[hash((owner, channel, cid)) % len(self._paid_stripes)]
+
+    def _on_order_paid(self, event: Dict[str, Any]) -> None:
+        owner = str(event.get("owner") or "").strip()
+        channel = str(event.get("channel") or "xianyu").strip().lower()
+        cid = str(event.get("cid") or "").strip()
+        ext_id = str(event.get("external_item_id") or "").strip()
+        if owner and channel and cid and ext_id:
+            self._submit_paid_notice(owner, channel, ext_id, cid, verify_live=False)
+
+    def _recover_pending_paid_notices(self, owner: str, channel: str) -> None:
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=PAID_NOTICE_MAX_AGE_SEC)
+        for o in self.repo.list_orders(owner, channel, limit=50):
+            if not (
+                o.get("is_paid")
+                and o.get("order_id")
+                and not o.get("is_shipped")
+                and not o.get("is_refunding")
+                and not o.get("is_closed")
+            ):
+                continue
+            if _is_paid_notice_marked(o):
+                continue
+            ref_dt = _parse_utc_dt(o.get("created_at") or o.get("checked_at"))
+            if ref_dt is not None and ref_dt < cutoff:
+                continue
+            cid = str(o.get("cid") or "").strip()
+            ext_id = str(o.get("external_item_id") or "").strip()
+            if cid and ext_id:
+                self._submit_paid_notice(owner, channel, ext_id, cid, verify_live=True)
+
     def _on_conversations_synced(self, event: Dict[str, Any]) -> None:
         owner = str(event.get("owner") or "").strip()
         channel = str(event.get("channel") or "xianyu").strip().lower()
+        is_initial = bool(event.get("is_initial_sync"))
         for item in event.get("items") or []:
             if not item.get("peer_latest_changed"):
                 continue
@@ -255,6 +323,158 @@ class AutoReplyService:
             ext_id = str(item.get("external_item_id") or "").strip()
             if cid and ext_id:
                 self._submit(owner, channel, ext_id, cid)
+                if not is_initial:
+                    ord_doc = self.repo.get_order(owner, channel, cid)
+                    if (
+                        isinstance(ord_doc, dict)
+                        and ord_doc.get("is_paid")
+                        and ord_doc.get("order_id")
+                        and not ord_doc.get("is_shipped")
+                        and not ord_doc.get("is_refunding")
+                        and not ord_doc.get("is_closed")
+                        and not _is_paid_notice_marked(ord_doc)
+                    ):
+                        self._submit_paid_notice(owner, channel, ext_id, cid, verify_live=True)
+        if is_initial and owner and channel:
+            self._recover_pending_paid_notices(owner, channel)
+
+    def _submit_paid_notice(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+        cid: str,
+        *,
+        verify_live: bool = False,
+    ) -> None:
+        key = (owner, channel, cid)
+        with self._lock:
+            if self._shutting_down or key in self._paid_inflight:
+                return
+            self._paid_inflight.add(key)
+
+        def _worker() -> None:
+            try:
+                self._ensure_paid_notice(owner, channel, external_item_id, cid, verify_live=verify_live)
+            except Exception as exc:
+                LOGGER.warning("[付款确认话术异常] owner=%s cid=%s: %s", owner, cid, exc)
+            finally:
+                with self._lock:
+                    self._paid_inflight.discard(key)
+
+        try:
+            self._executor.submit(_worker)
+        except RuntimeError:
+            with self._lock:
+                self._paid_inflight.discard(key)
+
+    def _ensure_paid_notice(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+        cid: str,
+        *,
+        verify_live: bool = False,
+        order_doc: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """买家已付款且未退款时，立即发送单一固定确认话术（严格幂等，重连自愈且发前实证）。"""
+        with self._paid_lock_for(owner, channel, cid):
+            acct = self.repo.get_channel_account(owner, channel) or {}
+            if not (acct.get("bound") and acct.get("online")):
+                return "skipped"
+            im_st = self.im_service.get_im_status(owner, channel)
+            if im_st.get("im_state") != "online":
+                return "skipped"
+
+            cur_order = order_doc or self.order_service.get_order(owner, channel, cid)
+            if isinstance(cur_order, dict) and _is_paid_notice_marked(cur_order):
+                return "skipped"
+            if isinstance(cur_order, dict):
+                ref_dt = _parse_utc_dt(cur_order.get("created_at") or cur_order.get("checked_at"))
+                if ref_dt is not None and (datetime.now(timezone.utc) - ref_dt).total_seconds() > PAID_NOTICE_MAX_AGE_SEC:
+                    return "skipped"
+
+            post = self.repo.get_post(owner, channel, external_item_id) or {}
+            lid = str(post.get("listing_id") or (cur_order or {}).get("listing_id") or "").strip()
+            lst = self.repo.get_listing_by_id(owner, lid) if lid else None
+            if lst is not None and not bool(lst.get("auto_reply_enabled", True)):
+                return "skipped"
+
+            conv = self.repo.get_conversation(owner, channel, cid)
+            if not conv or conv.get("has_gap"):
+                return "skipped"
+            conv_state = _check_paid_notice_conv_state(conv, PAID_NOTICE_TEXT)
+            if conv_state:
+                if conv_state == "already_sent" and isinstance(cur_order, dict):
+                    self.repo.mark_order_paid_notice_sent(
+                        owner,
+                        channel,
+                        cid,
+                        order_id=str(cur_order.get("order_id") or ""),
+                        text=PAID_NOTICE_TEXT,
+                    )
+                return "skipped"
+
+            if verify_live:
+                ok_ref, live_order, _ = self.order_service.refresh_order_with_status(owner, channel, external_item_id, cid)
+                if not ok_ref or not isinstance(live_order, dict):
+                    return "deferred"
+                cur_order = live_order
+
+            if not isinstance(cur_order, dict) or _is_paid_notice_marked(cur_order):
+                return "skipped"
+            order_id = str(cur_order.get("order_id") or "").strip()
+            if not (cur_order.get("is_paid") and order_id):
+                return "skipped"
+            if cur_order.get("is_refunding") or cur_order.get("is_closed") or cur_order.get("is_shipped"):
+                return "skipped"
+
+            ref_dt = _parse_utc_dt(cur_order.get("created_at") or cur_order.get("checked_at"))
+            if ref_dt is not None and (datetime.now(timezone.utc) - ref_dt).total_seconds() > PAID_NOTICE_MAX_AGE_SEC:
+                return "skipped"
+
+            try:
+                send_res = self.im_service.send_text_reply(owner, channel, cid, PAID_NOTICE_TEXT, reply_source="auto")
+            except Exception as exc:
+                send_res = {"ok": False, "message": str(exc)}
+
+            order_state = str(cur_order.get("trade_state") or "paid_to_ship")
+            if send_res.get("ok"):
+                self.repo.mark_order_paid_notice_sent(
+                    owner,
+                    channel,
+                    cid,
+                    order_id=order_id,
+                    text=PAID_NOTICE_TEXT,
+                )
+                self._log(
+                    owner=owner,
+                    channel=channel,
+                    external_item_id=external_item_id,
+                    listing_id=lid,
+                    cid=cid,
+                    outcome="sent",
+                    reason="买家已付款且未退款，已发送固定确认下单话术",
+                    reply_text=PAID_NOTICE_TEXT,
+                    order_state=order_state,
+                    extra_detail={"paid_notice": True, "order_id": order_id},
+                )
+                return "sent"
+
+            self._log(
+                owner=owner,
+                channel=channel,
+                external_item_id=external_item_id,
+                listing_id=lid,
+                cid=cid,
+                outcome="send_failed",
+                reason=str(send_res.get("message") or "付款确认话术发送失败"),
+                reply_text=PAID_NOTICE_TEXT,
+                order_state=order_state,
+                extra_detail={"paid_notice": True, "order_id": order_id},
+            )
+            return "send_failed"
 
     def _submit(self, owner: str, channel: str, external_item_id: str, cid: str) -> None:
         key = (owner, channel, cid)
@@ -446,6 +666,28 @@ class AutoReplyService:
                 order_state=str(order_doc.get("trade_state") or "refunding"),
             )
             return "blocked_guard"
+        if (
+            order_doc.get("is_paid")
+            and order_doc.get("order_id")
+            and not order_doc.get("is_closed")
+            and not order_doc.get("is_shipped")
+            and not _is_paid_notice_marked(order_doc)
+        ):
+            notice_res = self._ensure_paid_notice(
+                owner,
+                channel,
+                external_item_id,
+                cid,
+                verify_live=False,
+                order_doc=order_doc,
+            )
+            if notice_res == "sent":
+                self.repo.mark_conversation_ai_handled(owner, channel, cid, tail_id)
+                return "sent"
+            latest_after = self.order_service.get_order(owner, channel, cid)
+            if _is_paid_notice_marked(latest_after):
+                self.repo.mark_conversation_ai_handled(owner, channel, cid, tail_id)
+                return "skipped"
 
         prod = self.repo.get_product_one(lst.get("platform"), lst.get("product_id"))
         model_group = select_reply_model_group(conv)

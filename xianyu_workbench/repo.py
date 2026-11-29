@@ -1384,6 +1384,35 @@ class WorkbenchRepository:
         )
         return int(getattr(res, "matched_count", 0) or 0) > 0
 
+    def mark_order_paid_notice_sent(
+        self,
+        owner: str,
+        channel: str,
+        cid: str,
+        *,
+        order_id: str = "",
+        text: str = "",
+    ) -> bool:
+        self.ensure_indexes()
+        now = datetime.now(timezone.utc)
+        res = self.orders_col.update_one(
+            {
+                "owner": str(owner or "").strip(),
+                "channel": str(channel or "").strip().lower(),
+                "cid": str(cid or "").strip(),
+            },
+            {
+                "$set": {
+                    "paid_notice_sent": True,
+                    "paid_notice_sent_at": now,
+                    "paid_notice_order_id": str(order_id or "").strip(),
+                    "paid_notice_text": str(text or "")[:500],
+                    "updated_at": now,
+                }
+            },
+        )
+        return int(getattr(res, "matched_count", 0) or 0) > 0
+
     def claim_order_shipping(self, owner: str, channel: str, cid: str, set_fields: Dict[str, Any]) -> bool:
         self.ensure_indexes()
         res = self.orders_col.update_one(
