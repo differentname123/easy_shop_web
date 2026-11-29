@@ -1502,7 +1502,7 @@
                 <span
                   v-if="(sellingData.total_unread_messages || activeChannel.total_unread_messages || 0) > 0"
                   style="color: var(--red); font-weight: 700;"
-                >· 待回复 {{ sellingData.total_unread_messages || activeChannel.total_unread_messages }} 条</span>
+                >· {{ unreadSummaryLabel(sellingData.total_unread_messages || activeChannel.total_unread_messages, sellingData.total_unread_messages ? sellingData.total_awaiting_reply : activeChannel.total_awaiting_reply) }}</span>
                 <span v-else-if="sellingData.synced_at">· {{ formatTime(sellingData.synced_at) }}</span>
                 <button
                   v-if="(sellingData.im_state || activeChannel.im_state) !== 'online'"
@@ -1773,7 +1773,10 @@
                 >
                   <div v-if="ab.conversation_count > 0" class="item-strip-row" @click="openItemChat(ab, 'chat')">
                     <span class="strip-text">💬 {{ ab.last_message_preview || '有买家咨询' }}</span>
-                    <span v-if="ab.unread_message_count > 0" class="im-badge">{{ ab.unread_message_count }}</span>
+                    <template v-if="ab.unread_message_count > 0">
+                      <span v-if="!(ab.awaiting_reply_count > 0)" style="font-size: 11px; color: var(--blue); flex-shrink: 0;">AI已回·待看</span>
+                      <span class="im-badge">{{ ab.unread_message_count }}</span>
+                    </template>
                     <span v-else class="strip-arrow">{{ ab.conversation_count }}人 ›</span>
                   </div>
                   <div
@@ -1860,7 +1863,10 @@
                 >
                   <div v-if="dw.conversation_count > 0" class="item-strip-row" @click="openItemChat(dw, 'chat')">
                     <span class="strip-text">💬 {{ dw.last_message_preview || '有买家咨询' }}</span>
-                    <span v-if="dw.unread_message_count > 0" class="im-badge">{{ dw.unread_message_count }}</span>
+                    <template v-if="dw.unread_message_count > 0">
+                      <span v-if="!(dw.awaiting_reply_count > 0)" style="font-size: 11px; color: var(--blue); flex-shrink: 0;">AI已回·待看</span>
+                      <span class="im-badge">{{ dw.unread_message_count }}</span>
+                    </template>
                     <span v-else class="strip-arrow">{{ dw.conversation_count }}人 ›</span>
                   </div>
                   <div
@@ -1969,7 +1975,10 @@
                 >
                   <div v-if="on.conversation_count > 0" class="item-strip-row" @click="openItemChat(on, 'chat')">
                     <span class="strip-text">💬 {{ on.last_message_preview || '有买家咨询' }}</span>
-                    <span v-if="on.unread_message_count > 0" class="im-badge">{{ on.unread_message_count }}</span>
+                    <template v-if="on.unread_message_count > 0">
+                      <span v-if="!(on.awaiting_reply_count > 0)" style="font-size: 11px; color: var(--blue); flex-shrink: 0;">AI已回·待看</span>
+                      <span class="im-badge">{{ on.unread_message_count }}</span>
+                    </template>
                     <span v-else class="strip-arrow">{{ on.conversation_count }}人 ›</span>
                   </div>
                   <div
@@ -2065,7 +2074,7 @@
               <span class="im-dot" :style="{ background: imStateColor(ch.im_state) }"></span>
               <span>{{ imStateLabel(ch.im_state) }}</span>
               <span v-if="(ch.total_unread_messages || 0) > 0" style="color: var(--red); font-weight: 700;">
-                · 待回复 {{ ch.total_unread_messages }} 条
+                · {{ unreadSummaryLabel(ch.total_unread_messages, ch.total_awaiting_reply) }}
               </span>
               <button
                 v-if="ch.im_state !== 'online'"
@@ -3094,8 +3103,30 @@
           @click="selectChatBuyer(conv.cid)"
         >
           <span>{{ conv.peer_nick || ('买家 ' + (conv.peer_user_id || conv.cid).slice(-4)) }}</span>
+          <span v-if="conv.unread_count > 0 && !conv.awaiting_reply" style="font-size: 10px; color: var(--blue);">AI已回</span>
           <span v-if="conv.unread_count > 0" class="im-badge">{{ conv.unread_count }}</span>
         </button>
+      </div>
+
+      <div
+        v-if="activeChatConv && (activeChatConv.unread_count > 0 || activeChatConv.human_read_at)"
+        class="chat-warning"
+        :style="activeChatConv.unread_count > 0 ? 'background: #fffbfa; border-bottom-color: #fee4e2; color: var(--ink);' : 'background: #f8fafc; border-bottom-color: var(--border); color: var(--muted);'"
+      >
+        <span v-if="activeChatConv.unread_count > 0" style="font-size: 12px;">
+          {{ activeChatConv.awaiting_reply ? ('🔴 有 ' + activeChatConv.unread_count + ' 条买家新消息尚未回复') : ('🤖 AI 已自动回复，你尚未确认看过（' + activeChatConv.unread_count + ' 条红点）') }}
+        </span>
+        <span v-else style="font-size: 11px;">
+          ✓ 本人已看过（{{ formatTime(activeChatConv.human_read_at) }}）· 买家发新消息将重新提醒
+        </span>
+        <button
+          v-if="activeChatConv.unread_count > 0"
+          type="button"
+          class="btn btn-primary btn-xs"
+          style="flex-shrink: 0;"
+          :disabled="markingReadCid === activeChatConv.cid"
+          @click="markConvHumanRead(activeChatConv)"
+        >{{ markingReadCid === activeChatConv.cid ? '标记中...' : '✓ 标为已看过' }}</button>
       </div>
 
       <div

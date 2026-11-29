@@ -719,6 +719,11 @@ class ChannelService:
                     else len(raw_convs)
                 ),
                 "unread_message_count": int(raw_entry.get("unread_message_count") or 0),
+                "awaiting_reply_count": int(
+                    raw_entry.get("awaiting_reply_count")
+                    if raw_entry.get("awaiting_reply_count") is not None
+                    else sum(self.repo._conv_awaiting_reply_count(c) for c in raw_convs)
+                ),
                 "last_message_at": iso_utc(
                     raw_entry.get("last_message_at") or (latest_conv or {}).get("last_message_at")
                 ),
@@ -891,6 +896,7 @@ class ChannelService:
             pending_pdd_order_count + unpaid_order_count + fulfillment_paused_count
         )
         total_unread_messages = sum(int(item.get("unread_message_count") or 0) for item in decorated)
+        total_awaiting_reply = sum(int(item.get("awaiting_reply_count") or 0) for item in decorated)
         return {
             "online_items": online_items,
             "sold_items": sold_items,
@@ -909,6 +915,7 @@ class ChannelService:
             "fulfillment_paused_count": fulfillment_paused_count,
             "pending_fulfillment_attention_count": pending_fulfillment_attention_count,
             "total_unread_messages": total_unread_messages,
+            "total_awaiting_reply": total_awaiting_reply,
             "group_counts": dict((account_doc or {}).get("group_counts") or {}),
             "synced_at": iso_utc((account_doc or {}).get("synced_at")),
         }
@@ -1001,6 +1008,7 @@ class ChannelService:
                 "fulfillment_paused_count": enriched["fulfillment_paused_count"],
                 "pending_fulfillment_attention_count": enriched["pending_fulfillment_attention_count"],
                 "total_unread_messages": enriched["total_unread_messages"],
+                "total_awaiting_reply": enriched["total_awaiting_reply"],
                 "synced_at": enriched["synced_at"],
             })
         return out

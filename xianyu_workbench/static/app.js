@@ -163,6 +163,8 @@ createApp({
       unpaid_order_count: 0,
       fulfillment_paused_count: 0,
       pending_fulfillment_attention_count: 0,
+      total_unread_messages: 0,
+      total_awaiting_reply: 0,
       auto_republish_enabled: false,
       synced_at: '',
     });
@@ -178,6 +180,7 @@ createApp({
     const chatMessagesRef = ref(null);
     const chatImageInputRef = ref(null);
     const imReconnecting = ref(false);
+    const markingReadCid = ref('');
     const autoReplyBusy = ref(false);
     const autoRepublishBusy = ref(false);
     const retryRepublishBusyId = ref('');
@@ -1320,6 +1323,47 @@ createApp({
     function selectChatBuyer(cid) {
       chatDrawer.value.activeCid = cid;
       scrollChatToBottom();
+    }
+
+    function unreadSummaryLabel(totalUnread, awaitingReply) {
+      const total = Number(totalUnread || 0);
+      if (total <= 0) return '';
+      const wait = awaitingReply === undefined || awaitingReply === null ? total : Number(awaitingReply || 0);
+      if (wait > 0 && wait >= total) return `待回复 ${wait} 条`;
+      if (wait > 0) return `未看 ${total} 条（含待回复 ${wait}）`;
+      return `未看 ${total} 条（AI已回）`;
+    }
+
+    async function markConvHumanRead(conv) {
+      const targetConv = conv || activeChatConv.value;
+      const item = chatDrawer.value.item;
+      if (!targetConv || !targetConv.cid || !item || !item.item_id) return;
+      const chCode = chatDrawer.value.channel || activeChannelCode.value || 'xianyu';
+      const targetCid = String(targetConv.cid);
+      if (markingReadCid.value === targetCid) return;
+      markingReadCid.value = targetCid;
+      try {
+        const res = await api(
+          `/api/channels/${encodeURIComponent(chCode)}/items/${encodeURIComponent(item.item_id)}/conversations/${encodeURIComponent(targetCid)}/read`,
+          { method: 'POST' }
+        );
+        if (chatDrawer.value.item && chatDrawer.value.item.item_id === item.item_id) {
+          if (Array.isArray(res.conversations)) {
+            chatDrawer.value.conversations = res.conversations;
+          }
+          chatDrawer.value.item.unread_message_count = Number(res.unread_message_count || 0);
+          chatDrawer.value.item.awaiting_reply_count = Number(res.awaiting_reply_count || 0);
+        }
+        showToast('已标记为本人看过，仅当买家发新消息时再次提醒');
+        await Promise.all([
+          loadChannelSelling(chCode, { silent: true }).catch(() => {}),
+          refreshMeAndChannels().catch(() => {}),
+        ]);
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        markingReadCid.value = '';
+      }
     }
 
     function closeItemChat() {
@@ -3141,6 +3185,7 @@ createApp({
       chatMessagesRef,
       chatImageInputRef,
       imReconnecting,
+      markingReadCid,
       chatDrawer,
       activeChatConv,
       currentChatDraft,
@@ -3148,9 +3193,11 @@ createApp({
       activeChatMessages,
       imStateLabel,
       imStateColor,
+      unreadSummaryLabel,
       openItemChat,
       refreshItemChat,
       selectChatBuyer,
+      markConvHumanRead,
       closeItemChat,
       restoreFailedDraft,
       sendChatReply,

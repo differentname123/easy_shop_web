@@ -1622,6 +1622,85 @@ class WorkbenchRepository:
         merged.sort(key=lambda x: (int(x.get("created_at_ms") or 0), str(x.get("message_id") or x.get("client_uuid") or "")))
         return merged[-max(1, int(cap)):]
 
+    @staticmethod
+    def _msg_ts_ms(msg: Dict[str, Any]) -> int:
+        raw_ms = int(msg.get("created_at_ms") or 0)
+        if raw_ms > 0:
+            return raw_ms
+        dt = _parse_utc_dt(msg.get("created_at"))
+        return int(dt.timestamp() * 1000) if dt is not None else 0
+
+    @classmethod
+    def _conv_max_ts_ms(cls, msgs: Sequence[Dict[str, Any]]) -> int:
+        best = 0
+        for m in msgs or ():
+            if isinstance(m, dict):
+                ts = cls._msg_ts_ms(m)
+                if ts > best:
+                    best = ts
+        return best
+
+    @classmethod
+    def _resolve_conv_unread_count(
+        cls,
+        prev_or_conv: Optional[Dict[str, Any]],
+        merged_msgs: Sequence[Dict[str, Any]],
+        incoming_unread: Any = None,
+    ) -> int:
+        """
+        统一计算控制台视角的未看条数（SSOT）：
+        - 未曾在本工作台点击『标为已看过』或手动回复前，沿用渠道红点（区分 AI 已回与待回复由上层完成）；
+        - 一旦本人看过并打下水位线，屏蔽闲鱼端陈年未消 redPoint，仅在水位线之后买家又发新消息时重新累计。
+        """
+        prev = prev_or_conv if isinstance(prev_or_conv, dict) else {}
+        if prev.get("human_read_at") is None and not int(prev.get("human_read_at_ms") or 0) and not str(prev.get("human_read_msg_id") or "").strip():
+            raw = incoming_unread if incoming_unread is not None else prev.get("unread_count", 0)
+            return max(0, int(raw or 0))
+
+        read_mid = str(prev.get("human_read_msg_id") or "").strip()
+        read_ms = int(prev.get("human_read_at_ms") or 0)
+        msg_list = [m for m in (merged_msgs or []) if isinstance(m, dict)]
+
+        if read_mid:
+            anchor_idx = next(
+                (
+                    i
+                    for i, m in enumerate(msg_list)
+                    if str(m.get("message_id") or "").strip() == read_mid
+                    or str(m.get("client_uuid") or "").strip() == read_mid
+                ),
+                None,
+            )
+            if anchor_idx is not None:
+                return sum(
+                    1
+                    for m in msg_list[anchor_idx + 1:]
+                    if m.get("sender") == "peer"
+                )
+
+        if read_ms > 0:
+            return sum(
+                1
+                for m in msg_list
+                if m.get("sender") == "peer" and cls._msg_ts_ms(m) > read_ms
+            )
+        return 0
+
+    @staticmethod
+    def _conv_awaiting_reply_count(conv: Dict[str, Any]) -> int:
+        """在未看会话中判断最新非系统发言方是否为买家，避免把 AI 已回复的消息误显示为『待回复』。"""
+        unread = max(0, int(conv.get("unread_count") or 0))
+        if unread <= 0:
+            return 0
+        msgs = [m for m in (conv.get("messages") or []) if isinstance(m, dict)]
+        for m in reversed(msgs):
+            sender = m.get("sender")
+            if sender == "me":
+                return 0
+            if sender == "peer":
+                return unread
+        return unread
+
     def _recompute_conv_summary(self, conversations: List[Dict[str, Any]], now: datetime) -> Dict[str, Any]:
         convs_sorted = sorted(
             conversations,
@@ -1631,6 +1710,7 @@ class WorkbenchRepository:
             reverse=True,
         )[:50]
         unread_total = sum(int(c.get("unread_count") or 0) for c in convs_sorted)
+        awaiting_reply_total = sum(self._conv_awaiting_reply_count(c) for c in convs_sorted)
         last_dt: Optional[datetime] = None
         for c in convs_sorted:
             dt = _parse_utc_dt(c.get("last_message_at"))
@@ -1640,6 +1720,7 @@ class WorkbenchRepository:
             "conversations": convs_sorted,
             "conversation_count": len(convs_sorted),
             "unread_message_count": unread_total,
+            "awaiting_reply_count": awaiting_reply_total,
             "last_message_at": last_dt,
             "updated_at": now,
         }
@@ -1720,7 +1801,11 @@ class WorkbenchRepository:
                     "cid": cid,
                     "peer_user_id": peer_uid,
                     "peer_nick": eff_nick,
-                    "unread_count": int(inc.get("unread_count", prev.get("unread_count", 0)) or 0),
+                    "unread_count": self._resolve_conv_unread_count(
+                        prev,
+                        merged_msgs,
+                        inc.get("unread_count"),
+                    ),
                     "has_gap": bool(inc.get("has_gap", False)),
                     "last_message_preview": preview[:120],
                     "last_message_at": eff_dt,
@@ -1728,6 +1813,9 @@ class WorkbenchRepository:
                     "ai_fail_msg_id": str(prev.get("ai_fail_msg_id") or ""),
                     "ai_fail_count": int(prev.get("ai_fail_count") or 0),
                     "ai_retry_after": prev.get("ai_retry_after"),
+                    "human_read_at": prev.get("human_read_at"),
+                    "human_read_at_ms": int(prev.get("human_read_at_ms") or 0),
+                    "human_read_msg_id": str(prev.get("human_read_msg_id") or ""),
                     "trade_info": deepcopy(inc.get("trade_info")) if isinstance(inc.get("trade_info"), dict) else deepcopy(prev.get("trade_info")),
                     "messages": merged_msgs,
                     "updated_at": now,
@@ -1805,6 +1893,7 @@ class WorkbenchRepository:
                 return None
             now = datetime.now(timezone.utc)
             msgs = list(target.get("messages") or [])
+            updated_msg: Optional[Dict[str, Any]] = None
             for m in reversed(msgs):
                 if isinstance(m, dict) and str(m.get("client_uuid") or "") == clean_uuid:
                     m["delivery_status"] = str(delivery_status)
@@ -1818,13 +1907,65 @@ class WorkbenchRepository:
                         m["created_at"] = dt
                     if created_at_ms:
                         m["created_at_ms"] = int(created_at_ms)
+                    updated_msg = m
                     break
             target["messages"] = msgs
             if delivery_status == "sent":
-                target["unread_count"] = 0
+                # 仅当真人卖家手动回复时自动视为已看过；AI 自动回复绝不代劳标记人类已读
+                if (updated_msg or {}).get("reply_source") != "auto":
+                    target["human_read_at"] = now
+                    target["human_read_at_ms"] = self._conv_max_ts_ms(msgs)
+                    target["human_read_msg_id"] = str(
+                        (updated_msg or {}).get("message_id")
+                        or (updated_msg or {}).get("client_uuid")
+                        or ""
+                    )
+                    target["unread_count"] = 0
+                else:
+                    target["unread_count"] = self._resolve_conv_unread_count(target, msgs)
                 if msgs:
                     target["last_message_preview"] = str(msgs[-1].get("text") or "")[:120]
                     target["last_message_at"] = _parse_utc_dt(msgs[-1].get("created_at")) or now
+            target["updated_at"] = now
+            summary_fields = self._recompute_conv_summary(convs, now)
+            return self._upsert_channel_item(
+                clean_owner,
+                clean_ch,
+                ext_id,
+                set_fields=summary_fields,
+            )
+
+    def mark_conv_human_read(
+        self,
+        owner: str,
+        channel: str,
+        external_item_id: str,
+        cid: str,
+    ) -> Optional[Dict[str, Any]]:
+        """记录控制台本人已看过该会话当前最新消息，清零小红点直到买家发出新消息。"""
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        ext_id = str(external_item_id or "").strip()
+        clean_cid = str(cid or "").strip()
+        if not (clean_owner and clean_ch and ext_id and clean_cid):
+            return None
+        with self._conv_lock:
+            existing_doc = self.get_channel_item(clean_owner, clean_ch, ext_id)
+            if not existing_doc:
+                return None
+            convs = [deepcopy(c) for c in (existing_doc.get("conversations") or []) if isinstance(c, dict)]
+            target = next((c for c in convs if str(c.get("cid") or "") == clean_cid), None)
+            if target is None:
+                return None
+            now = datetime.now(timezone.utc)
+            msgs = [m for m in (target.get("messages") or []) if isinstance(m, dict)]
+            last_msg = msgs[-1] if msgs else {}
+            target["human_read_at"] = now
+            target["human_read_at_ms"] = self._conv_max_ts_ms(msgs)
+            target["human_read_msg_id"] = str(
+                last_msg.get("message_id") or last_msg.get("client_uuid") or ""
+            ).strip()
+            target["unread_count"] = 0
             target["updated_at"] = now
             summary_fields = self._recompute_conv_summary(convs, now)
             return self._upsert_channel_item(

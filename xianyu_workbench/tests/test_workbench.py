@@ -7338,6 +7338,243 @@ def test_fulfillment_excludes_history_non_pdd_and_supports_ignore_restore(tmp_pa
         jr.shutdown(wait=True)
 
 
+def test_human_read_watermark_ai_reply_distinction_and_reopen_alerts(tmp_path):
+    """验证 AI 已回与待回复文案分离、本人标为已看过后免疫闲鱼陈年 redPoint 复活、及新消息再提醒与跨用户隔离。"""
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from xianyu_workbench.api import create_app
+    from xianyu_workbench.auth import COOKIE_NAME, create_token
+    from xianyu_workbench.channel_service import ChannelService
+    from xianyu_workbench.channels import ChannelRegistry
+    from xianyu_workbench.channels.base import ChannelCapabilities
+    from xianyu_workbench.config import WorkbenchConfig
+    from xianyu_workbench.im_service import ChannelIMService
+    from xianyu_workbench.job_runner import ChannelJobRunner
+    from xianyu_workbench.repo import WorkbenchRepository
+
+    db = _MemoryDB()
+    repo = WorkbenchRepository(db)
+    cfg = WorkbenchConfig(
+        data_dir=tmp_path / "data",
+        screenshot_dir=tmp_path / "shots",
+        upload_dir=tmp_path / "up",
+        publish_fail_dir=tmp_path / "fail",
+        channel_profiles_dir=tmp_path / "profiles",
+    )
+    adapter = _FakeChannelAdapter(cfg.channel_profiles_dir, auto_publish=True, auto_downshelf=True)
+    adapter.capabilities = ChannelCapabilities(
+        qr_login=True,
+        status_check=True,
+        sync_selling=True,
+        auto_publish=True,
+        auto_downshelf=True,
+        im_messaging=True,
+    )
+    adapter.online_state = True
+    registry = ChannelRegistry()
+    registry.register(adapter)
+    owner = "read_wm_u"
+    repo.upsert_channel_account(
+        owner,
+        "xianyu",
+        {"bound": True, "online": True, "account_id": adapter.account_id, "nickname": adapter.nickname},
+    )
+
+    now = datetime.now(timezone.utc)
+    t1_ms = int((now - timedelta(minutes=5)).timestamp() * 1000)
+    t2_ms = int((now - timedelta(minutes=4)).timestamp() * 1000)
+    t3_ms = int((now - timedelta(minutes=1)).timestamp() * 1000)
+    t4_ms = int(now.timestamp() * 1000)
+
+    repo._upsert_channel_item(
+        owner,
+        "xianyu",
+        "ext_wm_1",
+        set_fields={"status": "online", "is_online": True, "title": "测试气泡可乐", "price": "30.40"},
+    )
+    # 1. 买家发送 M1 -> 未看 1 条且待回复 1 条
+    repo.upsert_channel_item_conversations(
+        owner,
+        "xianyu",
+        "ext_wm_1",
+        conversations=[{
+            "cid": "cid_wm_1",
+            "peer_user_id": "u_wm",
+            "peer_nick": "A巧克力",
+            "unread_count": 1,
+            "last_message_at": now - timedelta(minutes=5),
+            "messages": [{
+                "message_id": "m_peer_1",
+                "client_uuid": "c_peer_1",
+                "sender": "peer",
+                "msg_type": "text",
+                "text": "你好有货吗",
+                "created_at_ms": t1_ms,
+                "created_at": now - timedelta(minutes=5),
+            }],
+        }],
+    )
+
+    ch_svc = ChannelService(repo, registry)
+    jr = ChannelJobRunner(repo, ch_svc)
+    im = ChannelIMService(repo, registry, auto_start=False)
+    app = create_app(cfg, db=db, channel_registry=registry, channel_service=ch_svc, job_runner=jr, im_service=im)
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(COOKIE_NAME, create_token(owner, cfg.auth_secret))
+
+            s1 = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert s1["total_unread_messages"] == 1
+            assert s1["total_awaiting_reply"] == 1
+            assert s1["online_items"][0]["awaiting_reply_count"] == 1
+
+            # 2. AI 自动回复 M2（reply_source="auto"）-> 绝不代劳标为本人已看，但 awaiting_reply 清零（显示 AI已回·待看）
+            repo.append_channel_item_message(
+                owner,
+                "xianyu",
+                "ext_wm_1",
+                "cid_wm_1",
+                {
+                    "message_id": "-tmp_auto_1",
+                    "client_uuid": "-tmp_auto_1",
+                    "sender": "me",
+                    "msg_type": "text",
+                    "text": "在的 有货直接拍就行",
+                    "created_at_ms": t2_ms,
+                    "created_at": now - timedelta(minutes=4),
+                    "delivery_status": "sending",
+                    "reply_source": "auto",
+                },
+            )
+            repo.update_channel_item_message_status(
+                owner,
+                "xianyu",
+                "ext_wm_1",
+                "cid_wm_1",
+                "-tmp_auto_1",
+                delivery_status="sent",
+                message_id="m_auto_2",
+                created_at_ms=t2_ms,
+            )
+
+            s2 = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert s2["total_unread_messages"] == 1
+            assert s2["total_awaiting_reply"] == 0
+            assert s2["online_items"][0]["awaiting_reply_count"] == 0
+            convs2 = client.get("/api/channels/xianyu/items/ext_wm_1/conversations").json()["data"]
+            assert convs2["unread_message_count"] == 1
+            assert convs2["awaiting_reply_count"] == 0
+            assert convs2["conversations"][0]["awaiting_reply"] is False
+            assert convs2["conversations"][0]["human_read_at"] == ""
+
+            # 跨用户无权标为已读
+            stranger_res = client.post(
+                "/api/channels/xianyu/items/ext_wm_1/conversations/cid_wm_1/read",
+                cookies={COOKIE_NAME: create_token("stranger_wm", cfg.auth_secret)},
+            )
+            assert stranger_res.status_code == 404
+
+            # 3. 卖家本人点击「✓ 标为已看过」-> 红点归零，并免疫后续闲鱼服务端 redPoint=1 重复推送
+            read_res = client.post("/api/channels/xianyu/items/ext_wm_1/conversations/cid_wm_1/read")
+            assert read_res.status_code == 200
+            read_data = read_res.json()["data"]
+            assert read_data["unread_message_count"] == 0
+            assert read_data["awaiting_reply_count"] == 0
+            assert read_data["conversation"]["human_read_at"] != ""
+
+            repo.upsert_channel_item_conversations(
+                owner,
+                "xianyu",
+                "ext_wm_1",
+                conversations=[{
+                    "cid": "cid_wm_1",
+                    "peer_user_id": "u_wm",
+                    "peer_nick": "A巧克力",
+                    "unread_count": 1,
+                    "last_message_at": now - timedelta(minutes=4),
+                    "messages": [],
+                }],
+            )
+            s3 = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert s3["total_unread_messages"] == 0
+            assert s3["total_awaiting_reply"] == 0
+
+            # 4. 水位线之后买家又发来一条新消息 M3 -> 精确重新触发 1 条未看且待回复（忽略闲鱼累计 5 条）
+            repo.upsert_channel_item_conversations(
+                owner,
+                "xianyu",
+                "ext_wm_1",
+                conversations=[{
+                    "cid": "cid_wm_1",
+                    "peer_user_id": "u_wm",
+                    "peer_nick": "A巧克力",
+                    "unread_count": 5,
+                    "last_message_at": now - timedelta(minutes=1),
+                    "messages": [{
+                        "message_id": "m_peer_3",
+                        "client_uuid": "c_peer_3",
+                        "sender": "peer",
+                        "msg_type": "text",
+                        "text": "什么时候发货呀",
+                        "created_at_ms": t3_ms,
+                        "created_at": now - timedelta(minutes=1),
+                    }],
+                }],
+            )
+            s4 = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert s4["total_unread_messages"] == 1
+            assert s4["total_awaiting_reply"] == 1
+
+            # 5. 真人卖家手动回复 M4 -> 自动推进人类已读水位线，红点清零且继续防复活
+            repo.append_channel_item_message(
+                owner,
+                "xianyu",
+                "ext_wm_1",
+                "cid_wm_1",
+                {
+                    "message_id": "-tmp_human_1",
+                    "client_uuid": "-tmp_human_1",
+                    "sender": "me",
+                    "msg_type": "text",
+                    "text": "今天下午安排发出",
+                    "created_at_ms": t4_ms,
+                    "created_at": now,
+                    "delivery_status": "sending",
+                    "reply_source": "human",
+                },
+            )
+            repo.update_channel_item_message_status(
+                owner,
+                "xianyu",
+                "ext_wm_1",
+                "cid_wm_1",
+                "-tmp_human_1",
+                delivery_status="sent",
+                message_id="m_human_4",
+                created_at_ms=t4_ms,
+            )
+            repo.upsert_channel_item_conversations(
+                owner,
+                "xianyu",
+                "ext_wm_1",
+                conversations=[{
+                    "cid": "cid_wm_1",
+                    "peer_user_id": "u_wm",
+                    "peer_nick": "A巧克力",
+                    "unread_count": 5,
+                    "last_message_at": now,
+                    "messages": [],
+                }],
+            )
+            s5 = client.get("/api/channels/xianyu/selling").json()["data"]
+            assert s5["total_unread_messages"] == 0
+            assert s5["total_awaiting_reply"] == 0
+    finally:
+        im.shutdown()
+        jr.shutdown(wait=True)
+
+
+
 
 
 

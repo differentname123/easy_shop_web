@@ -255,6 +255,26 @@ class DealSubmitService:
 
     def _check_daily_quota(self, clean_uid: str, user_doc: Dict[str, Any]) -> None:
         daily_used = self.raw_repo.count_user_daily_submissions(clean_uid)
+
+        # ── 优先使用用户表中的 daily_submit_limit 字段（整数，含 0） ──
+        custom_limit = user_doc.get("daily_submit_limit")
+        if isinstance(custom_limit, (int, float)) and custom_limit == int(custom_limit):
+            custom_limit = int(custom_limit)
+            if daily_used >= custom_limit:
+                if custom_limit <= 0:
+                    raise DealSubmitError(
+                        "该账号暂无爆料投稿资格",
+                        error_code="submit_daily_limit_reached",
+                        status_code=429,
+                    )
+                raise DealSubmitError(
+                    f"今日爆料次数已达上限（{custom_limit}条/天），请明天再来",
+                    error_code="submit_daily_limit_reached",
+                    status_code=429,
+                )
+            return  # 自定义上限尚未用完，放行
+
+        # ── 回退：按渠道授权状态使用默认上限 ──
         if _is_user_channel_authorized(user_doc):
             if daily_used >= USER_SUBMIT_DAILY_LIMIT_AUTHORIZED:
                 raise DealSubmitError(

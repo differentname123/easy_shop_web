@@ -69,11 +69,15 @@ def _serialize_trade_info(t: Any) -> Optional[Dict[str, Any]]:
 
 def _serialize_conversation(c: Dict[str, Any]) -> Dict[str, Any]:
     peer_uid = str(c.get("peer_user_id") or "")
+    unread = max(0, int(c.get("unread_count") or 0))
+    awaiting_reply_cnt = WorkbenchRepository._conv_awaiting_reply_count(c)
     return {
         "cid": str(c.get("cid") or ""),
         "peer_user_id": peer_uid,
         "peer_nick": sanitize_peer_nick(c.get("peer_nick"), peer_uid),
-        "unread_count": int(c.get("unread_count") or 0),
+        "unread_count": unread,
+        "awaiting_reply": awaiting_reply_cnt > 0,
+        "human_read_at": _iso_utc(c.get("human_read_at")),
         "has_gap": bool(c.get("has_gap", False)),
         "last_message_preview": str(c.get("last_message_preview") or ""),
         "last_message_at": _iso_utc(c.get("last_message_at")),
@@ -413,6 +417,10 @@ class ChannelIMService:
 
         items = self.repo.list_channel_items(owner, adapter.channel_code)
         total_unread = sum(int(it.get("unread_message_count") or 0) for it in items)
+        total_awaiting = sum(
+            sum(WorkbenchRepository._conv_awaiting_reply_count(c) for c in (it.get("conversations") or []) if isinstance(c, dict))
+            for it in items
+        )
         return {
             "channel": adapter.channel_code,
             "name": adapter.channel_name,
@@ -424,6 +432,7 @@ class ChannelIMService:
             "im_last_sync_at": str(live.get("im_last_sync_at") or _iso_utc(acct.get("im_last_sync_at"))),
             "auto_reply_enabled": self.repo.is_auto_reply_enabled(owner, adapter.channel_code),
             "total_unread_messages": total_unread,
+            "total_awaiting_reply": total_awaiting,
         }
 
     def get_auto_reply_settings(self, owner: str, channel_code: str) -> Dict[str, Any]:
@@ -628,6 +637,9 @@ class ChannelIMService:
                 raw_convs = [c for c in (refreshed_doc.get("conversations") or []) if isinstance(c, dict)]
 
         convs = [_serialize_conversation(c) for c in raw_convs]
+        awaiting_cnt = sum(
+            WorkbenchRepository._conv_awaiting_reply_count(c) for c in raw_convs
+        )
         return {
             "channel": adapter.channel_code,
             "external_item_id": ext_id,
@@ -641,7 +653,39 @@ class ChannelIMService:
             "auto_reply_enabled": self.repo.is_item_auto_reply_enabled(doc),
             "account_auto_reply_enabled": self.repo.is_auto_reply_enabled(owner, adapter.channel_code),
             "unread_message_count": int(doc.get("unread_message_count") or 0),
+            "awaiting_reply_count": awaiting_cnt,
             "conversation_count": len(convs),
+            "conversations": convs,
+        }
+
+    def mark_conversation_read(
+        self,
+        owner: str,
+        channel_code: str,
+        external_item_id: str,
+        cid: str,
+    ) -> Dict[str, Any]:
+        """由卖家本人在控制台手动标记该买家会话『已看过』，消除小红点直到买家发来新消息。"""
+        adapter = self._adapter(channel_code)
+        ext_id = str(external_item_id or "").strip()
+        clean_cid = str(cid or "").strip()
+        if not ext_id or not clean_cid:
+            raise HTTPException(status_code=400, detail="缺少商品或会话标识")
+        updated_doc = self.repo.mark_conv_human_read(owner, adapter.channel_code, ext_id, clean_cid)
+        if not updated_doc:
+            raise HTTPException(status_code=404, detail="未找到对应的渠道商品或买家会话")
+        raw_convs = [c for c in (updated_doc.get("conversations") or []) if isinstance(c, dict)]
+        convs = [_serialize_conversation(c) for c in raw_convs]
+        target_conv = next((c for c in convs if c["cid"] == clean_cid), None)
+        awaiting_cnt = sum(WorkbenchRepository._conv_awaiting_reply_count(c) for c in raw_convs)
+        return {
+            "marked_read": True,
+            "channel": adapter.channel_code,
+            "external_item_id": ext_id,
+            "cid": clean_cid,
+            "unread_message_count": int(updated_doc.get("unread_message_count") or 0),
+            "awaiting_reply_count": awaiting_cnt,
+            "conversation": target_conv,
             "conversations": convs,
         }
 

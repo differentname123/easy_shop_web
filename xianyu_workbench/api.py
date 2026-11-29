@@ -614,6 +614,17 @@ def create_app(
         data = _im_svc().get_item_conversations(username, channel, external_item_id)
         return {"status": "success", "data": data}
 
+    @app.post("/api/channels/{channel}/items/{external_item_id}/conversations/{cid}/read")
+    def mark_channel_item_conversation_read(
+        channel: str,
+        external_item_id: str,
+        cid: str,
+        request: Request,
+    ):
+        username = _uid(request)
+        data = _im_svc().mark_conversation_read(username, channel, external_item_id, cid)
+        return {"status": "success", "data": data}
+
     @app.post("/api/channels/{channel}/items/{external_item_id}/conversations/{cid}/reply")
     def reply_channel_item_conversation(
         channel: str,
