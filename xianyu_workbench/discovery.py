@@ -22,6 +22,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import time
 import unicodedata
@@ -86,7 +87,7 @@ COMPARISON_PROMPT_PATH = os.path.join(PROMPT_DIR, "闲鱼同款比价与性价�
 # 默认运行参数（可在 xianyu_workbench/run_discovery.py 顶部统一覆盖）
 # ==============================================================================
 ENABLE_LOOP = True
-LOOP_INTERVAL_HOURS = 1.0
+LOOP_INTERVAL_HOURS = 0.25
 RISK_COOLDOWN_HOURS = 2.0
 MAX_CONSECUTIVE_BROWSER_FAILS = 2
 ENABLE_OFFICIAL = True
@@ -94,9 +95,11 @@ ENABLE_DEAL_TIP = True
 SCAN_HOURS_WINDOW = 72
 DEAL_SCAN_HOURS_WINDOW = 48
 MAX_CATEGORIES_PER_ROUND = 10
-MAX_XIANYU_SEARCH_ITEMS = 20
+MAX_XIANYU_SEARCH_ITEMS = 30
 MAX_DETAIL_CHECKS_PER_CATEGORY = 2
 MAX_LIVE_H5_DETAILS_PER_ROUND = 18
+MIN_CANDIDATE_COMMISSION_AMOUNT = 1.0
+MIN_CANDIDATE_ACTIVITY_PRICE = 5.0
 XIANYU_DETAIL_CACHE_DAYS = 7
 DEFAULT_SCREENSHOT_DIR = (
     os.environ.get("XY_SCREENSHOT_DIR")
@@ -417,6 +420,46 @@ def _resolve_candidate_brand(doc: Dict[str, Any], sku_fmt: Dict[str, Any]) -> st
     return ""
 
 
+_NON_STANDARD_TITLE_MARKERS: Tuple[str, ...] = (
+    "盲盒",
+    "福袋",
+    "随机发",
+    "款式随机",
+    "颜色随机",
+    "颜色款式随机",
+    "随机发货",
+    "私人定制",
+    "来图定制",
+)
+_BRAND_SPLIT_RE = re.compile(r"[/|、（）()·\-]+")
+_BRAND_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
+
+
+def _is_brand_in_title(brand: str, title: Any) -> bool:
+    """判断品牌名（兼容空格与中英文混排别名如 MINISO名创优品 / 多芬（Dove））是否在标题中体现。"""
+    b_compact = re.sub(r"\s+", "", str(brand or "")).strip().lower()
+    if not b_compact:
+        return False
+    t_compact = re.sub(r"\s+", "", str(title or "")).lower()
+    if not t_compact:
+        return False
+    for part in _BRAND_SPLIT_RE.split(b_compact):
+        if not part:
+            continue
+        if len(part) >= 2 and part in t_compact:
+            return True
+        for sub_tok in _BRAND_TOKEN_RE.findall(part):
+            if len(sub_tok) >= 2 and sub_tok in t_compact:
+                return True
+    return False
+
+
+def _is_non_standard_candidate_title(name: Any, outer_name: Any = "") -> bool:
+    """识别盲盒/随机发/定制类客观无法在闲鱼唯一锁定同款的非标商品。"""
+    combined = f"{name or ''} {outer_name or ''}"
+    return any(marker in combined for marker in _NON_STANDARD_TITLE_MARKERS)
+
+
 def _parse_deal_time_utc(val: Any, default_tz: datetime.timezone = _CN_TZ) -> Optional[datetime.datetime]:
     if val is None or isinstance(val, bool):
         return None
@@ -646,12 +689,16 @@ def _rank_category_candidates(
 
     def _cand_rank_key(c: Dict[str, Any]) -> Tuple[Any, ...]:
         doc, sku_fmt = c["doc"], c["sku_fmt"]
+        brand = _resolve_candidate_brand(doc, sku_fmt)
+        has_brand = 1 if brand else 0
+        title_text = f"{doc.get('name') or ''} {doc.get('outer_name') or ''}"
+        brand_in_title = 1 if (brand and _is_brand_in_title(brand, title_text)) else 0
         has_precise_u = 1 if any(_unit_priority_score(u) >= 3 for u in c["unit_quantities"]) else 0
         is_not_inferred = 0 if (sku_fmt.get("pricing_basis") or {}).get("is_inferred") else 1
-        has_brand = 1 if _resolve_candidate_brand(doc, sku_fmt) else 0
+        has_good_comm = 1 if _num(doc.get("commission_amount"), 0.0) >= 2.0 else 0
         top_cp = c["unit_cost_performance"].get(top_unit, 0.0)
         max_cp = max(c["unit_cost_performance"].values() or [0.0])
-        return (has_precise_u, is_not_inferred, has_brand, top_cp, max_cp)
+        return (brand_in_title, has_brand, has_precise_u, is_not_inferred, has_good_comm, top_cp, max_cp)
 
     ranked = sorted(cat_candidates, key=_cand_rank_key, reverse=True)
     return top_unit, ranked
@@ -954,6 +1001,7 @@ def select_round_candidates_for_source(
     by_cat: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any], float]]] = defaultdict(list)
     skipped_evaluated_cnt = 0
     skipped_low_commission_cnt = 0
+    skipped_low_price_or_nonstd_cnt = 0
     for doc in raw_docs:
         pid = str(doc.get("product_id") or doc.get("goods_id") or "").strip()
         if not pid:
@@ -963,15 +1011,23 @@ def select_round_candidates_for_source(
             skipped_evaluated_cnt += 1
             continue
         act_price = _num(doc.get("activity_price") or doc.get("price"), 0.0)
-        if act_price <= 0:
+        if act_price < MIN_CANDIDATE_ACTIVITY_PRICE:
+            if act_price > 0:
+                skipped_low_price_or_nonstd_cnt += 1
             continue
         # 准入门槛：佣金低于 ¥1.00 的商品无比价价值，直接跳过，不写入评估记录
         commission_amount = _num(doc.get("commission_amount"), 0.0)
-        if commission_amount < 1.0:
+        if commission_amount < MIN_CANDIDATE_COMMISSION_AMOUNT:
             skipped_low_commission_cnt += 1
+            continue
+        if _is_non_standard_candidate_title(doc.get("name"), doc.get("outer_name")):
+            skipped_low_price_or_nonstd_cnt += 1
             continue
         cat_and_sku = _extract_primary_sku_and_category(doc, act_price)
         if not cat_and_sku:
+            continue
+        if not _resolve_candidate_brand(doc, cat_and_sku[1]):
+            skipped_low_price_or_nonstd_cnt += 1
             continue
         by_cat[cat_and_sku[0]].append((doc, cat_and_sku[1], act_price))
 
@@ -1022,7 +1078,8 @@ def select_round_candidates_for_source(
 
     logger.info(
         f"📊 [候选商品选拔][{src_label}/{hours_window}h] 时效内商品={len(raw_docs)} | 已比价跳过={skipped_evaluated_cnt} | "
-        f"佣金不足¥1跳过={skipped_low_commission_cnt} | "
+        f"佣金不足¥{MIN_CANDIDATE_COMMISSION_AMOUNT:g}跳过={skipped_low_commission_cnt} | "
+        f"低于¥{MIN_CANDIDATE_ACTIVITY_PRICE:g}/无品牌/非标随机跳过={skipped_low_price_or_nonstd_cnt} | "
         f"可选类别={len(sorted_cats)} -> 本轮入选={len(candidates)}/{target_desc} | 轮转优先类别=[{top_preview}]"
     )
     return candidates
@@ -2632,7 +2689,8 @@ def run_discovery_cycle(
         consecutive_fails = 0
         round_live_h5_fetched = 0
 
-        with XianyuRoundBrowserPool() as browser_pool:
+        h5_ctx_limit = max(20, effective_max_live_h5) if effective_max_live_h5 > 0 else 20
+        with XianyuRoundBrowserPool(max_h5_items_per_context=h5_ctx_limit) as browser_pool:
             for idx, cand in enumerate(candidates, 1):
                 src_lbl = _source_label(cand.get("source_type"))
                 logger.info(

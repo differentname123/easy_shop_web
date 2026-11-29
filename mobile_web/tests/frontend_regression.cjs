@@ -336,7 +336,7 @@ test('a newer login prevents an old restore from replacing the account', async (
   account.fetchUserInfo();
   account.formPhone.value = '13800000000'; account.formPassword.value = 'password';
   const login = account.handleRegisterOrLogin();
-  await h.finish(1, { status: 'success', user: user('B', 'token-B') }); await login;
+  await h.finish(1, { status: 'success', user: { ...user('B', 'token-B'), promoter_mode: true } }); await login;
   await h.finish(0, { status: 'success', user: user('A', 'token-A') });
   assert.equal(account.uid.value, 'B');
   assert.equal(h.context.localStorage.getItem('easy_shop_token'), 'token-B');
@@ -350,7 +350,7 @@ test('opening the account with a saved session queries orders after authenticati
   assert.equal(h.requests.filter(request => request.url === '/api/user/info').length, 1);
   const infoIndex = h.requests.findIndex(request => request.url === '/api/user/info');
   assert.equal(h.requests.filter(request => request.url.startsWith('/api/order/')).length, 0);
-  await h.finish(infoIndex, { status: 'success', user: user() });
+  await h.finish(infoIndex, { status: 'success', user: { ...user(), promoter_mode: true } });
   await h.finish(h.requests.findIndex(request => request.url === '/api/home/platforms'), { status: 'success', data: platformFixtures });
   await h.finish(h.requests.findIndex(request => request.url.startsWith('/api/goods/list')), goodsResponse('A'));
   const orderIndex = h.requests.findIndex(request => request.url.startsWith('/api/order/'));
@@ -390,7 +390,7 @@ test('detail uses verified UID, converts only on demand and deduplicates concurr
   h.load('detail'); const init = h.mounted[0]();
   const info = h.requests.findIndex(request => request.url === '/api/user/info');
   const detail = h.requests.findIndex(request => request.url.startsWith('/api/home/detail'));
-  await h.finish(info, { status: 'success', user: user() });
+  await h.finish(info, { status: 'success', user: { ...user(), promoter_mode: true } });
   await h.finish(detail, { status: 'success', data: { item_code: 'p1_A', platform: 'pdd', name: 'A', price: 10 } }); await init;
   assert.equal(h.page.uid.value, 'A');
   assert.equal(h.requests.filter(request => request.options.method === 'POST').length, 0);
@@ -706,8 +706,8 @@ test('goods card layout removes verification noise, gates guest commission, show
     'both Home and Boom product cards render exclusive deal-highlight or coupon tag');
   assert.equal((indexHtml.match(/<span class="price-label">\{\{ item\.price_label/g) || []).length, 2,
     'both Home and Boom product cards display semantic price label (券后/特惠)');
-  assert.equal((indexHtml.match(/v-if="isLoggedIn && Number\(item\.commission_amount\) > 0" class="card-commission-pill"/g) || []).length, 2,
-    'both Home and Boom product cards show commission pill only when logged in');
+  assert.equal((indexHtml.match(/v-if="isLoggedIn && isPromoterMode && Number\(item\.commission_amount\) > 0" class="card-commission-pill"/g) || []).length, 2,
+    'both Home and Boom product cards show commission pill only when promoter mode is enabled');
   assert.equal((indexHtml.match(/v-else-if="item\.trust_note" class="card-trust-pill"/g) || []).length, 2,
     'both Home and Boom product cards show subtle trust note for guests');
   assert.equal((indexHtml.match(/Number\(item\.compare_price\) > Number\(item\.price\)/g) || []).length, 2,
@@ -787,7 +787,7 @@ test('guest purchase and copy ignore share-page UID and stored identity without 
 test('switching the saved token verifies the new account and isolates pending conversion responses', async () => {
   const h = harness({ url: 'https://shop.test/detail?item=p1_A&uid=SHARER', saved: { easy_shop_token: 'token-A' } });
   h.load('detail'); const init = h.mounted[0]();
-  await h.finish(0, { status: 'success', user: user() });
+  await h.finish(0, { status: 'success', user: { ...user(), promoter_mode: true } });
   await h.finish(1, { status: 'success', data: { item_code: 'p1_A', platform: 'pdd', name: 'A' } }); await init;
   const oldAccount = h.page.handleCopyPromoteLink(); await flush();
   assert.equal(JSON.parse(h.requests[2].options.body).uid, 'A');
@@ -797,7 +797,7 @@ test('switching the saved token verifies the new account and isolates pending co
   assert.equal(h.requests[3].options.headers.Authorization, 'Bearer token-B');
   assert.equal(h.requests.filter(request => request.url === '/api/promote/convert').length, 1,
     'the new token cannot convert as the old UID while verification is pending');
-  await h.finish(3, { status: 'success', user: user('B', 'token-B') });
+  await h.finish(3, { status: 'success', user: { ...user('B', 'token-B'), promoter_mode: true } });
   assert.equal(JSON.parse(h.requests[4].options.body).uid, 'B');
   await h.finish(2, { status: 'success', final_link: 'https://buy.test/private-A', command_text: 'private-A' }); await oldAccount;
   assert.equal(h.copied.length, 0);
@@ -929,7 +929,7 @@ test('detail highlights price, original price, coupon and estimated commission c
   assert.ok(priceStrip.includes('formatMoney(goods.price)'));
   assert.ok(priceStrip.includes('formatMoney(goods.original_price)'));
   assert.ok(priceStrip.includes('formatMoney(goods.coupon_amount)'));
-  assert.ok(priceStrip.includes('isLoggedIn && Number(goods.commission_amount) > 0') && priceStrip.includes('commission-pill-detail') && priceStrip.includes('佣金 ¥{{ formatMoney(goods.commission_amount) }}'));
+  assert.ok(priceStrip.includes('isLoggedIn && isPromoterMode && Number(goods.commission_amount) > 0') && priceStrip.includes('commission-pill-detail') && priceStrip.includes('佣金 ¥{{ formatMoney(goods.commission_amount) }}'));
   assert.equal((source.match(/detail-submit-row[\s\S]*?formatMoney\(goods\.commission_amount\)/g) || []).length, 2,
     'both deal-submit encouragement banners surface estimated commission amount');
   assert.equal(vm.runInNewContext('formatMoney(goods.price)', {
@@ -964,7 +964,7 @@ for (const platform of ['taobao', 'pdd']) {
       test(`${platform} ${action} shares the auth choices: ${choice} uses no extra request or authorization popup`, async () => {
         const h = harness({ url: `https://shop.test/detail?item=p1_${platform}_A`, saved: { easy_shop_token: 'token-A' } });
         h.load('detail'); const init = h.mounted[0]();
-        await h.finish(0, { status: 'success', user: user() });
+        await h.finish(0, { status: 'success', user: { ...user(), promoter_mode: true } });
         await h.finish(1, { status: 'success', data: { item_code: `p1_${platform}_A`, platform, name: 'A' } }); await init;
         const pending = action === 'copy' ? h.page.handleCopyPromoteLink() : h.page.handleJumpToBuy(); await flush();
         await h.finish(2, { status: 'success', final_link: 'https://buy.test/station-A', command_text: 'station-command-A',
@@ -1008,7 +1008,7 @@ for (const platform of ['taobao', 'pdd']) {
           const original = `https://shop.test/detail?item=p1_${platform}_A`;
           const h = harness({ url: original, saved: { easy_shop_token: 'token-A' }, useRealVue: true });
           h.load('detail'); const init = h.mounted[0]();
-          await h.finish(0, { status: 'success', user: user() });
+          await h.finish(0, { status: 'success', user: { ...user(), promoter_mode: true } });
           await h.finish(1, { status: 'success', data: { item_code: `p1_${platform}_A`, platform, name: 'A' } }); await init;
           const pending = action === 'copy' ? h.page.handleCopyPromoteLink() : h.page.handleJumpToBuy(); await flush();
           const rawInfo = { status: 'success', final_link: 'https://buy.test/station-A', command_text: 'station-command-A',
@@ -1172,7 +1172,7 @@ test('platforms loading rejects a superseded response', async () => {
 test('a personalized promotion carries its verified bearer token and copies the server real-token text verbatim', async () => {
   const h = harness({ url: 'https://shop.test/detail?item=p1_TB&uid=SHARER', saved: { easy_shop_token: 'token-A' } });
   h.load('detail'); const init = h.mounted[0]();
-  await h.finish(0, { status: 'success', user: user() });
+  await h.finish(0, { status: 'success', user: { ...user(), promoter_mode: true } });
   await h.finish(1, { status: 'success', data: { item_code: 'p1_TB', platform: 'taobao', platform_name: '淘宝联盟', name: 'TB' } }); await init;
   const copy = h.page.handleCopyPromoteLink(); await flush();
   assert.equal(h.requests[2].options.headers.Authorization, 'Bearer token-A');
@@ -1198,7 +1198,7 @@ test('promotion 401 clears the session and never copies an original-link fallbac
 test('AUTH_REQUIRED errors without a usable link cannot invent a station command or copy it', async () => {
   const h = harness({ url: 'https://shop.test/detail?item=p1_TB', saved: { easy_shop_token: 'token-A' } });
   h.load('detail'); const init = h.mounted[0]();
-  await h.finish(0, { status: 'success', user: user() });
+  await h.finish(0, { status: 'success', user: { ...user(), promoter_mode: true } });
   await h.finish(1, { status: 'success', data: { item_code: 'p1_TB', platform: 'taobao', platform_name: '淘宝' } }); await init;
   const buy = h.page.handleJumpToBuy(); await flush();
   await h.finish(2, { status: 'error', error_code: 'AUTH_REQUIRED', need_auth: true, auth_platform: 'taobao', auth_msg: '请授权淘宝渠道' }); await buy;
@@ -1215,7 +1215,7 @@ for (const invalidation of ['logout', 'switch-token', 'dispose']) {
     const original = 'https://shop.test/detail?item=p1_TB';
     const h = harness({ url: original, saved: { easy_shop_token: 'token-A' } });
     h.load('detail'); const init = h.mounted[0]();
-    await h.finish(0, { status: 'success', user: user() });
+    await h.finish(0, { status: 'success', user: { ...user(), promoter_mode: true } });
     await h.finish(1, { status: 'success', data: { item_code: 'p1_TB', platform: 'taobao', platform_name: '淘宝' } }); await init;
     const copy = h.page.handleCopyPromoteLink(); await flush();
     await h.finish(2, { status: 'success', need_auth: true, auth_platform: 'taobao', final_link: 'https://buy.test/OLD-A', command_text: 'OLD-A' }); await copy;
@@ -1617,7 +1617,7 @@ for (const goodsId of ['10001', 'JD_OPAQUE_MATERIAL_2']) {
       const original = `https://shop.test/detail?item=${code}&uid=SHARER`;
       const h = harness({ url: original, saved: { easy_shop_token: 'token-A' } });
       h.load('detail'); const init = h.mounted[0]();
-      await h.finish(0, { status: 'success', user: user() });
+      await h.finish(0, { status: 'success', user: { ...user(), promoter_mode: true } });
       await h.finish(1, { status: 'success', data: { item_code: code, platform: 'jd', platform_name: '京东', name: 'JD' } }); await init;
       const pending = action === 'copy' ? h.page.handleCopyPromoteLink() : h.page.handleJumpToBuy(); await flush();
       const request = h.requests[2], body = JSON.parse(request.options.body);
@@ -1788,8 +1788,9 @@ test('switching platforms while searching preserves activeKeyword and queries cu
 
 test('universal converter on My tab converts command/link, resolves product card, copies command and clears state', async () => {
   const h = harness({ saved: { easy_shop_token: 'token-A' } }), account = h.makeAccount();
-  h.session.saveUser(user('u_8bb0595a', 'token-A'));
+  h.session.saveUser({ ...user('u_8bb0595a', 'token-A'), promoter_mode: true });
   account.isLoggedIn.value = true;
+  account.isPromoterMode.value = true;
   account.uid.value = 'u_8bb0595a';
 
   account.universalInput.value = '3！CEDABDWqj8boqBMC！ CZ154 可口可乐';
@@ -2332,7 +2333,7 @@ test('viral sharing & deep-linking: ?gid= auto-open and full-group retention, de
   });
   await initDetail;
   assert.equal(hDetail.context.localStorage.getItem('easy_shop_pending_invite'), 'INV_SHARER', 'guest session.clear preserves pending invite');
-  assert.equal(hDetail.context.document.title, '【好价 ¥19.90】农夫山泉矿泉水24瓶 - 内部捡漏');
+  assert.equal(hDetail.context.document.title, '【内部捡漏 ¥19.90】农夫山泉矿泉水24瓶 - 内部捡漏');
   await hDetail.page.handleShareDetail();
   assert.ok(!hDetail.requests.some(r => r.url.includes('/api/promote/convert')), 'sharing detail page copies site link without triggering promote/convert');
   assert.equal(hDetail.requests.length, 2, 'sharing detail page only adds lightweight share action telemetry');
@@ -4072,8 +4073,8 @@ test('E2E audit fixes: safe return redirect, detail error layout, PDD sign-only 
 
   for (const htmlName of ['index.html', 'detail.html', 'favorites.html', 'submit_deal.html', 'group_help.html']) {
     const content = fs.readFileSync(path.join(root, 'static', htmlName), 'utf8');
-    assert.ok(content.includes('?v=ux-20261129-2'), `${htmlName} bumped asset version`);
-    assert.ok(!content.includes('?v=ux-20261129-1'), `${htmlName} has no stale asset version`);
+    assert.ok(content.includes('?v=ux-20261130-2'), `${htmlName} bumped asset version`);
+    assert.ok(!content.includes('?v=ux-20261130-1'), `${htmlName} has no stale asset version`);
   }
 });
 
@@ -4219,6 +4220,89 @@ test('detail external landing intercepts mobile back and in-page goBack to homep
   assert.deepEqual(bRestore.replacedUrls, ['/?tab=home&reset=1']);
   assert.equal(bRestore.getIndex(), 1);
   hRestore.page.dispose();
+});
+
+test('promoter_mode opt-in gates card commissions, channel authorization prompts, and preserves always-visible deal submit rewards', async () => {
+  const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
+  const detailHtml = fs.readFileSync(path.join(root, 'static', 'detail.html'), 'utf8');
+  const submitHtml = fs.readFileSync(path.join(root, 'static', 'submit_deal.html'), 'utf8');
+
+  // 1. 缩略图佣金、收益统计、推广订单、渠道备案卡片均仅在主动开启推手模式后渲染
+  assert.ok(indexHtml.includes('class="promoter-mode-card" v-if="isLoggedIn"'));
+  assert.ok(indexHtml.includes('<template v-if="isLoggedIn && isPromoterMode">'));
+  assert.equal((indexHtml.match(/v-if="isLoggedIn && isPromoterMode && Number\(item\.commission_amount\) > 0" class="card-commission-pill"/g) || []).length, 2);
+  assert.ok(detailHtml.includes('class="commission-pill-detail" v-if="isLoggedIn && isPromoterMode && Number(goods.commission_amount) > 0"'));
+
+  // 2. 爆料佣金奖励入口始终对所有人展示（不要求开启推手模式）
+  assert.ok(detailHtml.includes('<div class="detail-submit-row" v-if="!dealTip && canOperateDetail" @click="goToSubmitDeal">'));
+  assert.ok(detailHtml.includes('<div class="detail-submit-row" v-if="canOperateDetail" @click="goToSubmitDeal">'));
+  assert.ok(submitHtml.includes('submit-commission-pill'));
+  assert.ok(submitHtml.includes('爆料采纳赚高额佣金'));
+
+  // 3. 默认买家模式登录后：详情页不发送个人 uid、不弹出备案弹窗；开启推手模式后才切换为个人归因
+  const hDet = harness({ url: 'https://shop.test/detail?item=p1_TB_BUYER', saved: { easy_shop_token: 'tok-buyer' } });
+  hDet.load('detail');
+  const initDet = hDet.mounted[0]();
+  await hDet.finish(0, { status: 'success', user: { ...user('u_buyer', 'tok-buyer'), promoter_mode: false } });
+  await hDet.finish(1, { status: 'success', data: { item_code: 'p1_TB_BUYER', platform: 'taobao', platform_name: '淘宝', name: '买家测试商品', price: 19.9 } });
+  await initDet;
+  assert.equal(hDet.page.isPromoterMode.value, false);
+  assert.equal(hDet.session.promoterMode(), false);
+  const buyP = hDet.page.handleJumpToBuy();
+  await flush();
+  const convReq = hDet.requests[2];
+  assert.equal(convReq.url, '/api/promote/convert');
+  assert.equal(convReq.options.headers.Authorization, 'Bearer tok-buyer');
+  assert.equal(JSON.parse(convReq.options.body).uid, null, 'buyer mode never passes personal promo uid');
+  await hDet.finish(2, { status: 'success', final_link: 'https://buy.test/public-tb', command_text: 'public-cmd', need_auth: false });
+  await buyP;
+  assert.equal(hDet.page.authModal.value.visible, false);
+
+  // 4. 我的页面：未开启推手模式登录不主动拉取推广订单，万能查券不传个人 uid；开启推手模式后同步后端状态与会话缓存
+  const hAcc = harness();
+  const acc = hAcc.makeAccount();
+  acc.formPhone.value = '13800138000';
+  acc.formPassword.value = 'secret123';
+  const loginP = acc.handleRegisterOrLogin();
+  await hAcc.finish(0, { status: 'success', user: { ...user('u_buyer', 'tok-buyer'), promoter_mode: false } });
+  await loginP;
+  assert.equal(acc.isPromoterMode.value, false);
+  assert.equal(hAcc.requests.length, 1, 'buyer login skips auto promoter order sync');
+
+  acc.universalInput.value = 'https://m.tb.cn/h.buyer1';
+  const uniBuyerP = acc.handleUniversalConvert();
+  assert.equal(JSON.parse(hAcc.requests[1].options.body).uid, null);
+  await hAcc.finish(1, { status: 'success', final_link: 'https://s.click.taobao.com/public', command_text: 'pub' });
+  await uniBuyerP;
+
+  const toggleOnP = acc.togglePromoterMode();
+  assert.equal(hAcc.requests[2].url, '/api/user/promoter_mode');
+  assert.equal(JSON.parse(hAcc.requests[2].options.body).enabled, true);
+  await hAcc.finish(2, { status: 'success', promoter_mode: true });
+  assert.equal(acc.isPromoterMode.value, true);
+  assert.equal(hAcc.session.promoterMode(), true);
+  assert.equal(hAcc.requests.length, 4, 'enabling promoter mode starts order sync');
+  await hAcc.finish(3, { status: 'success', data: { order_list: [] } });
+  await toggleOnP;
+
+  acc.universalInput.value = 'https://m.tb.cn/h.promoter1';
+  const uniPromoterP = acc.handleUniversalConvert();
+  assert.equal(JSON.parse(hAcc.requests[4].options.body).uid, 'u_buyer');
+  await hAcc.finish(4, { status: 'success', final_link: 'https://s.click.taobao.com/personal', need_auth: true, auth_platform: 'taobao', auth_msg: '请先备案' });
+  await uniPromoterP;
+
+  // 若用户在账号页切回买家模式，详情页 pageshow/focus 同步立即切回 false
+  const toggleOffP = acc.togglePromoterMode();
+  await hAcc.finish(5, { status: 'success', promoter_mode: false });
+  await toggleOffP;
+  assert.equal(acc.isPromoterMode.value, false);
+  assert.equal(hAcc.session.promoterMode(), false);
+
+  // 同会话切到推手模式后，详情页响应 session 缓存更新
+  hDet.session.setPromoterMode(true);
+  hDet.fire('pageshow', {});
+  assert.equal(hDet.page.isPromoterMode.value, true);
+  hDet.page.dispose();
 });
 
 

@@ -13,9 +13,9 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261129-2">
+  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261130-2">
   <!-- 离线本地 Vue 3，彻底消除境外 CDN 延迟阻塞，实现 0ms 瞬间加载 -->
-  <script src="/static/js/vue.global.prod.js?v=ux-20261129-2"></script>
+  <script src="/static/js/vue.global.prod.js?v=ux-20261130-2"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -32,7 +32,7 @@
             enterkeyhint="search"
             autocomplete="off"
             class="search-input" 
-            placeholder="买前搜一下查隐藏大券（如：抽纸），或粘淘宝/京东/拼多多链接查底价" 
+            placeholder="搜商品查内部隐藏券，或粘链接看爆料价" 
             v-model="searchKeyword"
             @keydown.enter="onSearchKeydownEnter($event)"
           />
@@ -89,7 +89,7 @@
         <div class="goods-body">
           <h4 class="goods-title">{{ item.name }}</h4>
           <div v-if="item.deal_highlight" class="deal-highlight-bar" :title="item.deal_highlight">
-            <span class="deal-highlight-badge">{{ item.highlight_badge || (item.is_deal_tip ? '线报' : '单价省') }}</span>
+            <span class="deal-highlight-badge">{{ item.highlight_badge || (item.is_deal_tip ? '内部漏' : '单价省') }}</span>
             <span class="deal-highlight-text">{{ item.deal_highlight }}</span>
           </div>
           <div v-else-if="item.has_coupon && item.coupon_amount > 0" class="goods-tags">
@@ -109,7 +109,7 @@
                 <span class="price-value">{{ formatMoney(item.price) }}</span>
               </div>
             </div>
-            <span v-if="isLoggedIn && Number(item.commission_amount) > 0" class="card-commission-pill" title="平台参考佣金，以最终成交结算为准">佣金 ¥{{ formatMoney(item.commission_amount) }}</span>
+            <span v-if="isLoggedIn && isPromoterMode && Number(item.commission_amount) > 0" class="card-commission-pill" title="平台参考佣金，以最终成交结算为准">佣金 ¥{{ formatMoney(item.commission_amount) }}</span>
             <span v-else-if="item.trust_note" class="card-trust-pill">{{ item.trust_note }}</span>
           </div>
         </div>
@@ -152,7 +152,7 @@
     <!-- 无搜索关键词时的底部状态 -->
     <template v-if="!loading && !error && !hasMore && !activeKeyword">
       <div v-if="goodsList.length === 0" class="empty-wrap">当前平台新一波优惠正在同步中 · 可切换「全部」或上方直接搜想买商品</div>
-      <div v-else class="loading-wrap end-wrap">更多隐藏大券好价持续上新中 · 上方搜品牌或粘链接可深挖专属渠道价</div>
+      <div v-else class="loading-wrap end-wrap">更多内部捡漏持续更新中 · 买不到可直接搜商品名比价</div>
     </template>
 
     <!-- 有搜索关键词且高匹配严选呈现后：提供一键直连三平台深挖全网隐藏好价入口 -->
@@ -208,7 +208,7 @@
             <div class="goods-body">
               <h4 class="goods-title">{{ item.name }}</h4>
               <div v-if="item.deal_highlight" class="deal-highlight-bar" :title="item.deal_highlight">
-                <span class="deal-highlight-badge">{{ item.highlight_badge || (item.is_deal_tip ? '线报' : '单价省') }}</span>
+                <span class="deal-highlight-badge">{{ item.highlight_badge || (item.is_deal_tip ? '内部漏' : '单价省') }}</span>
                 <span class="deal-highlight-text">{{ item.deal_highlight }}</span>
               </div>
               <div v-else-if="item.has_coupon && item.coupon_amount > 0" class="goods-tags">
@@ -228,7 +228,7 @@
                     <span class="price-value">{{ formatMoney(item.price) }}</span>
                   </div>
                 </div>
-                <span v-if="isLoggedIn && Number(item.commission_amount) > 0" class="card-commission-pill" title="平台参考佣金，以最终成交结算为准">佣金 ¥{{ formatMoney(item.commission_amount) }}</span>
+                <span v-if="isLoggedIn && isPromoterMode && Number(item.commission_amount) > 0" class="card-commission-pill" title="平台参考佣金，以最终成交结算为准">佣金 ¥{{ formatMoney(item.commission_amount) }}</span>
                 <span v-else-if="item.trust_note" class="card-trust-pill">{{ item.trust_note }}</span>
               </div>
             </div>
@@ -281,7 +281,7 @@
           <h3>{{ userProfile.nickname }}</h3>
           <div class="phone-text" v-if="userProfile.phone">手机号: {{ formatPhone(userProfile.phone) }}</div>
           <div class="badges-wrap">
-            <div class="uid-badge" @click="copyText(userProfile.uid, '推手专属 UID 已复制')">
+            <div class="uid-badge" @click="copyText(userProfile.uid, '账号 UID 已复制')">
               UID: {{ userProfile.uid }} <span>[复制]</span>
             </div>
             <div class="uid-badge" v-if="userProfile.invite_code" @click="copyText(userProfile.invite_code, '我的专属邀请码已复制')">
@@ -301,7 +301,7 @@
         <div class="user-avatar" style="display:flex;align-items:center;justify-content:center;background:#fff;color:var(--primary-color);font-size:24px">👛</div>
         <div class="user-meta">
           <h3>我的账户 (未登录)</h3>
-          <p style="font-size:12px;opacity:0.9">无需登录也可领券；登录后可查看本人推广订单与佣金记录</p>
+          <p style="font-size:12px;opacity:0.9">无需登录也可直接领券；登录后可管理收藏、发帖拼团与爆料赚佣金</p>
           <div class="badges-wrap" style="margin-top:6px">
             <div class="uid-badge share-invite-badge" @click="shareSiteInvite">
               📤 推荐网站给好友
@@ -352,7 +352,7 @@
       <div v-if="universalError" class="universal-error-box" role="alert">
         <div>{{ universalError }}</div>
         <button v-if="universalSuggestedKeyword" type="button" class="universal-search-fallback-btn" @click="searchUniversalKeyword">
-          🔍 去好价页搜索「{{ universalSuggestedKeyword }}」
+          🔍 去今日捡漏搜索「{{ universalSuggestedKeyword }}」
         </button>
       </div>
 
@@ -421,9 +421,9 @@
         <!-- 转链口令/链接输出框 -->
         <div class="universal-command-box" @click="copyUniversalCommand">
           <div class="universal-command-label">
-            <span>专属推广文案 / 口令（点击即可复制）</span>
+            <span>内部领券口令 / 链接（点击即可复制）</span>
             <span class="universal-attr-tag" :class="universalResult.attribution_status === 'verified' ? 'verified' : 'public'">
-              {{ universalResult.attribution_status === 'verified' ? '✓ 已绑定本人推广归因' : '通用推广链' }}
+              {{ universalResult.attribution_status === 'verified' ? '✓ 已绑定本人推广归因' : '公共领券通道' }}
             </span>
           </div>
           <pre class="universal-command-text">{{ universalResult.command_text || universalResult.promotion_token || universalResult.final_link }}</pre>
@@ -431,7 +431,7 @@
 
         <div class="universal-action-grid">
           <button class="universal-act-btn primary" @click="copyUniversalCommand">
-            📋 复制推广口令
+            📋 复制领券口令
           </button>
           <button class="universal-act-btn outline" @click="copyUniversalShortLink">
             🔗 复制短链接
@@ -452,9 +452,9 @@
 
     <!-- 手机号快速登记注册/登录卡片 (未登录时展示) -->
     <div class="auth-reg-card" v-if="!isLoggedIn">
-      <div class="reg-title">{{ isRegisterMode ? '注册推广账户 (新用户注册)' : '已有账户登录' }}</div>
+      <div class="reg-title">{{ isRegisterMode ? '注册账户 (新用户)' : '登录账号' }}</div>
       <div class="reg-subtitle">
-        {{ isRegisterMode ? '注册并登录后，可查看本人推广订单与佣金记录' : '输入已登记的手机号和密码，查看本人推广订单与佣金记录' }}
+        {{ isRegisterMode ? '注册后可同步收藏、拼多多发帖凑团、提交爆料赚佣金；需推广赚佣可随时开启推手模式' : '登录后可同步收藏、查看我的爆料收益，或按需开启推手模式' }}
       </div>
 
       <div class="form-group">
@@ -507,12 +507,40 @@
       </button>
 
       <div class="form-toggle-link" @click="isRegisterMode = !isRegisterMode">
-        {{ isRegisterMode ? '已有账号？切换密码登录' : '新用户？注册推广账户' }}
+        {{ isRegisterMode ? '已有账号？切换密码登录' : '新用户？免费注册账号' }}
       </div>
     </div>
 
-    <!-- 收益统计面板 (已登录展示) -->
-    <div class="stats-card" v-if="isLoggedIn">
+    <!-- 推手模式显式开关 (已登录展示，默认关闭) -->
+    <div class="promoter-mode-card" v-if="isLoggedIn">
+      <div class="promoter-mode-main">
+        <div class="promoter-mode-head">
+          <span class="promoter-mode-title">推手模式</span>
+          <span class="promoter-mode-status" :class="{ active: isPromoterMode }">
+            {{ isPromoterMode ? '已开启' : '买家模式（默认）' }}
+          </span>
+        </div>
+        <p class="promoter-mode-desc">
+          {{ isPromoterMode
+            ? '已在商品缩略图和详情价格旁展示参考佣金；下单与查券将按您的推手身份归因并校验平台渠道备案。'
+            : '开启后才会在商品缩略图展示佣金，并在下单/查券时按平台要求完成渠道备案；日常领券下单与「提交好价爆料赚佣金」无需开启。' }}
+        </p>
+      </div>
+      <button
+        type="button"
+        class="promoter-toggle-btn"
+        :class="{ active: isPromoterMode }"
+        :disabled="isTogglingPromoterMode"
+        @click="togglePromoterMode"
+      >
+        {{ isTogglingPromoterMode ? '切换中...' : (isPromoterMode ? '关闭推手模式' : '开启推手模式') }}
+      </button>
+    </div>
+
+    <!-- 以下推广订单、收益与渠道备案板块，仅主动开启推手模式后展示 -->
+    <template v-if="isLoggedIn && isPromoterMode">
+    <!-- 收益统计面板 (已登录推手展示) -->
+    <div class="stats-card">
       <div class="stats-grid">
         <div class="stat-item">
           <div class="num">¥{{ formatMoney(userOrdersData.total_commission ?? 0) }}</div>
@@ -529,8 +557,8 @@
       </div>
     </div>
 
-    <!-- 本人推广订单板块 (仅已登录推手展示) -->
-    <div class="order-section-card" v-if="isLoggedIn">
+    <!-- 本人推广订单板块 (仅已开启推手模式展示) -->
+    <div class="order-section-card">
       <div class="order-sec-header">
         <div class="order-sec-title">
           <svg style="width:16px;height:16px;fill:var(--primary-color)" viewBox="0 0 24 24"><path d="M19 3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-2 10H7v-2h10v2zm0-4H7V7h10v2zm0 8H7v-2h10v2z"/></svg>
@@ -620,6 +648,7 @@
         </button>
       </div>
     </div>
+    </template>
 
     <!-- 菜单说明列表 -->
     <div class="menu-list">
@@ -628,7 +657,7 @@
         <span style="color:var(--text-muted)">›</span>
       </div>
       <div class="menu-item" v-if="isLoggedIn" onclick="window.location.href='/submit_deal'">
-        <span>📝 我的爆料</span>
+        <span>📝 我的爆料 <small style="color:var(--text-muted);font-weight:400;margin-left:4px;">含爆料佣金明细</small></span>
         <span style="color:var(--text-muted)">›</span>
       </div>
       <div class="menu-item" v-if="!isStandalone" @click="triggerAddToDesktop">
@@ -842,12 +871,12 @@
 </div>
 
 <!-- 引入前端核心驱动脚本 -->
-<script src="/static/js/api.js?v=ux-20261129-2"></script>
-<script src="/static/js/session.js?v=ux-20261129-2"></script>
-<script src="/static/js/format.js?v=ux-20261129-2"></script>
-<script src="/static/js/browser.js?v=ux-20261129-2"></script>
-<script src="/static/js/feeds.js?v=ux-20261129-2"></script>
-<script src="/static/js/account.js?v=ux-20261129-2"></script>
-<script src="/static/js/app.js?v=ux-20261129-2"></script>
+<script src="/static/js/api.js?v=ux-20261130-2"></script>
+<script src="/static/js/session.js?v=ux-20261130-2"></script>
+<script src="/static/js/format.js?v=ux-20261130-2"></script>
+<script src="/static/js/browser.js?v=ux-20261130-2"></script>
+<script src="/static/js/feeds.js?v=ux-20261130-2"></script>
+<script src="/static/js/account.js?v=ux-20261130-2"></script>
+<script src="/static/js/app.js?v=ux-20261130-2"></script>
 </body>
 </html>

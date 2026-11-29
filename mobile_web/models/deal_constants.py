@@ -528,15 +528,20 @@ def evaluate_deal_validity_against_snapshot(
         return False, "coupon_exhausted"
 
     if snap_has_cpn or snap_cpn_amt > 0:
-        curr_cpn_amt = curr.get("coupon_amount")
-        curr_has_cpn = curr.get("has_coupon")
-        if curr_cpn_amt is not None:
-            if curr_cpn_amt <= 0:
+        snap_orig_price = _coerce_positive_float(snap.get("original_price"))
+        # 当优惠券面额大于单件原价（如“满199减100”的高门槛店铺券）且未计入单件实价时，
+        # 淘宝官方详情接口可能仅返回单件券(0)而实价保持不变；仅单件可用券校验券消失/缩水。
+        is_single_item_coupon = snap_orig_price is None or snap_cpn_amt <= snap_orig_price + 0.01
+        if is_single_item_coupon:
+            curr_cpn_amt = curr.get("coupon_amount")
+            curr_has_cpn = curr.get("has_coupon")
+            if curr_cpn_amt is not None:
+                if curr_cpn_amt <= 0:
+                    return False, "coupon_disappeared"
+                if snap_cpn_amt > 0 and curr_cpn_amt + 0.01 < snap_cpn_amt:
+                    return False, "coupon_shrunk"
+            elif curr_has_cpn is False:
                 return False, "coupon_disappeared"
-            if snap_cpn_amt > 0 and curr_cpn_amt + 0.01 < snap_cpn_amt:
-                return False, "coupon_shrunk"
-        elif curr_has_cpn is False:
-            return False, "coupon_disappeared"
 
     snap_price = _coerce_positive_float(snap.get("official_price"))
     curr_price = _coerce_positive_float(curr.get("official_price"))

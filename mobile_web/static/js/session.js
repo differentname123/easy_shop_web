@@ -8,6 +8,7 @@
       uid: 'easy_shop_uid',
       phone: 'easy_shop_phone',
       myInvite: 'easy_shop_invite_code',
+      promoterMode: 'easy_shop_promoter_mode',
     };
     const pendingInviteKey = 'easy_shop_pending_invite';
     let generation = 0;
@@ -28,6 +29,8 @@
     };
     const token = () => safeGet(keys.token) || '';
     const myInviteCode = () => safeGet(keys.myInvite) || '';
+    const promoterMode = () => safeGet(keys.promoterMode) === '1';
+    const setPromoterMode = enabled => safeSet(keys.promoterMode, enabled ? '1' : '0');
     const savePendingInvite = code => {
       const clean = String(code || '').trim().slice(0, 32);
       if (!/^[A-Za-z0-9_-]{3,32}$/.test(clean)) return;
@@ -48,6 +51,7 @@
       generation += 1;
       safeSet(keys.uid, user.uid || '');
       safeSet(keys.phone, user.phone || '');
+      setPromoterMode(Boolean(user.promoter_mode));
       if (user.invite_code) safeSet(keys.myInvite, user.invite_code);
       if (user.auth_token) safeSet(keys.token, user.auth_token);
       pendingRestore = null;
@@ -115,7 +119,7 @@
       } catch (_) { forgetPendingAuthorization(); return ''; }
     };
     return {
-      token, myInviteCode, savePendingInvite, pendingInvite, clearPendingInvite,
+      token, myInviteCode, promoterMode, setPromoterMode, savePendingInvite, pendingInvite, clearPendingInvite,
       capture, isCurrent, clear, saveUser, restore, scope,
       rememberAuthorization, consumePendingAuthorization, forgetPendingAuthorization,
     };

@@ -6,9 +6,11 @@
   const DEFAULT_ORDER_THUMB = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="%23f1f5f9"/><path d="M20 22h24l-2 22H22L20 22zm7 0v-2a5 5 0 0 1 10 0v2" fill="none" stroke="%2394a3b8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   shop.createAccount = function ({ ref, api, session, getPlatforms = () => [], copyText = () => {}, showToast, onSearchKeyword = null, shouldBlockDirectJump = () => false, onLoginSuccess = null, onAuthorizedSuccess = null }) {
     const emptyProfile = () => ({ uid: '', phone: '', nickname: '未登录', avatar: DEFAULT_AVATAR,
-      invite_code: '', auth_status: {} });
+      invite_code: '', promoter_mode: false, auth_status: {} });
     const emptyOrders = () => ({ total_commission: 0, settled_commission: 0, refund_commission: 0, refund_count: 0, order_list: [] });
     const isLoggedIn = ref(false), uid = ref(''), userProfile = ref(emptyProfile());
+    const isPromoterMode = ref(session.promoterMode ? session.promoterMode() : false);
+    const isTogglingPromoterMode = ref(false);
     const isRegisterMode = ref(false), formPhone = ref(''), formPassword = ref(''), formNickname = ref(''), formInviteCode = ref('');
     const isSubmittingAuth = ref(false), isAuthModalOpen = ref(false), currentAuthInfo = ref(null), isCheckingAuth = ref(false);
     const orderPlatform = ref('pdd'), orderDays = ref(7), isSyncingOrders = ref(false), userOrdersData = ref(emptyOrders());
@@ -39,8 +41,22 @@
     const orderTimeLabel = order => ({ paid: '付款时间', created: '下单时间' }[order.order_time_basis] || '订单时间');
     const orderTimeText = order => order.order_time_str || (order.order_time_basis !== 'created' && order.order_pay_time_str) || '未提供';
     const applyUser = user => {
-      userProfile.value = { ...emptyProfile(), ...user, avatar: user.avatar || DEFAULT_AVATAR };
+      const promoterEnabled = Boolean(user?.promoter_mode);
+      userProfile.value = { ...emptyProfile(), ...user, promoter_mode: promoterEnabled, avatar: user.avatar || DEFAULT_AVATAR };
       uid.value = user.uid; isLoggedIn.value = true;
+      isPromoterMode.value = promoterEnabled;
+      if (session.setPromoterMode) session.setPromoterMode(promoterEnabled);
+    };
+    const syncPromoterModeFromSession = () => {
+      if (!isLoggedIn.value || !session.promoterMode) {
+        isPromoterMode.value = false;
+        return;
+      }
+      const stored = session.promoterMode();
+      if (isPromoterMode.value !== stored) {
+        isPromoterMode.value = stored;
+        userProfile.value = { ...userProfile.value, promoter_mode: stored };
+      }
     };
     const closeAccountAuth = () => {
       authGeneration += 1; authSnapshot = null; recheck.stop();
@@ -50,6 +66,7 @@
       const wasLoggedIn = isLoggedIn.value;
       session.clear(); orderGeneration += 1; stopOrderPoll(); closeAccountAuth();
       isLoggedIn.value = false; uid.value = ''; userProfile.value = emptyProfile();
+      isPromoterMode.value = false; isTogglingPromoterMode.value = false;
       userOrdersData.value = emptyOrders(); isSyncingOrders.value = false; orderMessage.value = '';
       if (notify || wasLoggedIn) {
         clearUniversalConvert();
@@ -154,10 +171,48 @@
           if (session.clearPendingInvite) session.clearPendingInvite();
           showToast(isRegisterMode.value ? '注册并登录成功！' : '登录成功！'); formPassword.value = '';
           if (typeof onLoginSuccess === 'function' && onLoginSuccess(data.user)) return;
-          syncAndQueryOrders(false);
+          if (isPromoterMode.value) syncAndQueryOrders(false);
         } else showToast(data.detail || data.error_msg || '操作失败');
       } catch (_) { if (!disposed && session.isCurrent(snapshot)) showToast('网络连接异常'); }
       finally { isSubmittingAuth.value = false; }
+    };
+    const togglePromoterMode = async () => {
+      if (disposed || !isLoggedIn.value || !uid.value || isTogglingPromoterMode.value) return;
+      const token = session.token();
+      if (!token) return invalidSession();
+      const snapshot = session.capture();
+      const target = !isPromoterMode.value;
+      isTogglingPromoterMode.value = true;
+      try {
+        const response = await api.post('/api/user/promoter_mode', { enabled: target }, { token });
+        if (disposed || !session.isCurrent(snapshot)) return;
+        if (response.status === 401) {
+          invalidSession();
+          return;
+        }
+        if (response.ok && response.data?.status === 'success') {
+          const nextMode = Boolean(response.data.promoter_mode);
+          isPromoterMode.value = nextMode;
+          userProfile.value = { ...userProfile.value, promoter_mode: nextMode };
+          if (session.setPromoterMode) session.setPromoterMode(nextMode);
+          if (nextMode) {
+            showToast('已开启推手模式，可查看佣金并按需完成渠道备案');
+            syncAndQueryOrders(false);
+          } else {
+            closeAccountAuth();
+            orderGeneration += 1;
+            stopOrderPoll();
+            isSyncingOrders.value = false;
+            showToast('已切回买家模式：隐藏列表佣金且下单不要求备案');
+          }
+        } else {
+          showToast(response.data?.detail || response.data?.error_msg || '设置失败，请稍后重试');
+        }
+      } catch (_) {
+        if (!disposed && session.isCurrent(snapshot)) showToast('网络请求异常，请稍后重试');
+      } finally {
+        if (!disposed) isTogglingPromoterMode.value = false;
+      }
     };
     const handleCheckAndGetAuth = async (platform, checkOnly = false) => {
       if (disposed) return;
@@ -230,7 +285,7 @@
         const body = {
           text,
           platform: universalPlatform.value || 'auto',
-          uid: (isLoggedIn.value && uid.value) ? uid.value : null,
+          uid: (isLoggedIn.value && isPromoterMode.value && uid.value) ? uid.value : null,
         };
         const response = await api.post('/api/promote/universal', body, token ? { token } : {});
         if (disposed || generation !== universalGeneration) return;
@@ -264,13 +319,13 @@
       const res = universalResult.value;
       if (!res) return;
       const text = res.command_text || res.promotion_token || res.final_link || res.url;
-      if (text) copyText(text, '专属推广口令/文案已复制！');
+      if (text) copyText(text, '领券口令/文案已复制！');
     };
     const copyUniversalShortLink = () => {
       const res = universalResult.value;
       if (!res) return;
       const link = res.short_url || res.final_link || res.url;
-      if (link) copyText(link, '专属推广短链已复制！');
+      if (link) copyText(link, '领券短链已复制！');
     };
     const buyUniversalProduct = () => {
       const res = universalResult.value;
@@ -303,7 +358,8 @@
       if (el.src !== DEFAULT_ORDER_THUMB) el.src = DEFAULT_ORDER_THUMB;
     };
     return {
-      isLoggedIn, uid, userProfile, isRegisterMode, formPhone, formPassword, formNickname, formInviteCode,
+      isLoggedIn, uid, userProfile, isPromoterMode, isTogglingPromoterMode, togglePromoterMode, syncPromoterModeFromSession,
+      isRegisterMode, formPhone, formPassword, formNickname, formInviteCode,
       isSubmittingAuth, handleRegisterOrLogin, handleLogout, fetchUserInfo, shareSiteInvite,
       isAuthModalOpen, currentAuthInfo, isCheckingAuth, handleCheckAndGetAuth, handleRecheckAuth, closeAccountAuth, openAccountAuth,
       refreshAuthorization: recheck.refresh, resumePendingAuthorization, supportsPlatform, requiresAuthorization,

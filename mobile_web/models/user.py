@@ -24,3 +24,8 @@ class RegisterOrLoginDTO(BaseModel):
     nickname: Optional[str] = Field(None, max_length=20, description="用户昵称")
     invite_code: Optional[str] = Field(None, max_length=20, description="上级邀请码 (选填)")
     mode: Optional[str] = Field(None, pattern="^(login|register)$", description="操作意图: login 或 register (选填)")
+
+
+class PromoterModeDTO(BaseModel):
+    """推手模式显式切换参数校验"""
+    enabled: bool = Field(..., description="是否开启推手模式")

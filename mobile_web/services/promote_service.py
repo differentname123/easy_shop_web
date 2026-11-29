@@ -1020,7 +1020,7 @@ class PromoteService:
                 return {
                     "status": "error",
                     "error_code": "AMBIGUOUS_PLATFORM_TEXT",
-                    "error_msg": "未能从文本中识别出所属平台链接或口令；若您只有商品名称，请前往「首页」搜索，或粘贴完整的商品分享链接/口令",
+                    "error_msg": "未能从文本中识别出所属平台链接或口令；若您只有商品名称，请前往「今日捡漏」搜索，或粘贴完整的商品分享链接/口令",
                     "suggested_keyword": suggested_kw,
                 }
             detected_plat = signal_plat
@@ -1031,7 +1031,7 @@ class PromoteService:
             return {
                 "status": "error",
                 "error_code": "KEYWORD_NOT_LINK",
-                "error_msg": "您输入的是商品名称而非分享链接或口令，无法直接转链；请点击下方按钮去「首页」搜索该商品，或粘贴平台分享链接/口令",
+                "error_msg": "您输入的是商品名称而非分享链接或口令，无法直接查券；请点击下方按钮去「今日捡漏」搜索该商品，或粘贴平台分享链接/口令",
                 "suggested_keyword": suggested_kw or text[:60],
                 "suggested_platform": detected_plat,
             }

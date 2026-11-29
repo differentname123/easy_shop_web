@@ -388,7 +388,7 @@ body {
   flex-shrink: 0;
   background: linear-gradient(135deg, #ff5d2a 0%, #e02e24 100%);
   color: #fff;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   padding: 2px 5px;
   border-radius: 4px;
@@ -497,8 +497,8 @@ body {
 }
 
 .price-original {
-  font-size: 10px;
-  color: #9ca3af;
+  font-size: 11px;
+  color: #6b7280;
   text-decoration: line-through;
 }
 
@@ -517,10 +517,11 @@ body {
 
 .card-trust-pill {
   flex-shrink: 0;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
-  color: #6b7280;
+  color: #374151;
   background: #f3f4f6;
+  border: 1px solid #e5e7eb;
   padding: 2px 6px;
   border-radius: 4px;
   line-height: 1.2;
@@ -793,6 +794,75 @@ body {
   font-size: 12px;
   color: #1890ff;
   cursor: pointer;
+}
+
+/* 推手模式显式开关卡片 */
+.promoter-mode-card {
+  background: #fff;
+  border-radius: 12px;
+  margin: 12px;
+  padding: 13px 14px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+  border: 1px solid #f0f0f0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.promoter-mode-main {
+  flex: 1;
+  min-width: 0;
+}
+.promoter-mode-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.promoter-mode-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-main);
+}
+.promoter-mode-status {
+  font-size: 11px;
+  font-weight: 600;
+  color: #4b5563;
+  background: #f3f4f6;
+  padding: 2px 7px;
+  border-radius: 10px;
+}
+.promoter-mode-status.active {
+  color: #cf1322;
+  background: #fff1f0;
+  border: 1px solid #ffa39e;
+}
+.promoter-mode-desc {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-sub);
+  line-height: 1.45;
+}
+.promoter-toggle-btn {
+  flex-shrink: 0;
+  border-radius: 18px;
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--primary-color);
+  background: #fff;
+  color: var(--primary-color);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.promoter-toggle-btn.active {
+  background: #f5f5f5;
+  border-color: #d9d9d9;
+  color: #595959;
+}
+.promoter-toggle-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 /* 收益数据面板 */

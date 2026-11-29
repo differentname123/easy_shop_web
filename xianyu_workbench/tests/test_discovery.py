@@ -42,6 +42,7 @@ def _make_sample_deal_doc(
     reliability_score: int = 10,
     price_is_reliable=True,
     category_name: str = "面部精华油",
+    commission_amount: float = 3.0,
 ):
     return {
         "platform": "pdd",
@@ -52,6 +53,7 @@ def _make_sample_deal_doc(
         "brand": "瑷尔博士",
         "activity_price": outer_price,
         "price": outer_price,
+        "commission_amount": commission_amount,
         "updated_at": datetime.datetime(2026, 11, 12, 5, 0, 0, tzinfo=datetime.timezone.utc),
         "deal_info": {
             "is_deal_tip": True,
@@ -90,6 +92,7 @@ def _make_sample_official_doc(
     name: str,
     brand: str = "维达",
     activity_price: float = 19.9,
+    commission_amount: float = 3.0,
 ):
     return {
         "platform": "pdd",
@@ -100,6 +103,7 @@ def _make_sample_official_doc(
         "brand": brand,
         "activity_price": activity_price,
         "price": activity_price,
+        "commission_amount": commission_amount,
         "format_status": "success",
         "updated_at": datetime.datetime.now(datetime.timezone.utc),
         "format_info": {
@@ -1733,6 +1737,109 @@ def test_expired_and_off_promotion_candidates_skipped_in_memory_without_touching
     assert cands_next[0]["product_id"] == "deal_valid_coupon"
     assert batch_calls == [["deal_valid_coupon"]]
     sched._INVALID_CANDIDATE_SKIP_UNTIL.clear()
+
+
+def test_candidate_prefilter_brand_title_matching_ranking_and_safe_defaults():
+    """验证无品牌/低价(<¥5)/盲盒随机预过滤、类内品牌优先排序，以及浏览器/调度默认安全契约。"""
+    # 1) 品牌匹配兼容中英文混排、括号、斜杠与空格，同时不误伤旺旺->旺仔牛奶这类非前缀子品牌
+    assert sched._is_brand_in_title("MINISO名创优品", "miniso 宫廷保湿护手霜") is True
+    assert sched._is_brand_in_title("景田百岁山", "景田 百岁山 天然矿泉水") is True
+    assert sched._is_brand_in_title("多芬（Dove）", "多芬滋养润肤乳") is True
+    assert sched._is_brand_in_title("旺旺", "旺仔牛奶125ml*36盒") is False
+
+    # 2) 默认配置不变量：单次搜索充分利用 30 条回包，且调度入口显式传入 >= 单轮 H5 配额的上下文复用上限（避免第 10 件冷轮转触发 RGV587）
+    assert sched.MAX_XIANYU_SEARCH_ITEMS == 30
+    assert sched.LOOP_INTERVAL_HOURS == 0.25
+
+    pool_init_kwargs = []
+
+    class _RecordingPool:
+        def __init__(self, **kwargs):
+            pool_init_kwargs.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    fake_eval_col = MagicMock()
+    fake_eval_col.aggregate.return_value = []
+    fake_eval_col.find.return_value = []
+    fake_db = MagicMock()
+    fake_db.get_collection.return_value = fake_eval_col
+    cand_stub = _make_sample_candidate(1, with_keyword=True)
+
+    with patch.object(sched, "gen_db_object", return_value=fake_db), patch.object(
+        sched, "select_round_candidates_for_source", side_effect=[[cand_stub], []]
+    ), patch.object(sched, "XianyuRoundBrowserPool", _RecordingPool), patch.object(
+        sched,
+        "compare_candidate_with_xianyu",
+        return_value={
+            **cand_stub,
+            "final_winner": "no_comparable",
+            "comparison_result": {},
+            "xianyu_audit_trail": {},
+        },
+    ):
+        sched.run_discovery_cycle(enable_official=True, enable_deal_tip=False)
+
+    assert len(pool_init_kwargs) == 1
+    assert pool_init_kwargs[0]["max_h5_items_per_context"] >= sched.MAX_LIVE_H5_DETAILS_PER_ROUND
+
+    # 3) 预过滤淘汰 <¥5 / 无品牌 / 盲盒，且保留 旺旺->旺仔牛奶，同品类优先选中品牌匹配标题款
+
+    doc_low_price = _make_sample_official_doc(
+        product_id="p_low", category_name="抽纸", name="维达抽纸小包3.9元", brand="维达", activity_price=3.9
+    )
+    doc_no_brand = _make_sample_official_doc(
+        product_id="p_nobrand", category_name="抽纸", name="散装无名抽纸24包", brand="", activity_price=12.9
+    )
+    doc_no_brand["format_info"]["default"]["decision_keywords"] = []
+    doc_blindbox = _make_sample_official_doc(
+        product_id="p_blindbox", category_name="袜子", name="浪莎袜子盲盒款式随机5双", brand="浪莎", activity_price=15.9
+    )
+    doc_brand_missing_title = _make_sample_official_doc(
+        product_id="p_pant_white", category_name="裤子", name="糯米阔腿裤加绒款", brand="雅羊人", activity_price=15.9
+    )
+    doc_brand_in_title = _make_sample_official_doc(
+        product_id="p_pant_brand", category_name="裤子", name="拓路者户外软壳长裤", brand="Pioneer camp/拓路者", activity_price=190.0
+    )
+    doc_wangzai = _make_sample_official_doc(
+        product_id="p_wangzai", category_name="风味乳", name="旺仔牛奶125ml*36盒整箱", brand="旺旺", activity_price=56.5
+    )
+
+    fake_repo = MagicMock()
+    fake_repo._COST_PERFORMANCE_PROJECTION = {"name": 1}
+    fake_repo._boom_content_filter.return_value = {}
+    fake_cursor = MagicMock()
+    fake_cursor.sort.return_value = [
+        doc_low_price,
+        doc_no_brand,
+        doc_blindbox,
+        doc_brand_missing_title,
+        doc_brand_in_title,
+        doc_wangzai,
+    ]
+    fake_repo.col.find.return_value = fake_cursor
+
+    with patch.object(sched, "ProductRepository", return_value=fake_repo), patch.object(
+        sched,
+        "_batch_verify_live_activity_prices",
+        side_effect=lambda items, **_kw: {(sched.normalize_platform(p), str(pid)): fb for p, pid, _gs, fb in items},
+    ), patch.object(
+        sched, "_verify_live_activity_price", side_effect=lambda _p, _pid, _gs, fb, **_kw: fb
+    ):
+        cands = sched.select_round_candidates_for_source(
+            db=fake_db,
+            hours_window=72,
+            max_categories=20,
+            source_type=sched.SOURCE_TYPE_OFFICIAL,
+        )
+
+    picked_ids = {c["product_id"] for c in cands}
+    assert picked_ids == {"p_pant_brand", "p_wangzai"}
+
 
 
 

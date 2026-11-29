@@ -4,7 +4,7 @@
 """
 from typing import Optional
 from fastapi import APIRouter, Query, Depends, HTTPException, status
-from models.user import RegisterOrLoginDTO
+from models.user import PromoterModeDTO, RegisterOrLoginDTO
 from services.user_service import UserService
 from auth import get_current_uid
 
@@ -46,6 +46,19 @@ def get_user_info(
     res = user_service.get_user_info(uid=current_uid)
     if res.get("status") != "success":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=res.get("error_msg", "用户不存在"))
+    return res
+
+
+@router.post("/promoter_mode")
+def update_promoter_mode(
+    req: PromoterModeDTO,
+    current_uid: str = Depends(get_current_uid),
+):
+    """显式开启或关闭当前登录用户的推手模式。"""
+    res = user_service.set_promoter_mode(uid=current_uid, enabled=req.enabled)
+    if res.get("status") != "success":
+        code = status.HTTP_404_NOT_FOUND if res.get("error_msg") == "用户不存在" else status.HTTP_400_BAD_REQUEST
+        raise HTTPException(status_code=code, detail=res.get("error_msg", "设置失败"))
     return res
 
 

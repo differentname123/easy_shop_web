@@ -76,6 +76,7 @@ class UserService:
             is_new_user = bool(user_data.pop("_is_new_user", False))
             user_data["auth_token"] = auth_token
             user_data["phone"] = mask_phone(user_data.get("phone"))
+            user_data["promoter_mode"] = bool(user_data.get("promoter_mode", False))
             logger.info(
                 "【用户认证】操作[%s] 用户[%s] 手机[%s] 邀请码[%s] 结果[成功]",
                 "新用户注册" if is_new_user else "手机号登录",
@@ -110,7 +111,35 @@ class UserService:
         user_data = dict(user)
         user_data.pop("password_hash", None)
         user_data["phone"] = mask_phone(user_data.get("phone"))
+        user_data["promoter_mode"] = bool(user_data.get("promoter_mode", False))
         return {"status": "success", "user": user_data}
+
+    def is_promoter_mode_enabled(self, uid: str) -> bool:
+        """Fail-Closed 检查当前用户是否主动开启推手模式；未找到或未开启一律返回 False。"""
+        clean_uid = str(uid or "").strip()
+        if not clean_uid:
+            return False
+        try:
+            user = self.repo.get_user_by_uid(clean_uid)
+        except Exception as exc:
+            logger.warning("⚠️ 【推手模式校验异常】读取用户推手状态失败 | 用户[%s] 原因<%s>", clean_uid, format_exc_summary(exc))
+            return False
+        return bool(isinstance(user, dict) and user.get("promoter_mode") is True)
+
+    def set_promoter_mode(self, uid: str, enabled: bool) -> Dict[str, Any]:
+        """主动切换推手模式并持久化；返回最新布尔状态。"""
+        clean_uid = str(uid or "").strip()
+        if not clean_uid:
+            return {"status": "error", "error_msg": "uid 不能为空"}
+        try:
+            saved = self.repo.set_promoter_mode(clean_uid, bool(enabled))
+        except Exception as exc:
+            logger.error("❌ 【推手模式切换异常】更新用户推手模式失败 | 用户[%s] 异常<%s>", clean_uid, format_exc_summary(exc))
+            return {"status": "error", "error_msg": "保存设置失败，请稍后重试"}
+        if saved is None:
+            return {"status": "error", "error_msg": "用户不存在"}
+        logger.info("【推手模式】用户[%s] 切换状态[%s]", clean_uid, "开启" if saved else "关闭")
+        return {"status": "success", "promoter_mode": bool(saved)}
 
     def get_numeric_promotion_context(self, uid: str, platform: str, default_promoter_id) -> Dict[str, Any]:
         """读取或分配推手专属数字推广位ID；若推手账号异常则返回错误，由上层转链服务统一降级站长推广位保底。"""

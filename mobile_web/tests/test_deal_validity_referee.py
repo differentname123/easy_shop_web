@@ -428,3 +428,53 @@ def test_user_submit_outcome_records_official_snapshot():
     assert snap["coupon_amount"] == 10.0
     assert snap["has_coupon"] is True
     assert snap["coupon_end_ts"] == 1899999999
+
+
+def test_threshold_storewide_coupon_and_scheduler_product_service_builder():
+    from services.deal_validity_service import build_scheduler_product_service
+
+    now_ts = time.time()
+    # 复现真实案例 taobao:0v7DKOgI5MYXqWvrtG：折淘客记录 100 元店铺满减券 (> 原价 13 元)，
+    # TOP 详情接口返回单件直降实价 9.9 元 + 单件券 0.0 元时，不应误杀；真单件券或实价上涨 >5% 才应失效
+    thresh_snap = build_deal_official_snapshot(
+        official_price=9.9,
+        activity_price=9.9,
+        original_price=13.0,
+        coupon_amount=100.0,
+        has_coupon=True,
+        captured_at=now_ts,
+    )
+    doc_refreshed = {
+        "platform": "taobao",
+        "product_id": "TB_THRESH_1",
+        "price": 13.0,
+        "original_price": 13.0,
+        "activity_price": 9.9,
+        "coupon_amount": 0.0,
+        "has_coupon": False,
+        "deal_info": {"is_deal_tip": True, "official_snapshot": thresh_snap},
+    }
+    assert evaluate_deal_validity_against_snapshot(doc_refreshed, now_ts=now_ts) == (True, "valid")
+    assert evaluate_deal_validity_against_snapshot({**doc_refreshed, "activity_price": 11.0}, now_ts=now_ts) == (
+        False,
+        "price_increased",
+    )
+
+    single_snap = build_deal_official_snapshot(
+        official_price=9.9,
+        activity_price=9.9,
+        original_price=13.0,
+        coupon_amount=3.1,
+        has_coupon=True,
+        captured_at=now_ts,
+    )
+    assert evaluate_deal_validity_against_snapshot(
+        {**doc_refreshed, "deal_info": {"is_deal_tip": True, "official_snapshot": single_snap}},
+        now_ts=now_ts,
+    ) == (False, "coupon_disappeared")
+
+    db, repo = _make_repo()
+    ps_default = build_scheduler_product_service(repo, "products")
+    ps_custom = build_scheduler_product_service(repo, "products_staging")
+    assert ps_default.repo._db is db and ps_default.repo.COLLECTION_NAME == "products"
+    assert ps_custom.repo._db is db and ps_custom.repo.COLLECTION_NAME == "products_staging"

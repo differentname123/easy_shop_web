@@ -46,6 +46,7 @@ from services.deal_pipeline import (
     run_stage_pipeline_drain,
 )
 from services.deal_pool_cleaner import DealPoolCleaner
+from services.deal_validity_service import build_scheduler_product_service
 from services.deal_sources import (
     DEFAULT_CHANNEL_CONFIGS,
     DealChannelConfig,
@@ -205,10 +206,7 @@ def _run_scheduler_body(
     )
 
     def _lazy_product_service():
-        from repositories.product_repo import ProductRepository
-        from services.product_service import ProductService
-
-        return ProductService(repo=ProductRepository(collection_name=cfg["formal_collection"]))
+        return build_scheduler_product_service(repo, cfg["formal_collection"])
 
     runner = DealPipelineRunner(
         repo=repo,

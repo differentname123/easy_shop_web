@@ -332,7 +332,7 @@ class DealValidityReferee:
                     or (now_mono - self._last_refresh_mono) >= self.active_refresh_interval_seconds
                 )
             )
-            if should_refresh:
+            if should_refresh and self._resolve_product_service() is not None:
                 candidates = self.select_stale_priority_deals(now_utc=ref_now)
                 if candidates:
                     refreshed_count = self.refresh_official_states(candidates, stop_event=stop_event)
@@ -365,3 +365,19 @@ class DealValidityReferee:
             "dead_coupon_count": len(dead_keys),
             "expired_count": expired_count,
         }
+
+
+def build_scheduler_product_service(repo: Any, formal_collection_name: str):
+    """为好价有效性裁判构建复用仓储数据库连接与正式表名的 ProductService。"""
+    from repositories.product_repo import ProductRepository
+    from services.product_service import ProductService
+
+    target_col = str(formal_collection_name or ProductRepository.COLLECTION_NAME).strip()
+    if target_col == ProductRepository.COLLECTION_NAME:
+        prod_repo = ProductRepository(db_instance=repo.db)
+    else:
+        class _CustomFormalProductRepository(ProductRepository):
+            COLLECTION_NAME = target_col
+
+        prod_repo = _CustomFormalProductRepository(db_instance=repo.db)
+    return ProductService(product_repo=prod_repo)

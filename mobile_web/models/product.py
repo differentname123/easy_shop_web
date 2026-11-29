@@ -264,7 +264,7 @@ def enrich_product_summary_value(item: Dict[str, Any]) -> Dict[str, Any]:
     if clean_hl:
         if coupon >= 5.0 and "券" not in clean_hl:
             clean_hl = f"{clean_hl} · 券减¥{_fmt_card_amount(coupon)}"
-        highlight_badge = "线报" if is_deal_tip else ("隐藏券" if coupon >= 5.0 else "单价省")
+        highlight_badge = "内部漏" if is_deal_tip else ("隐藏券" if coupon >= 5.0 else "单价省")
     elif price > 0 and compare_price > price:
         saved = round(compare_price - price, 2)
         ratio_disc = price / compare_price

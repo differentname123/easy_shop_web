@@ -56,10 +56,10 @@
     const startSmartLoading = (title, slogans) => {
       stopSmartLoading();
       const list = slogans && slogans.length ? slogans : [
-        '正在请求平台商品信息...',
-        '正在获取价格与优惠信息...',
-        '正在等待平台响应...',
-        '商品信息以平台展示为准...',
+        '正在直连官方查询隐藏券与当前库存...',
+        '正在核对券后到手价与限购门槛...',
+        '正在生成直达官方平台的领券通道...',
+        '实际优惠与付款金额请以官方结算页为准...',
       ];
       let index = 0;
       smartLoading.value = {

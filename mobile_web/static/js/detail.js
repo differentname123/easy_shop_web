@@ -7,6 +7,7 @@
     const carouselRef = ref(null);
     const currentImgIndex = ref(0);
     const isLoggedIn = ref(false);
+    const isPromoterMode = ref(session.promoterMode ? session.promoterMode() : false);
     const uid = ref('');
     const myInviteCode = ref('');
     const isDeepLoading = ref(true);
@@ -21,7 +22,7 @@
       if (!global.document) return;
       if (goods.value && goods.value.name && !isOffPromotion.value) {
         const shortName = String(goods.value.name).trim().slice(0, 28);
-        global.document.title = `【好价 ¥${shop.formatMoney(goods.value.price)}】${shortName} - 内部捡漏`;
+        global.document.title = `【内部捡漏 ¥${shop.formatMoney(goods.value.price)}】${shortName} - 内部捡漏`;
       } else {
         global.document.title = '商品详情 - 内部捡漏';
       }
@@ -34,7 +35,7 @@
       if (!commandModal.value.text) return;
       browser.copyText(
         commandModal.value.text,
-        commandModal.value.wechatGuide ? `口令已复制，请打开${platformName.value} App 领券下单` : `推广口令与链接已复制，可前往${platformName.value}使用`,
+        commandModal.value.wechatGuide ? `口令已复制，请打开${platformName.value} App 领券下单` : `领券口令与链接已复制，可前往${platformName.value}领券下单`,
       );
     };
     let requestedCode = '';
@@ -61,7 +62,7 @@
     const platformName = computed(() => goods.value?.platform_name || goods.value?.platform || '平台');
     const canUse = info => !disposed && info && promotionSessions.has(info) && session.isCurrent(promotionSessions.get(info));
     const invalidateSession = () => {
-      session.clear(); verifiedSession = null; identityRestore = null; uid.value = ''; myInviteCode.value = ''; isLoggedIn.value = false;
+      session.clear(); verifiedSession = null; identityRestore = null; uid.value = ''; myInviteCode.value = ''; isLoggedIn.value = false; isPromoterMode.value = false;
       closeCommandModal(); closeAuthModal(); browser.showToast('登录凭证已过期，请重新登录');
     };
     const brokenProductImages = ref({});
@@ -263,7 +264,7 @@
     };
     const copyDealCopywriting = () => {
       const text = dealTip.value?.original_copywriting;
-      if (typeof text === 'string' && text.trim()) browser.copyText(text.trim(), '线报话术已复制');
+      if (typeof text === 'string' && text.trim()) browser.copyText(text.trim(), '爆料说明已复制');
     };
     const redeemDealAuxCoupon = async item => {
       const couponCode = String(item?.coupon_code || '').trim();
@@ -627,11 +628,13 @@
           uid.value = result.user.uid;
           myInviteCode.value = result.user.invite_code || '';
           isLoggedIn.value = true;
+          isPromoterMode.value = Boolean(result.user.promoter_mode);
         } else if (!result.stale) {
           verifiedSession = null;
           uid.value = '';
           myInviteCode.value = '';
           isLoggedIn.value = false;
+          isPromoterMode.value = false;
           if (result.missing) session.clear();
           identitySnapshot = session.capture();
           if (result.unavailable) identityRestore = null;
@@ -705,7 +708,7 @@
             browser.showToast(detailErrorMsg.value);
           } else if (data?.error_code === 'missing_product_identity' || data?.error_code === 'INVALID_ARGUMENT' || status === 400 || status === 422) {
             isOffPromotion.value = true;
-            if (!detailErrorMsg.value) detailErrorMsg.value = '商品编号无效，请返回好价页挑选';
+            if (!detailErrorMsg.value) detailErrorMsg.value = '商品编号无效，请返回今日捡漏挑选';
           }
           detailError.value = true;
         }
@@ -726,17 +729,17 @@
       const product = { ...goods.value, item_code: shop.itemCode(goods.value) || requestedCode };
       const snapshot = session.capture();
       // A token removed or changed in another tab must not retain the old UID.
-      const accountUid = isLoggedIn.value && verifiedSession && session.isCurrent(verifiedSession) ? uid.value : '';
+      const accountUid = isLoggedIn.value && isPromoterMode.value && verifiedSession && session.isCurrent(verifiedSession) ? uid.value : '';
       const payload = shop.promotionPayload(product, accountUid);
       // Merge only in-flight requests with the same complete payload and session.
       // Completed links and command text must be refreshed on the next action.
       const key = JSON.stringify([payload, snapshot.token]);
       if (pendingConversion && pendingConversion.key === key && session.isCurrent(pendingConversion.session)) return pendingConversion.promise;
       const generation = ++conversionGeneration;
-      browser.startSmartLoading(title || '正在生成商品推广口令与链接...', [
-        `正在请求${platformName.value}商品推广链接...`,
-        '正在等待口令与链接返回...',
-        '生成后可复制口令或打开商品链接...', `优惠与付款金额请以${platformName.value}展示为准...`,
+      browser.startSmartLoading(title || '正在获取内部领券口令与链接...', [
+        `正在向${platformName.value}申请隐藏券与下单链接...`,
+        '正在核对当前券额与到手价...',
+        '生成后可复制口令或直达官方页面...', `最终到手价与优惠请以${platformName.value}结算页为准...`,
       ]);
       const promise = (async () => {
         try {
@@ -778,7 +781,19 @@
           browser.showToast(`${data.platform_name || platformName.value}授权已确认，请重新生成专属链接`);
         }
       }, onError: () => { if (!disposed) browser.showToast('授权复查失败，请点击重新校验'); } });
-    const refreshAuthorization = () => { if (!disposed && !global.document.hidden) return recheck.refresh(); };
+    const syncPromoterModeFromSession = () => {
+      if (!isLoggedIn.value || !session.promoterMode) {
+        isPromoterMode.value = false;
+        return;
+      }
+      isPromoterMode.value = session.promoterMode();
+    };
+    const refreshAuthorization = () => {
+      if (!disposed && !global.document.hidden) {
+        syncPromoterModeFromSession();
+        return recheck.refresh();
+      }
+    };
     const showAuthorization = (info, action) => {
       if (!canUse(info)) return;
       recheck.stop();
@@ -806,7 +821,7 @@
         return;
       }
       if (content) {
-        browser.copyText(content, `已复制推广信息，正在前往${platformName.value}领券...`);
+        browser.copyText(content, `口令已复制，正在前往${platformName.value}领券...`);
       }
       browser.jumpToLink(info, '', () => canUse(info));
     };
@@ -819,7 +834,7 @@
           text: content,
           wechatGuide: false,
         };
-        browser.copyText(content, successTip || `推广口令与链接已复制，可前往${platformName.value}使用`);
+        browser.copyText(content, successTip || `领券口令与链接已复制，可前往${platformName.value}领券下单`);
       }
       else browser.showToast('暂无有效口令');
     };
@@ -835,7 +850,7 @@
     };
     const handleCopyPromoteLink = async () => {
       if (!canOperateDetail.value) return;
-      const info = await handleGenerateLink(`正在生成${platformName.value}推广口令与链接...`);
+      const info = await handleGenerateLink(`正在获取${platformName.value}领券口令与链接...`);
       if (disposed || !info) return;
       if (info.need_auth) {
         showAuthorization(info, 'copy');
@@ -886,8 +901,9 @@
         isDeepLoading.value = false;
         detailError.value = true;
         isOffPromotion.value = true;
-        detailErrorMsg.value = '缺少商品参数，请返回好价页挑选';
+        detailErrorMsg.value = '缺少商品参数，请返回今日捡漏挑选';
         syncDocumentTitle();
+        global.addEventListener('pageshow', refreshAuthorization);
         global.addEventListener('focus', refreshAuthorization);
         global.document.addEventListener('visibilitychange', refreshAuthorization);
         await restoreIdentity();
@@ -907,6 +923,7 @@
         '正在请求商品信息...', '正在加载商品图片与优惠...',
         '正在获取价格与优惠券信息...', '商品信息以平台展示为准...',
       ]);
+      global.addEventListener('pageshow', refreshAuthorization);
       global.addEventListener('focus', refreshAuthorization);
       global.document.addEventListener('visibilitychange', refreshAuthorization);
       const identity = restoreIdentity();
@@ -928,6 +945,7 @@
       closeImagePreview();
       closeCommandModal();
       closeAuthModal();
+      global.removeEventListener('pageshow', refreshAuthorization);
       global.removeEventListener('focus', refreshAuthorization);
       global.document.removeEventListener('visibilitychange', refreshAuthorization);
       detailGeneration += 1;
@@ -935,7 +953,7 @@
       browser.dispose();
     };
     return {
-      ...browser, goods, carouselRef, currentImgIndex, carouselList, detailGalleryList, hasNoAvailableImages, onProductImageError, isLoggedIn, uid,
+      ...browser, goods, carouselRef, currentImgIndex, carouselList, detailGalleryList, hasNoAvailableImages, onProductImageError, isLoggedIn, isPromoterMode, uid,
       dealTip, isExpiredDealTip, isExpiredDealExpanded, isDealBodyVisible, hasDealGuide, dealShareImages, previewImageUrl, previewTrackRef, previewIndex, previewImages, isCopywritingExpanded, isLongCopywriting,
       onDealImageError, openImagePreview, closeImagePreview, onPreviewScroll, toggleCopywritingExpand, toggleExpiredDealExpand,
       copyDealTutorial, copyDealCopywriting, copyDealAuxItem, openDealAuxItem,

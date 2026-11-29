@@ -1,6 +1,7 @@
 """平台共用边界回归：配置、可信渠道身份、推广凭证与HTTP鉴权。"""
 import json
 import time
+from copy import deepcopy
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -204,6 +205,7 @@ def test_personal_conversion_requires_token_and_rejects_forged_uid(monkeypatch):
     from public_boundary import encode_item_code
     convert = MagicMock(return_value={"status": "success", "final_link": "https://example.com"})
     monkeypatch.setattr(promote_api, "promote_service", SimpleNamespace(convert_link=convert))
+    monkeypatch.setattr(promote_api.user_service, "is_promoter_mode_enabled", lambda _uid: True)
     client = TestClient(app)
     payload = {"item_code": encode_item_code("pdd", "123"), "uid": UID}
     assert client.post("/api/promote/convert", json=payload).status_code == 403
@@ -213,9 +215,121 @@ def test_personal_conversion_requires_token_and_rejects_forged_uid(monkeypatch):
     assert convert.call_args.kwargs["uid"] == UID
     payload["uid"] = "u_deadbeef"
     assert client.post("/api/promote/convert", json=payload, headers={"Authorization": f"Bearer {token}"}).status_code == 403
+    # 未显式传本人 uid（买家模式）或未开启推手模式时，服务端统一降为公共通道（uid=None）
+    assert client.post("/api/promote/convert", json={"item_code": encode_item_code("pdd", "123")}, headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    assert convert.call_args.kwargs["uid"] is None
+    monkeypatch.setattr(promote_api.user_service, "is_promoter_mode_enabled", lambda _uid: False)
+    assert client.post("/api/promote/convert", json={"item_code": encode_item_code("pdd", "123"), "uid": UID}, headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    assert convert.call_args.kwargs["uid"] is None
     payload["uid"] = None
     assert client.post("/api/promote/convert", json=payload).status_code == 200
     assert convert.call_args.kwargs["uid"] is None
+
+
+def test_promoter_mode_opt_in_gates_auth_and_attribution(monkeypatch):
+    from fastapi import FastAPI
+    from api import promote as promote_api
+    from api import user as user_api
+    from cache import PROMOTION_CACHE
+    from public_boundary import encode_item_code
+    from services.user_service import UserService
+
+    PROMOTION_CACHE.clear()
+
+    profiles = {
+        UID: {
+            "uid": UID,
+            "phone": "13800138000",
+            "nickname": "买家测试",
+            "invite_code": "INV_TEST",
+            "auth_status": {"taobao": {"is_authorized": False, "bind": 0}},
+        }
+    }
+
+    class MemUserRepo:
+        def get_user_by_uid(self, uid):
+            return deepcopy(profiles.get(uid))
+
+        def set_promoter_mode(self, uid, enabled):
+            if uid not in profiles:
+                return None
+            profiles[uid]["promoter_mode"] = bool(enabled)
+            return bool(enabled)
+
+    mem_user_svc = UserService(user_repo=MemUserRepo(), order_repo=MagicMock())
+    monkeypatch.setattr(user_api, "user_service", mem_user_svc)
+    monkeypatch.setattr(promote_api, "user_service", mem_user_svc)
+
+    adapter = ChannelAdapter()
+    adapter.platform_code = "taobao"
+    adapter.platform_name = "淘宝"
+    adapter.capabilities = {"detail": True, "promotion": True}
+    adapter.requires_numeric_promoter_id = False
+    adapter.check_authority.return_value = {"status": "success", "is_authorized": False, "bind": 0}
+    adapter.convert_promotion_url.return_value = {
+        "status": "success", "final_link": "https://s.click.taobao.com/public",
+        "promotion_token": "￥PUB￥", "attribution_status": "anonymous", "need_auth": False,
+    }
+    adapter.resolve_and_convert_universal = MagicMock(return_value={
+        "status": "success", "resolution_kind": "product",
+        "final_link": "https://s.click.taobao.com/public",
+        "short_url": "https://s.click.taobao.com/public",
+        "promotion_token": "￥PUB￥",
+        "goods_id": "101", "goods_sign": "101", "title": "测试商品", "price": 9.9, "coupon_amount": 0,
+    })
+    products = MagicMock()
+    products.get_product_identity.return_value = None
+    products.get_promotion_link_cache.return_value = None
+    promo_svc = PromoteService(products, user_service=mem_user_svc)
+    monkeypatch.setattr(promote_api, "promote_service", promo_svc)
+    monkeypatch.setattr("services.promote_service.get_adapter", lambda _p: adapter)
+    monkeypatch.setattr("services.user_service.get_adapter", lambda _p: adapter)
+
+    app = FastAPI()
+    app.include_router(user_api.router)
+    app.include_router(promote_api.router)
+    headers = {"Authorization": f"Bearer {create_access_token(UID)}"}
+    item_code = encode_item_code("taobao", "101")
+
+    with TestClient(app) as client:
+        # 1. 未开启推手模式：/api/user/info 返回 false；未登录调切换接口报 401
+        info0 = client.get("/api/user/info", headers=headers)
+        assert info0.status_code == 200 and info0.json()["user"]["promoter_mode"] is False
+        assert client.post("/api/user/promoter_mode", json={"enabled": True}).status_code == 401
+
+        # 2. 买家模式下淘宝未备案用户下单与万能转链均不触发 need_auth
+        conv_buyer = client.post("/api/promote/convert", headers=headers, json={"item_code": item_code, "uid": UID}).json()
+        assert conv_buyer["status"] == "success" and not conv_buyer.get("need_auth")
+        uni_buyer = client.post("/api/promote/universal", headers=headers, json={"text": "https://m.tb.cn/h.demo1", "platform": "taobao", "uid": UID}).json()
+        assert uni_buyer["status"] == "success" and not uni_buyer.get("need_auth")
+
+        # 3. 主动开启推手模式并持久化
+        enable_res = client.post("/api/user/promoter_mode", headers=headers, json={"enabled": True})
+        assert enable_res.status_code == 200 and enable_res.json()["promoter_mode"] is True
+        assert client.get("/api/user/info", headers=headers).json()["user"]["promoter_mode"] is True
+
+        # 4. 推手模式下未备案淘宝请求触发 need_auth=True 引导备案
+        conv_promo = client.post("/api/promote/convert", headers=headers, json={"item_code": item_code, "uid": UID}).json()
+        assert conv_promo["status"] == "success" and conv_promo["need_auth"] is True and conv_promo["auth_platform"] == "taobao"
+        uni_promo = client.post("/api/promote/universal", headers=headers, json={"text": "https://m.tb.cn/h.demo1", "platform": "taobao", "uid": UID}).json()
+        assert uni_promo["status"] == "success" and uni_promo["need_auth"] is True and uni_promo["auth_platform"] == "taobao"
+
+        # 5. 切回关闭推手模式后，再次转链立即免备案
+        disable_res = client.post("/api/user/promoter_mode", headers=headers, json={"enabled": False})
+        assert disable_res.status_code == 200 and disable_res.json()["promoter_mode"] is False
+        conv_back = client.post("/api/promote/convert", headers=headers, json={"item_code": item_code, "uid": UID}).json()
+        assert conv_back["status"] == "success" and not conv_back.get("need_auth")
+
+    # 6. 验证 UserRepository 新用户默认 promoter_mode=False 及原子持久化开关
+    db = MagicMock()
+    col = db.get_collection.return_value
+    col.find_one.return_value = None
+    col.update_one.return_value = SimpleNamespace(modified_count=1, matched_count=1)
+    repo = UserRepository(db_instance=db)
+    new_user = repo.register_or_login("13900139000", "secret123")
+    assert new_user["promoter_mode"] is False
+    assert repo.set_promoter_mode(new_user["uid"], True) is True
+    assert col.update_one.call_args.args[1]["$set"]["promoter_mode"] is True
 
 
 @pytest.mark.parametrize("disabled", [True, False])

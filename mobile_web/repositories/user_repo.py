@@ -215,6 +215,7 @@ class UserRepository(BaseRepository):
             "created_at": now,
             "last_login_at": now,
             "last_active_at": now,
+            "promoter_mode": False,
             "reliability_score": DEFAULT_RELIABLE_SCORE,
             "auth_status": {
                 "pdd": {"is_authorized": False, "bind": 0, "updated_at": None},
@@ -310,6 +311,21 @@ class UserRepository(BaseRepository):
             {"$set": update_fields}
         )
         return res.modified_count > 0 or res.matched_count > 0
+
+    def set_promoter_mode(self, uid: str, enabled: bool) -> Optional[bool]:
+        """显式更新用户推手模式状态；默认保守关闭，仅本人可开启。"""
+        clean_uid = str(uid or "").strip()
+        if not clean_uid:
+            return None
+        now = datetime.now(timezone.utc)
+        target = bool(enabled)
+        res = self.col.update_one(
+            {"uid": clean_uid},
+            {"$set": {"promoter_mode": target, "last_active_at": now}},
+        )
+        if res.matched_count <= 0:
+            return None
+        return target
 
     @staticmethod
     def _format_group_help_guard(user: Dict[str, Any]) -> Dict[str, Any]:

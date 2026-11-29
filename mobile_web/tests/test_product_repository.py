@@ -2379,7 +2379,7 @@ class TestProductRepository(unittest.TestCase):
         by_id = {d["product_id"]: d for d in res["data"]}
 
         self.assertEqual(by_id["CARD_UNIT_CPN"]["deal_highlight"], "0.67元/包 · 券减¥5")
-        self.assertEqual(by_id["CARD_UNIT_CPN"]["highlight_badge"], "线报")
+        self.assertEqual(by_id["CARD_UNIT_CPN"]["highlight_badge"], "内部漏")
         self.assertEqual(by_id["CARD_UNIT_CPN"]["compare_price"], 18.0)
         self.assertEqual(by_id["CARD_UNIT_CPN"]["price_label"], "券后")
         self.assertEqual(by_id["CARD_UNIT_CPN"]["trust_note"], "已售 54.8万+")

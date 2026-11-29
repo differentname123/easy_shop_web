@@ -144,7 +144,7 @@
         walletRestore = account.fetchUserInfo().then(restored => {
           if (initialized && restored) {
             account.resumePendingAuthorization();
-            if (currentTab.value === 'user') return account.syncAndQueryOrders(false);
+            if (currentTab.value === 'user' && account.isPromoterMode.value) return account.syncAndQueryOrders(false);
           }
         }).finally(() => { walletRestore = null; });
         return walletRestore;
@@ -273,7 +273,12 @@
           if (sentinel) bottomObserver.observe(sentinel);
         }, 300);
       };
-      const refreshAuthorization = () => { if (!global.document.hidden) account.refreshAuthorization(); };
+      const refreshAuthorization = () => {
+        if (!global.document.hidden) {
+          account.syncPromoterModeFromSession?.();
+          account.refreshAuthorization();
+        }
+      };
       const handlePageShow = () => {
         feeds.syncGoodsPatches();
         refreshAuthorization();
@@ -299,7 +304,7 @@
           account.initializeOrderPlatform(params.get('platform'));
           initialized = true;
           account.resumePendingAuthorization();
-          if (currentTab.value === 'user' && account.isLoggedIn.value) {
+          if (currentTab.value === 'user' && account.isLoggedIn.value && account.isPromoterMode.value) {
             account.syncAndQueryOrders(false);
           }
         })();

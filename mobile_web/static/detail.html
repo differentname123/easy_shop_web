@@ -13,9 +13,9 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261129-2">
-  <script src="/static/js/vue.global.prod.js?v=ux-20261129-2"></script>
-  <link rel="stylesheet" href="/static/css/detail.css?v=ux-20261129-2">
+  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261130-2">
+  <script src="/static/js/vue.global.prod.js?v=ux-20261130-2"></script>
+  <link rel="stylesheet" href="/static/css/detail.css?v=ux-20261130-2">
 </head>
 <body>
 <div id="app" class="detail-container" v-cloak>
@@ -76,7 +76,7 @@
       <span class="val">{{ formatMoney(goods.price) }}</span>
       <span class="orig" v-if="goods.original_price && goods.original_price > goods.price">¥{{ formatMoney(goods.original_price) }}</span>
       <span class="coupon-pill-detail" v-if="goods.coupon_amount > 0">券减 ¥{{ formatMoney(goods.coupon_amount) }}</span>
-      <span class="commission-pill-detail" v-if="isLoggedIn && Number(goods.commission_amount) > 0" role="button" tabindex="0" @click="openCommissionHelp" title="点击查看佣金结算与常见问题">佣金 ¥{{ formatMoney(goods.commission_amount) }} <span class="commission-help-q">?</span></span>
+      <span class="commission-pill-detail" v-if="isLoggedIn && isPromoterMode && Number(goods.commission_amount) > 0" role="button" tabindex="0" @click="openCommissionHelp" title="点击查看佣金结算与常见问题">佣金 ¥{{ formatMoney(goods.commission_amount) }} <span class="commission-help-q">?</span></span>
       <span class="plat-badge" :class="goods.platform" style="position:static;margin-left:auto;font-size:10px">
         {{ platformName }}
       </span>
@@ -90,7 +90,10 @@
     </div>
 
     <div class="price-feedback-bar" v-if="!dealTip && canOperateDetail">
-      <span class="price-feedback-label">这个价格能买到吗？</span>
+      <div class="price-feedback-meta">
+        <span class="price-feedback-label">这个价格能买到吗？</span>
+        <span class="price-feedback-hint">点「买不到」立即撤下核查，共同守住真低价</span>
+      </div>
       <div class="price-feedback-actions">
         <button type="button" class="price-feedback-btn" :class="{ active: priceFeedbackChoice === 'buyable', muted: priceFeedbackChoice === 'unbuyable' }" @click="submitPriceFeedback('buyable')">👍 能买到</button>
         <button type="button" class="price-feedback-btn" :class="{ active: priceFeedbackChoice === 'unbuyable', muted: priceFeedbackChoice === 'buyable' }" @click="submitPriceFeedback('unbuyable')">👎 买不到</button>
@@ -107,11 +110,11 @@
     </div>
   </div>
 
-  <!-- ==================== 线报好价卡片（有线报信息时统一展示，无则完全不渲染） ==================== -->
+  <!-- ==================== 内部捡漏攻略卡片（有爆料攻略时统一展示，无则完全不渲染） ==================== -->
   <div class="detail-card-section deal-tip-card" v-if="dealTip" :class="{ expired: isExpiredDealTip }">
     <div class="deal-tip-header">
       <span class="deal-tip-badge">
-        {{ isExpiredDealTip ? '🕒 历史好价' : '🔥 线报好价' }}
+        {{ isExpiredDealTip ? '🕒 历史好价' : '🔥 内部捡漏攻略' }}
       </span>
       <div class="deal-tip-header-right">
         <span class="deal-tip-time" v-if="dealTip.publish_time">{{ dealTip.publish_time }} 爆料</span>
@@ -133,7 +136,7 @@
     <div class="deal-price-box" v-if="(dealTip.deal_price !== null && dealTip.deal_price !== undefined) || dealTip.card_highlight">
       <div class="deal-price-row">
         <template v-if="dealTip.deal_price !== null && dealTip.deal_price !== undefined">
-          <span class="deal-price-lbl">线报参考价</span>
+          <span class="deal-price-lbl">爆料参考价</span>
           <span class="deal-price-yen">¥</span>
           <span class="deal-price-num">{{ formatMoney(dealTip.deal_price) }}</span>
         </template>
@@ -167,10 +170,10 @@
     <div class="deal-sub-block" v-if="dealTip.original_copywriting">
       <div class="deal-sub-header">
         <button type="button" class="deal-collapse-trigger" v-if="hasDealGuide" @click="toggleCopywritingExpand">
-          <span>💬 线报原文</span>
+          <span>💬 原始爆料说明</span>
           <span class="deal-collapse-arrow">{{ isCopywritingExpanded ? '收起 ▲' : '展开 ▼' }}</span>
         </button>
-        <span v-else>💬 线报原文</span>
+        <span v-else>💬 原始爆料说明</span>
         <button class="deal-copy-btn" @click="copyDealCopywriting">复制话术</button>
       </div>
       <template v-if="isCopywritingExpanded || !hasDealGuide">
@@ -191,7 +194,7 @@
           class="deal-share-thumb"
           referrerpolicy="no-referrer"
           loading="lazy"
-          alt="线报参考图"
+          alt="爆料实拍图"
           @error="onDealImageError(imgUrl)"
           @click="openImagePreview(imgUrl)"
         />
@@ -199,7 +202,10 @@
     </div>
 
     <div class="price-feedback-bar" v-if="canOperateDetail">
-      <span class="price-feedback-label">这个价格能买到吗？</span>
+      <div class="price-feedback-meta">
+        <span class="price-feedback-label">这个价格能买到吗？</span>
+        <span class="price-feedback-hint">点「买不到」立即撤下核查，共同守住真低价</span>
+      </div>
       <div class="price-feedback-actions">
         <button type="button" class="price-feedback-btn" :class="{ active: priceFeedbackChoice === 'buyable', muted: priceFeedbackChoice === 'unbuyable' }" @click="submitPriceFeedback('buyable')">👍 能买到</button>
         <button type="button" class="price-feedback-btn" :class="{ active: priceFeedbackChoice === 'unbuyable', muted: priceFeedbackChoice === 'buyable' }" @click="submitPriceFeedback('unbuyable')">👎 买不到</button>
@@ -215,7 +221,7 @@
       <button type="button" class="detail-submit-pill">✍️ 爆料赚佣 ›</button>
     </div>
 
-    <div class="deal-tip-footnote">提示：线报优惠有较强时效性，领券或凑单后实际付款金额请以平台结算页为准。</div>
+    <div class="deal-tip-footnote">提示：内部隐藏券和低价随时可能领完失效，最终券后价与付款金额请以平台结算页为准。</div>
     </div>
   </div>
 
@@ -239,7 +245,7 @@
       <div class="standalone-error-actions">
         <button type="button" class="retry-btn-inline" v-if="!isOffPromotion" @click="retryLoadDeepDetail">重新加载 ↻</button>
         <button type="button" class="retry-btn-inline" @click="goBack">返回上一页</button>
-        <button type="button" class="standalone-home-btn" @click="goHome">去好价页逛逛 ›</button>
+        <button type="button" class="standalone-home-btn" @click="goHome">去今日捡漏逛逛 ›</button>
       </div>
     </div>
   </div>
@@ -319,7 +325,7 @@
   <div class="modal-backdrop" v-if="commandModal?.visible" @click.self="closeCommandModal">
     <div class="sheet-dialog">
       <div class="sheet-header">
-        <span>{{ commandModal.wechatGuide ? ('📱 微信内请复制口令打开 ' + platformName + ' App') : ('📋 ' + platformName + '推广口令与链接已生成') }}</span>
+        <span>{{ commandModal.wechatGuide ? ('📱 微信内请复制口令打开 ' + platformName + ' App') : ('📋 ' + platformName + '领券口令与链接已生成') }}</span>
         <button class="sheet-close" @click="closeCommandModal">×</button>
       </div>
       <div class="sheet-scroll-body" style="padding: 10px 0 18px;">
@@ -343,7 +349,7 @@
     <button type="button" class="deal-lightbox-close" @click="closeImagePreview" aria-label="关闭预览">×</button>
     <div class="deal-lightbox-track" ref="previewTrackRef" @scroll="onPreviewScroll">
       <div class="deal-lightbox-slide" v-for="(imgUrl, pIdx) in previewImages" :key="'pv_' + pIdx" @click="closeImagePreview">
-        <img :src="imgUrl" referrerpolicy="no-referrer" alt="线报参考图预览" />
+        <img :src="imgUrl" referrerpolicy="no-referrer" alt="爆料实拍图预览" />
       </div>
     </div>
     <span class="deal-lightbox-counter" v-if="previewImages.length > 1">{{ previewIndex + 1 }} / {{ previewImages.length }}</span>
@@ -397,10 +403,10 @@
 
 </div>
 
-<script src="/static/js/api.js?v=ux-20261129-2"></script>
-<script src="/static/js/session.js?v=ux-20261129-2"></script>
-<script src="/static/js/format.js?v=ux-20261129-2"></script>
-<script src="/static/js/browser.js?v=ux-20261129-2"></script>
-<script src="/static/js/detail.js?v=ux-20261129-2"></script>
+<script src="/static/js/api.js?v=ux-20261130-2"></script>
+<script src="/static/js/session.js?v=ux-20261130-2"></script>
+<script src="/static/js/format.js?v=ux-20261130-2"></script>
+<script src="/static/js/browser.js?v=ux-20261130-2"></script>
+<script src="/static/js/detail.js?v=ux-20261130-2"></script>
 </body>
 </html>
