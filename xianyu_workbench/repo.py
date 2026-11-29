@@ -710,6 +710,37 @@ class WorkbenchRepository:
             if isinstance(d, dict)
         ]
 
+    def batch_get_online_posts_by_listing_ids(
+        self,
+        owner: str,
+        listing_ids: Sequence[str],
+        *,
+        channel: str = "xianyu",
+    ) -> Dict[str, Dict[str, Any]]:
+        """按 listing_id 批量查询当前在售帖子（取最新一条），供商品库与编辑页共享统一在线状态真源。"""
+        self.ensure_indexes()
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "xianyu").strip().lower()
+        clean_ids = list(dict.fromkeys(str(x or "").strip() for x in listing_ids if str(x or "").strip()))
+        if not clean_owner or not clean_ch or not clean_ids:
+            return {}
+        out: Dict[str, Dict[str, Any]] = {}
+        for doc in self.posts_col.find(
+            {
+                "owner": clean_owner,
+                "channel": clean_ch,
+                "status": "online",
+                "listing_id": {"$in": clean_ids},
+            },
+            {"_id": 0},
+        ).sort([("updated_at", -1)]):
+            if not isinstance(doc, dict):
+                continue
+            lid = str(doc.get("listing_id") or "").strip()
+            if lid and lid not in out:
+                out[lid] = dict(doc)
+        return out
+
     def upsert_post(
         self,
         owner: str,
@@ -942,6 +973,40 @@ class WorkbenchRepository:
             },
         )
         return int(getattr(res, "matched_count", 0) or 0) > 0
+
+    def clear_republish_alerts_for_listing(
+        self,
+        owner: str,
+        channel: str,
+        listing_id: str,
+        *,
+        reason: str = "已关闭自动补架",
+    ) -> int:
+        """关闭某商品自动补架开关后，同步清理其遗留已售帖的受阻/失败提醒。"""
+        self.ensure_indexes()
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "").strip().lower()
+        clean_lid = str(listing_id or "").strip()
+        if not (clean_owner and clean_ch and clean_lid):
+            return 0
+        res = self.posts_col.update_many(
+            {
+                "owner": clean_owner,
+                "channel": clean_ch,
+                "listing_id": clean_lid,
+                "status": "sold",
+                "republish_state": {"$in": ["blocked", "failed"]},
+            },
+            {
+                "$set": {
+                    "republish_claimed": True,
+                    "republish_state": "skipped_disabled",
+                    "republish_reason": str(reason or "已关闭自动补架"),
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            },
+        )
+        return int(getattr(res, "modified_count", 0) or getattr(res, "matched_count", 0) or 0)
 
     # =========================================================================
     # 5. 买家独立会话表 (xy_conversations)

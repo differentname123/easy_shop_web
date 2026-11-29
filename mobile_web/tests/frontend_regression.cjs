@@ -4077,6 +4077,150 @@ test('E2E audit fixes: safe return redirect, detail error layout, PDD sign-only 
   }
 });
 
+test('detail external landing intercepts mobile back and in-page goBack to homepage without trapping same-origin visits', async () => {
+  const createStatefulBrowser = (h, initialEntries, initialIndex, { ua = 'Android', referrer = '' } = {}) => {
+    const stack = initialEntries.map(e => ({ ...e }));
+    let index = initialIndex;
+    const replacedUrls = [];
+    h.context.document.referrer = referrer;
+    h.context.navigator.userAgent = ua;
+    h.context.location.replace = nextUrl => {
+      replacedUrls.push(nextUrl);
+      stack[index] = { url: nextUrl, state: null };
+      h.context.location.href = nextUrl;
+    };
+    h.context.history = {
+      get length() { return stack.length; },
+      get state() { return stack[index]?.state ?? null; },
+      replaceState(state, _title, nextUrl) {
+        stack[index] = { url: nextUrl || stack[index].url, state };
+      },
+      pushState(state, _title, nextUrl) {
+        stack.splice(index + 1, stack.length - index - 1, { url: nextUrl || stack[index].url, state });
+        index = stack.length - 1;
+      },
+      back() {
+        if (index <= 0) return;
+        index -= 1;
+        const target = stack[index];
+        h.context.location.href = target.url;
+        h.fire('popstate', { state: target.state });
+      },
+    };
+    return { stack, getIndex: () => index, replacedUrls };
+  };
+
+  // 1. Android / non-iOS external direct entry arms trap on load; mobile system back replaces root with homepage
+  const hAndroid = harness({ url: 'https://shop.test/detail?item=p1_EXT1' });
+  const bAndroid = createStatefulBrowser(
+    hAndroid,
+    [{ url: 'chrome://newtab/', state: null }, { url: 'https://shop.test/detail?item=p1_EXT1', state: null }],
+    1,
+    { ua: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36', referrer: '' },
+  );
+  hAndroid.load('detail');
+  const initAndroid = hAndroid.mounted[0]();
+  await hAndroid.finish(0, { status: 'success', data: { item_code: 'p1_EXT1', platform: 'pdd', name: 'Ext Item' } });
+  await initAndroid;
+  assert.equal(bAndroid.stack.length, 3);
+  assert.equal(hAndroid.context.history.state.easyShopExternalTrap, true);
+  // Simulate phone system back button
+  hAndroid.context.history.back();
+  assert.deepEqual(bAndroid.replacedUrls, ['/?tab=home&reset=1']);
+  assert.equal(bAndroid.getIndex(), 1);
+  assert.equal(bAndroid.stack[1].url, '/?tab=home&reset=1');
+  hAndroid.page.dispose();
+
+  // 2. iOS external direct entry defers pushState until genuine tap (ignoring pure scroll), then intercepts swipe/back
+  const hIos = harness({ url: 'https://shop.test/detail?item=p1_EXT2' });
+  const bIos = createStatefulBrowser(
+    hIos,
+    [{ url: 'https://mp.weixin.qq.com/s/abc', state: null }, { url: 'https://shop.test/detail?item=p1_EXT2', state: null }],
+    1,
+    { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148', referrer: 'https://mp.weixin.qq.com/s/abc' },
+  );
+  hIos.context.navigator.userActivation = { isActive: false, hasBeenActive: false };
+  hIos.load('detail');
+  const initIos = hIos.mounted[0]();
+  await hIos.finish(0, { status: 'success', data: { item_code: 'p1_EXT2', platform: 'jd', name: 'iOS Item' } });
+  await initIos;
+  assert.equal(bIos.stack.length, 2, 'iOS does not call pushState without user activation');
+
+  // Scroll gesture does not arm prematurely
+  hIos.fire('touchstart', { isTrusted: true, touches: [{ clientX: 120, clientY: 300 }] });
+  hIos.fire('touchmove', { isTrusted: true, touches: [{ clientX: 120, clientY: 160 }] });
+  hIos.fire('touchend', { isTrusted: true });
+  assert.equal(bIos.stack.length, 2, 'scroll touchend does not waste trap without tap');
+
+  // Before any tap, in-page goBack still routes safely to homepage (never back to WeChat/browser home)
+  const hIosPre = harness({ url: 'https://shop.test/detail?item=p1_EXT2B' });
+  const bIosPre = createStatefulBrowser(
+    hIosPre,
+    [{ url: 'about:blank', state: null }, { url: 'https://shop.test/detail?item=p1_EXT2B', state: null }],
+    1,
+    { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)', referrer: '' },
+  );
+  hIosPre.load('detail');
+  const initIosPre = hIosPre.mounted[0]();
+  await hIosPre.finish(0, { status: 'success', data: { item_code: 'p1_EXT2B', platform: 'jd' } });
+  await initIosPre;
+  hIosPre.page.goBack();
+  assert.deepEqual(bIosPre.replacedUrls, ['/?tab=home&reset=1']);
+  hIosPre.page.dispose();
+
+  // Real stationary tap / click with userActivation arms the trap on iOS, then system back navigates to homepage
+  hIos.context.navigator.userActivation = { isActive: true, hasBeenActive: true };
+  hIos.fire('touchstart', { isTrusted: true, touches: [{ clientX: 150, clientY: 220 }] });
+  hIos.fire('touchend', { isTrusted: true });
+  assert.equal(bIos.stack.length, 3);
+  assert.equal(hIos.context.history.state.easyShopExternalTrap, true);
+  hIos.context.history.back();
+  assert.deepEqual(bIos.replacedUrls, ['/?tab=home&reset=1']);
+  assert.equal(bIos.getIndex(), 1);
+  hIos.page.dispose();
+
+  // 3. Same-origin entry from homepage preserves normal history.back() without adding trap entries
+  const hInternal = harness({ url: 'https://shop.test/detail?item=p1_INT1' });
+  const bInternal = createStatefulBrowser(
+    hInternal,
+    [{ url: 'https://shop.test/', state: { tab: 'home' } }, { url: 'https://shop.test/detail?item=p1_INT1', state: null }],
+    1,
+    { ua: 'Mozilla/5.0 (Linux; Android 14)', referrer: 'https://shop.test/' },
+  );
+  hInternal.load('detail');
+  const initInt = hInternal.mounted[0]();
+  await hInternal.finish(0, { status: 'success', data: { item_code: 'p1_INT1', platform: 'pdd' } });
+  await initInt;
+  assert.equal(bInternal.stack.length, 2);
+  hInternal.page.goBack();
+  assert.equal(bInternal.replacedUrls.length, 0);
+  assert.equal(bInternal.getIndex(), 0);
+  assert.equal(hInternal.context.location.href, 'https://shop.test/');
+  hInternal.page.dispose();
+
+  // 4. Reload / back_forward restoration when already on easyShopExternalTrap does not push duplicate trap entries
+  const hRestore = harness({ url: 'https://shop.test/detail?item=p1_EXT3' });
+  const bRestore = createStatefulBrowser(
+    hRestore,
+    [
+      { url: 'chrome://newtab/', state: null },
+      { url: 'https://shop.test/detail?item=p1_EXT3', state: { easyShopExternalRoot: true } },
+      { url: 'https://shop.test/detail?item=p1_EXT3', state: { easyShopExternalTrap: true } },
+    ],
+    2,
+    { ua: 'Mozilla/5.0 (Linux; Android 14)', referrer: '' },
+  );
+  hRestore.load('detail');
+  const initRestore = hRestore.mounted[0]();
+  await hRestore.finish(0, { status: 'success', data: { item_code: 'p1_EXT3', platform: 'taobao' } });
+  await initRestore;
+  assert.equal(bRestore.stack.length, 3, 'restoring onto trap does not push a 4th entry');
+  hRestore.page.goBack();
+  assert.deepEqual(bRestore.replacedUrls, ['/?tab=home&reset=1']);
+  assert.equal(bRestore.getIndex(), 1);
+  hRestore.page.dispose();
+});
+
 
 
 

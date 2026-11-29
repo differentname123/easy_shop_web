@@ -5,21 +5,12 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional
 
-DEFAULT_TEMPLATE_ID = "direct_fast"
-DEFAULT_TEMPLATE_IDS: List[str] = [DEFAULT_TEMPLATE_ID, "buy_options"]
+DEFAULT_TEMPLATE_ID = "buy_options"
+DEFAULT_TEMPLATE_IDS: List[str] = [DEFAULT_TEMPLATE_ID, "direct_fast"]
 NONE_TEMPLATE_ID = "none"
 
 # 精选 9 个全品类全价位通用模板（6 个吸引买家亮点 + 3 个提前说清须知；零售后赔付引导，支持多选按序空行分隔拼接）
 COPY_TEMPLATES: List[Dict[str, str]] = [
-    {
-        "id": "direct_fast",
-        "group": "attract",
-        "group_label": "吸引与服务承诺",
-        "name": "全自动秒发",
-        "badge": "默认推荐",
-        "summary": "在架即有货直接拍，24h自动接单马上发货同步单号、非偏远包邮",
-        "content": "商品在架就是有货，看中直接拍！24小时自动接单，拍下马上安排发出并同步单号，非偏远包邮。",
-    },
     {
         "id": "buy_options",
         "group": "attract",
@@ -28,6 +19,15 @@ COPY_TEMPLATES: List[Dict[str, str]] = [
         "badge": "默认推荐",
         "summary": "支持直接拍下代下单直发，或私聊领同款优惠入口自购",
         "content": "【获取方式】支持直接拍下，由我帮你代下单直发到你的收货地址；也可以私聊我发同款优惠入口，自己查看优惠去买。",
+    },
+    {
+        "id": "direct_fast",
+        "group": "attract",
+        "group_label": "吸引与服务承诺",
+        "name": "全自动秒发",
+        "badge": "默认推荐",
+        "summary": "在架即有货直接拍，24h自动接单马上发货同步单号、非偏远包邮",
+        "content": "商品在架就是有货，看中直接拍！24小时自动接单，拍下马上安排发出并同步单号，非偏远包邮。",
     },
     {
         "id": "brand_auth",
@@ -130,7 +130,7 @@ def list_copy_templates() -> List[Dict[str, Any]]:
 
 
 def normalize_template_id(raw: Any, *, default: str = DEFAULT_TEMPLATE_ID) -> str:
-    """校验并规范化单个模板 ID；空值/None 自动回落到默认模板 `direct_fast`。"""
+    """校验并规范化单个模板 ID；空值/None 自动回落到默认模板 `buy_options`。"""
     clean = str(raw or "").strip().lower()
     if not clean:
         return default
@@ -146,7 +146,7 @@ def normalize_template_ids(
 ) -> List[str]:
     """
     校验并规范化多选模板 ID 列表（严格保留用户选择先后顺序并去重）。
-    - `raw is None`: 回落到 `default`（默认 `[DEFAULT_TEMPLATE_ID]`）；
+    - `raw is None`: 回落到 `default`（默认 `DEFAULT_TEMPLATE_IDS`）；
     - `raw == []` 或 `["none"]` / `"none"`: 返回空列表 `[]`（表示用户显式关闭所有模板）；
     - 存在未知 ID: 抛出 ValueError。
     """

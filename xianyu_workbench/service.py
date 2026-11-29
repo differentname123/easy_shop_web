@@ -652,7 +652,42 @@ class WorkbenchService:
             "created_at": iso_utc(doc.get("created_at")),
             "updated_at": iso_utc(doc.get("updated_at")),
             "confirmed_at": iso_utc(doc.get("confirmed_at")) if doc.get("confirmed_at") else "",
+            **self._format_online_post_fields(None),
         }
+
+    @staticmethod
+    def _format_online_post_fields(post: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if not isinstance(post, dict) or not str(post.get("external_item_id") or "").strip():
+            return {
+                "is_published_online": False,
+                "online_item_id": "",
+                "online_item_url": "",
+                "online_price": 0.0,
+                "online_want_info": "",
+                "online_updated_at": "",
+                "online_downshelf_error": None,
+            }
+        return {
+            "is_published_online": True,
+            "online_item_id": str(post.get("external_item_id") or "").strip(),
+            "online_item_url": str(post.get("item_url") or "").strip(),
+            "online_price": parse_nonneg_float(post.get("price"), 0.0),
+            "online_want_info": str(post.get("want_info") or "").strip(),
+            "online_updated_at": iso_utc(post.get("updated_at")),
+            "online_downshelf_error": post.get("last_downshelf_error") or None,
+        }
+
+    def _enrich_hydrated_items(self, owner: str, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        lids = [str(it.get("listing_id") or "").strip() for it in items if isinstance(it, dict) and it.get("listing_id")]
+        online_map = self.repo.batch_get_online_posts_by_listing_ids(owner, lids)
+        for it in items:
+            if isinstance(it, dict):
+                lid = str(it.get("listing_id") or "").strip()
+                it.update(self._format_online_post_fields(online_map.get(lid)))
+        return items
+
+    def _enrich_hydrated_item(self, owner: str, item: Dict[str, Any]) -> Dict[str, Any]:
+        return self._enrich_hydrated_items(owner, [item])[0]
 
     def _claim_copy_slot(self, owner: str, listing_id: str) -> str:
         """为后台生成申请互斥槽位与令牌；若已在运行或服务停机中则返回空字符串。"""
@@ -819,7 +854,7 @@ class WorkbenchService:
                     raise
                 if token:
                     self._submit_background_copy(owner, lid, token)
-            return self._hydrate_item(existing, prod, ev)
+            return self._enrich_hydrated_item(owner, self._hydrate_item(existing, prod, ev))
 
         raw_title, default_images, default_price = self._build_default_draft_material(
             owner,
@@ -878,7 +913,7 @@ class WorkbenchService:
             raise HTTPException(status_code=500, detail="创建商品素材草稿失败")
         if token:
             self._submit_background_copy(owner, created["listing_id"], token)
-        return self._hydrate_item(created, prod, ev)
+        return self._enrich_hydrated_item(owner, self._hydrate_item(created, prod, ev))
 
     def get_item_detail(self, owner: str, listing_id: str) -> Dict[str, Any]:
         doc = self.repo.get_listing_by_id(owner, listing_id)
@@ -886,7 +921,7 @@ class WorkbenchService:
             raise HTTPException(status_code=404, detail="商品素材不存在或无权查看")
         prod = self.repo.get_product_one(doc["platform"], doc["product_id"])
         ev = self.repo.find_best_evaluation_for_product(doc["platform"], doc["product_id"])
-        return self._hydrate_item(doc, prod, ev)
+        return self._enrich_hydrated_item(owner, self._hydrate_item(doc, prod, ev))
 
     def clear_item_failure(self, owner: str, listing_id: str) -> Dict[str, Any]:
         updated = self.repo.update_listing_by_id(
@@ -898,7 +933,7 @@ class WorkbenchService:
             raise HTTPException(status_code=404, detail="商品素材不存在或无权操作")
         prod = self.repo.get_product_one(updated["platform"], updated["product_id"])
         ev = self.repo.find_best_evaluation_for_product(updated["platform"], updated["product_id"])
-        return self._hydrate_item(updated, prod, ev)
+        return self._enrich_hydrated_item(owner, self._hydrate_item(updated, prod, ev))
 
     def dismiss_item(self, owner: str, listing_id: str) -> Dict[str, Any]:
         """从选品库移出（软删除为 dismissed），保留历史文档以便渠道同步识别并下架在售帖子。"""
@@ -1020,12 +1055,19 @@ class WorkbenchService:
                 raise HTTPException(status_code=400, detail="加入待上架前请至少保留 1 张商品图片")
             set_fields["confirmed_at"] = now
 
+        if existing.get("last_publish_error") and any(
+            k in set_fields for k in ("title", "description", "template_ids", "template_id", "images", "price")
+        ):
+            set_fields["last_publish_error"] = None
+
         updated = self.repo.update_listing_by_id(owner, listing_id, set_fields)
         if not updated:
             raise HTTPException(status_code=404, detail="商品素材不存在")
+        if set_fields.get("auto_republish_enabled") is False:
+            self.repo.clear_republish_alerts_for_listing(owner, "xianyu", listing_id)
         prod = self.repo.get_product_one(updated["platform"], updated["product_id"])
         ev = self.repo.find_best_evaluation_for_product(updated["platform"], updated["product_id"])
-        return self._hydrate_item(updated, prod, ev)
+        return self._enrich_hydrated_item(owner, self._hydrate_item(updated, prod, ev))
 
     def dismiss_item(self, owner: str, listing_id: str) -> Dict[str, Any]:
         """从选品库移出（软删除为 dismissed），保留历史文档以便渠道同步识别并下架在售帖子。"""
@@ -1195,14 +1237,17 @@ class WorkbenchService:
         keys = [(r.get("platform"), r.get("product_id")) for r in rows]
         prod_map = self.repo.batch_get_products(keys)
         eval_map = self.repo.batch_get_best_evaluations(keys)
-        items = [
-            self._hydrate_item(
-                r,
-                prod_map.get((normalize_platform(r.get("platform")), clean_id(r.get("product_id")))),
-                eval_map.get((normalize_platform(r.get("platform")), clean_id(r.get("product_id")))),
-            )
-            for r in rows
-        ]
+        items = self._enrich_hydrated_items(
+            owner,
+            [
+                self._hydrate_item(
+                    r,
+                    prod_map.get((normalize_platform(r.get("platform")), clean_id(r.get("product_id")))),
+                    eval_map.get((normalize_platform(r.get("platform")), clean_id(r.get("product_id")))),
+                )
+                for r in rows
+            ],
+        )
         safe_page = max(1, int(page or 1))
         safe_size = max(1, min(100, int(page_size or 30)))
         return {

@@ -1541,9 +1541,10 @@ def test_default_dual_templates_and_compliance_pass_through(tmp_path):
     with TestClient(app) as client:
         assert client.post("/api/auth/login", json={"username": "alice", "password": "pass123"}).status_code == 200
         me = client.get("/api/auth/me").json()["data"]
-        assert me["default_template_ids"] == ["direct_fast", "buy_options"]
+        assert me["default_template_ids"] == ["buy_options", "direct_fast"]
         tpls = client.get("/api/copy-templates").json()["data"]
-        assert tpls["default_template_ids"] == ["direct_fast", "buy_options"]
+        assert tpls["default_template_ids"] == ["buy_options", "direct_fast"]
+        assert [t["id"] for t in tpls["templates"][:2]] == ["buy_options", "direct_fast"]
         tpl_map = {t["id"]: t for t in tpls["templates"]}
         assert tpl_map["direct_fast"]["is_default"] is True
         assert tpl_map["buy_options"]["is_default"] is True
@@ -1552,13 +1553,166 @@ def test_default_dual_templates_and_compliance_pass_through(tmp_path):
             "/api/items/draft",
             json={"platform": "jd", "product_id": "tpl_item_1", "auto_generate_copy": False},
         ).json()["data"]
-        assert draft["template_ids"] == ["direct_fast", "buy_options"]
-        assert "商品在架就是有货，看中直接拍" in draft["full_description"]
+        assert draft["template_ids"] == ["buy_options", "direct_fast"]
         assert "【获取方式】支持直接拍下，由我帮你代下单直发到你的收货地址" in draft["full_description"]
+        assert "商品在架就是有货，看中直接拍" in draft["full_description"]
+        assert draft["full_description"].index("【获取方式】") < draft["full_description"].index("商品在架就是有货，看中直接拍")
 
         clean_t, clean_d, replaced = sanitize_content(draft["title"] or "测试商品", draft["full_description"])
         assert clean_d == draft["full_description"]
         assert replaced == []
+
+    env["orders"].shutdown()
+    env["auto_reply"].shutdown()
+    env["im"].shutdown()
+    env["shelf"].shutdown()
+
+
+def test_listing_online_state_hydration_and_ux_state_cleanup(tmp_path):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    live_map = {
+        "ux_p1": {"ok": True, "live_price": 25.0},
+        "ux_p2": {"ok": True, "live_price": 80.0},
+    }
+    env = _build_env(
+        tmp_path,
+        single_verifier=lambda _p, pid, _g="", *, caller_mode="background": live_map[pid],
+        batch_verifier=lambda entries, *, caller_mode="foreground": {(p, pid): live_map[pid] for p, pid, _g in entries},
+    )
+    db, repo, app = env["db"], env["repo"], env["app"]
+    adapter = env["registry"].get("xianyu")
+    adapter.online_state = True
+    repo.create_user("alice", hash_password("pass123"))
+
+    db.get_collection("products").insert_one({"platform": "jd", "product_id": "ux_p1", "activity_price": 25.0, "updated_at": now})
+    db.get_collection("products").insert_one({"platform": "jd", "product_id": "ux_p2", "activity_price": 30.0, "updated_at": now})
+
+    lst_on = repo.upsert_listing(
+        "alice",
+        "jd",
+        "ux_p1",
+        set_fields={
+            "status": "ready",
+            "title": "在售状态透传测试商品",
+            "description": "全新未拆封测试文案",
+            "price": 39.9,
+            "images": [{"url": _make_jpeg_base64(), "origin": "manual"}],
+            "auto_reply_enabled": True,
+            "auto_republish_enabled": True,
+        },
+        set_on_insert={"listing_id": "xyl_ux1"},
+    )
+    lst_fail = repo.upsert_listing(
+        "alice",
+        "jd",
+        "ux_p2",
+        set_fields={
+            "status": "ready",
+            "title": "改价清错与补架提醒清理商品",
+            "description": "全新未拆封测试文案",
+            "price": 45.0,
+            "images": [{"url": _make_jpeg_base64(), "origin": "manual"}],
+            "auto_reply_enabled": True,
+            "auto_republish_enabled": True,
+        },
+        set_on_insert={"listing_id": "xyl_ux2"},
+    )
+    lst_dis = repo.upsert_listing(
+        "alice",
+        "jd",
+        "ux_p3",
+        set_fields={
+            "status": "dismissed",
+            "title": "曾移出商品",
+            "description": "恢复测试",
+            "price": 19.9,
+            "images": [{"url": _make_jpeg_base64(), "origin": "manual"}],
+        },
+        set_on_insert={"listing_id": "xyl_ux3"},
+    )
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "alice", "password": "pass123"}).status_code == 200
+
+        # 1. 上架 lst_on 后，list_items 与 get_item_detail 必须同步透传闲鱼在售态，下架后立即回落为 False
+        r_pub = client.post("/api/channels/xianyu/publish", json={"listing_id": lst_on["listing_id"]})
+        assert r_pub.status_code == 202
+        job = _wait_job(client, "xianyu", r_pub.json()["data"]["job"]["job_id"])
+        assert job["status"] == "completed"
+        pub_ext_id = job["published"][0]["item_id"]
+
+        items_res = client.get("/api/items?status=active").json()["data"]["items"]
+        by_lid = {it["listing_id"]: it for it in items_res}
+        assert by_lid[lst_on["listing_id"]]["is_published_online"] is True
+        assert by_lid[lst_on["listing_id"]]["online_item_id"] == pub_ext_id
+        assert by_lid[lst_on["listing_id"]]["online_item_url"]
+        assert by_lid[lst_on["listing_id"]]["online_price"] == 39.9
+        assert by_lid[lst_fail["listing_id"]]["is_published_online"] is False
+
+        detail_on = client.get(f"/api/items/{lst_on['listing_id']}").json()["data"]
+        assert detail_on["is_published_online"] is True
+        assert detail_on["online_item_id"] == pub_ext_id
+
+        r_dw = client.post("/api/channels/xianyu/downshelf", json={"external_item_id": pub_ext_id})
+        assert r_dw.status_code == 202
+        job_dw = _wait_job(client, "xianyu", r_dw.json()["data"]["job"]["job_id"])
+        assert job_dw["status"] == "completed"
+        detail_after_dw = client.get(f"/api/items/{lst_on['listing_id']}").json()["data"]
+        assert detail_after_dw["is_published_online"] is False
+        assert detail_after_dw["online_item_id"] == ""
+
+        # 2. 上架受阻后，编辑售价自动清除过时的 last_publish_error
+        r_fail = client.post("/api/channels/xianyu/publish", json={"listing_id": lst_fail["listing_id"]})
+        job_fail = _wait_job(client, "xianyu", r_fail.json()["data"]["job"]["job_id"])
+        assert job_fail["status"] == "failed"
+        assert client.get(f"/api/items/{lst_fail['listing_id']}").json()["data"]["last_publish_error"] is not None
+
+        patched_fail = client.patch(f"/api/items/{lst_fail['listing_id']}", json={"price": 99.0}).json()["data"]
+        assert patched_fail["last_publish_error"] is None
+
+        # 3. 关闭某商品自动补架开关时，同步清理其在售转已售帖子遗留的 republish_alerts
+        repo.upsert_post(
+            "alice",
+            "xianyu",
+            "sold_blocked_1",
+            set_fields={
+                "listing_id": lst_fail["listing_id"],
+                "status": "sold",
+                "title": lst_fail["title"],
+                "price": "45.00",
+                "republish_claimed": True,
+                "republish_state": "blocked",
+                "republish_reason": "上游价高于当前标价",
+            },
+        )
+        ov1 = client.get("/api/workbench/overview?channel=xianyu").json()["data"]
+        assert len(ov1["republish_alerts"]) == 1
+
+        client.patch(f"/api/items/{lst_fail['listing_id']}", json={"auto_republish_enabled": False})
+        ov2 = client.get("/api/workbench/overview?channel=xianyu").json()["data"]
+        assert ov2["republish_alerts"] == []
+
+        # 4. 已移出商品可恢复为草稿
+        restored = client.patch(f"/api/items/{lst_dis['listing_id']}", json={"status": "draft"}).json()["data"]
+        assert restored["status"] == "draft"
+
+        # 5. 前端模板与 JS 已修复反人类交互细节且无破损 Mustache 绑定
+        html = client.get("/").text
+        app_js = (REPO_ROOT / "xianyu_workbench" / "static" / "app.js").read_text(encoding="utf-8")
+        assert 'placeholder="主站手机号或 UID（当前: {{' not in html
+        for token in (
+            "is_published_online",
+            "🟢 闲鱼在售",
+            "保存本地修改",
+            "去完善素材",
+            "恢复到商品库",
+            "onChatEnter",
+            "disableItemRepublish",
+            "实时抓店铺再对账",
+        ):
+            assert token in html
+        for js_token in ("ensureXianyuBound", "scrollChatToBottom", "onChatEnter", "disableItemRepublish", "logOutcomeText"):
+            assert js_token in app_js
 
     env["orders"].shutdown()
     env["auto_reply"].shutdown()

@@ -1,4 +1,4 @@
-const { createApp, ref, reactive, computed, onMounted, onBeforeUnmount } = Vue;
+const { createApp, ref, reactive, computed, nextTick, onMounted, onBeforeUnmount } = Vue;
 
 createApp({
   setup() {
@@ -62,7 +62,18 @@ createApp({
     // Listings & Pool
     const listingMode = ref('mine');
     const listingStatus = ref('active');
+    const listingSearch = ref('');
     const listings = ref([]);
+    const listingsPage = ref(1);
+    const listingsHasMore = ref(false);
+    const listingsLoading = ref(false);
+    const listingCounts = reactive({ active: 0, ready: 0, draft: 0, dismissed: 0 });
+    const filteredListings = computed(() => {
+      const q = listingSearch.value.trim().toLowerCase();
+      if (!q) return listings.value;
+      return listings.value.filter((it) => [it.title, it.product_name, it.product_id, it.main_item_code, it.online_item_id, it.listing_id]
+        .some((v) => String(v || '').toLowerCase().includes(q)));
+    });
     const poolSource = ref('eval');
     const evalSourceType = ref('all');
     const evalSortBy = ref('want');
@@ -77,8 +88,15 @@ createApp({
 
     // Shop Posts
     const postStatus = ref('online');
+    const postSearch = ref('');
     const posts = ref([]);
     const postsCounts = reactive({ online: 0, sold: 0, downshelf: 0, abnormal: 0 });
+    const filteredPosts = computed(() => {
+      const q = postSearch.value.trim().toLowerCase();
+      if (!q) return posts.value;
+      return posts.value.filter((p) => [p.title, p.external_item_id, p.listing_title, p.main_item_code]
+        .some((v) => String(v || '').toLowerCase().includes(q)));
+    });
 
     // Mine Logs
     const logFilter = ref('all');
@@ -90,10 +108,13 @@ createApp({
       listingId: '',
       item: {},
       generating: false,
+      initialTitle: '',
+      initialDescription: '',
       form: { title: '', description: '', template_ids: [], images: [], price: 0, auto_reply_enabled: true, auto_republish_enabled: true },
     });
 
     // Chat Drawer
+    const chatBodyRef = ref(null);
     const chat = reactive({
       visible: false,
       externalItemId: '',
@@ -109,8 +130,20 @@ createApp({
     // Modals
     const qrModal = reactive({ visible: false, sessionId: '', qrSrc: '', message: '等待扫码...' });
     const pddModal = reactive({ visible: false, sessionId: '', shotSrc: '', inputText: '' });
-    const reconcileModal = reactive({ visible: false, data: { to_downshelf: [], to_publish: [], blocked_listings: [], external_protected_count: 0 } });
-    const linkModal = reactive({ visible: false, post: {}, choices: [] });
+    const reconcileModal = reactive({
+      visible: false,
+      loading: false,
+      data: { to_downshelf: [], to_publish: [], blocked_listings: [], external_protected_count: 0 },
+      selectedDownshelf: [],
+      selectedPublish: [],
+    });
+    const linkModal = reactive({ visible: false, search: '', post: {}, choices: [] });
+    const filteredLinkChoices = computed(() => {
+      const q = (linkModal.search || '').trim().toLowerCase();
+      if (!q) return linkModal.choices;
+      return linkModal.choices.filter((it) => [it.title, it.product_id, it.main_item_code, it.listing_id]
+        .some((v) => String(v || '').toLowerCase().includes(q)));
+    });
     const historyModal = reactive({ visible: false, data: {} });
     const zoomUrl = ref('');
 
@@ -173,6 +206,12 @@ createApp({
     }[st] || 'pill-gray');
 
     const logKindText = (k) => ({ ai_reply: 'AI客服', publish: '上架', downshelf: '下架', republish: '自动补架', ship: '自动发货' }[k] || k);
+    const logOutcomeText = (o) => ({ sent: '已发送', success: '成功', failed: '失败', blocked: '已拦截', skipped: '已跳过', uncertain: '待确认' }[o] || o);
+    const postStatusText = (s) => ({ online: '在售', sold: '已售', downshelf: '已下架', abnormal: '异常' }[s] || s);
+    const isListingPublishable = (it) => Boolean(
+      it && String(it.title || '').trim() && String(it.description || '').trim()
+      && Number(it.price || 0) > 0 && Array.isArray(it.images) && it.images.length > 0
+    );
 
     const jobWatchTimers = new Set();
     const watchJobOutcome = (jobId, label = '') => {
@@ -190,9 +229,12 @@ createApp({
           if (j.status === 'queued' || j.status === 'running') return;
           clearInterval(timer);
           jobWatchTimers.delete(timer);
+          if (j.kind === 'sync') syncing.value = false;
           if (j.status === 'failed' || j.status === 'partial') {
             const firstErr = (j.failed && j.failed[0] && j.failed[0].message) || '';
             showToast(j.error || firstErr || `${label || '操作'}失败`, 5200);
+          } else if (j.status === 'cancelled') {
+            showToast(j.error || j.aborted_reason || `${label || '操作'}已取消`, 4500);
           } else if (j.status === 'completed') {
             showToast(`${label || j.label || '任务'}已完成`);
           }
@@ -211,11 +253,39 @@ createApp({
       const d = await api('/api/workbench/overview?channel=xianyu');
       Object.assign(overview, d);
       syncing.value = (d.active_jobs || []).some((j) => j.kind === 'sync');
+      if (d.counts && listingCounts.active === 0 && listingCounts.dismissed === 0) {
+        const readyCnt = Number(d.counts.ready_listings || 0);
+        const draftCnt = Number(d.counts.draft_listings || 0);
+        if (readyCnt || draftCnt) {
+          listingCounts.ready = readyCnt;
+          listingCounts.draft = draftCnt;
+          listingCounts.active = readyCnt + draftCnt;
+        }
+      }
     };
 
-    const loadListings = async () => {
-      const d = await api(`/api/items?status=${listingStatus.value}&page=1&page_size=50`);
-      listings.value = d.items || [];
+    const loadListings = async (reset = true, opts = {}) => {
+      if (listingsLoading.value && !reset) return;
+      const keepPages = Boolean(opts && opts.keepPages);
+      const targetPage = reset ? 1 : listingsPage.value + 1;
+      const pageSize = reset && keepPages && listingsPage.value > 1 ? Math.min(100, listingsPage.value * 50) : 50;
+      listingsLoading.value = true;
+      try {
+        const d = await api(`/api/items?status=${listingStatus.value}&page=${targetPage}&page_size=${pageSize}`);
+        const batch = d.items || [];
+        listings.value = reset ? batch : listings.value.concat(batch);
+        if (reset && keepPages && listingsPage.value > 1 && batch.length > 50) {
+          listingsPage.value = Math.ceil(batch.length / 50);
+        } else {
+          listingsPage.value = Number(d.page || targetPage);
+        }
+        listingsHasMore.value = Boolean(d.has_more);
+        if (d.item_counts) Object.assign(listingCounts, d.item_counts);
+      } catch (e) {
+        if (reset) showToast(e.message);
+      } finally {
+        listingsLoading.value = false;
+      }
     };
 
     const platformLabel = (p) => ({ jd: '京东', taobao: '淘宝', tb: '淘宝', pdd: '拼多多' }[String(p || '').toLowerCase()] || String(p || '').toUpperCase());
@@ -286,17 +356,31 @@ createApp({
       try {
         await loadOverview();
         if (activeTab.value === 'listings') {
-          if (listingMode.value === 'mine') await loadListings();
+          if (listingMode.value === 'mine') await loadListings(true, { keepPages: true });
           else if (candidates.value.length === 0) await loadCandidates(true);
         } else if (activeTab.value === 'shop') {
           await loadPosts();
         } else if (activeTab.value === 'mine') {
           await loadLogs();
         }
+        if (editor.visible && editor.listingId) {
+          api(`/api/items/${editor.listingId}`).then((latest) => {
+            if (editor.visible && latest && latest.listing_id === editor.listingId) editor.item = latest;
+          }).catch(() => {});
+        }
         if (chat.visible && chat.externalItemId) {
-          await refreshChat();
+          await refreshChat('', { preserveScroll: true });
         }
       } catch (_) {}
+    };
+
+    const ensureXianyuBound = () => {
+      if (overview.account && overview.account.bound) return true;
+      if (window.confirm('尚未扫码绑定闲鱼卖家号，现在前往「我的」页面扫码绑定吗？')) {
+        switchTab('mine');
+        startXianyuQr();
+      }
+      return false;
     };
 
     const switchTab = async (tab, recordHistory = true) => {
@@ -323,13 +407,17 @@ createApp({
     };
 
     const doLogout = async () => {
-      await api('/api/auth/logout', { method: 'POST' });
-      authed.value = false;
+      if (!window.confirm('确定退出当前工作台登录吗？')) return;
+      try {
+        await api('/api/auth/logout', { method: 'POST' });
+        authed.value = false;
+      } catch (e) { showToast(e.message); }
     };
 
     const bootstrap = async () => {
       const m = await api('/api/auth/me');
       Object.assign(me, m);
+      if (m.item_counts) Object.assign(listingCounts, m.item_counts);
       authed.value = true;
       tabHistory = [activeTab.value || 'todo'];
       ensureHistoryGuard();
@@ -337,6 +425,7 @@ createApp({
     };
 
     const triggerSync = async () => {
+      if (!ensureXianyuBound()) return;
       try {
         syncing.value = true;
         const res = await api('/api/channels/xianyu/sync', { method: 'POST' });
@@ -350,6 +439,7 @@ createApp({
     };
 
     const downshelfPost = async (extId, title) => {
+      if (!ensureXianyuBound()) return;
       try {
         const res = await api('/api/channels/xianyu/downshelf', { method: 'POST', body: JSON.stringify({ external_item_id: extId }) });
         showToast(`正在下架：${title || extId}`);
@@ -365,8 +455,10 @@ createApp({
     };
 
     const downshelfAllAlerts = async () => {
+      if (!ensureXianyuBound()) return;
       const ids = (overview.alerts || []).map((a) => a.external_item_id).filter(Boolean);
       if (!ids.length) return;
+      if (!window.confirm(`确定批量下架全部 ${ids.length} 件货源异常商品吗？`)) return;
       try {
         const res = await api('/api/channels/xianyu/reconcile/apply', {
           method: 'POST',
@@ -392,6 +484,7 @@ createApp({
     };
 
     const ignoreFulfillment = async (f) => {
+      if (!window.confirm('确定将该笔订单标记为「无需拼多多代拍」吗？')) return;
       try {
         await api('/api/pdd-buyer/fulfillments/ignore', {
           method: 'POST',
@@ -419,6 +512,7 @@ createApp({
     };
 
     const unbindFulfillment = async (fid) => {
+      if (!window.confirm('确定解绑当前拼多多单号吗？')) return;
       try {
         await api(`/api/pdd-buyer/fulfillments/${fid}`, { method: 'DELETE' });
         showToast('已解绑单号');
@@ -427,11 +521,25 @@ createApp({
     };
 
     const retryRepublish = async (extId) => {
+      if (!ensureXianyuBound()) return;
       try {
         const res = await api(`/api/channels/xianyu/posts/${extId}/retry-republish`, { method: 'POST' });
         showToast('已提交自动补架');
         if (res && res.job && res.job.job_id) watchJobOutcome(res.job.job_id, '自动补架');
       } catch (e) { showToast(e.message, 4500); }
+    };
+
+    const disableItemRepublish = async (rp) => {
+      if (!rp || !rp.listing_id) return;
+      if (!window.confirm(`确定关闭「${rp.title || rp.listing_id}」的售罄自动补架吗？之后可在商品编辑页重新开启。`)) return;
+      try {
+        await api(`/api/items/${rp.listing_id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ auto_republish_enabled: false }),
+        });
+        showToast('已关闭该商品自动补架并清理提醒');
+        await refreshCurrentView();
+      } catch (e) { showToast(e.message); }
     };
 
     // Pool & Listings
@@ -443,6 +551,7 @@ createApp({
         });
         showToast('已录用并开始后台生成文案');
         candidates.value = candidates.value.filter((x) => !(x.platform === c.platform && x.product_id === c.product_id));
+        candidatesTotal.value = Math.max(0, Number(candidatesTotal.value || 0) - 1);
         await openEditor(res.listing_id);
       } catch (e) { showToast(e.message); }
     };
@@ -451,6 +560,7 @@ createApp({
       try {
         await api('/api/candidates/dismiss', { method: 'POST', body: JSON.stringify({ platform: c.platform, product_id: c.product_id, source_origin: c.source_origin }) });
         candidates.value = candidates.value.filter((x) => !(x.platform === c.platform && x.product_id === c.product_id));
+        candidatesTotal.value = Math.max(0, Number(candidatesTotal.value || 0) - 1);
       } catch (e) { showToast(e.message); }
     };
 
@@ -459,6 +569,8 @@ createApp({
         const it = await api(`/api/items/${lid}`);
         editor.listingId = lid;
         editor.item = it;
+        editor.initialTitle = it.title || '';
+        editor.initialDescription = it.description || '';
         editor.form = {
           title: it.title || '',
           description: it.description || '',
@@ -488,8 +600,14 @@ createApp({
             clearInterval(copyPollTimer);
             editor.generating = false;
             editor.item = it;
-            if (!editor.form.description && it.description) editor.form.description = it.description;
-            if (it.title) editor.form.title = it.title;
+            if ((editor.form.description === editor.initialDescription || !editor.form.description.trim()) && it.description) {
+              editor.form.description = it.description;
+              editor.initialDescription = it.description;
+            }
+            if (editor.form.title === editor.initialTitle && it.title) {
+              editor.form.title = it.title;
+              editor.initialTitle = it.title;
+            }
             if (it.copy_status === 'failed') showToast(it.copy_error || 'AI 生成失败');
           }
         } catch (_) {}
@@ -513,6 +631,9 @@ createApp({
         const res = await api(`/api/items/${editor.listingId}/generate-copy`, { method: 'POST' });
         editor.form.title = res.title;
         editor.form.description = res.description;
+        editor.initialTitle = res.title;
+        editor.initialDescription = res.description;
+        editor.item = res;
         showToast('文案已重新生成');
       } catch (e) {
         showToast(e.message);
@@ -620,6 +741,16 @@ createApp({
     };
 
     const saveAndPublish = async () => {
+      if (editor.item && editor.item.is_published_online) {
+        return showToast('该商品已在闲鱼在售中，请先下架或点「保存本地修改」');
+      }
+      if (!(editor.form.images && editor.form.images.length)) return showToast('请至少保留 1 张商品图片');
+      if (!String(editor.form.title || '').trim()) return showToast('请先填写商品标题');
+      if (!String(editor.form.description || '').trim()) {
+        return showToast(editor.generating ? 'AI 正在生成文案，请稍等几秒再上架' : '请先生成或填写商品文案');
+      }
+      if (!(Number(editor.form.price) > 0)) return showToast('请填写大于 0 的闲鱼售价');
+      if (!ensureXianyuBound()) return;
       try {
         await api(`/api/items/${editor.listingId}`, {
           method: 'PATCH',
@@ -631,6 +762,10 @@ createApp({
     };
 
     const dismissEditingItem = async () => {
+      const tip = (editor.item && editor.item.is_published_online)
+        ? `⚠️「${editor.form.title || editor.listingId}」当前正在闲鱼在售！移出选品库后不会自动下架线上帖（可通过「对账同步」统一下架）。确定继续移出吗？`
+        : `确定将「${editor.form.title || editor.listingId}」移出选品库吗？`;
+      if (!window.confirm(tip)) return;
       try {
         await api(`/api/items/${editor.listingId}`, { method: 'DELETE' });
         showToast('已移出选品库');
@@ -639,35 +774,87 @@ createApp({
       } catch (e) { showToast(e.message); }
     };
 
+    const restoreListing = async (it) => {
+      if (!it || !it.listing_id) return;
+      try {
+        await api(`/api/items/${it.listing_id}`, { method: 'PATCH', body: JSON.stringify({ status: 'draft' }) });
+        showToast('已恢复到商品库（草稿）');
+        await refreshCurrentView();
+      } catch (e) { showToast(e.message); }
+    };
+
+    const clearEditorFailure = async () => {
+      if (!editor.listingId) return;
+      try {
+        await api(`/api/items/${editor.listingId}/failure/clear`, { method: 'POST' });
+        if (editor.item) editor.item.last_publish_error = null;
+        if (activeTab.value === 'listings' && listingMode.value === 'mine') await loadListings(true);
+      } catch (e) { showToast(e.message); }
+    };
+
+    const openChatFromEditor = async () => {
+      const extId = editor.item && editor.item.online_item_id;
+      if (!extId) return;
+      closeEditor();
+      await openChatByItem(extId);
+    };
+
+    const downshelfFromEditor = async () => {
+      const extId = editor.item && editor.item.online_item_id;
+      if (!extId) return;
+      await downshelfPost(extId, editor.form.title || editor.item.title);
+    };
+
     const publishListing = async (lid) => {
+      if (!ensureXianyuBound()) return;
       try {
         const res = await api('/api/channels/xianyu/publish', { method: 'POST', body: JSON.stringify({ listing_id: lid }) });
         showToast('正在后台核价并上架...');
         if (res && res.job && res.job.job_id) watchJobOutcome(res.job.job_id, '商品上架');
-      } catch (e) { showToast(e.message, 4500); }
+      } catch (e) {
+        showToast(e.message, 4500);
+        if (String(e.message || '').includes('在售')) await refreshCurrentView();
+      }
     };
 
     const clearItemFailure = async (lid) => {
-      await api(`/api/items/${lid}/failure/clear`, { method: 'POST' });
-      await loadListings();
-    };
-
-    const openReconcile = async () => {
       try {
-        const d = await api('/api/channels/xianyu/reconcile/preview', { method: 'POST', body: JSON.stringify({ refresh: false, scan_upstream: true }) });
-        reconcileModal.data = d;
-        reconcileModal.visible = true;
-        ensureHistoryGuard();
+        await api(`/api/items/${lid}/failure/clear`, { method: 'POST' });
+        await loadListings(true);
       } catch (e) { showToast(e.message); }
     };
 
+    const openReconcile = async (forceRefresh = false) => {
+      if (forceRefresh && !ensureXianyuBound()) return;
+      reconcileModal.loading = true;
+      reconcileModal.visible = true;
+      ensureHistoryGuard();
+      try {
+        const d = await api('/api/channels/xianyu/reconcile/preview', {
+          method: 'POST',
+          body: JSON.stringify({ refresh: Boolean(forceRefresh), scan_upstream: true }),
+        });
+        reconcileModal.data = d;
+        reconcileModal.selectedDownshelf = (d.to_downshelf || []).map((x) => x.external_item_id).filter(Boolean);
+        reconcileModal.selectedPublish = (d.to_publish || []).map((x) => x.listing_id).filter(Boolean);
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        reconcileModal.loading = false;
+      }
+    };
+
     const applyReconcile = async () => {
+      if (!ensureXianyuBound()) return;
+      if (!reconcileModal.selectedDownshelf.length && !reconcileModal.selectedPublish.length) {
+        return showToast('请至少勾选 1 项待处理商品');
+      }
       try {
         const res = await api('/api/channels/xianyu/reconcile/apply', {
           method: 'POST',
           body: JSON.stringify({
-            downshelf_item_ids: (reconcileModal.data.to_downshelf || []).map((x) => x.external_item_id),
-            publish_listing_ids: (reconcileModal.data.to_publish || []).map((x) => x.listing_id),
+            downshelf_item_ids: [...reconcileModal.selectedDownshelf],
+            publish_listing_ids: [...reconcileModal.selectedPublish],
           }),
         });
         reconcileModal.visible = false;
@@ -677,18 +864,30 @@ createApp({
     };
 
     // Chat Drawer
+    const scrollChatToBottom = (force = false) => {
+      const el = chatBodyRef.value;
+      if (!el) return;
+      if (force || (el.scrollHeight - el.scrollTop - el.clientHeight < 90)) {
+        el.scrollTop = el.scrollHeight;
+      }
+    };
+
     const openChatByItem = async (extId, preferCid = '') => {
       chat.externalItemId = extId;
       chat.tab = 'chat';
       chat.visible = true;
       ensureHistoryGuard();
-      await refreshChat(preferCid);
+      await refreshChat(preferCid, { forceScroll: true });
       if (activeConv.value && (activeConv.value.unread_count > 0 || activeConv.value.ai_replied_unread)) {
         await markChatRead(activeConv.value.cid, { silent: true });
       }
     };
 
-    const refreshChat = async (preferCid = '') => {
+    const refreshChat = async (preferCid = '', opts = {}) => {
+      const preserveScroll = Boolean(opts && opts.preserveScroll);
+      const forceScroll = Boolean(opts && opts.forceScroll);
+      const el = chatBodyRef.value;
+      const wasNearBottom = !el || (el.scrollHeight - el.scrollTop - el.clientHeight < 90);
       try {
         const d = await api(`/api/channels/xianyu/posts/${chat.externalItemId}/conversations`);
         chat.data = d;
@@ -698,11 +897,17 @@ createApp({
         } else if (!convs.some((c) => c.cid === chat.activeCid)) {
           chat.activeCid = convs[0] ? convs[0].cid : '';
         }
+        if (forceScroll || (preserveScroll && wasNearBottom)) {
+          await nextTick();
+          scrollChatToBottom(true);
+        }
       } catch (e) { showToast(e.message); }
     };
 
-    const selectChatConv = (cid) => {
+    const selectChatConv = async (cid) => {
       chat.activeCid = cid;
+      await nextTick();
+      scrollChatToBottom(true);
       const c = (chat.data.conversations || []).find((x) => x.cid === cid);
       if (c && (c.unread_count > 0 || c.ai_replied_unread)) {
         markChatRead(cid, { silent: true });
@@ -734,14 +939,20 @@ createApp({
       }
     };
 
+    const onChatEnter = (e) => {
+      if (!e || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      sendChatText();
+    };
+
     const sendChatText = async () => {
       const txt = chat.replyText.trim();
-      if (!txt || !chat.activeCid) return;
+      if (!txt || !chat.activeCid || chat.sending) return;
       chat.sending = true;
       try {
         await api(`/api/channels/xianyu/conversations/${chat.activeCid}/reply`, { method: 'POST', body: JSON.stringify({ text: txt }) });
         chat.replyText = '';
-        await refreshChat(chat.activeCid);
+        await refreshChat(chat.activeCid, { forceScroll: true });
         await loadOverview();
       } catch (e) { showToast(e.message); } finally { chat.sending = false; }
     };
@@ -756,7 +967,7 @@ createApp({
             method: 'POST',
             body: JSON.stringify({ image_base64: reader.result }),
           });
-          await refreshChat(chat.activeCid);
+          await refreshChat(chat.activeCid, { forceScroll: true });
         } catch (err) { showToast(err.message); }
       };
       reader.readAsDataURL(file);
@@ -774,6 +985,13 @@ createApp({
       } catch (e) { showToast(e.message); }
     };
 
+    const openEditorFromChat = async () => {
+      const lid = chat.data && chat.data.listing_id;
+      if (!lid) return;
+      closeChat();
+      await openEditor(lid);
+    };
+
     const loadChatLogs = async () => {
       try {
         const d = await api(`/api/channels/xianyu/logs?external_item_id=${chat.externalItemId}&limit=40`);
@@ -786,10 +1004,13 @@ createApp({
     // Link & History & Accounts
     const openLinkModal = async (p) => {
       linkModal.post = p;
-      const d = await api('/api/items?status=active&page=1&page_size=50');
-      linkModal.choices = d.items || [];
-      linkModal.visible = true;
-      ensureHistoryGuard();
+      linkModal.search = '';
+      try {
+        const d = await api('/api/items?status=active&page=1&page_size=100');
+        linkModal.choices = d.items || [];
+        linkModal.visible = true;
+        ensureHistoryGuard();
+      } catch (e) { showToast(e.message); }
     };
 
     const confirmLink = async (lid) => {
@@ -891,17 +1112,22 @@ createApp({
     };
 
     const onClickPddScreen = async (e) => {
-      const rect = e.target.getBoundingClientRect();
-      const rx = (e.clientX - rect.left) / rect.width;
-      const ry = (e.clientY - rect.top) / rect.height;
-      await api(`/api/pdd-buyer/login/${pddModal.sessionId}/click`, { method: 'POST', body: JSON.stringify({ rx, ry }) });
-      refreshPddShot();
+      try {
+        const rect = e.target.getBoundingClientRect();
+        const rx = (e.clientX - rect.left) / rect.width;
+        const ry = (e.clientY - rect.top) / rect.height;
+        await api(`/api/pdd-buyer/login/${pddModal.sessionId}/click`, { method: 'POST', body: JSON.stringify({ rx, ry }) });
+        refreshPddShot();
+      } catch (err) { showToast(err.message); }
     };
 
     const sendPddInput = async () => {
-      await api(`/api/pdd-buyer/login/${pddModal.sessionId}/input`, { method: 'POST', body: JSON.stringify({ text: pddModal.inputText, clear_first: false }) });
-      pddModal.inputText = '';
-      refreshPddShot();
+      if (!pddModal.inputText) return showToast('请先输入要发送的内容');
+      try {
+        await api(`/api/pdd-buyer/login/${pddModal.sessionId}/input`, { method: 'POST', body: JSON.stringify({ text: pddModal.inputText, clear_first: false }) });
+        pddModal.inputText = '';
+        refreshPddShot();
+      } catch (err) { showToast(err.message); }
     };
 
     const finishPddLogin = async () => {
@@ -927,24 +1153,32 @@ createApp({
     };
 
     const checkPddStatus = async () => {
-      const r = await api('/api/pdd-buyer/status/check', { method: 'POST' });
-      showToast(r.online ? '拼多多在线正常' : (r.message || '拼多多未在线'));
-      await loadOverview();
+      try {
+        const r = await api('/api/pdd-buyer/status/check', { method: 'POST' });
+        showToast(r.online ? '拼多多在线正常' : (r.message || '拼多多未在线'));
+        await loadOverview();
+      } catch (e) { showToast(e.message); }
     };
 
     const logoutPdd = async () => {
-      await api('/api/pdd-buyer/logout', { method: 'POST' });
-      showToast('已解绑拼多多账号');
-      await loadOverview();
+      if (!window.confirm('确定解绑当前拼多多买家号吗？')) return;
+      try {
+        await api('/api/pdd-buyer/logout', { method: 'POST' });
+        showToast('已解绑拼多多账号');
+        await loadOverview();
+      } catch (e) { showToast(e.message); }
     };
 
     const saveShopBinding = async () => {
       const val = shopBindPhone.value.trim();
-      const payload = /^1\d{10}$/.test(val) ? { shop_phone: val } : { shop_uid: val };
-      const r = await api('/api/auth/binding', { method: 'PATCH', body: JSON.stringify(payload) });
-      me.bound_shop_uid = r.bound_shop_uid;
-      shopBindPhone.value = '';
-      showToast('主站收藏夹绑定已更新');
+      if (!val) return showToast('请输入主站手机号或 UID');
+      try {
+        const payload = /^1\d{10}$/.test(val) ? { shop_phone: val } : { shop_uid: val };
+        const r = await api('/api/auth/binding', { method: 'PATCH', body: JSON.stringify(payload) });
+        me.bound_shop_uid = r.bound_shop_uid;
+        shopBindPhone.value = '';
+        showToast('主站收藏夹绑定已更新');
+      } catch (e) { showToast(e.message); }
     };
 
     const onUserGestureGuard = () => {
@@ -997,7 +1231,7 @@ createApp({
       }
       if (activeTab.value === 'listings' && listingMode.value === 'pool') {
         listingMode.value = 'mine';
-        loadListings();
+        loadListings(true);
         ensureHistoryGuard();
         return;
       }
@@ -1048,22 +1282,23 @@ createApp({
     return {
       authed, activeTab, toast, loginForm, loginLoading, me, shopBindPhone,
       overview, pddSnInputs, syncing, todoTotalBadge,
-      listingMode, listingStatus, listings, poolSource, evalSourceType, evalSortBy, poolIncludeAll,
+      listingMode, listingStatus, listingSearch, listings, listingsPage, listingsHasMore, listingsLoading, listingCounts, filteredListings,
+      poolSource, evalSourceType, evalSortBy, poolIncludeAll,
       candidates, candidatesPage, candidatesTotal, candidatesHasMore, candidatesLoading, favNeedsBinding,
       platformLabel, isReasonExpanded, toggleReason, switchPoolSource, setEvalSourceType, toggleEvalSortBy, togglePoolIncludeAll,
-      postStatus, posts, postsCounts, logFilter, logs,
-      editor, chat, activeConv,
+      postStatus, postSearch, posts, postsCounts, filteredPosts, logFilter, logs,
+      editor, chatBodyRef, chat, activeConv,
       unusedPoolImages, addPoolImage, setEditorCover,
       attractTemplates, ruleTemplates, templateOrderIndex, clearEditorTemplates, selectedTemplateText, editorFormattedPreview, copyText,
-      qrModal, pddModal, reconcileModal, linkModal, historyModal, zoomUrl, openZoom,
-      formatTime, imStateText, fulfillStateText, fulfillBadgeClass, logKindText, scrollToSection,
+      qrModal, pddModal, reconcileModal, linkModal, filteredLinkChoices, historyModal, zoomUrl, openZoom,
+      formatTime, imStateText, fulfillStateText, fulfillBadgeClass, logKindText, logOutcomeText, postStatusText, isListingPublishable, scrollToSection,
       switchTab, doLogin, doLogout, triggerSync, downshelfPost, clearPostDownshelfError, downshelfAllAlerts,
-      bindPddSn, ignoreFulfillment, syncFulfillment, retryFulfillment, unbindFulfillment, retryRepublish,
+      bindPddSn, ignoreFulfillment, syncFulfillment, retryFulfillment, unbindFulfillment, retryRepublish, disableItemRepublish,
       loadListings, loadCandidates, loadPosts, loadLogs,
       draftCandidate, dismissCandidate, openEditor, closeEditor, toggleTemplate, regenerateCopy,
-      onUploadImage, saveEditor, saveAndPublish, dismissEditingItem, publishListing, clearItemFailure,
+      onUploadImage, saveEditor, saveAndPublish, dismissEditingItem, restoreListing, clearEditorFailure, openChatFromEditor, downshelfFromEditor, publishListing, clearItemFailure,
       openReconcile, applyReconcile,
-      openChatByItem, refreshChat, selectChatConv, markChatRead, sendChatText, onPickChatImg, toggleChatListingAi, loadChatLogs, closeChat,
+      openChatByItem, refreshChat, selectChatConv, markChatRead, onChatEnter, sendChatText, onPickChatImg, toggleChatListingAi, openEditorFromChat, loadChatLogs, closeChat,
       openLinkModal, confirmLink, openHistory,
       startXianyuQr, closeQrModal, checkXianyuStatus, reconnectIm,
       startPddLogin, closePddModal, onClickPddScreen, sendPddInput, refreshPddShot, finishPddLogin, checkPddStatus, logoutPdd, saveShopBinding,

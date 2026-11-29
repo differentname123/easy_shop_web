@@ -500,6 +500,22 @@
 
     <!-- ==================== 页签 1：待办首页 ==================== -->
     <div v-if="activeTab === 'todo'" class="page-body">
+      <div
+        v-if="!overview.account.bound || !overview.account.online || ['offline','paused_risk','attention'].includes(overview.account.im_state)"
+        class="card"
+        style="border-color: #fde68a; background: #fffbeb; display: flex; align-items: center; justify-content: space-between; gap: 10px;"
+      >
+        <div style="font-size: 12px; color: #92400e; font-weight: 600; flex: 1;">
+          <template v-if="!overview.account.bound">⚠️ 尚未扫码绑定闲鱼卖家号，暂无法上架商品、同步店铺或自动回复</template>
+          <template v-else-if="!overview.account.online">⚠️ 闲鱼账号已掉线：{{ overview.account.message || '请重新扫码或检测在线' }}</template>
+          <template v-else>⚠️ 实时消息通道：{{ imStateText(overview.account.im_state) }}{{ overview.account.im_message ? (' · ' + overview.account.im_message) : '' }}</template>
+        </div>
+        <div class="row" style="gap: 6px; flex-shrink: 0;">
+          <button v-if="!overview.account.bound || !overview.account.online" class="btn btn-primary btn-sm" @click="switchTab('mine'); startXianyuQr()">去扫码</button>
+          <button v-else class="btn btn-blue-soft btn-sm" @click="reconnectIm">重连 IM</button>
+        </div>
+      </div>
+
       <div class="kpi-grid">
         <div class="kpi-box" :class="overview.counts.alerts > 0 ? 'warn' : ''" @click="scrollToSection('sec-alerts')">
           <div class="kpi-num">{{ overview.counts.alerts }}</div>
@@ -532,11 +548,16 @@
                 <img v-if="al.pic_url" :src="al.pic_url" class="thumb-sm" />
                 <div style="min-width: 0; flex: 1;">
                   <div style="font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{ al.title }}</div>
+                  <div style="font-size: 12px; color: var(--sub);">
+                    闲鱼 ¥{{ al.price || '-' }} · 上游 {{ al.live_price ? ('¥' + al.live_price) : '已失效' }}
+                  </div>
                   <div style="font-size: 12px; color: var(--red);">{{ al.upstream_alert_reason }}</div>
                 </div>
               </div>
-              <div class="row" style="gap: 6px; flex-shrink: 0;">
+              <div class="row wrap" style="gap: 6px; flex-shrink: 0; justify-content: flex-end;">
                 <a v-if="al.cloud_detail_url" :href="al.cloud_detail_url" target="_blank" rel="noopener" class="btn btn-blue-soft btn-sm">原商品↗</a>
+                <a v-if="al.item_url" :href="al.item_url" target="_blank" rel="noopener" class="btn btn-soft btn-sm">闲鱼帖↗</a>
+                <button v-if="al.listing_id" class="btn btn-soft btn-sm" @click="openEditor(al.listing_id)">改价</button>
                 <button class="btn btn-danger-soft btn-sm" @click="downshelfPost(al.external_item_id, al.title)">下架</button>
               </div>
             </div>
@@ -612,7 +633,7 @@
 
             <!-- 卡片内直接填拼多多单号 -->
             <div v-if="f.state === 'needs_pdd_order'" class="row" style="gap: 6px;">
-              <input v-model.trim="pddSnInputs[f.cid]" class="input" style="padding: 7px 10px; font-size: 12px;" placeholder="填入拼多多单号，如 261129-..." />
+              <input v-model.trim="pddSnInputs[f.cid]" class="input" style="padding: 7px 10px; font-size: 12px;" placeholder="填入拼多多单号，如 261129-..." @keyup.enter="bindPddSn(f)" />
               <button class="btn btn-primary btn-sm" style="flex-shrink: 0;" @click="bindPddSn(f)">绑定发货</button>
               <button class="btn btn-soft btn-sm" style="flex-shrink: 0;" @click="ignoreFulfillment(f)">无需代拍</button>
             </div>
@@ -639,9 +660,10 @@
               <div style="font-weight: 700;">{{ rp.title }}</div>
               <div style="font-size: 12px; color: var(--amber);">{{ rp.republish_reason }}</div>
             </div>
-            <div class="row" style="gap: 6px;">
+            <div class="row wrap" style="gap: 6px;">
               <a v-if="rp.cloud_detail_url" :href="rp.cloud_detail_url" target="_blank" rel="noopener" class="btn btn-blue-soft btn-sm">原商品↗</a>
               <button v-if="rp.listing_id" class="btn btn-soft btn-sm" @click="openEditor(rp.listing_id)">改价</button>
+              <button v-if="rp.listing_id" class="btn btn-soft btn-sm" @click="disableItemRepublish(rp)">关闭补架</button>
               <button class="btn btn-primary btn-sm" @click="retryRepublish(rp.external_item_id)">重试</button>
             </div>
           </div>
@@ -650,10 +672,15 @@
 
       <!-- 全绿空态 -->
       <div v-if="!overview.alerts.length && !overview.inbox_chats.length && !overview.fulfillment_todos.length && !overview.republish_alerts.length" class="card" style="text-align: center; padding: 30px 16px;">
-        <div style="font-size: 28px; margin-bottom: 6px;">✅</div>
-        <div style="font-weight: 700; font-size: 15px;">当前暂无紧急待办</div>
-        <div style="font-size: 12px; color: var(--sub); margin: 4px 0 14px;">自动选品、AI 副驾与自动补架/发货正稳健待命</div>
+        <div style="font-size: 28px; margin-bottom: 6px;">{{ (overview.account.bound && overview.account.online) ? '✅' : '🔌' }}</div>
+        <div style="font-weight: 700; font-size: 15px;">
+          {{ (overview.account.bound && overview.account.online) ? '当前暂无紧急待办' : '暂无待办 · 闲鱼账号未就绪' }}
+        </div>
+        <div style="font-size: 12px; color: var(--sub); margin: 4px 0 14px;">
+          {{ (overview.account.bound && overview.account.online) ? '自动选品、AI 副驾与自动补架/发货正稳健待命' : '请先绑定或重登闲鱼卖家账号，自动回复与上架才能生效' }}
+        </div>
         <div class="row" style="justify-content: center;">
+          <button v-if="!overview.account.bound || !overview.account.online" class="btn btn-primary btn-sm" @click="switchTab('mine'); startXianyuQr()">去扫码绑定/重登</button>
           <button class="btn btn-primary btn-sm" @click="switchTab('listings')">管理我的商品库</button>
           <button class="btn btn-soft btn-sm" @click="switchTab('shop')">查看在售商品</button>
         </div>
@@ -675,30 +702,45 @@
       <template v-if="listingMode === 'mine'">
         <div class="row-between">
           <div class="filter-pills">
-            <button v-for="st in [['active','全部有效'],['ready','已就绪'],['draft','草稿'],['dismissed','已移出']]" :key="st[0]" class="fpill" :class="{ active: listingStatus === st[0] }" @click="listingStatus = st[0]; loadListings()">
+            <button v-for="st in [['active','全部有效 ' + (listingCounts.active ?? 0)],['ready','已就绪 ' + (listingCounts.ready ?? 0)],['draft','草稿 ' + (listingCounts.draft ?? 0)],['dismissed','已移出 ' + (listingCounts.dismissed ?? 0)]]" :key="st[0]" class="fpill" :class="{ active: listingStatus === st[0] }" @click="listingStatus = st[0]; loadListings(true)">
               {{ st[1] }}
             </button>
           </div>
-          <button class="btn btn-blue-soft btn-sm" @click="openReconcile">⇄ 对账同步</button>
+          <button class="btn btn-blue-soft btn-sm" @click="openReconcile(false)">⇄ 对账同步</button>
+        </div>
+
+        <div class="row" style="gap: 6px;">
+          <input v-model.trim="listingSearch" class="input" style="padding: 7px 10px; font-size: 12px;" placeholder="🔍 搜索已加载商品（标题 / 平台货号 / 在售ID）" />
+          <button v-if="listingSearch" class="btn btn-soft btn-sm" style="flex-shrink: 0;" @click="listingSearch = ''">清空</button>
         </div>
 
         <div v-if="listings.length === 0" class="card" style="text-align: center; color: var(--muted); padding: 28px;">
           暂无该状态的商品素材，去「挑品池」挑选加入吧
         </div>
+        <div v-else-if="filteredListings.length === 0" class="card" style="text-align: center; color: var(--muted); padding: 24px;">
+          没有匹配「{{ listingSearch }}」的已加载商品
+        </div>
 
-        <div v-for="it in listings" :key="it.listing_id" class="card" style="display: flex; flex-direction: column; gap: 8px;">
+        <div v-for="it in filteredListings" :key="it.listing_id" class="card" style="display: flex; flex-direction: column; gap: 8px;">
           <div class="row" style="align-items: flex-start;">
             <img v-if="it.images && it.images[0]" :src="it.images[0].url" class="thumb" @click="openZoom(it.images[0].url)" />
+            <div v-else class="thumb" style="display: flex; align-items: center; justify-content: center; font-size: 11px; color: var(--muted);">暂无图</div>
             <div style="min-width: 0; flex: 1;">
               <div class="row-between">
                 <div style="font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1;">{{ it.title || '未命名草稿' }}</div>
-                <span class="pill" :class="it.status === 'ready' ? 'pill-green' : (it.status === 'draft' ? 'pill-amber' : 'pill-gray')">
+                <span v-if="it.status !== 'dismissed' && it.is_published_online" class="pill pill-green">🟢 闲鱼在售</span>
+                <span v-else class="pill" :class="it.status === 'ready' ? 'pill-green' : (it.status === 'draft' ? 'pill-amber' : 'pill-gray')">
                   {{ it.status === 'ready' ? '就绪' : (it.status === 'draft' ? '草稿' : '已移出') }}
                 </span>
               </div>
               <div class="row wrap" style="gap: 6px; margin-top: 4px; font-size: 12px;">
                 <span style="color: var(--red); font-weight: 700;">售价 ¥{{ it.price }}</span>
+                <span v-if="it.is_published_online && Number(it.online_price) > 0 && Math.abs(Number(it.online_price) - Number(it.price)) > 0.01" class="pill pill-amber">线上 ¥{{ it.online_price }}</span>
                 <span style="color: var(--sub);">上游 {{ it.live_price ? ('¥' + it.live_price) : '待核实' }}</span>
+                <span v-if="it.is_published_online && it.online_want_info" class="pill pill-orange">{{ it.online_want_info }}</span>
+                <span v-if="it.copy_status === 'generating'" class="pill pill-blue">⏳ 生成文案中</span>
+                <span v-else-if="it.copy_status === 'failed'" class="pill pill-red">⚠️ 文案失败</span>
+                <span v-else-if="!it.description && it.status !== 'dismissed'" class="pill pill-amber">缺文案</span>
                 <span v-if="it.upstream_alert" class="pill pill-red">{{ it.upstream_alert_reason }}</span>
                 <span class="pill" :class="it.auto_reply_enabled ? 'pill-blue' : 'pill-gray'">AI:{{ it.auto_reply_enabled ? '开' : '关' }}</span>
                 <span class="pill" :class="it.auto_republish_enabled ? 'pill-green' : 'pill-gray'">补架:{{ it.auto_republish_enabled ? '开' : '关' }}</span>
@@ -712,18 +754,39 @@
             <button class="link-btn" @click="clearItemFailure(it.listing_id)">忽略</button>
           </div>
 
-          <div class="row-between">
+          <div v-if="it.is_published_online && it.online_downshelf_error" style="background: var(--red-soft); border-radius: 8px; padding: 7px 10px; font-size: 12px; color: var(--red); display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+            <span>线上帖下架失败：{{ it.online_downshelf_error.message }}</span>
+            <button class="link-btn" style="flex-shrink: 0;" @click="clearPostDownshelfError(it.online_item_id)">忽略</button>
+          </div>
+
+          <div class="row-between wrap" style="gap: 6px;">
             <div class="row wrap" style="gap: 6px;">
               <button class="btn btn-soft btn-sm" @click="openEditor(it.listing_id)">编辑素材</button>
               <button class="btn btn-soft btn-sm" @click="openHistory(it.listing_id)">履约历史</button>
               <a v-if="it.cloud_detail_url" :href="it.cloud_detail_url" target="_blank" rel="noopener" class="btn btn-blue-soft btn-sm">原商品↗</a>
               <a v-if="it.xianyu_ref_url" :href="it.xianyu_ref_url" target="_blank" rel="noopener" class="btn btn-soft btn-sm">闲鱼参考↗</a>
             </div>
-            <button v-if="it.status !== 'dismissed'" class="btn btn-primary btn-sm" @click="publishListing(it.listing_id)">
+            <button v-if="it.status === 'dismissed'" class="btn btn-blue-soft btn-sm" @click="restoreListing(it)">恢复到商品库</button>
+            <div v-else-if="it.is_published_online" class="row" style="gap: 6px;">
+              <a v-if="it.online_item_url" :href="it.online_item_url" target="_blank" rel="noopener" class="btn btn-green-soft btn-sm">在售帖↗</a>
+              <button class="btn btn-blue-soft btn-sm" @click="openChatByItem(it.online_item_id)">对话</button>
+              <button class="btn btn-danger-soft btn-sm" @click="downshelfPost(it.online_item_id, it.title)">下架</button>
+            </div>
+            <button v-else-if="!isListingPublishable(it)" class="btn btn-soft btn-sm" @click="openEditor(it.listing_id)">
+              {{ it.copy_status === 'generating' ? '生成中·看详情' : '去完善素材' }}
+            </button>
+            <button v-else-if="it.upstream_alert" class="btn btn-danger-soft btn-sm" @click="openEditor(it.listing_id)">
+              货源异常·去调价
+            </button>
+            <button v-else class="btn btn-primary btn-sm" @click="publishListing(it.listing_id)">
               上架到闲鱼
             </button>
           </div>
         </div>
+
+        <button v-if="listingsHasMore" class="btn btn-soft btn-block" :disabled="listingsLoading" @click="loadListings(false)">
+          {{ listingsLoading ? '加载中...' : '加载更多商品' }}
+        </button>
       </template>
 
       <!-- 挑品池（恢复完整比价证据、线报/官方筛选、想要数/性价比排序、双端验证跳转与分页） -->
@@ -850,11 +913,19 @@
         </div>
       </div>
 
+      <div class="row" style="gap: 6px;">
+        <input v-model.trim="postSearch" class="input" style="padding: 7px 10px; font-size: 12px;" placeholder="🔍 搜索帖子标题 / 帖子ID" />
+        <button v-if="postSearch" class="btn btn-soft btn-sm" style="flex-shrink: 0;" @click="postSearch = ''">清空</button>
+      </div>
+
       <div v-if="posts.length === 0" class="card" style="text-align: center; color: var(--muted); padding: 28px;">
         该分类下暂无帖子记录，点击右上角「同步店铺」拉取闲鱼数据
       </div>
+      <div v-else-if="filteredPosts.length === 0" class="card" style="text-align: center; color: var(--muted); padding: 24px;">
+        没有匹配「{{ postSearch }}」的帖子
+      </div>
 
-      <div v-for="p in posts" :key="p.external_item_id" class="card" style="display: flex; flex-direction: column; gap: 8px;">
+      <div v-for="p in filteredPosts" :key="p.external_item_id" class="card" style="display: flex; flex-direction: column; gap: 8px;">
         <div class="row" style="align-items: flex-start;">
           <img v-if="p.pic_url" :src="p.pic_url" class="thumb" @click="openZoom(p.pic_url)" />
           <div style="min-width: 0; flex: 1;">
@@ -864,6 +935,8 @@
               <span v-if="p.link_state === 'linked'" class="pill pill-green">已纳管</span>
               <span v-else-if="p.link_state === 'removed'" class="pill pill-amber">选品已删</span>
               <span v-else class="pill pill-gray">外部老帖</span>
+              <span v-if="p.want_info" class="pill pill-orange">{{ p.want_info }}</span>
+              <span v-if="p.post_info" class="pill pill-gray">{{ p.post_info }}</span>
               <span v-if="p.upstream_alert" class="pill pill-red">{{ p.upstream_alert_reason }}</span>
               <span v-if="p.unread_count > 0" class="pill pill-red">未看 {{ p.unread_count }}</span>
               <span v-if="p.latest_order_label" class="pill pill-blue">{{ p.latest_order_label }}</span>
@@ -877,6 +950,7 @@
         <div class="row wrap" style="gap: 6px; justify-content: flex-end;">
           <a v-if="p.cloud_detail_url" :href="p.cloud_detail_url" target="_blank" rel="noopener" class="btn btn-blue-soft btn-sm">原商品↗</a>
           <a v-if="p.item_url" :href="p.item_url" target="_blank" rel="noopener" class="btn btn-soft btn-sm">闲鱼原帖↗</a>
+          <button v-if="p.listing_id && p.link_state === 'linked'" class="btn btn-soft btn-sm" @click="openEditor(p.listing_id)">编素材</button>
           <button class="btn btn-soft btn-sm" @click="openLinkModal(p)">{{ p.listing_id ? '改关联' : '关联选品' }}</button>
           <button class="btn btn-blue-soft btn-sm" @click="openChatByItem(p.external_item_id)">
             买家对话 ({{ p.conversation_count || 0 }})
@@ -925,7 +999,7 @@
       <div class="card">
         <div class="section-head"><span>🔗 主站收藏绑定</span></div>
         <div class="row" style="gap: 8px;">
-          <input v-model.trim="shopBindPhone" class="input" placeholder="主站手机号或 UID（当前: {{ me.bound_shop_uid || '未绑定' }}）" />
+          <input v-model.trim="shopBindPhone" class="input" :placeholder="'主站手机号或 UID（当前: ' + (me.bound_shop_uid || '未绑定') + '）'" @keyup.enter="saveShopBinding" />
           <button class="btn btn-soft btn-sm" style="flex-shrink: 0;" @click="saveShopBinding">保存</button>
         </div>
       </div>
@@ -942,7 +1016,7 @@
         <div v-if="logs.length === 0" style="font-size: 12px; color: var(--muted); text-align: center; padding: 14px;">暂无流水记录</div>
         <div v-for="lg in logs" :key="lg.log_id" style="border-top: 1px solid var(--border); padding: 7px 0; font-size: 12px;">
           <div class="row-between">
-            <span style="font-weight: 700;">[{{ logKindText(lg.kind) }} · {{ lg.outcome }}]</span>
+            <span style="font-weight: 700;">[{{ logKindText(lg.kind) }} · {{ logOutcomeText(lg.outcome) }}]</span>
             <span style="color: var(--muted);">{{ formatTime(lg.created_at) }}</span>
           </div>
           <div style="color: var(--sub);">{{ lg.reason }}</div>
@@ -974,8 +1048,38 @@
   <div v-if="editor.visible" class="modal-mask" @click.self="closeEditor">
     <div class="modal-sheet">
       <div class="row-between">
-        <span style="font-weight: 800; font-size: 16px;">编辑商品素材</span>
+        <div class="row" style="gap: 8px;">
+          <span style="font-weight: 800; font-size: 16px;">编辑商品素材</span>
+          <span v-if="editor.item.is_published_online" class="pill pill-green">🟢 闲鱼在售中</span>
+          <span v-else-if="editor.item.status === 'dismissed'" class="pill pill-gray">已移出</span>
+        </div>
         <button class="link-btn" @click="closeEditor">关闭</button>
+      </div>
+
+      <div v-if="editor.item.is_published_online" style="background: var(--green-soft); border: 1px solid #a7f3d0; border-radius: 10px; padding: 9px 11px; font-size: 12px; color: #065f46; display: flex; flex-direction: column; gap: 6px;">
+        <div>
+          <strong>🟢 该商品已在闲鱼在售（线上 ¥{{ editor.item.online_price || editor.form.price }}）</strong>。此页修改仅保存本地素材（待下架重发或自动补架时生效），不会直接改动已发布的线上帖。
+        </div>
+        <div class="row wrap" style="gap: 6px;">
+          <a v-if="editor.item.online_item_url" :href="editor.item.online_item_url" target="_blank" rel="noopener" class="btn btn-green-soft btn-sm">查看在售帖↗</a>
+          <button class="btn btn-blue-soft btn-sm" @click="openChatFromEditor">买家对话</button>
+          <button class="btn btn-danger-soft btn-sm" @click="downshelfFromEditor">下架线上帖</button>
+        </div>
+      </div>
+
+      <div v-if="editor.generating" style="background: var(--blue-soft); border-radius: 10px; padding: 8px 11px; font-size: 12px; color: var(--blue); font-weight: 600;">
+        ⏳ AI 正在后台生成标题与卖点，稍候会自动填入（可先调整图片或售价）…
+      </div>
+      <div v-else-if="editor.item.copy_status === 'failed'" style="background: var(--red-soft); border-radius: 10px; padding: 8px 11px; font-size: 12px; color: var(--red); font-weight: 600;">
+        ⚠️ AI 生成文案失败：{{ editor.item.copy_error || '请点击重新生成或手动填写' }}
+      </div>
+
+      <div v-if="editor.item.last_publish_error" style="background: var(--red-soft); border-radius: 10px; padding: 8px 11px; font-size: 12px; color: var(--red); display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+        <span>上次上架受阻：{{ editor.item.last_publish_error.message }}</span>
+        <div class="row" style="gap: 4px; flex-shrink: 0;">
+          <button v-if="editor.item.last_publish_error.screenshot_url" class="link-btn" @click="openZoom(editor.item.last_publish_error.screenshot_url)">看截图</button>
+          <button class="link-btn" @click="clearEditorFailure">忽略</button>
+        </div>
       </div>
 
       <div v-if="editor.item.upstream_alert" style="background: var(--red-soft); border-radius: 10px; padding: 8px 11px; font-size: 12px; color: var(--red); font-weight: 600;">
@@ -1054,6 +1158,7 @@
           >
             <span v-if="templateOrderIndex(tpl.id) >= 0" class="tpl-order-num">{{ templateOrderIndex(tpl.id) + 1 }}</span>
             <span>{{ tpl.name }}</span>
+            <span v-if="tpl.is_default" style="font-size: 10px; opacity: 0.72;">默认</span>
           </button>
         </div>
         <div style="font-size: 11px; font-weight: 600; color: var(--sub); margin-bottom: 4px;">📋 提前说清 · 高情商防纠纷须知</div>
@@ -1069,6 +1174,7 @@
           >
             <span v-if="templateOrderIndex(tpl.id) >= 0" class="tpl-order-num">{{ templateOrderIndex(tpl.id) + 1 }}</span>
             <span>{{ tpl.name }}</span>
+            <span v-if="tpl.is_default" style="font-size: 10px; opacity: 0.72;">默认</span>
           </button>
         </div>
         <div v-if="selectedTemplateText" style="margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: #fff9f5; border: 1px solid #ffd6be; font-size: 12px; line-height: 1.5; color: var(--sub); white-space: pre-line;">{{ selectedTemplateText }}</div>
@@ -1109,12 +1215,20 @@
         </button>
       </div>
 
-      <div class="row" style="gap: 8px; padding-top: 4px;">
+      <div v-if="editor.item.status === 'dismissed'" class="row" style="gap: 8px; padding-top: 4px;">
+        <button class="btn btn-soft" style="flex: 1;" @click="saveEditor('draft')">恢复为草稿</button>
+        <button class="btn btn-primary" style="flex: 1.2;" @click="saveEditor('ready')">恢复并就绪</button>
+      </div>
+      <div v-else-if="editor.item.is_published_online" class="row" style="gap: 8px; padding-top: 4px;">
+        <button class="btn btn-soft" style="flex: 1;" @click="saveEditor('draft')">存草稿</button>
+        <button class="btn btn-primary" style="flex: 1.3;" @click="saveEditor('ready')">保存本地修改</button>
+      </div>
+      <div v-else class="row" style="gap: 8px; padding-top: 4px;">
         <button class="btn btn-soft" style="flex: 1;" @click="saveEditor('draft')">存草稿</button>
         <button class="btn btn-blue-soft" style="flex: 1;" @click="saveEditor('ready')">保存就绪</button>
         <button class="btn btn-primary" style="flex: 1.2;" @click="saveAndPublish">保存并上架</button>
       </div>
-      <button class="btn btn-danger-soft btn-sm" @click="dismissEditingItem">移出选品库</button>
+      <button v-if="editor.item.status !== 'dismissed'" class="btn btn-danger-soft btn-sm" @click="dismissEditingItem">移出选品库</button>
     </div>
   </div>
 
@@ -1125,9 +1239,11 @@
       <img v-if="chat.data.pic_url" :src="chat.data.pic_url" class="thumb-sm" />
       <div style="min-width: 0; flex: 1;">
         <div style="font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{ chat.data.title }}</div>
-        <div class="row" style="gap: 8px; font-size: 11px;">
+        <div class="row wrap" style="gap: 8px; font-size: 11px;">
           <span style="color: var(--red); font-weight: 700;">¥{{ chat.data.price }}</span>
           <a v-if="chat.data.cloud_detail_url" :href="chat.data.cloud_detail_url" target="_blank" rel="noopener" style="color: var(--blue); text-decoration: none; font-weight: 600;">🔗 原商品↗</a>
+          <a v-if="chat.data.item_url" :href="chat.data.item_url" target="_blank" rel="noopener" style="color: var(--sub); text-decoration: none; font-weight: 600;">🐟 闲鱼帖↗</a>
+          <button v-if="chat.data.listing_id" type="button" class="link-btn" style="font-size: 11px; padding: 0;" @click="openEditorFromChat">✏️ 素材</button>
         </div>
       </div>
       <button v-if="chat.data.listing_id" class="btn btn-sm" :class="chat.data.auto_reply_enabled ? 'btn-green-soft' : 'btn-soft'" @click="toggleChatListingAi">
@@ -1145,6 +1261,11 @@
           📋 本品复盘
         </button>
       </div>
+    </div>
+
+    <div v-if="(chat.data.im_state || overview.account.im_state) !== 'online'" style="background: #fffbeb; border-bottom: 1px solid #fde68a; padding: 6px 12px; font-size: 12px; color: #92400e; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+      <span>⚠️ {{ imStateText(chat.data.im_state || overview.account.im_state) }}{{ (chat.data.im_message || overview.account.im_message) ? ('：' + (chat.data.im_message || overview.account.im_message)) : '' }}</span>
+      <button class="btn btn-blue-soft btn-sm" style="flex-shrink: 0;" @click="reconnectIm">重连 IM</button>
     </div>
 
     <template v-if="chat.tab === 'chat'">
@@ -1172,7 +1293,7 @@
         <span v-else class="pill pill-green">✓ 已看</span>
       </div>
 
-      <div class="chat-body">
+      <div ref="chatBodyRef" class="chat-body">
         <div v-if="!activeConv || !(activeConv.messages || []).length" style="text-align: center; color: var(--muted); margin-top: 30px;">
           暂无聊天记录
         </div>
@@ -1194,8 +1315,8 @@
           📷
           <input type="file" accept="image/*" style="display: none;" @change="onPickChatImg" />
         </label>
-        <input v-model="chat.replyText" class="input" placeholder="输入回复（发送后 AI 永久退出此对话）" @keyup.enter="sendChatText" />
-        <button class="btn btn-primary btn-sm" :disabled="!chat.replyText.trim() || chat.sending" @click="sendChatText">发送</button>
+        <input v-model="chat.replyText" class="input" placeholder="输入回复（发送后 AI 永久退出此对话）" @keydown.enter="onChatEnter" />
+        <button class="btn btn-primary btn-sm" :disabled="!chat.replyText.trim() || chat.sending" @click="sendChatText">{{ chat.sending ? '发送中' : '发送' }}</button>
       </div>
     </template>
 
@@ -1203,7 +1324,7 @@
       <div v-if="chat.logs.length === 0" style="text-align: center; color: var(--muted); margin-top: 30px;">暂无本品执行日志</div>
       <div v-for="lg in chat.logs" :key="lg.log_id" class="card" style="padding: 10px;">
         <div class="row-between">
-          <span class="pill" :class="lg.outcome === 'sent' || lg.outcome === 'success' ? 'pill-green' : 'pill-amber'">{{ logKindText(lg.kind) }} · {{ lg.outcome }}</span>
+          <span class="pill" :class="lg.outcome === 'sent' || lg.outcome === 'success' ? 'pill-green' : 'pill-amber'">{{ logKindText(lg.kind) }} · {{ logOutcomeText(lg.outcome) }}</span>
           <span style="font-size: 11px; color: var(--muted);">{{ formatTime(lg.created_at) }}</span>
         </div>
         <div style="font-size: 12px; margin-top: 4px;">{{ lg.reason }}</div>
@@ -1231,7 +1352,7 @@
       <div style="font-size: 11px; color: var(--sub); margin-bottom: 6px;">直接点击画面位置，或用下方输入短信/账号</div>
       <img v-if="pddModal.shotSrc" :src="pddModal.shotSrc" style="width: 100%; max-width: 270px; border: 1px solid var(--border); border-radius: 10px; cursor: crosshair;" @click="onClickPddScreen" />
       <div class="row" style="gap: 6px; margin-top: 8px;">
-        <input v-model="pddModal.inputText" class="input" placeholder="输入内容后点发送" />
+        <input v-model="pddModal.inputText" class="input" placeholder="输入内容后点发送" @keyup.enter="sendPddInput" />
         <button class="btn btn-blue-soft btn-sm" @click="sendPddInput">输入</button>
       </div>
       <div class="row" style="gap: 8px; margin-top: 8px;">
@@ -1245,20 +1366,29 @@
     <div class="modal-sheet">
       <div class="row-between">
         <span style="font-weight: 800; font-size: 16px;">选品与闲鱼对账确认</span>
-        <button class="link-btn" @click="reconcileModal.visible = false">关闭</button>
-      </div>
-      <div style="font-size: 12px; color: var(--sub);">已自动保护 {{ reconcileModal.data.external_protected_count || 0 }} 个外部未纳管老帖不会被误删。</div>
-      <div v-if="(reconcileModal.data.to_downshelf || []).length">
-        <div style="font-weight: 700; color: var(--red); margin-bottom: 4px;">建议下架 ({{ reconcileModal.data.to_downshelf.length }})</div>
-        <div v-for="d in reconcileModal.data.to_downshelf" :key="d.external_item_id" style="font-size: 12px; padding: 3px 0;">
-          • {{ d.title }} — {{ d.reason }}
+        <div class="row" style="gap: 6px;">
+          <button class="btn btn-blue-soft btn-sm" :disabled="reconcileModal.loading" @click="openReconcile(true)">
+            {{ reconcileModal.loading ? '刷新核验中...' : '↻ 实时抓店铺再对账' }}
+          </button>
+          <button class="link-btn" @click="reconcileModal.visible = false">关闭</button>
         </div>
+      </div>
+      <div style="font-size: 12px; color: var(--sub);">
+        已自动保护 {{ reconcileModal.data.external_protected_count || 0 }} 个外部未纳管老帖不会被误删。
+      </div>
+      <div v-if="(reconcileModal.data.to_downshelf || []).length">
+        <div style="font-weight: 700; color: var(--red); margin-bottom: 4px;">建议下架 ({{ reconcileModal.selectedDownshelf.length }}/{{ reconcileModal.data.to_downshelf.length }})</div>
+        <label v-for="d in reconcileModal.data.to_downshelf" :key="d.external_item_id" class="row" style="font-size: 12px; padding: 4px 0; cursor: pointer; align-items: flex-start;">
+          <input type="checkbox" :value="d.external_item_id" v-model="reconcileModal.selectedDownshelf" style="margin-top: 2px;" />
+          <span>{{ d.title }} — {{ d.reason }}</span>
+        </label>
       </div>
       <div v-if="(reconcileModal.data.to_publish || []).length">
-        <div style="font-weight: 700; color: var(--green); margin-bottom: 4px;">建议补上架 ({{ reconcileModal.data.to_publish.length }})</div>
-        <div v-for="p in reconcileModal.data.to_publish" :key="p.listing_id" style="font-size: 12px; padding: 3px 0;">
-          • {{ p.title }} (¥{{ p.price }})
-        </div>
+        <div style="font-weight: 700; color: var(--green); margin-bottom: 4px;">建议补上架 ({{ reconcileModal.selectedPublish.length }}/{{ reconcileModal.data.to_publish.length }})</div>
+        <label v-for="p in reconcileModal.data.to_publish" :key="p.listing_id" class="row" style="font-size: 12px; padding: 4px 0; cursor: pointer; align-items: flex-start;">
+          <input type="checkbox" :value="p.listing_id" v-model="reconcileModal.selectedPublish" style="margin-top: 2px;" />
+          <span>{{ p.title }} (¥{{ p.price }})</span>
+        </label>
       </div>
       <div v-if="(reconcileModal.data.blocked_listings || []).length">
         <div style="font-weight: 700; color: var(--amber); margin-bottom: 4px;">受阻暂不上架 ({{ reconcileModal.data.blocked_listings.length }})</div>
@@ -1266,8 +1396,11 @@
           • {{ b.title }} — {{ b.reason }}
         </div>
       </div>
-      <button class="btn btn-primary btn-block" :disabled="!(reconcileModal.data.to_downshelf.length || reconcileModal.data.to_publish.length)" @click="applyReconcile">
-        确认执行（先下架后上架）
+      <div v-if="!(reconcileModal.data.to_downshelf || []).length && !(reconcileModal.data.to_publish || []).length && !(reconcileModal.data.blocked_listings || []).length" style="text-align: center; color: var(--muted); padding: 12px 0; font-size: 12px;">
+        当前本地选品库与线上店铺状态完全一致，无需调账
+      </div>
+      <button class="btn btn-primary btn-block" :disabled="reconcileModal.loading || !(reconcileModal.selectedDownshelf.length || reconcileModal.selectedPublish.length)" @click="applyReconcile">
+        确认执行（下架 {{ reconcileModal.selectedDownshelf.length }} / 上架 {{ reconcileModal.selectedPublish.length }}）
       </button>
     </div>
   </div>
@@ -1279,10 +1412,25 @@
         <button class="link-btn" @click="linkModal.visible = false">关闭</button>
       </div>
       <div style="font-size: 12px; color: var(--sub);">闲鱼帖：{{ linkModal.post.title }}</div>
+      <input v-model.trim="linkModal.search" class="input" style="padding: 7px 10px; font-size: 12px;" placeholder="🔍 搜索选品标题 / 货号" />
       <button v-if="linkModal.post.listing_id" class="btn btn-danger-soft btn-sm" @click="confirmLink('')">解除现有关联</button>
-      <div v-for="it in linkModal.choices" :key="it.listing_id" class="row-between" style="border-top: 1px solid var(--border); padding: 8px 0;">
-        <div style="font-size: 13px; min-width: 0; flex: 1;">{{ it.title }} (¥{{ it.price }})</div>
-        <button class="btn btn-primary btn-sm" @click="confirmLink(it.listing_id)">绑定到此商品</button>
+      <div v-if="filteredLinkChoices.length === 0" style="text-align: center; color: var(--muted); padding: 16px 0; font-size: 12px;">
+        没有找到可选的本地选品素材
+      </div>
+      <div v-for="it in filteredLinkChoices" :key="it.listing_id" class="row-between" style="border-top: 1px solid var(--border); padding: 8px 0; gap: 8px;">
+        <div style="font-size: 13px; min-width: 0; flex: 1;">
+          <div>{{ it.title || '未命名草稿' }} (¥{{ it.price || 0 }})</div>
+          <div class="row wrap" style="gap: 4px; margin-top: 2px;">
+            <span v-if="it.listing_id === linkModal.post.listing_id" class="pill pill-blue">当前已绑定</span>
+            <span v-else-if="it.is_published_online" class="pill pill-amber">已有他帖在售</span>
+          </div>
+        </div>
+        <button
+          class="btn btn-sm"
+          :class="it.listing_id === linkModal.post.listing_id ? 'btn-soft' : 'btn-primary'"
+          :disabled="it.listing_id === linkModal.post.listing_id"
+          @click="confirmLink(it.listing_id)"
+        >{{ it.listing_id === linkModal.post.listing_id ? '已绑定' : '绑定到此商品' }}</button>
       </div>
     </div>
   </div>
@@ -1294,8 +1442,11 @@
         <button class="link-btn" @click="historyModal.visible = false">关闭</button>
       </div>
       <div style="font-weight: 700;">{{ historyModal.data.title }} (¥{{ historyModal.data.price }})</div>
+      <div v-if="!(historyModal.data.posts || []).length && !(historyModal.data.orders || []).length" style="text-align: center; color: var(--muted); padding: 18px 0; font-size: 12px;">
+        暂无上架与订单记录
+      </div>
       <div v-for="p in (historyModal.data.posts || [])" :key="p.external_item_id" style="border-top: 1px solid var(--border); padding-top: 6px; font-size: 12px;">
-        <div>帖子 {{ p.external_item_id }} · <strong>{{ p.status }}</strong> · 售价 ¥{{ p.price }}</div>
+        <div>帖子 {{ p.external_item_id }} · <strong>{{ postStatusText(p.status) }}</strong> · 售价 ¥{{ p.price }} <span v-if="p.updated_at" style="color: var(--muted);">· {{ formatTime(p.updated_at) }}</span></div>
         <div v-if="p.republish_reason" style="color: var(--sub);">补架：{{ p.republish_reason }}</div>
       </div>
       <div v-for="o in (historyModal.data.orders || [])" :key="o.cid" style="border-top: 1px solid var(--border); padding-top: 6px; font-size: 12px;">

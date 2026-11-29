@@ -47,6 +47,14 @@
     let pendingAuthorizationInfo = null;
     let conversionGeneration = 0;
     let disposed = false;
+    const HOME_RESET_URL = '/?tab=home&reset=1';
+    let isExternalLanding = false;
+    let externalTrapArmed = false;
+    let isNavigatingHomeViaBack = false;
+    let goBackFallbackTimer = null;
+    let touchStartX = 0;
+    let touchStartY = 0;
+    let touchMoved = false;
     const promotionSessions = new WeakMap();
     const dealAuxPromoCache = new Map();
     const dealAuxInFlight = new Map();
@@ -334,7 +342,126 @@
         return '';
       }
     };
-    const goHome = () => { global.location.href = '/?tab=home&reset=1'; };
+    const goHome = () => { global.location.href = HOME_RESET_URL; };
+    const isSameOriginReferrer = () => {
+      try {
+        const ref = String(global.document?.referrer || '').trim();
+        if (!ref) return false;
+        const origin = String(global.location?.origin || '').trim();
+        if (!origin || origin === 'null') return false;
+        return new global.URL(ref).origin === origin;
+      } catch (_) {
+        return false;
+      }
+    };
+    const isAppleTouchDevice = () => {
+      const ua = String(global.navigator?.userAgent || '');
+      return /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && Number(global.navigator?.maxTouchPoints || 0) > 1);
+    };
+    const replaceWithHome = () => {
+      if (disposed || isNavigatingHomeViaBack) return;
+      isNavigatingHomeViaBack = true;
+      global.clearTimeout(goBackFallbackTimer);
+      goBackFallbackTimer = null;
+      if (typeof global.location?.replace === 'function') global.location.replace(HOME_RESET_URL);
+      else if (global.location) global.location.href = HOME_RESET_URL;
+    };
+    const onTrapTouchStart = event => {
+      const t = event?.touches?.[0];
+      if (!t) return;
+      touchStartX = Number(t.clientX || 0);
+      touchStartY = Number(t.clientY || 0);
+      touchMoved = false;
+    };
+    const onTrapTouchMove = event => {
+      if (touchMoved) return;
+      const t = event?.touches?.[0];
+      if (!t) return;
+      if (Math.abs(Number(t.clientX || 0) - touchStartX) > 10 || Math.abs(Number(t.clientY || 0) - touchStartY) > 10) {
+        touchMoved = true;
+      }
+    };
+    const removeTrapGestureListeners = () => {
+      if (typeof global.removeEventListener !== 'function') return;
+      global.removeEventListener('touchstart', onTrapTouchStart, true);
+      global.removeEventListener('touchmove', onTrapTouchMove, true);
+      global.removeEventListener('touchend', onTrapUserGesture, true);
+      global.removeEventListener('pointerup', onTrapUserGesture, true);
+      global.removeEventListener('click', onTrapUserGesture, true);
+      global.removeEventListener('keydown', onTrapUserGesture, true);
+    };
+    const armExternalBackTrap = () => {
+      if (disposed || externalTrapArmed) return false;
+      if (typeof global.history?.replaceState !== 'function' || typeof global.history?.pushState !== 'function') return false;
+      const currentState = global.history.state;
+      if (currentState && typeof currentState === 'object' && currentState.easyShopExternalTrap) {
+        externalTrapArmed = true;
+        removeTrapGestureListeners();
+        return true;
+      }
+      if (currentState && typeof currentState === 'object' && currentState.easyShopExternalRoot) {
+        return false;
+      }
+      try {
+        const baseState = (currentState && typeof currentState === 'object') ? currentState : {};
+        const currentUrl = global.location?.href || undefined;
+        global.history.replaceState({ ...baseState, easyShopExternalRoot: true }, '', currentUrl);
+        global.history.pushState({ ...baseState, easyShopExternalTrap: true }, '', currentUrl);
+        externalTrapArmed = true;
+        removeTrapGestureListeners();
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
+    function onTrapUserGesture(event) {
+      if (disposed || externalTrapArmed || !isExternalLanding) {
+        removeTrapGestureListeners();
+        return;
+      }
+      if (event && event.isTrusted === false) return;
+      if (event?.type === 'touchend' && touchMoved) return;
+      if (event?.type === 'keydown' && event.key === 'Escape') return;
+      const uaActive = global.navigator?.userActivation;
+      if (uaActive && uaActive.isActive === false && event?.type !== 'click') return;
+      armExternalBackTrap();
+    }
+    const onDetailPopState = event => {
+      if (disposed || !isExternalLanding || !externalTrapArmed) return;
+      const state = event?.state;
+      if (state && typeof state === 'object' && state.easyShopExternalTrap) return;
+      if (state && typeof state === 'object' && state.easyShopExternalRoot) {
+        replaceWithHome();
+      }
+    };
+    const setupExternalBackNavigation = () => {
+      isExternalLanding = !isSameOriginReferrer();
+      if (!isExternalLanding) return;
+      if (typeof global.addEventListener === 'function') {
+        global.addEventListener('popstate', onDetailPopState);
+      }
+      const currentState = global.history?.state;
+      if (currentState && typeof currentState === 'object' && currentState.easyShopExternalTrap) {
+        externalTrapArmed = true;
+        return;
+      }
+      if (currentState && typeof currentState === 'object' && currentState.easyShopExternalRoot) {
+        return;
+      }
+      // On iOS/WebKit, defer pushState until the first genuine user tap so Safari 16+ does not mark it skippable.
+      if (isAppleTouchDevice()) {
+        if (typeof global.addEventListener === 'function') {
+          global.addEventListener('touchstart', onTrapTouchStart, { capture: true, passive: true });
+          global.addEventListener('touchmove', onTrapTouchMove, { capture: true, passive: true });
+          global.addEventListener('touchend', onTrapUserGesture, { capture: true, passive: true });
+          global.addEventListener('pointerup', onTrapUserGesture, { capture: true, passive: true });
+          global.addEventListener('click', onTrapUserGesture, { capture: true, passive: true });
+          global.addEventListener('keydown', onTrapUserGesture, { capture: true, passive: true });
+        }
+      } else {
+        armExternalBackTrap();
+      }
+    };
     const goToRegister = () => {
       const inv = session.pendingInvite ? session.pendingInvite() : '';
       const url = typeof shop.buildUserTabUrl === 'function'
@@ -468,6 +595,16 @@
       global.location.href = `/submit_deal?${new URLSearchParams({ item: item_code }).toString()}`;
     };
     const goBack = () => {
+      if (isExternalLanding) {
+        if (externalTrapArmed && global.history?.state?.easyShopExternalTrap) {
+          global.clearTimeout(goBackFallbackTimer);
+          goBackFallbackTimer = global.setTimeout(replaceWithHome, 150);
+          global.history.back();
+          return;
+        }
+        replaceWithHome();
+        return;
+      }
       if (global.history.length > 1) return global.history.back();
       const platform = goods.value?.platform || '';
       let keyword = '';
@@ -740,6 +877,7 @@
       return recheck.refresh();
     };
     const initialize = async () => {
+      setupExternalBackNavigation();
       const params = new URLSearchParams(global.location.search);
       const incomingInvite = params.get('invite_code') || '';
       if (incomingInvite && session.savePendingInvite) session.savePendingInvite(incomingInvite);
@@ -781,6 +919,12 @@
     };
     const dispose = () => {
       disposed = true;
+      global.clearTimeout(goBackFallbackTimer);
+      goBackFallbackTimer = null;
+      removeTrapGestureListeners();
+      if (typeof global.removeEventListener === 'function') {
+        global.removeEventListener('popstate', onDetailPopState);
+      }
       closeImagePreview();
       closeCommandModal();
       closeAuthModal();
