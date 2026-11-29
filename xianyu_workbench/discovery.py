@@ -947,6 +947,7 @@ def select_round_candidates_for_source(
 
     by_cat: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any], float]]] = defaultdict(list)
     skipped_evaluated_cnt = 0
+    skipped_low_commission_cnt = 0
     for doc in raw_docs:
         pid = str(doc.get("product_id") or doc.get("goods_id") or "").strip()
         if not pid:
@@ -957,6 +958,11 @@ def select_round_candidates_for_source(
             continue
         act_price = _num(doc.get("activity_price") or doc.get("price"), 0.0)
         if act_price <= 0:
+            continue
+        # 准入门槛：佣金低于 ¥1.00 的商品无比价价值，直接跳过，不写入评估记录
+        commission_amount = _num(doc.get("commission_amount"), 0.0)
+        if commission_amount < 1.0:
+            skipped_low_commission_cnt += 1
             continue
         cat_and_sku = _extract_primary_sku_and_category(doc, act_price)
         if not cat_and_sku:
@@ -1010,6 +1016,7 @@ def select_round_candidates_for_source(
 
     logger.info(
         f"📊 [候选商品选拔][{src_label}/{hours_window}h] 时效内商品={len(raw_docs)} | 已比价跳过={skipped_evaluated_cnt} | "
+        f"佣金不足¥1跳过={skipped_low_commission_cnt} | "
         f"可选类别={len(sorted_cats)} -> 本轮入选={len(candidates)}/{target_desc} | 轮转优先类别=[{top_preview}]"
     )
     return candidates
