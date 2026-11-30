@@ -845,9 +845,30 @@ createApp({
     const templateOrderIndex = (tid) => (editor.form.template_ids || []).indexOf(tid);
     const clearEditorTemplates = () => { editor.form.template_ids = []; };
 
+    const formatSavingYuan = (amount) => {
+      const n = Number(amount);
+      if (!Number.isFinite(n) || n <= 0) return '';
+      return String(Number(n.toFixed(2)));
+    };
+
+    const renderTemplateContent = (rawContent) => {
+      let txt = String(rawContent || '').trim();
+      if (!txt.includes('{save_diff_yuan}')) return txt;
+      const sell = Number(editor.form.price || 0);
+      const up = Number(editor.item.live_price || 0);
+      const diff = (sell > 0 && up > 0) ? Number((sell - up).toFixed(2)) : 0;
+      if (diff > 0) {
+        return txt.replace(/\{save_diff_yuan\}/g, `${formatSavingYuan(diff)}元`);
+      }
+      if (txt.includes('自己拍还能再省{save_diff_yuan}')) {
+        return txt.replace(/自己拍还能再省\{save_diff_yuan\}/g, '自己拍更划算');
+      }
+      return txt.replace(/还能再省\{save_diff_yuan\}/g, '更划算').replace(/\{save_diff_yuan\}/g, '差价');
+    };
+
     const selectedTemplateText = computed(() => {
       const byId = {};
-      (me.copy_templates || []).forEach((t) => { byId[t.id] = t.content || ''; });
+      (me.copy_templates || []).forEach((t) => { byId[t.id] = renderTemplateContent(t.content || ''); });
       return (editor.form.template_ids || []).map((id) => byId[id]).filter(Boolean).join('\n\n');
     });
 

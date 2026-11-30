@@ -587,7 +587,12 @@ class ShelfService:
             self.repo.update_listing_by_id(owner, lid, {"status": "ready", "confirmed_at": now, "updated_at": now})
 
         eff_tids = resolve_listing_template_ids(lst)
-        full_desc = compose_full_description(str(lst.get("description") or "").strip(), eff_tids)
+        full_desc = compose_full_description(
+            str(lst.get("description") or "").strip(),
+            eff_tids,
+            sell_price=price,
+            upstream_price=verdict.get("live_price"),
+        )
         pub_payload = {
             "listing_id": lid,
             "title": strip_platform_names(title) or title,

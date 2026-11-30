@@ -28,8 +28,8 @@ from .copy_templates import compose_full_description, resolve_listing_template_i
 from .events import EVENT_IM_CONVERSATIONS_SYNCED, EVENT_ORDER_PAID, EventBus
 from .im_service import ChannelIMService
 from .order_service import OrderService
-from .repo import WorkbenchRepository, _parse_utc_dt, iso_utc
-from .upstream_guard import UpstreamGuard
+from .repo import WorkbenchRepository, _parse_utc_dt, iso_utc, listing_sell_price
+from .upstream_guard import UpstreamGuard, evaluate_upstream_health
 
 LOGGER = logging.getLogger("xianyu_workbench.auto_reply")
 AUTO_REPLY_PROMPT_PATH = WORKBENCH_DIR / "prompts" / "auto_reply.txt"
@@ -127,7 +127,16 @@ def build_reply_context(
     order_doc: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
     tids = resolve_listing_template_ids(listing_doc)
-    full_desc = _clean_text(compose_full_description(str(listing_doc.get("description") or ""), tids))
+    health = evaluate_upstream_health(listing_doc, product_doc)
+    eff_sell_price = _pos_price(post_doc.get("price")) or listing_sell_price(listing_doc)
+    full_desc = _clean_text(
+        compose_full_description(
+            str(listing_doc.get("description") or ""),
+            tids,
+            sell_price=eff_sell_price,
+            upstream_price=health.get("live_price"),
+        )
+    )
     prod = product_doc if isinstance(product_doc, dict) else {}
     clean_specs = [
         {"label": _clean_text(sp.get("label"), preserve_newlines=False), "value": _clean_text(sp.get("value"), preserve_newlines=False)}

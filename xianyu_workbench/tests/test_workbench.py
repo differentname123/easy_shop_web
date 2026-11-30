@@ -1546,29 +1546,46 @@ def test_default_dual_templates_and_compliance_pass_through(tmp_path):
     with TestClient(app) as client:
         assert client.post("/api/auth/login", json={"username": "alice", "password": "pass123"}).status_code == 200
         me = client.get("/api/auth/me").json()["data"]
-        assert me["default_template_ids"] == ["buy_options", "detail_link", "direct_fast"]
+        assert me["default_template_ids"] == ["self_buy_save", "direct_fast"]
         tpls = client.get("/api/copy-templates").json()["data"]
-        assert tpls["default_template_ids"] == ["buy_options", "detail_link", "direct_fast"]
-        assert [t["id"] for t in tpls["templates"][:3]] == ["buy_options", "detail_link", "direct_fast"]
+        assert tpls["default_template_ids"] == ["self_buy_save", "direct_fast"]
+        assert [t["id"] for t in tpls["templates"][:2]] == ["self_buy_save", "direct_fast"]
         tpl_map = {t["id"]: t for t in tpls["templates"]}
+        assert tpl_map["self_buy_save"]["is_default"] is True
         assert tpl_map["direct_fast"]["is_default"] is True
-        assert tpl_map["detail_link"]["is_default"] is True
-        assert tpl_map["buy_options"]["is_default"] is True
+        assert tpl_map["buy_options"]["is_default"] is False
+        assert tpl_map["detail_link"]["is_default"] is False
 
         draft = client.post(
             "/api/items/draft",
             json={"platform": "jd", "product_id": "tpl_item_1", "auto_generate_copy": False},
         ).json()["data"]
-        assert draft["template_ids"] == ["buy_options", "detail_link", "direct_fast"]
-        assert "直接拍就行，按收货地址直发；也能私我拿优惠方式自己下单。" in draft["full_description"]
-        assert "想看详细参数、规格或优惠的，直接私我要商品链接，点开就能看全。" in draft["full_description"]
-        assert "下单就发，下单就发！" in draft["full_description"]
+        assert draft["template_ids"] == ["self_buy_save", "direct_fast"]
+        assert "在架就有货，下单秒发，下单秒发！非偏远包邮，单号立马同步！" in draft["full_description"]
+        assert "{save_diff_yuan}" not in draft["full_description"]
         assert "代下单" not in draft["full_description"]
         assert "优惠入口" not in draft["full_description"]
-        assert draft["full_description"].index("直接拍就行") < draft["full_description"].index("私我要商品链接") < draft["full_description"].index("下单就发，下单就发！")
 
-        clean_t, clean_d, replaced = sanitize_content(draft["title"] or "测试商品", draft["full_description"])
-        assert clean_d == draft["full_description"]
+        # 差价（售价 35.9 - 上游 29.9 = 6）实时渲染为「自己拍还能再省6元」；零差价时保守显示「自己拍更划算」
+        updated_diff = client.patch(
+            f"/api/items/{draft['listing_id']}",
+            json={"price": 35.9},
+        ).json()["data"]
+        assert "想看详细参数、评价或自己买，私我发你链接和教程，自己拍还能再省6元。" in updated_diff["full_description"]
+        assert (
+            updated_diff["full_description"].index("私我发你链接和教程")
+            < updated_diff["full_description"].index("下单秒发，下单秒发！")
+        )
+
+        updated_zero = client.patch(
+            f"/api/items/{draft['listing_id']}",
+            json={"price": 29.9},
+        ).json()["data"]
+        assert "自己拍更划算。" in updated_zero["full_description"]
+        assert "再省0元" not in updated_zero["full_description"]
+
+        clean_t, clean_d, replaced = sanitize_content(updated_diff["title"] or "测试商品", updated_diff["full_description"])
+        assert clean_d == updated_diff["full_description"]
         assert replaced == []
 
     env["orders"].shutdown()

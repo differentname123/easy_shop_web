@@ -767,8 +767,17 @@ class WorkbenchService:
         template_id = template_ids[0] if template_ids else NONE_TEMPLATE_ID
         template_names = [get_template_name(tid) for tid in template_ids]
         template_name = get_combined_template_name(template_ids)
-        template_text = get_combined_template_content(template_ids)
-        full_description = compose_full_description(raw_desc, template_ids)
+        template_text = get_combined_template_content(
+            template_ids,
+            sell_price=display_price,
+            upstream_price=health["live_price"],
+        )
+        full_description = compose_full_description(
+            raw_desc,
+            template_ids,
+            sell_price=display_price,
+            upstream_price=health["live_price"],
+        )
 
         return {
             "listing_id": lid_clean,
