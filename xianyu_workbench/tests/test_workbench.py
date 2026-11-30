@@ -3470,3 +3470,144 @@ def test_qr_extra_verification_detection_and_default_headless(monkeypatch):
         qr_visible=False,
     )
     assert redirect_url is not None and redirect_url[0] == "EXTRA_VERIFY_REQUIRED"
+
+
+def test_publish_image_download_resilience_and_ephemeral_media_filter(tmp_path, monkeypatch):
+    """
+    验证上架图片双层容错与短效图床过滤：
+    1. _prepare_local_image_files 遇到 404/超时/HTML错误页时跳过失效远程图，使用剩余有效图连续命名继续上架；
+    2. 输入超过 9 张图且首图失效时，仍能顺延补足最多 9 张有效本地图；
+    3. 所有远程图均失效时明确抛出含'所有商品图片均下载失败'的 ValueError；
+    4. _collect_product_media 与新建草稿自动排除 *.telesco.pe 短效图床，同时保留官方图与持久爆料图。
+    """
+    import pytest
+    import requests
+    import xianyu_workbench.client.seller as seller_mod
+    from xianyu_workbench.service import _collect_product_media
+
+    jpeg_bytes = base64.b64decode(_make_jpeg_base64().split(",", 1)[1])
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+        b"\x00\x00\x00\x0cIDATx\x9cc`\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+        b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    class _FakeResp:
+        def __init__(self, status_code: int, content: bytes = b"", headers: Optional[Dict[str, str]] = None, url: str = ""):
+            self.status_code = status_code
+            self.content = content
+            self.headers = headers or {}
+            self.url = url
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                err = requests.HTTPError(f"{self.status_code} Client Error for url: {self.url}")
+                err.response = self
+                raise err
+
+    def _fake_get(url: str, headers=None, timeout=None):
+        if "telesco.pe" in url or "missing.jpg" in url:
+            return _FakeResp(404, b"Not Found", {"Content-Type": "text/plain"}, url=url)
+        if "timeout.jpg" in url:
+            raise requests.Timeout(f"timed out: {url}")
+        if "html_err.jpg" in url:
+            return _FakeResp(200, b"<html><body>Error 404</body></html>", {"Content-Type": "text/html"}, url=url)
+        if url.endswith(".png") or "png" in url:
+            return _FakeResp(200, png_bytes, {"Content-Type": "image/png"}, url=url)
+        return _FakeResp(200, jpeg_bytes, {"Content-Type": "application/octet-stream"}, url=url)
+
+    monkeypatch.setattr(seller_mod.requests, "get", _fake_get)
+
+    # 1. 混合失效图与有效图 -> 自动跳过失效图并按顺序产出 xianyu_img_1.jpg, xianyu_img_2.png
+    dir1 = tmp_path / "pub1"
+    dir1.mkdir(parents=True, exist_ok=True)
+    files1 = _prepare_local_image_files(
+        [
+            "https://cdn4.telesco.pe/file/expired.jpg",
+            "https://img.example.test/timeout.jpg",
+            "https://img.example.test/html_err.jpg",
+            "https://img14.360buyimg.com/pop/ok1.jpg",
+            "https://img14.360buyimg.com/pop/ok2_png_no_ext",
+        ],
+        str(dir1),
+    )
+    assert len(files1) == 2
+    assert Path(files1[0]).name == "xianyu_img_1.jpg" and Path(files1[0]).read_bytes() == jpeg_bytes
+    assert Path(files1[1]).name == "xianyu_img_2.png" and Path(files1[1]).read_bytes() == png_bytes
+
+    # 2. >9 张输入且前几张失效 -> 仍可顺延补足 9 张有效图
+    dir2 = tmp_path / "pub2"
+    dir2.mkdir(parents=True, exist_ok=True)
+    many_urls = ["https://cdn1.telesco.pe/file/bad1.jpg", "https://img.example.test/missing.jpg"] + [
+        f"https://img14.360buyimg.com/pop/item_{i}.jpg" for i in range(1, 11)
+    ]
+    files2 = _prepare_local_image_files(many_urls, str(dir2))
+    assert len(files2) == 9
+    assert [Path(p).name for p in files2] == [f"xianyu_img_{i}.jpg" for i in range(1, 10)]
+
+    # 3. 全部远程图均失效 -> Fail-Closed 报错
+    dir3 = tmp_path / "pub3"
+    dir3.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(ValueError, match="所有商品图片均下载失败"):
+        _prepare_local_image_files(
+            ["https://cdn4.telesco.pe/file/only_bad.jpg", "https://img.example.test/html_err.jpg"],
+            str(dir3),
+        )
+
+    # 4. _collect_product_media 与新建草稿自动排除 *.telesco.pe 短效图床，保留官方图和持久爆料图
+    prod_doc = {
+        "platform": "jd",
+        "product_id": "jd_telesco_test",
+        "name": "测试蛋白粉",
+        "price": 129.0,
+        "image_url": "https://img14.360buyimg.com/pop/main.jpg",
+        "carousel_images": [
+            "https://img14.360buyimg.com/pop/main.jpg",
+            "https://img14.360buyimg.com/pop/sub1.jpg",
+        ],
+        "deal_info": {
+            "user_share_images": [
+                "https://cdn4.telesco.pe/file/volatile1.jpg",
+                "https://cdn1.telesco.pe/file/volatile2.jpg",
+                "https://l.guangdiu.com/durable_deal.jpg",
+                "/api/deals/image/dsi_1234567890abcdef1234",
+            ],
+        },
+        "eval_verdict": "buy_now",
+        "live_price": 111.0,
+    }
+    off, deal = _collect_product_media(prod_doc, fallback_image="https://cdn4.telesco.pe/file/fb_bad.jpg")
+    assert off == [
+        "https://img14.360buyimg.com/pop/main.jpg",
+        "https://img14.360buyimg.com/pop/sub1.jpg",
+    ]
+    assert deal == [
+        "https://l.guangdiu.com/durable_deal.jpg",
+        "/api/deals/image/dsi_1234567890abcdef1234",
+    ]
+
+    env = _build_env(tmp_path)
+    repo, svc, db = env["repo"], env["svc"], env["db"]
+    repo.create_user("alice", hash_password("pass123"))
+    db.get_collection("products").insert_one(prod_doc)
+    draft = svc.create_or_open_draft(
+        "alice",
+        platform="jd",
+        product_id="jd_telesco_test",
+        auto_generate_copy=False,
+    )
+    urls = [im["url"] for im in draft["images"]]
+    assert all("telesco.pe" not in u for u in urls)
+    assert urls == [
+        "https://img14.360buyimg.com/pop/main.jpg",
+        "https://img14.360buyimg.com/pop/sub1.jpg",
+        "https://l.guangdiu.com/durable_deal.jpg",
+        "/api/deals/image/dsi_1234567890abcdef1234",
+    ]
+
+    svc.shutdown()
+    env["orders"].shutdown()
+    env["auto_reply"].shutdown()
+    env["im"].shutdown()
+    env["shelf"].shutdown()

@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import threading
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlsplit
 import uuid
 
 from fastapi import HTTPException
@@ -141,12 +142,23 @@ def _matches_selection_filters(
     return True
 
 
+_EPHEMERAL_IMAGE_HOST_SUFFIXES: Tuple[str, ...] = ("telesco.pe",)
+
+
+def _is_ephemeral_image_url(url: str) -> bool:
+    """判断是否为时效极短、必然过期失效的临时外链图床（如 Telegram telesco.pe）。"""
+    host = (urlsplit(str(url or "").strip()).hostname or "").lower()
+    if not host:
+        return False
+    return any(host == suffix or host.endswith("." + suffix) for suffix in _EPHEMERAL_IMAGE_HOST_SUFFIXES)
+
+
 def _collect_product_media(
     product_doc: Optional[Dict[str, Any]],
     *,
     fallback_image: str = "",
 ) -> Tuple[List[str], List[str]]:
-    """提取官方实拍图列表与爆料实拍图列表，保持去重有序。"""
+    """提取官方实拍图列表与爆料实拍图列表，保持去重有序并过滤短效临时图床。"""
     official: List[str] = []
     deal: List[str] = []
     seen_official = set()
@@ -160,19 +172,19 @@ def _collect_product_media(
             candidates.insert(0, main_img)
         for item in candidates:
             u = _normalize_image_url(item)
-            if u and u not in seen_official:
+            if u and not _is_ephemeral_image_url(u) and u not in seen_official:
                 seen_official.add(u)
                 official.append(u)
 
         di = product_doc.get("deal_info") if isinstance(product_doc.get("deal_info"), dict) else {}
         for item in (di.get("user_share_images") or []):
             u = _normalize_image_url(item)
-            if u and u not in seen_deal:
+            if u and not _is_ephemeral_image_url(u) and u not in seen_deal:
                 seen_deal.add(u)
                 deal.append(u)
 
     fb = _normalize_image_url(fallback_image)
-    if fb and fb not in seen_official:
+    if fb and not _is_ephemeral_image_url(fb) and fb not in seen_official:
         official.append(fb)
     return official, deal
 

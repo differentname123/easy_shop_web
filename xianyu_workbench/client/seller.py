@@ -618,37 +618,79 @@ def format_publish_text(clean_title: str, clean_desc: str) -> str:
     return f"{title_str}\n\n{desc_str}"
 
 
+_ALLOWED_IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"})
+
+
+def _detect_image_ext(raw_bytes: bytes) -> str:
+    """根据图片文件头魔数识别真实图片扩展名，非已知图片格式返回空字符串。"""
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return ".webp"
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if raw_bytes.startswith(b"BM"):
+        return ".bmp"
+    return ""
+
+
 def _prepare_local_image_files(images: List[str], temp_dir: str) -> List[str]:
-    """将本地图片或 http/https URL 准备为临时本地文件供网页上传。"""
+    """将本地图片或 http/https URL 准备为临时本地文件供网页上传；失效远程图自动跳过。"""
     local_files: List[str] = []
-    for idx, src in enumerate(images[:9], start=1):
+    failed_reasons: List[str] = []
+    for idx, src in enumerate(images, start=1):
+        if len(local_files) >= 9:
+            break
         src_str = str(src or "").strip()
         if not src_str:
             continue
         if src_str.lower().startswith(("http://", "https://")):
-            resp = requests.get(src_str, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
-            resp.raise_for_status()
-            raw_bytes = resp.content
-            ext = os.path.splitext(urlsplit(src_str).path)[1].lower() or ".jpg"
+            try:
+                resp = requests.get(src_str, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
+                resp.raise_for_status()
+            except requests.RequestException as exc:
+                logger.warning(f"[商品上架/图片跳过] 第 {idx} 张远程图片下载失败，已跳过: {src_str} | {exc}")
+                err_resp = getattr(exc, "response", None)
+                status_code = getattr(err_resp, "status_code", None)
+                failed_reasons.append(f"HTTP {status_code} ({src_str})" if status_code is not None else str(exc))
+                continue
+            raw_bytes = resp.content or b""
+            detected_ext = _detect_image_ext(raw_bytes)
+            content_type = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if not raw_bytes:
+                logger.warning(f"[商品上架/图片跳过] 第 {idx} 张远程图片返回空内容，已跳过: {src_str}")
+                failed_reasons.append("返回空内容")
+                continue
+            if not detected_ext and (not content_type.startswith("image/") or raw_bytes.lstrip()[:1] == b"<"):
+                logger.warning(
+                    f"[商品上架/图片跳过] 第 {idx} 张远程图片返回非图片内容({content_type or 'unknown'})，已跳过: {src_str}"
+                )
+                failed_reasons.append(f"返回非图片内容({content_type or 'unknown'})")
+                continue
+            url_ext = os.path.splitext(urlsplit(src_str).path)[1].lower()
+            ext = detected_ext or (url_ext if url_ext in _ALLOWED_IMAGE_EXTS else ".jpg")
         else:
             p = Path(src_str).expanduser().resolve()
             if not p.is_file():
                 raise FileNotFoundError(f"本地图片不存在: {src_str}")
             raw_bytes = p.read_bytes()
-            ext = p.suffix.lower() or ".jpg"
+            ext = _detect_image_ext(raw_bytes) or (p.suffix.lower() or ".jpg")
 
-        if raw_bytes.startswith(b"\xff\xd8\xff") and raw_bytes.endswith(b"\xff\xd9"):
-            ext = ".jpg"
-        elif raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-            ext = ".png"
-
-        out_path = os.path.join(temp_dir, f"xianyu_img_{idx}{ext}")
+        out_path = os.path.join(temp_dir, f"xianyu_img_{len(local_files) + 1}{ext}")
         with open(out_path, "wb") as f:
             f.write(raw_bytes)
         local_files.append(out_path)
 
     if not local_files:
+        if failed_reasons:
+            raise ValueError(f"所有商品图片均下载失败（共 {len(failed_reasons)} 张，首条原因：{failed_reasons[0]}）")
         raise ValueError("至少需要提供 1 张有效图片")
+    if failed_reasons:
+        logger.warning(
+            f"[商品上架/图片降级] 已跳过 {len(failed_reasons)} 张失效远程图，继续使用剩余 {len(local_files)} 张有效图上架"
+        )
     return local_files
 
 
