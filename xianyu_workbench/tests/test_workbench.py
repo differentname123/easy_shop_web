@@ -2632,3 +2632,180 @@ def test_default_batch_upstream_verifier_uses_product_ref_and_recovers_deal_cach
     saved_glove = repo.get_listing_by_id("alice", "xyl_glove")
     assert saved_glove["upstream_cache"]["official_live_price"] == 23.09
     assert saved_glove["upstream_cache"]["effective_live_price"] == 19.09
+
+
+def test_publish_item_on_page_switches_category_on_hidden_required_attribute(monkeypatch):
+    """回归测试：吊带背心/组合型花茶等隐性必填类目属性缺失触发 FAIL_BIZ_CATEGORY_ATTRIBUTE_REQUIRED 时，自动切换「其他闲置」并重试发布。"""
+    import types
+    import xianyu_workbench.client.seller as xy_seller
+
+    class _FakeLocator:
+        def __init__(self, on_click=None):
+            self._on_click = on_click
+            self.first = self
+
+        def count(self):
+            return 1
+
+        def click(self):
+            if callable(self._on_click):
+                self._on_click()
+
+        def fill(self, _value):
+            return None
+
+        def set_input_files(self, _files):
+            return None
+
+    class _FakePublishPage:
+        def __init__(self, initial_cat: str, fail_every_time: bool = False):
+            self.url = "https://www.goofish.com/publish"
+            self.category = initial_cat
+            self.fail_every_time = fail_every_time
+            self.clicks = 0
+            self.listeners = {}
+            self.tips = ""
+
+        def on(self, event, cb):
+            self.listeners.setdefault(event, []).append(cb)
+
+        def remove_listener(self, event, cb):
+            if event in self.listeners and cb in self.listeners[event]:
+                self.listeners[event].remove(cb)
+
+        def goto(self, url, **_kw):
+            self.url = url
+
+        def wait_for_timeout(self, _ms):
+            return None
+
+        def _emit_response(self, api_url: str, payload: Dict[str, Any]):
+            resp = types.SimpleNamespace(url=api_url, json=lambda p=payload: p)
+            for cb in list(self.listeners.get("response", [])):
+                cb(resp)
+
+        def locator(self, selector: str):
+            if selector == '[contenteditable="true"]':
+                def _on_editor_click():
+                    self._emit_response(
+                        "https://h5api.m.goofish.com/h5/mtop.taobao.idle.kgraph.property.recommend/2.0/",
+                        {
+                            "data": {
+                                "cardList": [
+                                    {
+                                        "cardType": "20401",
+                                        "cardData": {
+                                            "propertyId": "-10000",
+                                            "propertyName": "分类",
+                                            "valuesList": [{"catName": self.category, "isClicked": "1"}],
+                                        },
+                                    }
+                                ]
+                            }
+                        },
+                    )
+                return _FakeLocator(on_click=_on_editor_click)
+            if 'button:has-text("发布")' in selector:
+                def _on_publish_click():
+                    self.clicks += 1
+                    if self.category in ("其他闲置", "其他服务") and not self.fail_every_time:
+                        self.tips = ""
+                        self._emit_response(
+                            "https://h5api.m.goofish.com/h5/mtop.idle.pc.idleitem.publish/1.0/",
+                            {"ret": ["SUCCESS::调用成功"], "data": {"itemId": "110999888777"}},
+                        )
+                    else:
+                        self.tips = "当前商品信息填写有误，具体原因暂请到APP发布查看"
+                        self._emit_response(
+                            "https://h5api.m.goofish.com/h5/mtop.idle.pc.idleitem.publish/1.0/",
+                            {
+                                "ret": ["FAIL_BIZ_CATEGORY_ATTRIBUTE_REQUIRED::当前商品信息填写有误，具体原因暂请到APP发布查看"],
+                                "data": {},
+                            },
+                        )
+                return _FakeLocator(on_click=_on_publish_click)
+            return _FakeLocator()
+
+        def evaluate(self, _script, *_args):
+            return {"tip": self.tips, "cat": self.category}
+
+    monkeypatch.setattr(xy_seller, "_verify_account_online", lambda *a, **k: "4229872747")
+    monkeypatch.setattr(xy_seller, "_wait_for_images_uploaded", lambda *a, **k: None)
+    monkeypatch.setattr(xy_seller, "_disable_coin_deduction_if_present", lambda *a, **k: {"found": False, "unchecked": False, "failed": False})
+    monkeypatch.setattr(xy_seller, "_collect_page_error_tips", lambda p: p.tips)
+    monkeypatch.setattr(xy_seller, "_capture_publish_failure_screenshot", lambda *a, **k: "")
+
+    switch_calls = []
+
+    def _fake_switch(page, recommend_resps):
+        switch_calls.append(page.category)
+        page.category = "其他闲置"
+        recommend_resps.append({
+            "data": {
+                "cardList": [
+                    {
+                        "cardType": "20401",
+                        "cardData": {
+                            "propertyId": "-10000",
+                            "propertyName": "分类",
+                            "valuesList": [{"catName": "其他闲置", "isClicked": "1"}],
+                        },
+                    }
+                ]
+            }
+        })
+        return True
+
+    monkeypatch.setattr(xy_seller, "_switch_category_to_other_idle", _fake_switch)
+
+    # 1. 初次按「吊带背心」提交被服务端隐性必填属性拦截 -> 自动切换「其他闲置」并重试上架成功
+    page_ok = _FakePublishPage(initial_cat="吊带背心")
+    res_ok = xy_seller._publish_item_on_page(
+        None,
+        page_ok,
+        {"display_name": "清和愿ovo"},
+        clean_title="氧心自带胸垫V领保暖背心2件 贴身塑形",
+        clean_desc="亲肤保暖",
+        local_files=["/tmp/fake.jpg"],
+        price=43.9,
+        user_data_dir="W:/temp/test_xy",
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["item_id"] == "110999888777"
+    assert page_ok.clicks == 2
+    assert switch_calls == ["吊带背心"]
+
+    # 2. 若本身已是「其他闲置」仍失败 -> 不死循环重试，直接如实返回 PUBLISH_FAILED
+    switch_calls.clear()
+    page_already_other = _FakePublishPage(initial_cat="其他闲置", fail_every_time=True)
+    res_fail = xy_seller._publish_item_on_page(
+        None,
+        page_already_other,
+        {"display_name": "清和愿ovo"},
+        clean_title="测试异常商品",
+        clean_desc="描述",
+        local_files=["/tmp/fake.jpg"],
+        price=10.0,
+        user_data_dir="W:/temp/test_xy",
+    )
+    assert res_fail["ok"] is False
+    assert res_fail["error_code"] == "PUBLISH_FAILED"
+    assert page_already_other.clicks == 1
+    assert switch_calls == []
+
+    # 3. 测试真实 _switch_category_to_other_idle 防误判：若分类仍停留在「吊带背心」而非「其他闲置」，必须返回 False
+    monkeypatch.undo()
+    class _StuckSwitchPage:
+        def locator(self, _sel):
+            return _FakeLocator()
+        def wait_for_timeout(self, _ms):
+            return None
+        def evaluate(self, _script, *_args):
+            return {"tip": "", "cat": "吊带背心"}
+        class keyboard:
+            @staticmethod
+            def press(_k):
+                return None
+
+    recs_stuck: List[Dict[str, Any]] = []
+    assert xy_seller._switch_category_to_other_idle(_StuckSwitchPage(), recs_stuck) is False

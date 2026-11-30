@@ -765,6 +765,25 @@ def _wait_for_images_uploaded(page: Any, expected_count: int, max_wait_sec: floa
     return None
 
 
+_CATEGORY_ATTR_ERROR_MARKERS: Tuple[str, ...] = (
+    "FAIL_BIZ_CATEGORY_ATTRIBUTE_REQUIRED",
+    "FAIL_BIZ_PROPERTY",
+    "当前商品信息填写有误",
+)
+
+
+def _is_other_idle_category(category_name: str) -> bool:
+    """判断当前分类是否已处于综合兜底类目（「其他闲置」或「其他服务」）。"""
+    clean = str(category_name or "").strip()
+    return clean in ("其他闲置", "其他服务") or ("其他" in clean)
+
+
+def _is_category_attr_publish_error(ret_str: str, page_tips: str) -> bool:
+    """识别闲鱼服务端因隐性类目属性缺失拦截的发布错误。"""
+    combined = f"{ret_str or ''} {page_tips or ''}".strip()
+    return bool(combined and any(marker in combined for marker in _CATEGORY_ATTR_ERROR_MARKERS))
+
+
 def _extract_category_state(page: Any, recommend_resps: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """解析类目预测卡片与「网页版暂不支持发布此分类」提示（对齐 `p_publish-index.js` `haveSpecialCard`）。"""
     category_name = ""
@@ -794,21 +813,40 @@ def _extract_category_state(page: Any, recommend_resps: Sequence[Dict[str, Any]]
                         break
 
     tip_text = ""
+    dom_category = ""
     try:
-        dom_tip = page.evaluate(
+        dom_info = page.evaluate(
             """() => {
+                let tip = '';
                 for (const el of document.querySelectorAll('div[class*="tips--"]')) {
                     const st = window.getComputedStyle(el);
                     if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
                     const t = (el.innerText || '').trim().replace(/\\s+/g, ' ');
-                    if (t) return t;
+                    if (t) { tip = t; break; }
                 }
-                return '';
+                let cat = '';
+                for (const item of document.querySelectorAll('.ant-form-item')) {
+                    const lbl = (item.querySelector('label')?.innerText || '').trim();
+                    if (!lbl.includes('分类')) continue;
+                    const sel = item.querySelector('.ant-select-selection-item');
+                    if (sel) {
+                        cat = (sel.getAttribute('title') || sel.innerText || '').trim();
+                        break;
+                    }
+                }
+                return { tip, cat };
             }"""
         )
-        tip_text = str(dom_tip or "").strip() if isinstance(dom_tip, str) else ""
+        if isinstance(dom_info, dict):
+            tip_text = str(dom_info.get("tip") or "").strip()
+            dom_category = str(dom_info.get("cat") or "").strip()
+        elif isinstance(dom_info, str):
+            tip_text = dom_info.strip()
     except Exception:
         tip_text = ""
+
+    if dom_category and not category_name:
+        category_name = dom_category
 
     restricted = restricted_by_cards or ("暂不支持发布此分类" in tip_text) or ("APP扫码继续发布" in tip_text)
     return {
@@ -820,7 +858,7 @@ def _extract_category_state(page: Any, recommend_resps: Sequence[Dict[str, Any]]
 
 
 def _switch_category_to_other_idle(page: Any, recommend_resps: List[Dict[str, Any]]) -> bool:
-    """当网页端触发资质类目限制时，自动将 `分类*` 下拉框切换为兜底综合类目（优先「其他闲置」，兼容「其他服务」）并确认提示消除。"""
+    """将 `分类*` 下拉框切换为综合兜底类目（优先「其他闲置」，兼容「其他服务」）并确认已切换且无限制提示。"""
     dd_prefix = ".ant-select-dropdown:not(.ant-select-dropdown-hidden)"
     option_selectors = (
         f'{dd_prefix} .ant-select-item-option[title="其他闲置"]',
@@ -868,7 +906,8 @@ def _switch_category_to_other_idle(page: Any, recommend_resps: List[Dict[str, An
                 page.wait_for_timeout(200)
             page.wait_for_timeout(450)
             state = _extract_category_state(page, recommend_resps)
-            if not state["restricted"]:
+            switched_cat = str(state.get("category_name") or "").strip()
+            if not state["restricted"] and (not switched_cat or _is_other_idle_category(switched_cat)):
                 return True
         except Exception as exc:
             logger.warning(f"[商品上架/自动切换兜底类目第{attempt + 1}次重试] {exc}")
@@ -1051,70 +1090,102 @@ def _publish_item_on_page(
                     "message": f"文案拦截：{bw_reason}{words_hint}",
                 }
 
-        cat_state = _extract_category_state(page, recommend_resps)
-        if cat_state["restricted"]:
-            switched = _switch_category_to_other_idle(page, recommend_resps)
-            if switched:
-                logger.info(
-                    f"[商品上架/自动切类目] 账号={nick or unb} | 受限分类=【{cat_state['category_name'] or '受限分类'}】"
-                    " -> 已自动切换为「其他闲置」直接发布"
-                )
-            else:
-                shot_file = _capture_publish_failure_screenshot(page, failure_screenshot_dir)
-                cat_label = cat_state["category_name"] or "当前分类"
-                return {
-                    "ok": False,
-                    "is_offline": False,
-                    "action": "publish",
-                    "error_code": "CATEGORY_SWITCH_FAILED",
-                    "user_data_dir": user_data_dir,
-                    "unb": unb,
-                    "nick": nick,
-                    "screenshot_file": shot_file,
-                    "message": f"分类「{cat_label}」网页端受限，自动切换「其他闲置」未成功，请稍后重试",
-                }
-
-        coin_guard = _disable_coin_deduction_if_present(page)
-        if coin_guard.get("failed"):
+        def _fail_category_switch(reason_detail: str) -> Dict[str, Any]:
             shot_file = _capture_publish_failure_screenshot(page, failure_screenshot_dir)
             return {
                 "ok": False,
                 "is_offline": False,
                 "action": "publish",
-                "error_code": "COIN_DEDUCTION_UNCHECK_FAILED",
+                "error_code": "CATEGORY_SWITCH_FAILED",
                 "user_data_dir": user_data_dir,
                 "unb": unb,
                 "nick": nick,
                 "screenshot_file": shot_file,
-                "message": "检测到「闲鱼币抵扣/优推」处于开启状态且自动关闭未生效，为防强扣货款已中止发布",
+                "message": reason_detail,
             }
 
-        pub_btn = page.locator('button:has-text("发布")').first
-        pub_btn.click()
+        cat_state = _extract_category_state(page, recommend_resps)
+        current_cat = str(cat_state.get("category_name") or "").strip()
+        if cat_state["restricted"]:
+            switched = _switch_category_to_other_idle(page, recommend_resps)
+            if switched:
+                logger.info(
+                    f"[商品上架/自动切类目] 账号={nick or unb} | 受限分类=【{current_cat or '受限分类'}】"
+                    " -> 已自动切换为「其他闲置」直接发布"
+                )
+                current_cat = "其他闲置"
+            else:
+                cat_label = current_cat or "当前分类"
+                return _fail_category_switch(
+                    f"分类「{cat_label}」网页端受限，自动切换「其他闲置」未成功，请稍后重试"
+                )
 
-        for _ in range(30):
-            if publish_resp_data or "/item?id=" in page.url or auth_tracker.get("expired_rets"):
+        item_id = ""
+        ret_str = ""
+        for publish_attempt in range(2):
+            coin_guard = _disable_coin_deduction_if_present(page)
+            if coin_guard.get("failed"):
+                shot_file = _capture_publish_failure_screenshot(page, failure_screenshot_dir)
+                return {
+                    "ok": False,
+                    "is_offline": False,
+                    "action": "publish",
+                    "error_code": "COIN_DEDUCTION_UNCHECK_FAILED",
+                    "user_data_dir": user_data_dir,
+                    "unb": unb,
+                    "nick": nick,
+                    "screenshot_file": shot_file,
+                    "message": "检测到「闲鱼币抵扣/优推」处于开启状态且自动关闭未生效，为防强扣货款已中止发布",
+                }
+
+            publish_resp_data.clear()
+            pub_btn = page.locator('button:has-text("发布")').first
+            pub_btn.click()
+
+            for _ in range(30):
+                if publish_resp_data or "/item?id=" in page.url or auth_tracker.get("expired_rets"):
+                    break
+                page.wait_for_timeout(500)
+
+            _verify_account_online(context, page, auth_tracker, user_data_dir, task_name="publish_item")
+
+            ret_list = publish_resp_data.get("ret") or []
+            ret_str = " | ".join(str(x) for x in ret_list)
+            resp_data = publish_resp_data.get("data") or {}
+            item_id = str(
+                resp_data.get("itemId")
+                or (resp_data.get("itemDO") or {}).get("itemId")
+                or ""
+            ).strip()
+
+            if not item_id and "id=" in page.url:
+                m = re.search(r"id=(\d+)", page.url)
+                if m:
+                    item_id = m.group(1)
+
+            if item_id:
                 break
-            page.wait_for_timeout(500)
 
-        _verify_account_online(context, page, auth_tracker, user_data_dir, task_name="publish_item")
-
-        ret_list = publish_resp_data.get("ret") or []
-        ret_str = " | ".join(str(x) for x in ret_list)
-        resp_data = publish_resp_data.get("data") or {}
-        item_id = str(
-            resp_data.get("itemId")
-            or (resp_data.get("itemDO") or {}).get("itemId")
-            or ""
-        ).strip()
-
-        if not item_id and "id=" in page.url:
-            m = re.search(r"id=(\d+)", page.url)
-            if m:
-                item_id = m.group(1)
-
-        if not item_id:
             page_tips = _collect_page_error_tips(page)
+            if (
+                publish_attempt == 0
+                and not _is_other_idle_category(current_cat)
+                and _is_category_attr_publish_error(ret_str, page_tips)
+            ):
+                switched = _switch_category_to_other_idle(page, recommend_resps)
+                if switched:
+                    logger.info(
+                        f"[商品上架/隐性类目属性兜底] 账号={nick or unb} | 原分类=【{current_cat or '未知'}】 | "
+                        f"拦截={ret_str or page_tips} -> 已自动切换为「其他闲置」重试发布"
+                    )
+                    current_cat = "其他闲置"
+                    page.wait_for_timeout(350)
+                    continue
+                cat_label = current_cat or "当前分类"
+                return _fail_category_switch(
+                    f"分类「{cat_label}」缺少必填类目属性，自动切换「其他闲置」未成功，请稍后重试"
+                )
+
             shot_file = _capture_publish_failure_screenshot(page, failure_screenshot_dir)
             logger.error(
                 f"❌ [商品上架/失败诊断] 账号={nick or unb} ({tag}) | 标题=【{clean_title}】 | "
