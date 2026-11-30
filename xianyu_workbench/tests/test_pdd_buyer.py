@@ -536,8 +536,8 @@ def test_pdd_fulfillment_bind_monitor_and_xianyu_auto_ship(tmp_path: Path):
         ti = im_svc.hub._headinfo_fn("item_1", cid, cookies={"_m_h5_tk": "t"})["trade_info"]
         order_svc.record_verified_trade_info("alice", "xianyu", "item_1", cid, ti)
 
-    # 验证 PDD 商品已自动进入 needs_pdd_order，且退款买家为 not_required
-    assert order_svc.get_order("alice", "xianyu", "1001@goofish")["fulfillment_state"] == "needs_pdd_order"
+    # 统一全平台订单流程下不再区分 PDD 自动进 needs_pdd_order，统一维持 not_required
+    assert order_svc.get_order("alice", "xianyu", "1001@goofish")["fulfillment_state"] == "not_required"
     assert order_svc.get_order("alice", "xianyu", "9999@goofish")["fulfillment_state"] == "not_required"
 
     fake_pdd = _FakePddClient(cfg.data_dir / "pdd_buyer_profiles")

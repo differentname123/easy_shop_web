@@ -21,7 +21,6 @@ from .events import EventBus
 from .im_service import ChannelIMService, serialize_conversation
 from .order_service import OrderService
 from .pdd_buyer import PddBuyerService, PddFulfillmentService, create_pdd_buyer_router
-from .pdd_buyer.contracts import normalize_pdd_order_sn
 from .repo import WorkbenchRepository, is_order_active, iso_utc
 from .service import WorkbenchService
 from .shelf_service import ShelfService
@@ -81,13 +80,19 @@ class DownshelfRequest(BaseModel):
     external_item_id: str = Field(..., min_length=1, max_length=64)
 
 
-class OrderShipConfirmRequest(BaseModel):
-    shipped: bool = Field(True)
+class OrderShipSubmitRequest(BaseModel):
+    tracking_no: str = Field("", max_length=128)
+    order_note: Optional[str] = Field(None, max_length=500)
 
 
 class OrderPlacedConfirmRequest(BaseModel):
     ordered: bool = Field(True)
     upstream_order_no: str = Field("", max_length=128)
+    order_note: Optional[str] = Field(None, max_length=500)
+
+
+class OrderNoteUpdateRequest(BaseModel):
+    order_note: str = Field("", max_length=500)
 
 
 class ReconcilePreviewRequest(BaseModel):
@@ -171,7 +176,11 @@ def create_app(
         if state["pdd_buyer_service"] is None:
             state["pdd_buyer_service"] = PddBuyerService(repo.db, cfg.data_dir / "pdd_buyer_profiles")
         if state["pdd_fulfillment_service"] is None:
-            state["pdd_fulfillment_service"] = PddFulfillmentService(repo.db, state["pdd_buyer_service"])
+            state["pdd_fulfillment_service"] = PddFulfillmentService(
+                repo.db,
+                state["pdd_buyer_service"],
+                auto_start=False,
+            )
 
         pfs: PddFulfillmentService = state["pdd_fulfillment_service"]
         osvc: OrderService = state["order_service"]
@@ -203,10 +212,6 @@ def create_app(
 
         try:
             state["im_service"].start_all_bound_accounts()
-        except Exception:
-            pass
-        try:
-            state["pdd_fulfillment_service"].start()
         except Exception:
             pass
         try:
@@ -693,12 +698,41 @@ def create_app(
             raise HTTPException(status_code=409, detail=msg or "实时查单暂不可用，请先确认闲鱼账号和消息通道在线")
         return {"status": "success", "data": {"conversation": serialize_conversation(conv, order_doc), "message": msg}}
 
-    @app.post("/api/channels/{channel}/orders/{cid}/ship-confirm")
-    def confirm_channel_order_shipped(channel: str, cid: str, req: OrderShipConfirmRequest, request: Request):
+    @app.post("/api/channels/{channel}/orders/{cid}/ship")
+    def submit_channel_order_tracking(channel: str, cid: str, req: OrderShipSubmitRequest, request: Request):
         owner = _uid(request)
         clean_ch = str(channel or "xianyu").strip().lower()
         clean_cid = str(cid or "").strip()
-        saved = _orders().set_seller_shipped(owner, clean_ch, clean_cid, shipped=bool(req.shipped))
+        try:
+            saved, msg, already_shipped = _orders().submit_order_tracking(
+                owner,
+                clean_ch,
+                clean_cid,
+                tracking_no=req.tracking_no,
+                order_note=req.order_note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not saved:
+            raise HTTPException(status_code=404, detail="未找到对应有效订单")
+        return {
+            "status": "success",
+            "data": {
+                "order": PddFulfillmentService._serialize(saved),
+                "confirmed_shipped": True,
+                "already_shipped": already_shipped,
+                "message": msg,
+            },
+        }
+
+    @app.post("/api/channels/{channel}/orders/{cid}/note")
+    def update_channel_order_note(channel: str, cid: str, req: OrderNoteUpdateRequest, request: Request):
+        owner = _uid(request)
+        clean_ch = str(channel or "xianyu").strip().lower()
+        clean_cid = str(cid or "").strip()
+        saved = _orders().update_order_note(owner, clean_ch, clean_cid, order_note=req.order_note)
         if not saved:
             raise HTTPException(status_code=404, detail="未找到对应有效订单")
         return {"status": "success", "data": {"order": PddFulfillmentService._serialize(saved)}}
@@ -715,6 +749,7 @@ def create_app(
                 clean_cid,
                 ordered=bool(req.ordered),
                 upstream_order_no=req.upstream_order_no,
+                order_note=req.order_note,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -723,35 +758,10 @@ def create_app(
         if not saved:
             raise HTTPException(status_code=404, detail="未找到对应有效订单")
 
-        pdd_tracking_started = False
-        pdd_tracking_note = ""
-        saved_no = str(saved.get("upstream_order_no") or "").strip()
-        if (
-            bool(req.ordered)
-            and saved.get("platform") == "pdd"
-            and not saved.get("pdd_order_sn")
-            and not saved.get("is_shipped")
-            and normalize_pdd_order_sn(saved_no)
-        ):
-            try:
-                _pdd_fulfill().bind_order(
-                    owner,
-                    channel=clean_ch,
-                    external_item_id=str(saved.get("external_item_id") or ""),
-                    cid=clean_cid,
-                    pdd_order_sn=saved_no,
-                )
-                saved = _orders().get_order(owner, clean_ch, clean_cid) or saved
-                pdd_tracking_started = True
-            except HTTPException as exc:
-                pdd_tracking_note = str(exc.detail or "")
-
         return {
             "status": "success",
             "data": {
                 "order": PddFulfillmentService._serialize(saved),
-                "pdd_tracking_started": pdd_tracking_started,
-                "pdd_tracking_note": pdd_tracking_note,
             },
         }
 

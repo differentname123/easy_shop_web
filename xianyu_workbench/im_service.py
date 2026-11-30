@@ -28,10 +28,13 @@ from .client.seller import validate_reply_text
 from .events import EVENT_IM_CONVERSATIONS_SYNCED, EventBus
 from .repo import (
     WorkbenchRepository,
+    get_order_courier_name,
+    get_order_note,
     get_order_stage,
+    get_order_tracking_no,
     get_order_upstream_no,
     is_order_seller_ordered,
-    is_order_seller_shipped,
+    is_order_shipped_verified,
     iso_utc,
 )
 
@@ -78,7 +81,7 @@ def serialize_conversation(c: Dict[str, Any], order_doc: Optional[Dict[str, Any]
             "status_name": str(order_doc.get("status_name") or ""),
             "tips": str(order_doc.get("tips") or ""),
             "is_paid": bool(order_doc.get("is_paid")),
-            "is_shipped": bool(order_doc.get("is_shipped")),
+            "is_shipped": is_order_shipped_verified(order_doc),
             "is_refunding": bool(order_doc.get("is_refunding")),
             "is_closed": bool(order_doc.get("is_closed")),
             "fulfillment_state": str(order_doc.get("fulfillment_state") or "not_required"),
@@ -91,6 +94,7 @@ def serialize_conversation(c: Dict[str, Any], order_doc: Optional[Dict[str, Any]
             "pdd_tracking_number": str(order_doc.get("pdd_tracking_number") or ""),
             "pdd_courier_name": str(order_doc.get("pdd_courier_name") or ""),
             "xianyu_cp_name": str(order_doc.get("xianyu_cp_name") or ""),
+            "last_error_code": str(order_doc.get("fulfillment_error_code") or ""),
             "last_message": str(order_doc.get("fulfillment_message") or ""),
             "poll_count": int(order_doc.get("poll_count") or 0),
             "checked_at": iso_utc(order_doc.get("checked_at")),
@@ -98,10 +102,13 @@ def serialize_conversation(c: Dict[str, Any], order_doc: Optional[Dict[str, Any]
             "next_poll_at": iso_utc(order_doc.get("next_poll_at")),
             "shipped_at": iso_utc(order_doc.get("shipped_at")),
             "upstream_order_no": get_order_upstream_no(order_doc),
+            "order_note": get_order_note(order_doc),
+            "tracking_no": get_order_tracking_no(order_doc),
+            "courier_name": get_order_courier_name(order_doc),
             "seller_ordered": is_order_seller_ordered(order_doc),
             "seller_ordered_at": iso_utc(order_doc.get("seller_ordered_at")),
-            "seller_shipped": is_order_seller_shipped(order_doc),
-            "seller_shipped_at": iso_utc(order_doc.get("seller_shipped_at")),
+            "seller_shipped": is_order_shipped_verified(order_doc),
+            "seller_shipped_at": iso_utc(order_doc.get("shipped_at") or order_doc.get("seller_shipped_at")),
             "order_stage": get_order_stage(order_doc),
         }
     return {

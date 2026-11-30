@@ -176,23 +176,45 @@ def get_order_upstream_no(order_doc: Optional[Dict[str, Any]]) -> str:
     return str(order_doc.get("upstream_order_no") or order_doc.get("pdd_order_sn") or "").strip()
 
 
-def is_order_seller_shipped(order_doc: Optional[Dict[str, Any]]) -> bool:
-    """判断卖家是否已在工作台显式确认发货（或经 PDD 自动提交闲鱼发货成功）。"""
+def get_order_note(order_doc: Optional[Dict[str, Any]]) -> str:
+    """获取订单自定义备注。"""
+    if not isinstance(order_doc, dict) or not order_doc:
+        return ""
+    return str(order_doc.get("order_note") or "").strip()
+
+
+def get_order_tracking_no(order_doc: Optional[Dict[str, Any]]) -> str:
+    """获取物流快递单号（优先通用 tracking_no，兼容历史 pdd_tracking_number）。"""
+    if not isinstance(order_doc, dict) or not order_doc:
+        return ""
+    return str(order_doc.get("tracking_no") or order_doc.get("pdd_tracking_number") or "").strip()
+
+
+def get_order_courier_name(order_doc: Optional[Dict[str, Any]]) -> str:
+    """获取快递公司名称（优先通用 courier_name，兼容 xianyu_cp_name / pdd_courier_name）。"""
+    if not isinstance(order_doc, dict) or not order_doc:
+        return ""
+    return str(order_doc.get("courier_name") or order_doc.get("xianyu_cp_name") or order_doc.get("pdd_courier_name") or "").strip()
+
+
+def is_order_shipped_verified(order_doc: Optional[Dict[str, Any]]) -> bool:
+    """判断订单是否真正已发货：严格以闲鱼实时反馈的 is_shipped / trade_state 为唯一真相，不由本地点击决定。"""
     if not isinstance(order_doc, dict) or not order_doc:
         return False
-    if order_doc.get("seller_shipped") is not None:
-        return bool(order_doc.get("seller_shipped"))
-    return (
-        str(order_doc.get("fulfillment_state") or "").strip() == "shipped"
-        and bool(order_doc.get("shipped_at"))
-    )
+    trade_state = str(order_doc.get("trade_state") or "").strip().lower()
+    return bool(order_doc.get("is_shipped")) or trade_state in ("shipped", "completed")
+
+
+def is_order_seller_shipped(order_doc: Optional[Dict[str, Any]]) -> bool:
+    """兼容别名：统一指向闲鱼真实发货反馈 SSOT。"""
+    return is_order_shipped_verified(order_doc)
 
 
 def is_order_seller_ordered(order_doc: Optional[Dict[str, Any]]) -> bool:
-    """判断卖家是否已在工作台确认已下单（已确认发货或已有上游单号记录）。"""
+    """判断卖家是否已在工作台确认已下单（闲鱼已实发或已有上游采购单号记录）。"""
     if not isinstance(order_doc, dict) or not order_doc:
         return False
-    if is_order_seller_shipped(order_doc):
+    if is_order_shipped_verified(order_doc):
         return True
     if order_doc.get("seller_ordered") is not None:
         return bool(order_doc.get("seller_ordered"))
@@ -209,7 +231,7 @@ def get_order_stage(order_doc: Optional[Dict[str, Any]]) -> str:
         return "refunding"
     if trade_state == "unpaid":
         return "unpaid"
-    if is_order_seller_shipped(order_doc):
+    if is_order_shipped_verified(order_doc):
         return "shipped"
     if is_order_seller_ordered(order_doc):
         return "ordered_waiting_ship"
@@ -217,7 +239,7 @@ def get_order_stage(order_doc: Optional[Dict[str, Any]]) -> str:
 
 
 def order_needs_forced_reminder(order_doc: Optional[Dict[str, Any]]) -> bool:
-    """未结束且已付款订单：仅当未退款且已在页面确认发货才取消强制提醒；未下单与已下单待发货均强提醒。"""
+    """未结束订单：仅当未退款且闲鱼实时状态已确认为已发货才解除强提醒；未下单与已下单待发货均强提醒。"""
     return get_order_stage(order_doc) in ("refunding", "to_order", "ordered_waiting_ship")
 
 

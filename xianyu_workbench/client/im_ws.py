@@ -1167,6 +1167,7 @@ class XianyuIMHub:
         self._send_delay_range = (max(0.0, float(lo)), max(0.0, float(hi)))
         self._min_send_interval_sec = max(0.0, float(min_send_interval_sec))
         self._max_sends_per_minute = max(1, int(max_sends_per_minute))
+        self._ship_verify_retry_delay_sec: float = 1.0
 
         self._guard = threading.Lock()
         self._accounts: Dict[str, _AccountRuntime] = {}
@@ -1498,16 +1499,43 @@ class XianyuIMHub:
         if not ship_res.get("ok"):
             return ship_res
 
-        post_ti = ti
-        try:
-            verify_head = await self._async_query_trade_headinfo(rt, item_id=item_id, cid=cid)
-            if verify_head.get("ok") and isinstance(verify_head.get("trade_info"), dict):
-                post_ti = verify_head["trade_info"]
-        except Exception:
-            pass
+        post_ti: Optional[Dict[str, Any]] = None
+        verified_shipped = False
+        for attempt in range(2):
+            if attempt > 0 and self._ship_verify_retry_delay_sec > 0:
+                await asyncio.sleep(self._ship_verify_retry_delay_sec)
+            try:
+                verify_head = await self._async_query_trade_headinfo(rt, item_id=item_id, cid=cid)
+                if verify_head.get("ok") and isinstance(verify_head.get("trade_info"), dict):
+                    post_ti = verify_head["trade_info"]
+                    if post_ti.get("verified") and post_ti.get("is_shipped"):
+                        verified_shipped = True
+                        break
+            except Exception:
+                pass
+
+        if not verified_shipped:
+            status_hint = str((post_ti or {}).get("status_name") or "").strip()
+            hint_suffix = f"（当前仍显示：{status_hint}）" if status_hint else "（未能拉取到已发货回执）"
+            return {
+                "ok": False,
+                "submitted": True,
+                "verified_shipped": False,
+                "error_code": "SHIP_UNCONFIRMED",
+                "order_id": clean_oid,
+                "mail_no": clean_no,
+                "cp_code": cp_code,
+                "brand_code": brand_code,
+                "cp_name": cp_name,
+                "address_id": address_id,
+                "trade_info": post_ti,
+                "message": f"物流单号已提交给闲鱼，但闲鱼尚未反馈为已发货{hint_suffix}，请点击「刷新状态」或前往闲鱼核实！",
+            }
 
         return {
             "ok": True,
+            "submitted": True,
+            "verified_shipped": True,
             "order_id": clean_oid,
             "mail_no": clean_no,
             "cp_code": cp_code,
@@ -1515,7 +1543,7 @@ class XianyuIMHub:
             "cp_name": cp_name,
             "address_id": address_id,
             "trade_info": post_ti,
-            "message": f"闲鱼已自动发货（{cp_name or cp_code} {clean_no}）",
+            "message": f"闲鱼已确认发货（{cp_name or cp_code} {clean_no}）",
         }
 
     def get_status(self, account_key: str) -> Dict[str, Any]:

@@ -1034,7 +1034,7 @@ def test_im_order_auto_reply_and_republish_event_chain(tmp_path):
             break
         time.sleep(0.01)
     assert pdd_order is not None and pdd_order["is_paid"] is True
-    assert pdd_order["fulfillment_state"] == "needs_pdd_order"
+    assert pdd_order["fulfillment_state"] == "not_required"
 
     with TestClient(app) as client:
         assert client.post("/api/auth/login", json={"username": "alice", "password": "pass123"}).status_code == 200
@@ -2072,9 +2072,9 @@ def test_workbench_ux_sold_order_dismiss_and_chat_pdd_panel(tmp_path):
         html = client.get("/").text
         app_js = (REPO_ROOT / "xianyu_workbench" / "static" / "app.js").read_text(encoding="utf-8")
         assert "曾移出" not in html
-        for tok in ("dismissListing", "上次拉取订单数据", "全部对话", "refreshConvOrder", "switchChatPost", "formatDateTimeSec", "看新帖↗"):
+        for tok in ("dismissListing", "全部对话", "refreshConvOrder", "switchChatPost", "formatDateTimeSec", "看新帖↗", "confirmOrderPlaced", "submitOrderTracking"):
             assert tok in html
-        for js_tok in ("dismissListing", "refreshConvOrder", "switchChatPost", "filteredShopChats", "fulfillBusyId", "formatDateTimeSec"):
+        for js_tok in ("dismissListing", "refreshConvOrder", "switchChatPost", "filteredShopChats", "fulfillBusyId", "formatDateTimeSec", "confirmOrderPlaced", "submitOrderTracking", "orderNoteInputs", "trackingNoInputs", "editOrderNote"):
             assert js_tok in app_js
 
     env["orders"].shutdown()
@@ -2817,7 +2817,7 @@ def test_publish_item_on_page_switches_category_on_hidden_required_attribute(mon
 
 
 def test_unified_order_lifecycle_forced_reminder_and_ship_confirm(tmp_path):
-    """验证全平台未完成订单统一纳管、页面确认发货唯一豁免强提醒、已发出文案解析及 15 分钟兜底巡检。"""
+    """验证全平台极简两步订单流（记采购单号+备注 -> 提交物流单号自动闲鱼发货）、严格以闲鱼实际发货为准、及 15 分钟兜底巡检。"""
     from xianyu_workbench.client.im_ws import parse_trade_headinfo
     from xianyu_workbench.pdd_buyer.fulfillment import PddFulfillmentService
 
@@ -2840,27 +2840,110 @@ def test_unified_order_lifecycle_forced_reminder_and_ship_confirm(tmp_path):
     assert parsed_wait["is_paid"] is True
     assert parsed_wait["trade_state"] == "paid_to_ship"
 
-    # 2. 端到端全平台（JD/淘宝/PDD/外部）未结束生命周期订单监控 + 页面唯一确认发货
+    # 2. 端到端全平台（JD/淘宝/PDD）统一两步闭环 + 严格以闲鱼真实发货反馈为准
     env = _build_env(tmp_path)
     repo, im_svc, order_svc, app = env["repo"], env["im"], env["orders"], env["app"]
     hub = im_svc.hub
+    hub._ship_verify_retry_delay_sec = 0.01
     repo.create_user("alice", hash_password("pass123"))
     now = datetime.datetime.now(datetime.timezone.utc)
 
+    # 配置真实闲鱼 MTOP 发货与回查桩，按 cid 控制不同线上反馈场景
+    consign_calls: List[tuple] = []
+    live_xianyu_state: Dict[str, str] = {
+        "cid_jd_paid@goofish": "paid_to_ship",
+        "cid_pdd_paid@goofish": "paid_to_ship",
+        "cid_tb_shipped@goofish": "shipped",
+        "cid_unpaid@goofish": "unpaid",
+    }
+    order_id_by_cid = {
+        "cid_jd_paid@goofish": "ord_jd_1",
+        "cid_pdd_paid@goofish": "ord_pdd_paid_1",
+        "cid_tb_shipped@goofish": "ord_tb_1",
+        "cid_unpaid@goofish": "ord_unpaid_1",
+    }
+    unconfirmed_cids = {"cid_jd_paid@goofish"}  # 模拟 JD 首次提交后闲鱼接口尚未变为已发货（SHIP_UNCONFIRMED）
+
+    def fake_headinfo(_item_id, cid, *, cookies=None, desktop_ua=""):
+        st = live_xianyu_state.get(cid, "paid_to_ship")
+        oid = order_id_by_cid.get(cid, "ord_unknown")
+        if st == "shipped":
+            raw = {
+                "commonData": {"orderId": oid, "utArgs": {"orderStatusName": "宝贝已发出，买家还没确认收货"}},
+                "middle": {"data": {"tips": "物流运输中"}},
+                "right": {"data": {"btnList": []}},
+            }
+        elif st == "refunding":
+            raw = {
+                "commonData": {"orderId": oid, "utArgs": {"orderStatusName": "退款中"}},
+                "middle": {"data": {"tips": "买家申请退款"}},
+                "right": {"data": {"btnList": []}},
+            }
+        elif st == "unpaid":
+            raw = {
+                "commonData": {"orderId": oid, "utArgs": {"orderStatusName": "等待买家付款"}},
+                "middle": {"data": {"tips": "等待买家付款"}},
+                "right": {"data": {"btnList": []}},
+            }
+        else:
+            raw = {
+                "commonData": {"orderId": oid, "utArgs": {"orderStatusName": "等待卖家发货"}},
+                "middle": {"data": {"tips": "买家拍下了宝贝，并且已经付款"}},
+                "right": {"data": {"btnList": [{"name": "去发货", "tradeAction": "DELIVER"}]}},
+            }
+        parsed = parse_trade_headinfo(raw)
+        parsed["checked_at"] = now.isoformat().replace("+00:00", "Z")
+        return {"ok": True, "trade_info": parsed, "updated_cookies": cookies or {}}
+
+    def fake_render(order_id, *, cookies=None, desktop_ua=""):
+        return {"ok": True, "address_id": "24891041378", "updated_cookies": cookies or {}}
+
+    def fake_guess(mail_no, *, cookies=None, desktop_ua=""):
+        if "BAD" in mail_no:
+            return {"ok": False, "error_code": "GUESS_MAILNO_FAILED", "message": "无法识别的物流单号"}
+        return {"ok": True, "cp_code": "ZTO", "brand_code": "ZTO", "cp_name": "中通快递", "updated_cookies": cookies or {}}
+
+    def fake_offline(order_id, *, mail_no, cp_code, brand_code, address_id, cookies=None, desktop_ua=""):
+        consign_calls.append((order_id, mail_no, cp_code, brand_code, address_id))
+        target_cid = next((c for c, oid in order_id_by_cid.items() if oid == order_id), "")
+        if target_cid and target_cid not in unconfirmed_cids:
+            live_xianyu_state[target_cid] = "shipped"
+        return {"ok": True, "order_id": order_id, "updated_cookies": cookies or {}}
+
+    hub._headinfo_fn = fake_headinfo
+    hub._consign_render_fn = fake_render
+    hub._guess_mailno_fn = fake_guess
+    hub._consign_offline_fn = fake_offline
+    hub._ensure_loop()
+    rt = _AccountRuntime(
+        account_key="xianyu::alice",
+        profile_dir=str(tmp_path / "profiles" / "xianyu" / "alice"),
+        owner="alice",
+        channel="xianyu",
+        on_conversations=lambda *_: None,
+        on_state_change=lambda *_: None,
+        state="online",
+        credentials={"cookies": {"_m_h5_tk": "tok_123"}, "desktop_ua": "UA"},
+    )
+    with hub._guard:
+        hub._accounts["xianyu::alice"] = rt
+
     repo.upsert_listing("alice", "jd", "hotpot_jd", set_fields={"title": "小龙坎火锅底料", "price": 25.9, "status": "ready", "auto_republish_enabled": False}, set_on_insert={"listing_id": "xyl_hotpot"})
     repo.upsert_listing("alice", "taobao", "tea_tb", set_fields={"title": "茉莉花茶", "price": 39.0, "status": "ready", "auto_republish_enabled": False}, set_on_insert={"listing_id": "xyl_tea"})
+    repo.upsert_listing("alice", "pdd", "cola_pdd", set_fields={"title": "可口可乐5瓶", "price": 8.9, "status": "ready", "auto_republish_enabled": False}, set_on_insert={"listing_id": "xyl_cola_pdd"})
     repo.upsert_post("alice", "xianyu", "item_hotpot", set_fields={"listing_id": "xyl_hotpot", "status": "online", "title": "小龙坎火锅底料", "price": "25.90"})
     repo.upsert_post("alice", "xianyu", "item_tea", set_fields={"listing_id": "xyl_tea", "status": "online", "title": "茉莉花茶", "price": "39.00"})
+    repo.upsert_post("alice", "xianyu", "item_cola_pdd", set_fields={"listing_id": "xyl_cola_pdd", "status": "online", "title": "可口可乐5瓶", "price": "8.90"})
     for cid, ext_id, nick in (
         ("cid_jd_paid@goofish", "item_hotpot", "买家JD"),
         ("cid_tb_shipped@goofish", "item_tea", "买家TB"),
+        ("cid_pdd_paid@goofish", "item_cola_pdd", "买家PDD"),
         ("cid_unpaid@goofish", "item_hotpot", "买家未付"),
         ("cid_done@goofish", "item_hotpot", "买家完成"),
         ("cid_closed@goofish", "item_tea", "买家关闭"),
     ):
         repo.upsert_conversation_messages("alice", "xianyu", external_item_id=ext_id, cid=cid, peer_user_id=cid.split("@")[0], peer_nick=nick, incoming_messages=[])
 
-    # JD 已付款待发货；TB 虽然闲鱼侧已发出但未在本页点发货；未付款；已完成；已关闭
     order_svc.record_verified_trade_info("alice", "xianyu", "item_hotpot", "cid_jd_paid@goofish", {
         "verified": True, "has_order": True, "order_id": "ord_jd_1",
         "trade_state": "paid_to_ship", "status_name": "买家拍下了宝贝，并且已经付款",
@@ -2870,6 +2953,11 @@ def test_unified_order_lifecycle_forced_reminder_and_ship_confirm(tmp_path):
         "verified": True, "has_order": True, "order_id": "ord_tb_1",
         "trade_state": "shipped", "status_name": "宝贝已发出，买家还没确认收货",
         "is_paid": True, "is_shipped": True, "is_refunding": False, "is_closed": False,
+    })
+    order_svc.record_verified_trade_info("alice", "xianyu", "item_cola_pdd", "cid_pdd_paid@goofish", {
+        "verified": True, "has_order": True, "order_id": "ord_pdd_paid_1",
+        "trade_state": "paid_to_ship", "status_name": "买家拍下了宝贝，并且已经付款",
+        "is_paid": True, "is_shipped": False, "is_refunding": False, "is_closed": False,
     })
     order_svc.record_verified_trade_info("alice", "xianyu", "item_hotpot", "cid_unpaid@goofish", {
         "verified": True, "has_order": True, "order_id": "ord_unpaid_1",
@@ -2887,117 +2975,157 @@ def test_unified_order_lifecycle_forced_reminder_and_ship_confirm(tmp_path):
         "is_paid": False, "is_shipped": False, "is_refunding": False, "is_closed": True,
     })
 
-    # 验证 legacy PDD 自动发货记录也会被识别为已确认发货
-    pdd_legacy_ser = PddFulfillmentService._serialize({
-        "fulfillment_id": "pf_pdd_ok", "external_item_id": "item_pdd", "cid": "cid_pdd@goofish",
+    # 若闲鱼实时仍显示未发货，即使旧库遗留 fulfillment_state='shipped' 也绝不误判为已发货！
+    legacy_unshipped_ser = PddFulfillmentService._serialize({
+        "fulfillment_id": "pf_fake_ship", "external_item_id": "item_pdd", "cid": "cid_pdd@goofish",
         "platform": "pdd", "order_id": "ord_pdd_1", "has_order": True,
-        "trade_state": "shipped", "is_paid": True, "is_shipped": True, "is_refunding": False, "is_closed": False,
-        "fulfillment_state": "shipped", "shipped_at": now,
+        "trade_state": "paid_to_ship", "is_paid": True, "is_shipped": False, "is_refunding": False, "is_closed": False,
+        "fulfillment_state": "shipped", "shipped_at": now, "seller_shipped": True,
+        "seller_ordered": True, "upstream_order_no": "261129-000111",
     })
-    assert pdd_legacy_ser["seller_shipped"] is True
-    assert pdd_legacy_ser["seller_ordered"] is True
-    assert pdd_legacy_ser["order_stage"] == "shipped"
-    assert pdd_legacy_ser["needs_reminder"] is False
-
-    # 加一笔 PDD 订单（拼多多未绑定状态），验证三段式仍可记录单号而不阻断
-    repo.upsert_listing("alice", "pdd", "cola_pdd", set_fields={"title": "可口可乐5瓶", "price": 8.9, "status": "ready", "auto_republish_enabled": False}, set_on_insert={"listing_id": "xyl_cola_pdd"})
-    repo.upsert_post("alice", "xianyu", "item_cola_pdd", set_fields={"listing_id": "xyl_cola_pdd", "status": "online", "title": "可口可乐5瓶", "price": "8.90"})
-    repo.upsert_conversation_messages("alice", "xianyu", external_item_id="item_cola_pdd", cid="cid_pdd_paid@goofish", peer_user_id="cid_pdd_paid", peer_nick="买家PDD", incoming_messages=[])
-    order_svc.record_verified_trade_info("alice", "xianyu", "item_cola_pdd", "cid_pdd_paid@goofish", {
-        "verified": True, "has_order": True, "order_id": "ord_pdd_paid_1",
-        "trade_state": "paid_to_ship", "status_name": "买家拍下了宝贝，并且已经付款",
-        "is_paid": True, "is_shipped": False, "is_refunding": False, "is_closed": False,
-    })
+    assert legacy_unshipped_ser["is_shipped"] is False
+    assert legacy_unshipped_ser["order_stage"] == "ordered_waiting_ship"
+    assert legacy_unshipped_ser["needs_reminder"] is True
 
     with TestClient(app) as client:
         assert client.post("/api/auth/login", json={"username": "alice", "password": "pass123"}).status_code == 200
+        # 绝不再自动启动 PDD 后台轮询线程
+        assert not any(t.name == "pdd-fulfillment-monitor" and t.is_alive() for t in threading.enumerate())
+
         ov1 = client.get("/api/workbench/overview").json()["data"]
         assert ov1["counts"]["active_orders"] == 4
-        assert ov1["counts"]["order_reminders"] == 3
-        assert ov1["counts"]["to_order_orders"] == 3
+        # TB 闲鱼侧已实际发货 -> 直接为 shipped，不再强提醒；JD + PDD 未发货 -> 2 个强提醒
+        assert ov1["counts"]["order_reminders"] == 2
+        assert ov1["counts"]["to_order_orders"] == 2
         assert ov1["counts"]["waiting_ship_orders"] == 0
-        assert {x["cid"] for x in ov1["active_orders"]} == {
-            "cid_jd_paid@goofish", "cid_tb_shipped@goofish", "cid_pdd_paid@goofish", "cid_unpaid@goofish",
-        }
         by_cid = {x["cid"]: x for x in ov1["active_orders"]}
         assert by_cid["cid_jd_paid@goofish"]["order_stage"] == "to_order"
         assert by_cid["cid_jd_paid@goofish"]["needs_reminder"] is True
-        assert by_cid["cid_tb_shipped@goofish"]["needs_reminder"] is True  # 即使闲鱼侧已发，未在本页确认前仍强提醒
+        assert by_cid["cid_tb_shipped@goofish"]["order_stage"] == "shipped"
+        assert by_cid["cid_tb_shipped@goofish"]["needs_reminder"] is False
         assert by_cid["cid_unpaid@goofish"]["order_stage"] == "unpaid"
         assert by_cid["cid_unpaid@goofish"]["needs_reminder"] is False
 
         # 阶段 1：空单号点「我已下单」必须被拒绝（400）
-        r_empty = client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/order-confirm", json={"ordered": True, "upstream_order_no": "   "})
-        assert r_empty.status_code == 400
+        assert client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/order-confirm", json={"ordered": True, "upstream_order_no": "   "}).status_code == 400
 
-        # 阶段 1 -> 阶段 2：填入 JD 采购单号并确认下单，仍保持强制提醒（待回填物流发货）
-        r_ord = client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/order-confirm", json={"ordered": True, "upstream_order_no": "JD20261130001"})
+        # 阶段 1 -> 阶段 2：全平台统一录入采购单号 + 选填备注，不触发任何 PDD 自动拉单
+        r_ord = client.post(
+            "/api/channels/xianyu/orders/cid_jd_paid@goofish/order-confirm",
+            json={"ordered": True, "upstream_order_no": "JD20261130001", "order_note": "要麻辣味两袋"},
+        )
         assert r_ord.status_code == 200
         ord_data = r_ord.json()["data"]["order"]
         assert ord_data["seller_ordered"] is True
         assert ord_data["upstream_order_no"] == "JD20261130001"
+        assert ord_data["order_note"] == "要麻辣味两袋"
         assert ord_data["order_stage"] == "ordered_waiting_ship"
         assert ord_data["needs_reminder"] is True
 
-        ov_mid = client.get("/api/workbench/overview").json()["data"]
-        assert ov_mid["counts"]["to_order_orders"] == 2
-        assert ov_mid["counts"]["waiting_ship_orders"] == 1
-        assert ov_mid["counts"]["order_reminders"] == 3
+        # 修改备注接口
+        r_note = client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/note", json={"order_note": "要微辣两袋+急发"})
+        assert r_note.status_code == 200
+        assert r_note.json()["data"]["order"]["order_note"] == "要微辣两袋+急发"
 
-        # PDD 订单在拼多多账号未绑定时确认下单：仍保存采购单号进阶段 2，不因无法自动拉单而报错
-        r_pdd_ord = client.post("/api/channels/xianyu/orders/cid_pdd_paid@goofish/order-confirm", json={"ordered": True, "upstream_order_no": "261130-112233445566778"})
+        # PDD 订单同款操作：与 JD 完全一致，无 pdd_tracking_started
+        r_pdd_ord = client.post(
+            "/api/channels/xianyu/orders/cid_pdd_paid@goofish/order-confirm",
+            json={"ordered": True, "upstream_order_no": "261130-112233445566778", "order_note": "百亿补贴小号下单"},
+        )
         assert r_pdd_ord.status_code == 200
         pdd_d = r_pdd_ord.json()["data"]
-        assert pdd_d["pdd_tracking_started"] is False
+        assert "pdd_tracking_started" not in pdd_d
         assert pdd_d["order"]["upstream_order_no"] == "261130-112233445566778"
+        assert pdd_d["order"]["order_note"] == "百亿补贴小号下单"
         assert pdd_d["order"]["order_stage"] == "ordered_waiting_ship"
 
-        # 阶段 2 -> 阶段 3：页面确认 JD 订单已发货 -> 保留采购单号且解除强提醒
-        r_ship = client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/ship-confirm", json={"shipped": True})
-        assert r_ship.status_code == 200
-        ship_ord = r_ship.json()["data"]["order"]
-        assert ship_ord["seller_shipped"] is True
-        assert ship_ord["seller_ordered"] is True
-        assert ship_ord["upstream_order_no"] == "JD20261130001"
-        assert ship_ord["order_stage"] == "shipped"
-        ov2 = client.get("/api/workbench/overview").json()["data"]
-        assert ov2["counts"]["active_orders"] == 4
-        assert ov2["counts"]["order_reminders"] == 2
+        # 阶段 2 校验：空物流号 -> 400；无效物流号 -> 409 且绝不误标已发货
+        assert client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/ship", json={"tracking_no": "   "}).status_code == 400
+        r_bad_track = client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/ship", json={"tracking_no": "BAD123456"})
+        assert r_bad_track.status_code == 409
+        jd_after_bad = order_svc.get_order("alice", "xianyu", "cid_jd_paid@goofish")
+        assert jd_after_bad["is_shipped"] is False and jd_after_bad.get("tracking_no") == ""
 
-        # 已确认发货时直接撤回未下单应返回 409
+        # ★ 核心红线场景：提交合规物流号给闲鱼，但闲鱼实时状态仍显示「等待卖家发货」(SHIP_UNCONFIRMED)
+        # 必须返回 409 告警，保留所填单号但绝不消除强提醒，绝不伪造已发货！
+        r_unconf = client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/ship", json={"tracking_no": " ZTO 7890001 "})
+        assert r_unconf.status_code == 409
+        jd_unconf = PddFulfillmentService._serialize(order_svc.get_order("alice", "xianyu", "cid_jd_paid@goofish"))
+        assert jd_unconf["is_shipped"] is False
+        assert jd_unconf["tracking_no"] == "ZTO7890001"
+        assert jd_unconf["last_error_code"] == "SHIP_UNCONFIRMED"
+        assert jd_unconf["order_stage"] == "ordered_waiting_ship"
+        assert jd_unconf["needs_reminder"] is True
+
+        # 当闲鱼真实变为已发货并点击「刷新状态」后，才自动跃迁为已发货并清空 SHIP_UNCONFIRMED 告警！
+        unconfirmed_cids.discard("cid_jd_paid@goofish")
+        live_xianyu_state["cid_jd_paid@goofish"] = "shipped"
+        r_ref_jd = client.post("/api/channels/xianyu/conversations/cid_jd_paid@goofish/order/refresh")
+        assert r_ref_jd.status_code == 200
+        jd_confirmed_ord = r_ref_jd.json()["data"]["conversation"]["order"]
+        assert jd_confirmed_ord["is_shipped"] is True
+        assert jd_confirmed_ord["order_stage"] == "shipped"
+        assert jd_confirmed_ord["last_error_code"] == ""
+
+        # 已真正发货的订单不可撤回未下单 (409)
         assert client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/order-confirm", json={"ordered": False}).status_code == 409
 
-        # 闲鱼再次刷新同步同一笔订单，绝不能覆盖已确认的 seller_ordered / upstream_order_no / seller_shipped 状态
-        order_svc.record_verified_trade_info("alice", "xianyu", "item_hotpot", "cid_jd_paid@goofish", {
-            "verified": True, "has_order": True, "order_id": "ord_jd_1",
-            "trade_state": "shipped", "status_name": "宝贝已发出，买家还没确认收货",
-            "is_paid": True, "is_shipped": True, "is_refunding": False, "is_closed": False,
-        })
-        persisted_jd = order_svc.get_order("alice", "xianyu", "cid_jd_paid@goofish")
-        assert persisted_jd["seller_shipped"] is True and persisted_jd["upstream_order_no"] == "JD20261130001"
+        # 正常一键成功场景（PDD 订单）：提交物流号 -> 自动调用闲鱼 offline consign -> 闲鱼回查确认为已发货 -> 200 + 解除强提醒
+        r_pdd_ship = client.post("/api/channels/xianyu/orders/cid_pdd_paid@goofish/ship", json={"tracking_no": " 79160090578824 "})
+        assert r_pdd_ship.status_code == 200
+        pdd_ship_data = r_pdd_ship.json()["data"]
+        assert pdd_ship_data["confirmed_shipped"] is True
+        assert pdd_ship_data["already_shipped"] is False
+        pdd_ord_shipped = pdd_ship_data["order"]
+        assert pdd_ord_shipped["tracking_no"] == "79160090578824"
+        assert pdd_ord_shipped["courier_name"] == "中通快递"
+        assert pdd_ord_shipped["is_shipped"] is True
+        assert pdd_ord_shipped["order_stage"] == "shipped"
+        assert pdd_ord_shipped["needs_reminder"] is False
+        assert ("ord_pdd_paid_1", "79160090578824", "ZTO", "ZTO", "24891041378") in consign_calls
 
-        # 阶段 3 -> 阶段 2 -> 阶段 1 可逆撤回
-        r_unship = client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/ship-confirm", json={"shipped": False})
-        assert r_unship.status_code == 200
-        assert r_unship.json()["data"]["order"]["order_stage"] == "ordered_waiting_ship"
-        assert r_unship.json()["data"]["order"]["upstream_order_no"] == "JD20261130001"
-        r_unord = client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/order-confirm", json={"ordered": False})
+        # 闲鱼此前已发货（TB 订单）：补填物流号登记，识别 XIANYU_ALREADY_SHIPPED 并保存运单号
+        consign_before_tb = len(consign_calls)
+        r_tb_rec = client.post("/api/channels/xianyu/orders/cid_tb_shipped@goofish/ship", json={"tracking_no": "SF1234567890"})
+        assert r_tb_rec.status_code == 200
+        assert r_tb_rec.json()["data"]["already_shipped"] is True
+        assert r_tb_rec.json()["data"]["order"]["tracking_no"] == "SF1234567890"
+        assert len(consign_calls) == consign_before_tb
+
+        # 验证阶段 2 -> 阶段 1 撤回修改单号时完整保留 order_note
+        repo.orders_col.update_one(
+            {"owner": "alice", "channel": "xianyu", "cid": "cid_pdd_paid@goofish"},
+            {"$set": {"is_shipped": False, "trade_state": "paid_to_ship"}},
+        )
+        r_unord = client.post("/api/channels/xianyu/orders/cid_pdd_paid@goofish/order-confirm", json={"ordered": False})
         assert r_unord.status_code == 200
         assert r_unord.json()["data"]["order"]["order_stage"] == "to_order"
         assert r_unord.json()["data"]["order"]["upstream_order_no"] == ""
+        assert r_unord.json()["data"]["order"]["order_note"] == "百亿补贴小号下单"
 
-        # 重新填回单号并检验全周期历史可追溯，以及退款强提醒与完成退出
-        client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/order-confirm", json={"ordered": True, "upstream_order_no": "JD20261130999"})
+        # 检验全周期历史与店铺帖子视图暴露统一采购单号、备注、物流号
         hist = client.get("/api/items/xyl_hotpot/history").json()["data"]
         jd_hist_row = next(o for o in hist["orders"] if o["cid"] == "cid_jd_paid@goofish")
-        assert jd_hist_row["upstream_order_no"] == "JD20261130999" and jd_hist_row["platform"] == "jd"
+        assert jd_hist_row["upstream_order_no"] == "JD20261130001"
+        assert jd_hist_row["order_note"] == "要微辣两袋+急发"
+        assert jd_hist_row["tracking_no"] == "ZTO7890001"
+        assert jd_hist_row["courier_name"] == "中通快递"
 
-        client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/ship-confirm", json={"shipped": True})
+        posts_sold = client.get("/api/channels/xianyu/posts?status=all").json()["data"]["items"]
+        jd_post_row = next(p for p in posts_sold if p["external_item_id"] == "item_hotpot")
+        assert jd_post_row["latest_upstream_order_no"] == "JD20261130001"
+        assert jd_post_row["latest_order_note"] == "要微辣两袋+急发"
+        assert jd_post_row["latest_tracking_no"] == "ZTO7890001"
+
+        # 退款强提醒并拦截提交发货
+        consign_before_ref = len(consign_calls)
         order_svc.record_verified_trade_info("alice", "xianyu", "item_hotpot", "cid_jd_paid@goofish", {
             "verified": True, "has_order": True, "order_id": "ord_jd_1",
             "trade_state": "refunding", "status_name": "退款中",
             "is_paid": True, "is_shipped": True, "is_refunding": True, "is_closed": False,
         })
+        assert client.post("/api/channels/xianyu/orders/cid_jd_paid@goofish/ship", json={"tracking_no": "ZTO999"}).status_code == 409
+        assert len(consign_calls) == consign_before_ref
         ov3 = client.get("/api/workbench/overview").json()["data"]
         by_cid3 = {x["cid"]: x for x in ov3["active_orders"]}
         assert by_cid3["cid_jd_paid@goofish"]["needs_reminder"] is True
