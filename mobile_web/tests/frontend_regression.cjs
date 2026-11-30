@@ -4079,8 +4079,8 @@ test('E2E audit fixes: safe return redirect, detail error layout, PDD sign-only 
 
   for (const htmlName of ['index.html', 'detail.html', 'favorites.html', 'submit_deal.html', 'group_help.html']) {
     const content = fs.readFileSync(path.join(root, 'static', htmlName), 'utf8');
-    assert.ok(content.includes('?v=ux-20261130-3'), `${htmlName} bumped asset version`);
-    assert.ok(!content.includes('?v=ux-20261130-2'), `${htmlName} has no stale asset version`);
+    assert.ok(content.includes('?v=ux-20261201-1'), `${htmlName} bumped asset version`);
+    assert.ok(!content.includes('?v=ux-20261130-3'), `${htmlName} has no stale asset version`);
   }
 });
 
@@ -4348,6 +4348,23 @@ test('non-promoter buyer UX lowers cognitive burden, fixes 375px layout overflow
   assert.ok(indexHtml.includes(modalTernary) && detailHtml.includes(modalTernary));
   assert.ok(indexHtml.includes('平台不加价也不扣费') && detailHtml.includes('平台不加价也不扣费'));
   assert.ok(submitHtml.includes('<span>使用说明与奖励规则</span>'));
+});
+
+test('detail minimal novice-clarity HTML/CSS contracts preserve all deal-submit UX and remove confusing jargon', () => {
+  const detailHtml = fs.readFileSync(path.join(root, 'static', 'detail.html'), 'utf8');
+  const detailCss = fs.readFileSync(path.join(root, 'static', 'css', 'detail.css'), 'utf8');
+
+  assert.ok(detailHtml.includes('<span>我的</span>') && !detailHtml.includes('<span>账户</span>'));
+  assert.ok(!detailHtml.includes('👛'));
+  assert.ok(detailHtml.includes('<span>复制去买</span>'));
+  assert.ok(detailHtml.includes('<span>去{{ platformName }}领券买</span>'));
+  assert.ok(detailHtml.includes('>复制去领</button>') && detailHtml.includes('去领券 ›'));
+  assert.ok(detailHtml.includes('不用手动粘贴搜索'));
+  assert.equal(detailHtml.includes('写入剪贴板'), false);
+  assert.equal(detailHtml.includes('浏览器拦截'), false);
+  assert.equal(detailHtml.includes('淘宝网页'), false);
+  assert.match(detailCss, /\.deal-aux-title\s*\{[^}]*-webkit-line-clamp:\s*2;/);
+  assert.equal(/\.deal-step-item\s*\{[^}]*word-break:\s*all\s*;/.test(detailCss), false);
 });
 
 

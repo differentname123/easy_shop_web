@@ -13,9 +13,9 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261130-3">
-  <script src="/static/js/vue.global.prod.js?v=ux-20261130-3"></script>
-  <link rel="stylesheet" href="/static/css/detail.css?v=ux-20261130-3">
+  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261201-1">
+  <script src="/static/js/vue.global.prod.js?v=ux-20261201-1"></script>
+  <link rel="stylesheet" href="/static/css/detail.css?v=ux-20261201-1">
 </head>
 <body>
 <div id="app" class="detail-container" v-cloak>
@@ -154,8 +154,8 @@
           <span class="deal-aux-title">{{ cItem.label }}</span>
         </div>
         <div class="deal-aux-actions">
-          <button class="deal-mini-btn" v-if="cItem.coupon_code && (cItem.has_token || cItem.has_url)" @click="copyDealAuxItem(cItem)">{{ cItem.has_token ? '复制口令' : '复制链接' }}</button>
-          <button class="deal-mini-btn primary" v-if="cItem.coupon_code && cItem.has_url" @click="openDealAuxItem(cItem)">打开 ›</button>
+          <button class="deal-mini-btn" v-if="cItem.coupon_code && (cItem.has_token || cItem.has_url)" @click="copyDealAuxItem(cItem)">复制去领</button>
+          <button class="deal-mini-btn primary" v-if="cItem.coupon_code && cItem.has_url" @click="openDealAuxItem(cItem)">去领券 ›</button>
         </div>
       </div>
     </div>
@@ -278,21 +278,21 @@
       <span>首页</span>
     </div>
     <div class="detail-nav-btn-icon" @click="goToRegister">
-      <span class="icon">👛</span>
-      <span>账户</span>
+      <span class="icon">👤</span>
+      <span>我的</span>
     </div>
 
     <div class="detail-nav-actions">
-      <!-- 复制口令与链接 (口令+短链一体，直接打开商品平台APP或网页) -->
+      <!-- 复制去买 (口令+短链一体，直接打开商品平台APP或网页) -->
       <button class="btn-copy-command" @click="handleCopyPromoteLink">
         <span>📋</span>
-        <span>复制口令</span>
+        <span>复制去买</span>
       </button>
 
       <!-- 立即领券下单 (按需转链，优先唤起商品平台 APP) -->
       <button class="btn-buy-now" @click="handleJumpToBuy">
         <span>⚡</span>
-        <span>立即领券下单</span>
+        <span>去{{ platformName }}领券买</span>
       </button>
     </div>
   </footer>
@@ -328,7 +328,7 @@
   <div class="modal-backdrop" v-if="commandModal?.visible" @click.self="closeCommandModal">
     <div class="sheet-dialog">
       <div class="sheet-header">
-        <span>{{ commandModal.wechatGuide ? ('📱 微信内请复制口令打开 ' + platformName + ' App') : ('📋 ' + platformName + '领券口令与链接已生成') }}</span>
+        <span>{{ commandModal.wechatGuide ? ('📱 微信内请复制后打开 ' + platformName + ' App') : ('📋 复制后打开 ' + platformName + ' App 购买') }}</span>
         <button class="sheet-close" @click="closeCommandModal">×</button>
       </div>
       <div class="sheet-scroll-body" style="padding: 10px 0 18px;">
@@ -337,13 +337,13 @@
           💡 直接领券为 <b>¥{{ formatMoney(goods.price) }}</b>；想买到攻略里的 <b>¥{{ formatMoney(dealTip.deal_price) }}</b>，下单前请先按详情页步骤领红包/凑单。
         </p>
         <p v-if="commandModal.wechatGuide" style="font-size:12px;color:#d46b08;background:#fff7e6;border:1px solid #ffd591;border-radius:8px;padding:8px 10px;margin:10px 0 14px;line-height:1.55;">
-          微信内暂不支持直接打开淘宝网页。口令已为您准备好，点击下方按钮一键复制后，<b>打开手机{{ platformName }} App</b> 即可自动弹窗领券下单！
+          微信内无法直接打开{{ platformName }}。点下方按钮复制上方内容后，打开手机 <b>{{ platformName }} App</b>，等 1~2 秒就会自动弹出该商品领券购买（不用手动粘贴搜索）。
         </p>
         <p v-else style="font-size:12px;color:var(--text-sub);margin:10px 0 14px;line-height:1.5;">
-          已尝试自动写入剪贴板；若浏览器拦截自动复制，可点击下方按钮一键复制，或长按上方文本框复制后前往{{ platformName }}使用。
+          点下方按钮复制上方内容（或长按上方框手动复制），然后打开手机 <b>{{ platformName }} App</b>，等 1~2 秒就会自动弹出该商品领券购买（不用手动粘贴搜索）。
         </p>
         <div class="pop-action-btns">
-          <button class="btn-primary-block" @click="copyCommandFromModal">{{ commandModal.wechatGuide ? ('一键复制口令（去打开 ' + platformName + ' App）') : '一键复制口令与链接' }}</button>
+          <button class="btn-primary-block" @click="copyCommandFromModal">{{ commandModal.wechatGuide ? ('一键复制，去打开 ' + platformName + ' App') : '一键复制上方内容' }}</button>
           <button class="btn-outline-block" @click="closeCommandModal">知道了</button>
         </div>
       </div>
@@ -409,10 +409,10 @@
 
 </div>
 
-<script src="/static/js/api.js?v=ux-20261130-3"></script>
-<script src="/static/js/session.js?v=ux-20261130-3"></script>
-<script src="/static/js/format.js?v=ux-20261130-3"></script>
-<script src="/static/js/browser.js?v=ux-20261130-3"></script>
-<script src="/static/js/detail.js?v=ux-20261130-3"></script>
+<script src="/static/js/api.js?v=ux-20261201-1"></script>
+<script src="/static/js/session.js?v=ux-20261201-1"></script>
+<script src="/static/js/format.js?v=ux-20261201-1"></script>
+<script src="/static/js/browser.js?v=ux-20261201-1"></script>
+<script src="/static/js/detail.js?v=ux-20261201-1"></script>
 </body>
 </html>
