@@ -245,14 +245,52 @@ class _XianyuQrLoginWorker:
 
     def _click_keep_login_if_visible(self, login_frame: Any) -> bool:
         # 必须点击扫码区内的「保持」按钮；若错过倒计时，闲鱼会在该目录永久记住「不保持」
+        for sel in (
+            ".qrcode-login button.keep-login-confirm-btn.primary",
+            "button.keep-login-confirm-btn.primary",
+            "button.keep-login-confirm-btn",
+        ):
+            try:
+                btn = login_frame.locator(sel).first
+                if btn.count() > 0 and btn.is_visible():
+                    txt = str(btn.inner_text() or "").strip()
+                    if "不保持" not in txt:
+                        btn.click()
+                        return True
+            except Exception:
+                continue
         try:
-            btn = login_frame.locator(".qrcode-login button.keep-login-confirm-btn.primary").first
-            if btn.count() > 0 and btn.is_visible():
-                btn.click()
-                return True
+            btns = login_frame.locator("button")
+            cnt = min(int(btns.count() or 0), 8)
+            for idx in range(cnt):
+                cand = btns.nth(idx)
+                try:
+                    if not cand.is_visible():
+                        continue
+                    txt = str(cand.inner_text() or "").strip()
+                    if txt in ("保持", "保持登录", "保持登录状态"):
+                        cand.click()
+                        return True
+                except Exception:
+                    continue
         except Exception:
             pass
         return False
+
+    @staticmethod
+    def _is_post_login_ready(
+        cookies: Dict[str, str],
+        auth_tracker: Dict[str, Any],
+        login_frame: Any,
+        frame_text: str = "",
+    ) -> bool:
+        unb = str(cookies.get("unb") or auth_tracker.get("user_id") or "").strip()
+        if not unb or not cookies.get("cookie2"):
+            return False
+        if login_frame is None:
+            return True
+        has_persistent_sso = bool(cookies.get("havana_lgc2_77") or cookies.get("_hvn_lgc_"))
+        return bool(has_persistent_sso and "保持登录状态" not in str(frame_text or ""))
 
     def _read_frame_status_text(self, login_frame: Any) -> str:
         try:
@@ -327,22 +365,19 @@ class _XianyuQrLoginWorker:
                             cookies = self._read_cookies(context)
                             login_frame = self._find_login_frame(page)
                             unb = str(cookies.get("unb") or auth_tracker.get("user_id") or "").strip()
+                            frame_text = self._read_frame_status_text(login_frame) if login_frame is not None else ""
 
                             if login_frame is not None and self._click_keep_login_if_visible(login_frame):
                                 self._set_state("scanned", "已扫码，正在确认保持长效登录...")
                                 page.wait_for_timeout(600)
                                 continue
 
-                            if (
-                                unb
-                                and cookies.get("cookie2")
-                                and not auth_tracker.get("expired_rets")
-                                and login_frame is None
-                            ):
+                            if self._is_post_login_ready(cookies, auth_tracker, login_frame, frame_text):
+                                self._set_state("scanned", "手机已确认登录，正在校验长效凭证...", clear_qr=True)
                                 has_persistent_sso = bool(
                                     cookies.get("havana_lgc2_77") or cookies.get("_hvn_lgc_")
                                 )
-                                settle_deadline = time.monotonic() + 5.0
+                                settle_deadline = time.monotonic() + 6.0
                                 while time.monotonic() < settle_deadline and not self._cancel_event.is_set():
                                     if has_persistent_sso and auth_tracker.get("display_name"):
                                         break
@@ -367,7 +402,29 @@ class _XianyuQrLoginWorker:
                                     )
                                     return
 
-                                page.wait_for_timeout(800)
+                                if (not auth_tracker.get("display_name") or auth_tracker.get("expired_rets")) and not self._cancel_event.is_set():
+                                    try:
+                                        page.goto(GOOFISH_PERSONAL_URL, wait_until="domcontentloaded")
+                                        refresh_deadline = time.monotonic() + 3.5
+                                        while time.monotonic() < refresh_deadline and not self._cancel_event.is_set():
+                                            if auth_tracker.get("display_name") or _extract_risk_reasons(page, auth_tracker):
+                                                break
+                                            page.wait_for_timeout(250)
+                                    except Exception:
+                                        pass
+                                    risk_after = _extract_risk_reasons(page, auth_tracker)
+                                    if risk_after:
+                                        self._set_state(
+                                            "risk_blocked",
+                                            f"触发闲鱼安全校验（{risk_after[0]}），已自动停止，请稍后再试",
+                                            clear_qr=True,
+                                            error_code="RISK_CONTROL_BLOCKED",
+                                        )
+                                        return
+                                    cookies = self._read_cookies(context)
+                                    unb = str(cookies.get("unb") or auth_tracker.get("user_id") or unb).strip()
+
+                                page.wait_for_timeout(500)
                                 pending_success = {
                                     "account_id": unb,
                                     "nickname": str(auth_tracker.get("display_name") or "").strip(),

@@ -3318,3 +3318,102 @@ def test_qr_login_async_image_readiness_versioning_and_frontend_contract(tmp_pat
     assert "if (hasQr && !QR_TERMINAL_STATES.has(state)" in app_js
     assert "@error=\"onQrImgError\"" in index_html
     assert "重新获取二维码" in index_html
+
+
+def test_qr_worker_keep_login_matching_and_stale_expired_rets_recovery(tmp_path):
+    """
+    验证扫码确认后两点核心修复：
+    1. _click_keep_login_if_visible 面对 ['不保持', '保持'] 按钮时，绝不误点'不保持'，精准点击'保持'；
+    2. _is_post_login_ready 不受登录前残留 expired_rets 阻塞，但若仍停留在'保持登录状态'确认页则返回 False 等待点击。
+    """
+    from xianyu_workbench.channels.xianyu import _XianyuQrLoginWorker
+
+    class _FakeBtn:
+        def __init__(self, text: str, visible: bool = True) -> None:
+            self._text = text
+            self._visible = visible
+            self.clicks = 0
+
+        def count(self) -> int:
+            return 1
+
+        def is_visible(self) -> bool:
+            return self._visible
+
+        def inner_text(self) -> str:
+            return self._text
+
+        def click(self) -> None:
+            self.clicks += 1
+
+    class _FakeLocator:
+        def __init__(self, btns: List[_FakeBtn]) -> None:
+            self._btns = btns
+
+        @property
+        def first(self) -> "_FakeLocator":
+            return self
+
+        def count(self) -> int:
+            return len(self._btns)
+
+        def nth(self, idx: int) -> _FakeBtn:
+            return self._btns[idx]
+
+        def is_visible(self) -> bool:
+            return bool(self._btns and self._btns[0].is_visible())
+
+        def inner_text(self) -> str:
+            return self._btns[0].inner_text() if self._btns else ""
+
+        def click(self) -> None:
+            if self._btns:
+                self._btns[0].click()
+
+    class _FakeLoginFrame:
+        def __init__(self, btns: List[_FakeBtn]) -> None:
+            self._btns = btns
+
+        def locator(self, selector: str) -> _FakeLocator:
+            if selector == "button":
+                return _FakeLocator(self._btns)
+            return _FakeLocator([])
+
+    btn_no = _FakeBtn("不保持")
+    btn_yes = _FakeBtn("保持")
+    frame = _FakeLoginFrame([btn_no, btn_yes])
+
+    worker = _XianyuQrLoginWorker(
+        session_id="qr_keep_test",
+        owner="alice",
+        profile_dir=tmp_path / "alice",
+    )
+    assert worker._click_keep_login_if_visible(frame) is True
+    assert btn_no.clicks == 0
+    assert btn_yes.clicks == 1
+
+    stale_tracker = {
+        "user_id": "",
+        "display_name": "",
+        "expired_rets": ["mtop.idle.web.user.page.nav -> FAIL_SYS_USER_NOT_LOGIN"],
+    }
+    assert _XianyuQrLoginWorker._is_post_login_ready(
+        {"unb": "4229872747", "cookie2": "ck2"},
+        stale_tracker,
+        login_frame=None,
+        frame_text="",
+    ) is True
+
+    assert _XianyuQrLoginWorker._is_post_login_ready(
+        {"unb": "4229872747", "cookie2": "ck2", "havana_lgc2_77": "sso_ok"},
+        stale_tracker,
+        login_frame=object(),
+        frame_text="保持登录状态",
+    ) is False
+
+    assert _XianyuQrLoginWorker._is_post_login_ready(
+        {"unb": "4229872747", "cookie2": "ck2", "havana_lgc2_77": "sso_ok"},
+        stale_tracker,
+        login_frame=object(),
+        frame_text="",
+    ) is True
