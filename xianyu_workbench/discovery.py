@@ -58,6 +58,7 @@ from xianyu_workbench.client.market import (
     normalize_item_detail,
     normalize_search_card,
 )
+from xianyu_workbench.upstream_guard import resolve_upstream_state
 from models.cost_performance import (
     UNIT_TO_CATEGORY,
     UNIT_TO_MULTIPLIER,
@@ -486,11 +487,12 @@ def _parse_deal_time_utc(val: Any, default_tz: datetime.timezone = _CN_TZ) -> Op
 
 def _build_deal_tip_virtual_doc(doc: Dict[str, Any], cutoff_utc: datetime.datetime) -> Optional[Dict[str, Any]]:
     """校验线报商品有效态、时效性、可靠性与清洗状态，组装统一候选视图文档。"""
-    if doc.get("is_off_promotion") is True or doc.get("superseded_by"):
+    if doc.get("superseded_by"):
         return None
-    di = doc.get("deal_info")
-    if not isinstance(di, dict) or not di.get("is_deal_tip"):
+    upstream_st = resolve_upstream_state(doc)
+    if not upstream_st["is_active_deal"]:
         return None
+    di = upstream_st["deal_info"]
     if not is_product_reliable(doc):
         return None
     if di.get("format_status") != "success" or di.get("need_reformat") is True:
@@ -521,7 +523,7 @@ def _build_deal_tip_virtual_doc(doc: Dict[str, Any], cutoff_utc: datetime.dateti
     if not eff_title:
         return None
 
-    off_ref_price = _num(doc.get("activity_price") or doc.get("price"), 0.0)
+    off_ref_price = _num(di.get("official_price") or doc.get("activity_price") or doc.get("price"), 0.0)
     clean_fmt = {**deal_fmt, "price": round(deal_price, 2)}
     deal_highlight = str(di.get("card_highlight") or deal_fmt.get("card_highlight") or "").strip()
     return {
@@ -818,6 +820,7 @@ def _pick_verified_candidate_from_category(
                 _mark_invalid_candidate_skip(plat, pid)
                 continue
             cand["verified_activity_price"] = cand["db_activity_price"]
+            cand["verified_official_price"] = round(live_price, 2)
             chosen = cand
             break
 
@@ -828,6 +831,7 @@ def _pick_verified_candidate_from_category(
             _mark_invalid_candidate_skip(plat, pid)
             continue
         cand["verified_activity_price"] = live_price
+        cand["verified_official_price"] = round(live_price, 2)
         cand["unit_cost_performance"] = _compute_unit_cp(cand["unit_quantities"], live_price)
         chosen = cand
         break
@@ -865,6 +869,8 @@ def _pick_verified_candidate_from_category(
         "brand": _resolve_candidate_brand(w_doc, w_sku),
         "db_activity_price": chosen["db_activity_price"],
         "activity_price": chosen["verified_activity_price"],
+        "verified_official_price": chosen["verified_official_price"],
+        "price_source": src_type,
         "original_price": round(orig_p, 2) if orig_p > 0 else None,
         "commission_amount": comm_amt if (comm_amt is not None and comm_amt >= 0) else None,
         "commission_rate": comm_rate if (comm_rate is not None and comm_rate >= 0) else None,
@@ -927,6 +933,9 @@ def select_round_candidates_for_source(
             "deal_info.clean_title": 1,
             "deal_info.deal_price": 1,
             "deal_info.format_deal_price": 1,
+            "deal_info.official_price": 1,
+            "deal_info.expired_at": 1,
+            "deal_info.expire_time": 1,
             "deal_info.card_highlight": 1,
             "deal_info.format_status": 1,
             "deal_info.need_reformat": 1,
@@ -2228,6 +2237,11 @@ def _build_final_record(
     }
 
     src_type = _normalize_source_type(candidate.get("source_type"))
+    eval_price = round(_num(candidate.get("activity_price"), 0.0), 2)
+    raw_eval_official = _num(candidate.get("verified_official_price"), 0.0)
+    if raw_eval_official <= 0 and src_type == SOURCE_TYPE_OFFICIAL:
+        raw_eval_official = eval_price
+    eval_official_price = round(raw_eval_official, 2) if raw_eval_official > 0 else None
     now_s = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     step3_parsed_json = llm_call_meta.get("parsed_json") if llm_call_meta else None
     return {
@@ -2237,7 +2251,10 @@ def _build_final_record(
         "channel_type": candidate.get("channel_type"),
         "category_name": candidate["category_name"],
         "name": candidate["name"],
-        "activity_price": candidate["activity_price"],
+        "activity_price": eval_price,
+        "evaluated_price": eval_price if eval_price > 0 else None,
+        "evaluated_price_source": src_type,
+        "evaluated_official_price": eval_official_price,
         "evaluated_at": now_s,
         "updated_at": now_s,
         "comparison_basis": comparison_basis,

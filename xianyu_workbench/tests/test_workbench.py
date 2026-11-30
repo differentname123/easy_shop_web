@@ -1477,6 +1477,7 @@ def test_evaluation_pool_filters_sort_evidence_and_dual_links(tmp_path):
         "platform": "jd",
         "product_id": "eval_deal_1",
         "source_type": "deal_tip",
+        "activity_price": 29.9,
         "is_my_product_better": True,
         "final_winner": "my_product",
         "cost_performance_ratio": 2.40,
@@ -1488,6 +1489,7 @@ def test_evaluation_pool_filters_sort_evidence_and_dual_links(tmp_path):
         "platform": "pdd",
         "product_id": "eval_off_1",
         "source_type": "official",
+        "activity_price": 45.0,
         "is_my_product_better": True,
         "final_winner": "my_product",
         "cost_performance_ratio": 1.35,
@@ -2016,6 +2018,7 @@ def test_workbench_ux_sold_order_dismiss_and_chat_pdd_panel(tmp_path):
         "platform": "pdd",
         "product_id": "ux_keep_1",
         "source_type": "official",
+        "activity_price": 12.9,
         "is_my_product_better": True,
         "final_winner": "my_product",
         "cost_performance_ratio": 1.8,
@@ -2331,13 +2334,21 @@ def test_selection_commission_display_and_sort_by_commission_desc(tmp_path):
         "platform": "taobao", "product_id": "c_zero", "name": "零佣商品",
         "activity_price": 19.9, "commission_amount": 0.0, "commission_rate": 0.0, "updated_at": now,
     })
-    # c_missing 无 products 文档也无 candidate_product 佣金；c_snap_fallback 无 products 文档但 candidate_product 有快照佣金
-    for pid, ratio, want, eval_at, cand in [
-        ("c_zero", 3.10, 99, "2026-11-30T01:00:00Z", {}),
-        ("c_missing", 2.80, 80, "2026-11-30T02:00:00Z", {}),
-        ("c_snap_fallback", 1.90, 20, "2026-11-30T02:30:00Z", {"commission_amount": 3.5, "commission_rate": 10.0}),
-        ("c_mid_rate_only", 1.50, 15, "2026-11-30T03:00:00Z", {}),
-        ("c_high", 1.20, 10, "2026-11-30T04:00:00Z", {}),
+    # c_missing 商品文档无佣金且 candidate_product 无佣金；c_snap_fallback 商品文档无佣金但 candidate_product 有快照佣金
+    db.get_collection("products").insert_one({
+        "platform": "pdd", "product_id": "c_missing", "name": "缺佣商品",
+        "activity_price": 35.0, "updated_at": now,
+    })
+    db.get_collection("products").insert_one({
+        "platform": "pdd", "product_id": "c_snap_fallback", "name": "快照兜底佣金商品",
+        "activity_price": 35.0, "updated_at": now,
+    })
+    for pid, ratio, want, eval_at, eval_p, cand in [
+        ("c_zero", 3.10, 99, "2026-11-30T01:00:00Z", 19.9, {}),
+        ("c_missing", 2.80, 80, "2026-11-30T02:00:00Z", 35.0, {}),
+        ("c_snap_fallback", 1.90, 20, "2026-11-30T02:30:00Z", 35.0, {"commission_amount": 3.5, "commission_rate": 10.0}),
+        ("c_mid_rate_only", 1.50, 15, "2026-11-30T03:00:00Z", 40.0, {}),
+        ("c_high", 1.20, 10, "2026-11-30T04:00:00Z", 50.0, {}),
     ]:
         plat = "jd" if pid == "c_high" else ("taobao" if pid == "c_zero" else "pdd")
         db.get_collection("xianyu_deal_evaluations").insert_one({
@@ -2347,7 +2358,7 @@ def test_selection_commission_display_and_sort_by_commission_desc(tmp_path):
             "is_my_product_better": True,
             "final_winner": "my_product",
             "cost_performance_ratio": ratio,
-            "activity_price": 35.0,
+            "activity_price": eval_p,
             "evaluated_at": eval_at,
             "candidate_product": cand,
             "best_xianyu_product": {"item_id": f"xy_{pid}", "comparable_price": 60.0, "want_cnt": want},
@@ -2450,11 +2461,11 @@ def test_selection_commission_rate_sort_and_numeric_filters(tmp_path):
         "activity_price": 30.0, "commission_amount": 4.5, "commission_rate": 15.0, "updated_at": now,
     })
 
-    for pid, plat, winner, is_better, ratio, want, eval_at in [
-        ("p_high_amt_low_rate", "jd", "my_product", True, 1.40, 20, "2026-11-30T01:00:00Z"),
-        ("p_mid_amt_high_rate", "pdd", "tie", False, 1.00, 30, "2026-11-30T02:00:00Z"),
-        ("p_ratio_065", "taobao", "xianyu_product", False, 0.65, 50, "2026-11-30T03:00:00Z"),
-        ("p_ratio_035", "jd", "xianyu_product", False, 0.35, 80, "2026-11-30T04:00:00Z"),
+    for pid, plat, winner, is_better, ratio, want, eval_at, eval_p in [
+        ("p_high_amt_low_rate", "jd", "my_product", True, 1.40, 20, "2026-11-30T01:00:00Z", 200.0),
+        ("p_mid_amt_high_rate", "pdd", "tie", False, 1.00, 30, "2026-11-30T02:00:00Z", 20.0),
+        ("p_ratio_065", "taobao", "xianyu_product", False, 0.65, 50, "2026-11-30T03:00:00Z", 40.0),
+        ("p_ratio_035", "jd", "xianyu_product", False, 0.35, 80, "2026-11-30T04:00:00Z", 30.0),
     ]:
         db.get_collection("xianyu_deal_evaluations").insert_one({
             "platform": plat,
@@ -2463,7 +2474,7 @@ def test_selection_commission_rate_sort_and_numeric_filters(tmp_path):
             "is_my_product_better": is_better,
             "final_winner": winner,
             "cost_performance_ratio": ratio,
-            "activity_price": 30.0,
+            "activity_price": eval_p,
             "evaluated_at": eval_at,
             "best_xianyu_product": {"item_id": f"xy_{pid}", "comparable_price": 45.0, "want_cnt": want},
         })
@@ -3607,6 +3618,172 @@ def test_publish_image_download_resilience_and_ephemeral_media_filter(tmp_path, 
     ]
 
     svc.shutdown()
+    env["orders"].shutdown()
+    env["auto_reply"].shutdown()
+    env["im"].shutdown()
+    env["shelf"].shutdown()
+
+
+def test_evaluation_pool_filters_price_risen_and_stale_deals(tmp_path):
+    """验证比价选品池基于 SSOT 严格校验比价时记录价与当前上游价：涨价、线报失效/官价上涨、下架与缺失默认淘汰，降价与有效双源不遮蔽保留。"""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    env = _build_env(tmp_path)
+    db, repo, app = env["db"], env["repo"], env["app"]
+    repo.create_user("alice", hash_password("pass123"))
+
+    # 1. 价格未变（官价） -> 保留
+    db.get_collection("products").insert_one({
+        "platform": "jd", "product_id": "ev_same", "name": "原价稳健品",
+        "activity_price": 39.9, "updated_at": now,
+    })
+    db.get_collection("xianyu_deal_evaluations").insert_one({
+        "platform": "jd", "product_id": "ev_same", "source_type": "official",
+        "is_my_product_better": True, "final_winner": "my_product", "cost_performance_ratio": 1.60,
+        "activity_price": 39.9, "evaluated_price": 39.9, "evaluated_price_source": "official",
+        "evaluated_official_price": 39.9, "evaluated_at": "2026-12-01T01:00:00Z",
+        "best_xianyu_product": {"item_id": "xy_same", "comparable_price": 65.0, "want_cnt": 50},
+    })
+
+    # 2. 官方价上涨（新结构化字段 + 旧版仅 activity_price 历史记录） -> 默认踢出
+    db.get_collection("products").insert_one({
+        "platform": "jd", "product_id": "ev_risen_new", "name": "新版涨价品",
+        "activity_price": 238.0, "updated_at": now,
+    })
+    db.get_collection("xianyu_deal_evaluations").insert_one({
+        "platform": "jd", "product_id": "ev_risen_new", "source_type": "official",
+        "is_my_product_better": True, "final_winner": "my_product", "cost_performance_ratio": 1.80,
+        "activity_price": 154.0, "evaluated_price": 154.0, "evaluated_price_source": "official",
+        "evaluated_official_price": 154.0, "evaluated_at": "2026-12-01T01:00:00Z",
+        "best_xianyu_product": {"item_id": "xy_r1", "comparable_price": 199.0, "want_cnt": 90},
+    })
+    db.get_collection("products").insert_one({
+        "platform": "jd", "product_id": "ev_risen_legacy", "name": "历史字段涨价品",
+        "activity_price": 59.9, "updated_at": now,
+    })
+    db.get_collection("xianyu_deal_evaluations").insert_one({
+        "platform": "jd", "product_id": "ev_risen_legacy", "source_type": "official",
+        "is_my_product_better": True, "final_winner": "my_product", "cost_performance_ratio": 1.54,
+        "activity_price": 25.9, "evaluated_at": "2026-11-29T05:00:00Z",
+        "best_xianyu_product": {"item_id": "xy_r2", "comparable_price": 45.0, "want_cnt": 80},
+    })
+
+    # 3. 线报已过期/官价暗涨回落到更高官价 -> 默认踢出
+    db.get_collection("products").insert_one({
+        "platform": "taobao", "product_id": "ev_deal_expired", "name": "过期线报品",
+        "activity_price": 44.9, "updated_at": now,
+        "deal_info": {"is_deal_tip": True, "deal_price": 35.0, "official_price": 37.7},
+    })
+    db.get_collection("xianyu_deal_evaluations").insert_one({
+        "platform": "taobao", "product_id": "ev_deal_expired", "source_type": "deal_tip",
+        "is_my_product_better": True, "final_winner": "my_product", "cost_performance_ratio": 1.70,
+        "activity_price": 35.0, "evaluated_price": 35.0, "evaluated_price_source": "deal_tip",
+        "evaluated_official_price": 37.7, "evaluated_at": "2026-12-01T01:00:00Z",
+        "best_xianyu_product": {"item_id": "xy_de", "comparable_price": 55.0, "want_cnt": 70},
+    })
+
+    # 4. 线报底价相同但上游官价相对比价记录官价上涨（无 deal_info.official_price 时依赖 evaluated_official_price 兜底拦截）
+    db.get_collection("products").insert_one({
+        "platform": "pdd", "product_id": "ev_deal_off_risen", "name": "官价暗涨线报品",
+        "activity_price": 149.0, "updated_at": now,
+        "deal_info": {"is_deal_tip": True, "deal_price": 49.0},
+    })
+    db.get_collection("xianyu_deal_evaluations").insert_one({
+        "platform": "pdd", "product_id": "ev_deal_off_risen", "source_type": "deal_tip",
+        "is_my_product_better": True, "final_winner": "my_product", "cost_performance_ratio": 1.65,
+        "activity_price": 49.0, "evaluated_price": 49.0, "evaluated_price_source": "deal_tip",
+        "evaluated_official_price": 99.0, "evaluated_at": "2026-12-01T01:00:00Z",
+        "best_xianyu_product": {"item_id": "xy_dor", "comparable_price": 80.0, "want_cnt": 65},
+    })
+
+    # 5. 已下架 / 上游商品文档缺失 -> 默认踢出
+    db.get_collection("products").insert_one({
+        "platform": "jd", "product_id": "ev_off", "name": "已下架品",
+        "activity_price": 29.9, "is_off_promotion": True, "updated_at": now,
+    })
+    db.get_collection("xianyu_deal_evaluations").insert_one({
+        "platform": "jd", "product_id": "ev_off", "source_type": "official",
+        "is_my_product_better": True, "final_winner": "my_product", "cost_performance_ratio": 1.90,
+        "activity_price": 29.9, "evaluated_price": 29.9, "evaluated_price_source": "official",
+        "evaluated_at": "2026-12-01T01:00:00Z",
+        "best_xianyu_product": {"item_id": "xy_off", "comparable_price": 60.0, "want_cnt": 95},
+    })
+    db.get_collection("xianyu_deal_evaluations").insert_one({
+        "platform": "pdd", "product_id": "ev_missing", "source_type": "official",
+        "is_my_product_better": True, "final_winner": "my_product", "cost_performance_ratio": 2.10,
+        "activity_price": 19.9, "evaluated_price": 19.9, "evaluated_price_source": "official",
+        "evaluated_at": "2026-12-01T01:00:00Z",
+        "best_xianyu_product": {"item_id": "xy_miss", "comparable_price": 45.0, "want_cnt": 100},
+    })
+
+    # 6. 价格下降（比价时 60.0，现在有更便宜有效线报 48.0） -> 保留并展示最新现价 48.0
+    db.get_collection("products").insert_one({
+        "platform": "pdd", "product_id": "ev_dropped", "name": "降价更香品",
+        "activity_price": 60.0, "updated_at": now,
+        "deal_info": {"is_deal_tip": True, "deal_price": 48.0, "official_price": 60.0},
+    })
+    db.get_collection("xianyu_deal_evaluations").insert_one({
+        "platform": "pdd", "product_id": "ev_dropped", "source_type": "official",
+        "is_my_product_better": True, "final_winner": "my_product", "cost_performance_ratio": 1.40,
+        "activity_price": 60.0, "evaluated_price": 60.0, "evaluated_price_source": "official",
+        "evaluated_official_price": 60.0, "evaluated_at": "2026-12-01T01:00:00Z",
+        "best_xianyu_product": {"item_id": "xy_drop", "comparable_price": 85.0, "want_cnt": 40},
+    })
+
+    # 7. 同商品既有已失效的高分 deal_tip 评估，又有仍有效的 official 评估 -> 失效线报不得遮蔽有效官价评估
+    db.get_collection("products").insert_one({
+        "platform": "jd", "product_id": "ev_dual", "name": "双源不遮蔽品",
+        "activity_price": 55.0, "updated_at": now,
+        "deal_info": {"is_deal_tip": False, "deal_price": 29.9, "official_price": 55.0},
+    })
+    db.get_collection("xianyu_deal_evaluations").insert_one({
+        "platform": "jd", "product_id": "ev_dual", "source_type": "deal_tip",
+        "is_my_product_better": True, "final_winner": "my_product", "cost_performance_ratio": 2.50,
+        "activity_price": 29.9, "evaluated_price": 29.9, "evaluated_price_source": "deal_tip",
+        "evaluated_official_price": 55.0, "evaluated_at": "2026-11-30T10:00:00Z",
+        "best_xianyu_product": {"item_id": "xy_dual1", "comparable_price": 80.0, "want_cnt": 99},
+    })
+    db.get_collection("xianyu_deal_evaluations").insert_one({
+        "platform": "jd", "product_id": "ev_dual", "source_type": "official",
+        "is_my_product_better": True, "final_winner": "my_product", "cost_performance_ratio": 1.25,
+        "activity_price": 55.0, "evaluated_price": 55.0, "evaluated_price_source": "official",
+        "evaluated_official_price": 55.0, "evaluated_at": "2026-11-30T11:00:00Z",
+        "best_xianyu_product": {"item_id": "xy_dual2", "comparable_price": 80.0, "want_cnt": 30},
+    })
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "alice", "password": "pass123"}).status_code == 200
+
+        res = client.get("/api/candidates/evaluations?source_type=all&sort_by=want").json()["data"]
+        items_by_pid = {it["product_id"]: it for it in res["items"]}
+        assert set(items_by_pid.keys()) == {"ev_same", "ev_dropped", "ev_dual"}
+
+        assert items_by_pid["ev_same"]["price"] == 39.9
+        assert items_by_pid["ev_same"]["evaluated_price"] == 39.9
+        assert items_by_pid["ev_same"]["evaluated_price_source"] == "official"
+        assert items_by_pid["ev_same"]["evaluated_official_price"] == 39.9
+        assert items_by_pid["ev_same"]["price_status"] == "valid"
+
+        assert items_by_pid["ev_dropped"]["price"] == 48.0
+        assert items_by_pid["ev_dropped"]["evaluated_price"] == 60.0
+        assert items_by_pid["ev_dropped"]["price_status"] == "valid"
+
+        assert items_by_pid["ev_dual"]["source_type"] == "official"
+        assert items_by_pid["ev_dual"]["evaluated_price"] == 55.0
+        assert items_by_pid["ev_dual"]["price_status"] == "valid"
+
+        # include_off=true 显式查看被剔除项时可透视明确失效原因
+        all_res = client.get("/api/candidates/evaluations?source_type=all&sort_by=want&include_off=true").json()["data"]
+        all_by_pid = {it["product_id"]: it for it in all_res["items"]}
+        assert all_by_pid["ev_risen_new"]["price_status"] == "price_risen"
+        assert all_by_pid["ev_risen_legacy"]["price_status"] == "price_risen"
+        assert all_by_pid["ev_deal_expired"]["price_status"] == "price_risen"
+        assert all_by_pid["ev_deal_off_risen"]["price_status"] == "official_price_risen"
+        assert all_by_pid["ev_off"]["price_status"] == "off_promotion"
+        assert all_by_pid["ev_missing"]["price_status"] == "product_missing"
+
+        html = client.get("/").text
+        assert "evaluated_price_source" in html
+
     env["orders"].shutdown()
     env["auto_reply"].shutdown()
     env["im"].shutdown()

@@ -1085,7 +1085,10 @@
                 {{ c.llm_reason || c.xianyu_ref.spec_description || '' }}
               </div>
               <div class="row-between" style="margin-top: 4px;">
-                <span v-if="c.evaluated_at" style="font-size: 11px; color: var(--muted);">评估于 {{ formatTime(c.evaluated_at) }}</span>
+                <span v-if="c.evaluated_at || c.evaluated_price" style="font-size: 11px; color: var(--muted);">
+                  <template v-if="c.evaluated_at">评估于 {{ formatTime(c.evaluated_at) }}</template>
+                  <template v-if="c.evaluated_price">{{ c.evaluated_at ? ' · ' : '' }}比价价 ¥{{ c.evaluated_price }}({{ c.evaluated_price_source === 'deal_tip' ? '线报' : '官价' }})</template>
+                </span>
                 <button
                   v-if="c.llm_reason && c.llm_reason.length > 60"
                   type="button"

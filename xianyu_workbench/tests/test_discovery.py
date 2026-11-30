@@ -1873,6 +1873,128 @@ def test_candidate_prefilter_brand_title_matching_ranking_and_safe_defaults():
     assert [c["product_id"] for c in deal_cands] == ["deal_shizuren"]
 
 
+def test_discovery_records_price_basis_and_blocks_inflated_or_expired_deals():
+    """验证线报候选严格拦截官价暗涨/过期记录，且候选构建与评估记录完整落盘比价基准价格与来源。"""
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    cutoff_48h = now_utc - datetime.timedelta(hours=48)
+    recent_pub = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+
+    # 1. 官价高于线报底价记录 -> _build_deal_tip_virtual_doc 直接淘汰
+    inflated_doc = _make_sample_deal_doc(product_id="deal_inflated", publish_time=recent_pub, reliability_score=25)
+    inflated_doc["activity_price"] = 89.0
+    inflated_doc["price"] = 89.0
+    inflated_doc["deal_info"]["official_price"] = 76.0
+    assert sched._build_deal_tip_virtual_doc(inflated_doc, cutoff_utc=cutoff_48h) is None
+
+    # 2. 已过期线报 -> _build_deal_tip_virtual_doc 直接淘汰
+    expired_doc = _make_sample_deal_doc(product_id="deal_exp", publish_time=recent_pub, reliability_score=25)
+    expired_doc["deal_info"]["expired_at"] = now_utc
+    assert sched._build_deal_tip_virtual_doc(expired_doc, cutoff_utc=cutoff_48h) is None
+
+    # 3. 合法线报 & 正式商品均写入 verified_official_price / price_source 与顶层 evaluated_* 快照
+    valid_deal = _make_sample_deal_doc(product_id="deal_ok_snap", publish_time=recent_pub, reliability_score=25)
+    valid_deal["deal_info"]["official_price"] = 76.0
+    vdoc = sched._build_deal_tip_virtual_doc(valid_deal, cutoff_utc=cutoff_48h)
+    assert vdoc is not None
+    cat_sku = sched._extract_primary_sku_and_category(vdoc, vdoc["activity_price"])
+    assert cat_sku is not None
+    picked_deal = sched._pick_verified_candidate_from_category(
+        cat_sku[0],
+        [(vdoc, cat_sku[1], vdoc["activity_price"])],
+        source_type=sched.SOURCE_TYPE_DEAL_TIP,
+        prefetched_prices={("pdd", "deal_ok_snap"): 76.0},
+    )
+    assert picked_deal is not None
+    assert picked_deal["activity_price"] == 66.0
+    assert picked_deal["verified_official_price"] == 76.0
+    assert picked_deal["price_source"] == sched.SOURCE_TYPE_DEAL_TIP
+
+    deal_rec = sched._build_final_record(
+        candidate=picked_deal,
+        used_keyword="瑷尔博士 精华油",
+        search_res={"ok": True},
+        coarse_items_for_llm=[],
+        step2_comparable_ids=[],
+        step2_llm_meta={},
+        xianyu_items_for_llm=[],
+        llm_data={
+            "has_comparable_item": True,
+            "best_xianyu_item_id": "xy1",
+            "best_xianyu_price": 88.0,
+            "matched_unit": "ml",
+            "my_unit_quantity": 60.0,
+            "my_unit_cost_performance": 60.0 / 66.0,
+            "xianyu_unit_quantity": 60.0,
+            "xianyu_unit_cost_performance": 60.0 / 88.0,
+            "cost_performance_ratio": round(88.0 / 66.0, 4),
+            "llm_winner": "my_product",
+            "llm_reason": "同款性价比更高",
+        },
+        llm_call_meta={"model_used": "test"},
+    )
+    assert deal_rec["evaluated_price"] == 66.0
+    assert deal_rec["activity_price"] == 66.0
+    assert deal_rec["evaluated_price_source"] == sched.SOURCE_TYPE_DEAL_TIP
+    assert deal_rec["evaluated_official_price"] == 76.0
+
+    # 缺失 verified_official_price 的历史合成线报候选 -> evaluated_official_price 为 None 而非 0.0
+    synth_deal_cand = _make_sample_candidate(9, source_type=sched.SOURCE_TYPE_DEAL_TIP)
+    synth_rec = sched._build_final_record(
+        candidate=synth_deal_cand,
+        used_keyword="维达 抽纸",
+        search_res={"ok": True},
+        coarse_items_for_llm=[],
+        step2_comparable_ids=[],
+        step2_llm_meta={},
+        xianyu_items_for_llm=[],
+        llm_data={"has_comparable_item": False},
+        llm_call_meta={},
+    )
+    assert synth_rec["evaluated_price"] == 19.9
+    assert synth_rec["evaluated_price_source"] == sched.SOURCE_TYPE_DEAL_TIP
+    assert synth_rec["evaluated_official_price"] is None
+
+    # 正式官方候选缺失 verified_official_price 时自动以 evaluated_price 作为官价锚点
+    synth_off_cand = _make_sample_candidate(10, source_type=sched.SOURCE_TYPE_OFFICIAL)
+    off_rec = sched._build_final_record(
+        candidate=synth_off_cand,
+        used_keyword="维达 抽纸",
+        search_res={"ok": True},
+        coarse_items_for_llm=[],
+        step2_comparable_ids=[],
+        step2_llm_meta={},
+        xianyu_items_for_llm=[],
+        llm_data={"has_comparable_item": False},
+        llm_call_meta={},
+    )
+    assert off_rec["evaluated_price"] == 19.9
+    assert off_rec["evaluated_price_source"] == sched.SOURCE_TYPE_OFFICIAL
+    assert off_rec["evaluated_official_price"] == 19.9
+
+    # 4. select_round_candidates_for_source(deal_tip) 投影必须包含官价与过期字段
+    fake_eval_col = MagicMock()
+    fake_eval_col.aggregate.return_value = []
+    fake_eval_col.find.return_value = []
+    fake_db = MagicMock()
+    fake_db.get_collection.return_value = fake_eval_col
+    fake_repo = MagicMock()
+    fake_repo._SUMMARY_PROJECTION = {"name": 1}
+    fake_cursor = MagicMock()
+    fake_cursor.sort.return_value = []
+    fake_repo.col.find.return_value = fake_cursor
+    with patch.object(sched, "ProductRepository", return_value=fake_repo):
+        sched.select_round_candidates_for_source(
+            db=fake_db,
+            hours_window=48,
+            max_categories=10,
+            source_type=sched.SOURCE_TYPE_DEAL_TIP,
+        )
+    _, deal_proj = fake_repo.col.find.call_args.args
+    assert deal_proj["deal_info.official_price"] == 1
+    assert deal_proj["deal_info.expired_at"] == 1
+    assert deal_proj["deal_info.expire_time"] == 1
+
+
 
 
 

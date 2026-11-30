@@ -23,6 +23,8 @@ from .repo import (
     parse_positive_price,
 )
 
+PRICE_CHANGE_EPSILON = 0.01
+
 _OFF_PROMO_ERR_CODES = frozenset({
     "PRODUCT_OFF_PROMOTION",
     "GOODS_NOT_FOUND",
@@ -221,7 +223,7 @@ def resolve_upstream_state(
         parse_positive_price(pdoc.get("activity_price")) if pdoc is not None else None
     )
     official_inflated = bool(
-        official_live is not None and ref_official is not None and official_live > ref_official + 0.01
+        official_live is not None and ref_official is not None and official_live > ref_official + PRICE_CHANGE_EPSILON
     )
     is_active_deal = bool(
         live_status == "online"
@@ -245,6 +247,70 @@ def resolve_upstream_state(
         "deal_price": deal_price if is_active_deal else None,
         "deal_info": di,
         "checked_at": iso_utc(cache_dt) if use_cache and cache_dt is not None else "",
+    }
+
+
+def evaluate_comparison_freshness(
+    eval_doc: Optional[Dict[str, Any]],
+    product_doc: Optional[Dict[str, Any]],
+    *,
+    upstream_state: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """唯一真源（SSOT）：校验比价结论对应的上游拿货价是否仍有效且未涨价。"""
+    st = upstream_state if isinstance(upstream_state, dict) else resolve_upstream_state(product_doc)
+    ev = eval_doc if isinstance(eval_doc, dict) else {}
+    cand = ev.get("candidate_product") if isinstance(ev.get("candidate_product"), dict) else {}
+
+    raw_src = str(
+        ev.get("evaluated_price_source") or ev.get("source_type") or cand.get("source_type") or "official"
+    ).strip().lower()
+    eval_price_source = raw_src if raw_src in ("deal_tip", "official") else "official"
+    eval_price = (
+        parse_positive_price(ev.get("evaluated_price"))
+        or parse_positive_price(ev.get("activity_price"))
+        or parse_positive_price(cand.get("activity_price"))
+    )
+    eval_official_price = (
+        parse_positive_price(ev.get("evaluated_official_price"))
+        or parse_positive_price(cand.get("verified_official_price"))
+        or (eval_price if eval_price_source == "official" else None)
+    )
+
+    live_status = str(st.get("live_status") or "missing")
+    live_price = st.get("live_price")
+    official_live = st.get("official_live_price")
+
+    if live_status == "off_promotion":
+        invalid_reason = "off_promotion"
+    elif live_status != "online":
+        invalid_reason = "product_missing"
+    elif live_price is None:
+        invalid_reason = "price_unavailable"
+    elif eval_price is None:
+        invalid_reason = "evaluated_price_missing"
+    elif live_price > eval_price + PRICE_CHANGE_EPSILON:
+        invalid_reason = "price_risen"
+    elif (
+        eval_price_source == "deal_tip"
+        and eval_official_price is not None
+        and official_live is not None
+        and official_live > eval_official_price + PRICE_CHANGE_EPSILON
+    ):
+        invalid_reason = "official_price_risen"
+    else:
+        invalid_reason = ""
+
+    price_delta = round(live_price - eval_price, 2) if (live_price is not None and eval_price is not None) else None
+    price_dropped = bool(price_delta is not None and price_delta < -PRICE_CHANGE_EPSILON)
+    return {
+        **st,
+        "is_valid": not invalid_reason,
+        "invalid_reason": invalid_reason,
+        "evaluated_price": eval_price,
+        "evaluated_price_source": eval_price_source,
+        "evaluated_official_price": eval_official_price,
+        "price_delta": price_delta,
+        "price_dropped": price_dropped,
     }
 
 

@@ -55,7 +55,7 @@ from .repo import (
     parse_positive_price,
     resolve_product_commission,
 )
-from .upstream_guard import evaluate_upstream_health, resolve_upstream_state
+from .upstream_guard import evaluate_comparison_freshness, evaluate_upstream_health, resolve_upstream_state
 
 Image.MAX_IMAGE_PIXELS = 25_000_000
 
@@ -462,49 +462,47 @@ class WorkbenchService:
             limit=2000,
         )
 
-        dedup_evals: List[Dict[str, Any]] = []
-        seen_keys = set()
-        for ev in raw_evals:
-            plat = normalize_platform(ev.get("platform"))
-            pid = clean_id(ev.get("product_id"))
-            if not plat or not pid or (plat, pid) in seen_keys:
-                continue
-            seen_keys.add((plat, pid))
-            dedup_evals.append(ev)
-
-        keys = [(ev.get("platform"), ev.get("product_id")) for ev in dedup_evals]
+        keys = [
+            (normalize_platform(ev.get("platform")), clean_id(ev.get("product_id")))
+            for ev in raw_evals
+            if normalize_platform(ev.get("platform")) and clean_id(ev.get("product_id"))
+        ]
         prod_map = self.repo.batch_get_products(keys)
         listing_map = self.repo.get_listing_map_by_products(owner, keys)
 
         xy_item_ids = [
             str((ev.get("best_xianyu_product") or {}).get("item_id") or "").strip()
-            for ev in dedup_evals
+            for ev in raw_evals
         ]
         xy_items_map = self.repo.batch_get_xianyu_items(xy_item_ids)
 
+        seen_keys: Set[Tuple[str, str]] = set()
         filtered: List[Dict[str, Any]] = []
-        for ev in dedup_evals:
+        for ev in raw_evals:
             plat = normalize_platform(ev.get("platform"))
             pid = clean_id(ev.get("product_id"))
+            if not plat or not pid or (plat, pid) in seen_keys:
+                continue
             existing_lst = listing_map.get((plat, pid))
             if existing_lst is not None and _normalize_status(existing_lst.get("status")) != "dismissed":
                 continue
 
             prod = prod_map.get((plat, pid))
-            st = resolve_upstream_state(prod)
-            live_status = st["live_status"]
-            live_price = st["live_price"]
-            is_active_deal = st["is_active_deal"]
-            di = st["deal_info"]
-            if not include_off and live_status == "off_promotion":
+            fresh = evaluate_comparison_freshness(ev, prod)
+            if not include_off and not fresh["is_valid"]:
                 continue
+
+            live_status = fresh["live_status"]
+            live_price = fresh["live_price"]
+            is_active_deal = fresh["is_active_deal"]
+            di = fresh["deal_info"]
+            eval_price = fresh["evaluated_price"]
+            ref_price = live_price if live_price is not None else eval_price
 
             cand = ev.get("candidate_product") if isinstance(ev.get("candidate_product"), dict) else {}
             bxy = ev.get("best_xianyu_product") if isinstance(ev.get("best_xianyu_product"), dict) else {}
             cr = ev.get("comparison_result") if isinstance(ev.get("comparison_result"), dict) else {}
 
-            eval_price = parse_positive_price(ev.get("activity_price"))
-            ref_price = live_price if live_price is not None else eval_price
             comm = resolve_product_commission(prod, fallback_doc=cand, ref_price=ref_price)
 
             pre_entry = {
@@ -563,6 +561,7 @@ class WorkbenchService:
                 f"https://www.goofish.com/item?id={xy_id}" if xy_id else ""
             )
 
+            seen_keys.add((plat, pid))
             filtered.append({
                 "source_origin": "xianyu_eval",
                 "platform": plat,
@@ -573,6 +572,10 @@ class WorkbenchService:
                 "name": str((prod or {}).get("name") or ev.get("name") or "未命名商品").strip(),
                 "image_url": official_imgs[0] if official_imgs else "",
                 "price": ref_price,
+                "evaluated_price": fresh["evaluated_price"],
+                "evaluated_price_source": fresh["evaluated_price_source"],
+                "evaluated_official_price": fresh["evaluated_official_price"],
+                "price_status": "valid" if fresh["is_valid"] else fresh["invalid_reason"],
                 "commission_amount": comm["commission_amount"],
                 "commission_rate": comm["commission_rate"],
                 "live_status": live_status,
@@ -950,6 +953,7 @@ class WorkbenchService:
         default_price = (
             live_price
             or parse_positive_price((fav or {}).get("collected_price"))
+            or parse_positive_price((ev or {}).get("evaluated_price"))
             or parse_positive_price((ev or {}).get("activity_price"))
             or 0.0
         )
