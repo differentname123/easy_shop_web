@@ -155,6 +155,72 @@ def _parse_utc_dt(value: Any) -> Optional[datetime]:
         return None
 
 
+def is_order_active(order_doc: Optional[Dict[str, Any]]) -> bool:
+    """判断订单是否仍处于未结束生命周期（不含无单、已完成、已关闭）。"""
+    if not isinstance(order_doc, dict) or not order_doc:
+        return False
+    if not str(order_doc.get("order_id") or "").strip():
+        return False
+    if order_doc.get("has_order") is False:
+        return False
+    if bool(order_doc.get("is_closed")):
+        return False
+    trade_state = str(order_doc.get("trade_state") or "").strip().lower()
+    return trade_state not in ("completed", "closed", "no_order")
+
+
+def get_order_upstream_no(order_doc: Optional[Dict[str, Any]]) -> str:
+    """获取记录的上游采购订单号（优先通用 upstream_order_no，兼容历史 pdd_order_sn）。"""
+    if not isinstance(order_doc, dict) or not order_doc:
+        return ""
+    return str(order_doc.get("upstream_order_no") or order_doc.get("pdd_order_sn") or "").strip()
+
+
+def is_order_seller_shipped(order_doc: Optional[Dict[str, Any]]) -> bool:
+    """判断卖家是否已在工作台显式确认发货（或经 PDD 自动提交闲鱼发货成功）。"""
+    if not isinstance(order_doc, dict) or not order_doc:
+        return False
+    if order_doc.get("seller_shipped") is not None:
+        return bool(order_doc.get("seller_shipped"))
+    return (
+        str(order_doc.get("fulfillment_state") or "").strip() == "shipped"
+        and bool(order_doc.get("shipped_at"))
+    )
+
+
+def is_order_seller_ordered(order_doc: Optional[Dict[str, Any]]) -> bool:
+    """判断卖家是否已在工作台确认已下单（已确认发货或已有上游单号记录）。"""
+    if not isinstance(order_doc, dict) or not order_doc:
+        return False
+    if is_order_seller_shipped(order_doc):
+        return True
+    if order_doc.get("seller_ordered") is not None:
+        return bool(order_doc.get("seller_ordered"))
+    return bool(get_order_upstream_no(order_doc))
+
+
+def get_order_stage(order_doc: Optional[Dict[str, Any]]) -> str:
+    """返回订单统一 3 阶段生命周期标识：to_order / ordered_waiting_ship / shipped（及 unpaid / refunding / closed）。"""
+    if not is_order_active(order_doc):
+        return str((order_doc or {}).get("trade_state") or "closed").strip().lower()
+    assert isinstance(order_doc, dict)
+    trade_state = str(order_doc.get("trade_state") or "").strip().lower()
+    if bool(order_doc.get("is_refunding")) or trade_state == "refunding":
+        return "refunding"
+    if trade_state == "unpaid":
+        return "unpaid"
+    if is_order_seller_shipped(order_doc):
+        return "shipped"
+    if is_order_seller_ordered(order_doc):
+        return "ordered_waiting_ship"
+    return "to_order"
+
+
+def order_needs_forced_reminder(order_doc: Optional[Dict[str, Any]]) -> bool:
+    """未结束且已付款订单：仅当未退款且已在页面确认发货才取消强制提醒；未下单与已下单待发货均强提醒。"""
+    return get_order_stage(order_doc) in ("refunding", "to_order", "ordered_waiting_ship")
+
+
 def reset_v2_operational_collections(db: Any) -> Dict[str, int]:
     """
     清零历史运营脏表，严格保留登录账号(xy_users / xy_pdd_accounts)、渠道凭证(xy_channels)及主站共享库。

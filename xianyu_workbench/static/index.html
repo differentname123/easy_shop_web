@@ -554,9 +554,9 @@
           <div class="kpi-num">{{ overview.counts.chats_attention }}</div>
           <div class="kpi-lbl">待看消息</div>
         </div>
-        <div class="kpi-box" :class="overview.counts.fulfillment_todos > 0 ? 'warn' : ''" @click="scrollToSection('sec-fulfill')">
-          <div class="kpi-num">{{ overview.counts.fulfillment_todos }}</div>
-          <div class="kpi-lbl">待办发货</div>
+        <div class="kpi-box" :class="(overview.counts.order_reminders ?? overview.counts.fulfillment_todos) > 0 ? 'warn' : ''" @click="scrollToSection('sec-fulfill')">
+          <div class="kpi-num">{{ overview.counts.order_reminders ?? overview.counts.fulfillment_todos }}</div>
+          <div class="kpi-lbl">待下单/发货</div>
         </div>
         <div class="kpi-box ok" @click="switchTab('shop')">
           <div class="kpi-num">{{ overview.counts.online_posts }}</div>
@@ -633,58 +633,141 @@
         </div>
       </div>
 
-      <!-- ③ 拼多多待发货与异常 -->
-      <div v-if="overview.fulfillment_todos.length > 0" id="sec-fulfill" class="card">
+      <!-- ③ 未完成订单（三段式：未下单 -> 已下单待发货 -> 已发货待收货 + PDD物流追溯） -->
+      <div v-if="(overview.active_orders || []).length > 0" id="sec-fulfill" class="card">
         <div class="section-head">
-          <span>📦 拼多多履约待办 ({{ overview.fulfillment_todos.length }})</span>
-          <span class="pill" :class="overview.pdd_account.online ? 'pill-green' : 'pill-red'">
+          <span>📦 未完成订单 (待下单 {{ overview.counts.to_order_orders || 0 }} · 待发货 {{ overview.counts.waiting_ship_orders || 0 }} / 共 {{ (overview.active_orders || []).length }})</span>
+          <span
+            v-if="(overview.active_orders || []).some((x) => x.platform === 'pdd' || x.pdd_order_sn)"
+            class="pill"
+            :class="overview.pdd_account.online ? 'pill-green' : 'pill-red'"
+          >
             {{ overview.pdd_account.online ? 'PDD在线' : 'PDD未在线' }}
           </span>
         </div>
-        <div style="display: flex; flex-direction: column; gap: 12px;">
-          <div v-for="f in overview.fulfillment_todos" :key="f.fulfillment_id" style="border-top: 1px solid var(--border); padding-top: 10px;">
-            <div class="row-between">
+        <div style="display: flex; flex-direction: column; gap: 10px;">
+          <div
+            v-for="f in overview.active_orders"
+            :key="f.cid || f.fulfillment_id"
+            style="border-top: 1px solid var(--border); padding: 10px 10px 8px; border-radius: 10px;"
+            :style="{ borderLeft: f.needs_reminder ? ((f.order_stage === 'to_order' || f.is_refunding) ? '4px solid var(--red)' : '4px solid #f59e0b') : '1px solid var(--border)', background: f.needs_reminder ? ((f.order_stage === 'to_order' || f.is_refunding) ? '#fef2f2' : '#fffbeb') : '#fff' }"
+          >
+            <div class="row-between" style="gap: 8px;">
               <div style="font-weight: 700; min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
                 {{ f.item_title || ('闲鱼商品 ' + f.external_item_id) }}
               </div>
-              <div class="row" style="gap: 6px; flex-shrink: 0;">
-                <a v-if="f.cloud_detail_url" :href="f.cloud_detail_url" target="_blank" rel="noopener" class="link-btn">原商品↗</a>
-                <span class="pill" :class="fulfillBadgeClass(f.state)">{{ fulfillStateText(f.state) }}</span>
+              <div class="row wrap" style="gap: 5px; flex-shrink: 0;">
+                <span class="pill pill-gray">{{ platformLabel(f.platform) || '外部' }}</span>
+                <span v-if="f.order_stage === 'refunding'" class="pill pill-red">退款/售后中</span>
+                <span v-else-if="f.order_stage === 'unpaid'" class="pill pill-gray">待买家付款</span>
+                <span v-else-if="f.order_stage === 'to_order'" class="pill pill-red">未下单 · 去拍单</span>
+                <span v-else-if="f.order_stage === 'ordered_waiting_ship'" class="pill pill-orange">已下单 · 待发货</span>
+                <span v-else class="pill pill-green">已发货 · 待收货</span>
               </div>
             </div>
-            <div style="font-size: 12px; color: var(--sub); margin: 3px 0 6px;">
+            <div style="font-size: 12px; color: var(--sub); margin: 4px 0 6px;">
               买家：{{ f.peer_nick || '闲鱼买家' }} · 闲鱼单：{{ f.xianyu_order_id || '-' }}
-              <span v-if="f.pdd_order_sn"> · PDD单：{{ f.pdd_order_sn }}</span>
-            </div>
-            <div v-if="f.pdd_order_sn || f.last_checked_at || f.pdd_tracking_number" style="font-size: 11px; color: var(--sub); margin-bottom: 4px; display: flex; flex-wrap: wrap; gap: 6px;">
-              <span>上次拉取：<strong>{{ f.last_checked_at ? formatDateTimeSec(f.last_checked_at) : '等待首次拉取' }}</strong></span>
-              <span v-if="f.state === 'waiting_pdd_ship' && f.next_poll_at">· 下次：{{ formatTimeOnly(f.next_poll_at) }}</span>
-              <span v-if="f.poll_count > 0">· 已查 {{ f.poll_count }} 次</span>
-              <span v-if="f.pdd_tracking_number" style="color: var(--blue); font-weight: 600;">· 🚚 {{ f.pdd_courier_name || f.xianyu_cp_name || '快递' }} {{ f.pdd_tracking_number }}</span>
-            </div>
-            <div v-if="(f.last_message || f.pdd_status_prompt) && f.state !== 'needs_pdd_order'" style="font-size: 12px; margin-bottom: 6px;" :style="{ color: f.state === 'paused_error' ? 'var(--red)' : 'var(--sub)' }">
-              {{ f.pdd_status_prompt || f.last_message }}<span v-if="f.pdd_spec"> · {{ f.pdd_spec }}</span>
+              <span v-if="Number(f.price || 0) > 0"> · ¥{{ Number(f.price).toFixed(2) }}</span>
+              <span v-if="f.status_name || f.trade_state"> · {{ f.status_name || f.trade_state }}</span>
+              <span v-if="f.seller_shipped && f.seller_shipped_at" style="color: var(--green);"> · 确认发货于 {{ formatTime(f.seller_shipped_at) }}</span>
             </div>
 
-            <!-- 卡片内直接填拼多多单号 -->
-            <div v-if="f.state === 'needs_pdd_order'" class="row wrap" style="gap: 6px;">
-              <input v-model.trim="pddSnInputs[f.cid]" class="input" style="padding: 7px 10px; font-size: 12px; flex: 1; min-width: 170px;" placeholder="填入拼多多单号，如 261129-..." @keyup.enter="bindPddSn(f)" />
-              <button class="btn btn-primary btn-sm" style="flex-shrink: 0;" @click="bindPddSn(f)">绑定发货</button>
-              <button class="btn btn-soft btn-sm" style="flex-shrink: 0;" @click="ignoreFulfillment(f)">无需代拍</button>
-              <button class="btn btn-blue-soft btn-sm" style="flex-shrink: 0;" @click="openChatByItem(f.external_item_id, f.cid)">对话</button>
+            <div v-if="f.upstream_order_no" style="font-size: 12px; color: var(--text); margin-bottom: 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+              <span>采购单号：<strong>{{ f.upstream_order_no }}</strong></span>
+              <button class="link-btn" style="padding: 0 4px;" @click="copyText(f.upstream_order_no)">复制</button>
+              <span v-if="f.seller_ordered_at" style="font-size: 11px; color: var(--muted);">下单于 {{ formatTime(f.seller_ordered_at) }}</span>
             </div>
-            <div v-else-if="f.state === 'waiting_pdd_ship'" class="row wrap" style="gap: 6px;">
-              <button class="btn btn-blue-soft btn-sm" :disabled="fulfillBusyId === f.fulfillment_id" @click="syncFulfillment(f.fulfillment_id)">{{ fulfillBusyId === f.fulfillment_id ? '查询中...' : '立即查物流' }}</button>
-              <button class="btn btn-soft btn-sm" @click="unbindFulfillment(f.fulfillment_id)">解绑单号</button>
-              <button class="btn btn-soft btn-sm" @click="openChatByItem(f.external_item_id, f.cid)">进对话</button>
+
+            <!-- 阶段 1：未下单 -> 强制填入上游采购单号后点「我已下单」 -->
+            <template v-if="f.order_stage === 'to_order' || (f.order_stage === 'refunding' && !f.seller_ordered && !f.seller_shipped)">
+              <div class="row wrap" style="gap: 6px; margin-bottom: 6px;">
+                <input
+                  v-model.trim="orderNoInputs[f.cid]"
+                  class="input"
+                  style="padding: 6px 9px; font-size: 12px; flex: 1; min-width: 180px;"
+                  :placeholder="f.platform === 'pdd' ? '必填：输入拼多多单号（同步开启追物流）' : '必填：输入上游采购单号（方便追溯）'"
+                  @keyup.enter="confirmOrderPlaced(f)"
+                />
+                <button
+                  class="btn btn-primary btn-sm"
+                  style="flex-shrink: 0;"
+                  :disabled="fulfillBusyId === (f.fulfillment_id || f.cid)"
+                  @click="confirmOrderPlaced(f)"
+                >✓ 我已下单</button>
+              </div>
+              <div class="row wrap" style="gap: 6px; margin-bottom: 6px;">
+                <a v-if="f.cloud_detail_url" :href="f.cloud_detail_url" target="_blank" rel="noopener" class="btn btn-blue-soft btn-sm">原商品↗</a>
+                <button class="btn btn-blue-soft btn-sm" @click="openChatByItem(f.external_item_id, f.cid)">进对话</button>
+                <button
+                  class="btn btn-soft btn-sm"
+                  :disabled="fulfillBusyId === (f.fulfillment_id || f.cid)"
+                  @click="refreshOrderCard(f)"
+                >↻ 刷新状态</button>
+                <button
+                  v-if="f.is_shipped"
+                  class="btn btn-soft btn-sm"
+                  :disabled="fulfillBusyId === (f.fulfillment_id || f.cid)"
+                  @click="confirmOrderShipped(f, true)"
+                >闲鱼已发·直接确认</button>
+              </div>
+            </template>
+
+            <!-- 阶段 2 / 阶段 3 / 待付款 -->
+            <div v-else class="row wrap" style="gap: 6px; margin-bottom: 6px;">
+              <template v-if="f.seller_ordered && !f.seller_shipped">
+                <button
+                  class="btn btn-primary btn-sm"
+                  :disabled="fulfillBusyId === (f.fulfillment_id || f.cid)"
+                  @click="confirmOrderShipped(f, true)"
+                >✓ 我已发货</button>
+                <button
+                  class="btn btn-soft btn-sm"
+                  :disabled="fulfillBusyId === (f.fulfillment_id || f.cid)"
+                  @click="cancelOrderPlaced(f)"
+                >改单号/撤回</button>
+              </template>
+              <button
+                v-else-if="f.seller_shipped"
+                class="btn btn-soft btn-sm"
+                :disabled="fulfillBusyId === (f.fulfillment_id || f.cid)"
+                @click="confirmOrderShipped(f, false)"
+              >撤回待发货</button>
+              <a v-if="f.cloud_detail_url" :href="f.cloud_detail_url" target="_blank" rel="noopener" class="btn btn-blue-soft btn-sm">原商品↗</a>
+              <button class="btn btn-blue-soft btn-sm" @click="openChatByItem(f.external_item_id, f.cid)">进对话</button>
+              <button
+                class="btn btn-soft btn-sm"
+                :disabled="fulfillBusyId === (f.fulfillment_id || f.cid)"
+                @click="refreshOrderCard(f)"
+              >↻ 刷新状态</button>
             </div>
-            <div v-else-if="f.state === 'paused_error'" class="row wrap" style="gap: 6px;">
-              <button class="btn btn-primary btn-sm" :disabled="fulfillBusyId === f.fulfillment_id" @click="retryFulfillment(f.fulfillment_id)">{{ fulfillBusyId === f.fulfillment_id ? '重试中...' : '重试处理' }}</button>
-              <button class="btn btn-soft btn-sm" @click="unbindFulfillment(f.fulfillment_id)">解绑</button>
-              <button class="btn btn-soft btn-sm" @click="openChatByItem(f.external_item_id, f.cid)">进对话</button>
-            </div>
-            <div v-else class="row wrap" style="gap: 6px;">
-              <button class="btn btn-soft btn-sm" @click="openChatByItem(f.external_item_id, f.cid)">进对话</button>
+
+            <!-- 拼多多货源专属：自动追溯物流回填 -->
+            <div v-if="(f.platform === 'pdd' || f.pdd_order_sn) && (f.pdd_order_sn || (f.seller_ordered && !f.seller_shipped && !f.is_refunding))" style="background: rgba(255,255,255,0.72); border: 1px dashed #bfdbfe; border-radius: 8px; padding: 7px 9px; display: flex; flex-direction: column; gap: 5px;">
+              <template v-if="f.pdd_order_sn">
+                <div class="row wrap" style="gap: 6px; align-items: center; font-size: 11px; color: var(--sub);">
+                  <span class="pill" :class="fulfillBadgeClass(f.state)">{{ fulfillStateText(f.state) }}</span>
+                  <span style="font-weight: 600; color: var(--text);">PDD追单：{{ f.pdd_order_sn }}</span>
+                  <span v-if="f.last_checked_at || f.pdd_order_sn">上次拉取：<strong>{{ f.last_checked_at ? formatDateTimeSec(f.last_checked_at) : '等待首次拉取' }}</strong></span>
+                  <span v-if="f.state === 'waiting_pdd_ship' && f.next_poll_at">· 下次：{{ formatTimeOnly(f.next_poll_at) }}</span>
+                  <span v-if="f.poll_count > 0">· 已查 {{ f.poll_count }} 次</span>
+                  <span v-if="f.pdd_tracking_number" style="color: var(--blue); font-weight: 600;">· 🚚 {{ f.pdd_courier_name || f.xianyu_cp_name || '快递' }} {{ f.pdd_tracking_number }}</span>
+                </div>
+                <div v-if="(f.last_message || f.pdd_status_prompt) && f.state !== 'needs_pdd_order'" style="font-size: 12px;" :style="{ color: f.state === 'paused_error' ? 'var(--red)' : 'var(--sub)' }">
+                  {{ f.pdd_status_prompt || f.last_message }}<span v-if="f.pdd_spec"> · {{ f.pdd_spec }}</span>
+                </div>
+                <div v-if="f.state === 'waiting_pdd_ship'" class="row wrap" style="gap: 6px;">
+                  <button class="btn btn-blue-soft btn-sm" :disabled="fulfillBusyId === f.fulfillment_id" @click="syncFulfillment(f.fulfillment_id)">{{ fulfillBusyId === f.fulfillment_id ? '查询中...' : '立即查物流' }}</button>
+                  <button class="btn btn-soft btn-sm" @click="unbindFulfillment(f.fulfillment_id)">停用自动追物流</button>
+                </div>
+                <div v-else-if="f.state === 'paused_error'" class="row wrap" style="gap: 6px;">
+                  <button class="btn btn-primary btn-sm" :disabled="fulfillBusyId === f.fulfillment_id" @click="retryFulfillment(f.fulfillment_id)">{{ fulfillBusyId === f.fulfillment_id ? '重试中...' : '重试处理' }}</button>
+                  <button class="btn btn-soft btn-sm" @click="unbindFulfillment(f.fulfillment_id)">解绑追物流</button>
+                </div>
+              </template>
+              <div v-else-if="f.platform === 'pdd' && f.upstream_order_no && !f.is_refunding" class="row-between wrap" style="gap: 6px; font-size: 11px; color: var(--sub);">
+                <span>已保存单号，可按当前 PDD 账号开启自动查单回填物流</span>
+                <button class="btn btn-blue-soft btn-sm" :disabled="fulfillBusyId === (f.fulfillment_id || f.cid)" @click="enablePddTracking(f)">开启PDD自动追物流</button>
+              </div>
             </div>
           </div>
         </div>
@@ -712,7 +795,7 @@
       </div>
 
       <!-- 全绿空态 -->
-      <div v-if="!overview.alerts.length && !overview.inbox_chats.length && !overview.fulfillment_todos.length && !overview.republish_alerts.length" class="card" style="text-align: center; padding: 30px 16px;">
+      <div v-if="!overview.alerts.length && !overview.inbox_chats.length && !(overview.active_orders || []).length && !overview.republish_alerts.length" class="card" style="text-align: center; padding: 30px 16px;">
         <div style="font-size: 28px; margin-bottom: 6px;">{{ (overview.account.bound && overview.account.online) ? '✅' : '🔌' }}</div>
         <div style="font-weight: 700; font-size: 15px;">
           {{ (overview.account.bound && overview.account.online) ? '当前暂无紧急待办' : '暂无待办 · 闲鱼账号未就绪' }}
@@ -1494,13 +1577,69 @@
           </div>
         </div>
 
-        <!-- 下单成功且未关闭：对话顶部直接绑定或查看拼多多单号与上次拉取时间 -->
+        <!-- 下单成功且未关闭：对话顶部统一三段式（未下单填单号 -> 已下单待发货 -> 已发货） + 拼多多专属单号追溯 -->
         <template v-if="activeConv.order && activeConv.order.has_order && !activeConv.order.is_closed">
+          <div
+            v-if="activeConv.order.trade_state !== 'completed' && activeConv.order.trade_state !== 'unpaid'"
+            style="background: rgba(255,255,255,0.82); border: 1px solid #dbeafe; border-radius: 8px; padding: 6px 9px; display: flex; flex-direction: column; gap: 6px;"
+          >
+            <div class="row-between wrap" style="gap: 6px;">
+              <div class="row wrap" style="gap: 6px; align-items: center;">
+                <span v-if="activeConv.order.seller_shipped" class="pill pill-green">已确认发货</span>
+                <span v-else-if="activeConv.order.seller_ordered" class="pill pill-orange">已下单 · 待发货</span>
+                <span v-else class="pill pill-red">未下单 · 去拍单</span>
+                <span v-if="activeConv.order.upstream_order_no" style="font-size: 12px;">
+                  采购单号：<strong>{{ activeConv.order.upstream_order_no }}</strong>
+                  <button class="link-btn" style="padding: 0 4px;" @click="copyText(activeConv.order.upstream_order_no)">复制</button>
+                </span>
+              </div>
+              <div class="row wrap" style="gap: 6px;">
+                <template v-if="activeConv.order.seller_ordered && !activeConv.order.seller_shipped">
+                  <button
+                    class="btn btn-primary btn-sm"
+                    style="padding: 4px 9px; font-size: 11px;"
+                    :disabled="fulfillBusyId === (activeConv.order.fulfillment_id || activeConv.cid)"
+                    @click="confirmOrderShipped({ cid: activeConv.cid, fulfillment_id: activeConv.order.fulfillment_id }, true)"
+                  >✓ 我已发货</button>
+                  <button
+                    class="btn btn-soft btn-sm"
+                    style="padding: 4px 8px; font-size: 11px;"
+                    :disabled="fulfillBusyId === (activeConv.order.fulfillment_id || activeConv.cid)"
+                    @click="cancelOrderPlaced({ cid: activeConv.cid, fulfillment_id: activeConv.order.fulfillment_id, upstream_order_no: activeConv.order.upstream_order_no })"
+                  >改单号/撤回</button>
+                </template>
+                <button
+                  v-else-if="activeConv.order.seller_shipped"
+                  class="btn btn-soft btn-sm"
+                  style="padding: 4px 9px; font-size: 11px;"
+                  :disabled="fulfillBusyId === (activeConv.order.fulfillment_id || activeConv.cid)"
+                  @click="confirmOrderShipped({ cid: activeConv.cid, fulfillment_id: activeConv.order.fulfillment_id }, false)"
+                >撤回待发货</button>
+              </div>
+            </div>
+
+            <div v-if="!activeConv.order.seller_ordered && !activeConv.order.seller_shipped" class="row wrap" style="gap: 6px;">
+              <input
+                v-model.trim="orderNoInputs[activeConv.cid]"
+                class="input"
+                style="padding: 6px 9px; font-size: 12px; flex: 1; min-width: 170px;"
+                :placeholder="activeConv.order.platform === 'pdd' ? '必填：输入拼多多单号（同步开启追物流）' : '必填：输入上游采购单号（方便追溯）'"
+                @keyup.enter="confirmOrderPlaced({ cid: activeConv.cid, external_item_id: activeConv.external_item_id, fulfillment_id: activeConv.order.fulfillment_id })"
+              />
+              <button
+                class="btn btn-primary btn-sm"
+                style="flex-shrink: 0;"
+                :disabled="fulfillBusyId === (activeConv.order.fulfillment_id || activeConv.cid)"
+                @click="confirmOrderPlaced({ cid: activeConv.cid, external_item_id: activeConv.external_item_id, fulfillment_id: activeConv.order.fulfillment_id })"
+              >✓ 我已下单</button>
+            </div>
+          </div>
+
           <div v-if="activeConv.order.pdd_order_sn" style="background: rgba(255,255,255,0.88); border: 1px solid #bfdbfe; border-radius: 10px; padding: 7px 9px; display: flex; flex-direction: column; gap: 4px;">
             <div class="row-between wrap" style="gap: 6px;">
               <div class="row wrap" style="gap: 5px; min-width: 0; flex: 1;">
                 <span class="pill" :class="fulfillBadgeClass(activeConv.order.fulfillment_state)">{{ fulfillStateText(activeConv.order.fulfillment_state) }}</span>
-                <span style="font-weight: 700; color: var(--text);">PDD：{{ activeConv.order.pdd_order_sn }}</span>
+                <span style="font-weight: 700; color: var(--text);">PDD追单：{{ activeConv.order.pdd_order_sn }}</span>
                 <span v-if="activeConv.order.pdd_status_prompt || activeConv.order.last_message" style="color: var(--sub);">
                   {{ activeConv.order.pdd_status_prompt || activeConv.order.last_message }}
                 </span>
@@ -1527,16 +1666,18 @@
             </div>
           </div>
 
-          <div v-else-if="activeConv.order.is_paid && !activeConv.order.is_shipped && !activeConv.order.is_refunding" class="row wrap" style="gap: 6px;">
-            <input
-              v-model.trim="pddSnInputs[activeConv.cid]"
-              class="input"
-              style="padding: 6px 9px; font-size: 12px; flex: 1; min-width: 170px;"
-              placeholder="在此直接填入拼多多单号绑定（如 261129-...）"
-              @keyup.enter="bindPddSn({ cid: activeConv.cid, external_item_id: activeConv.external_item_id, order_id: activeConv.order.order_id })"
-            />
-            <button class="btn btn-primary btn-sm" style="flex-shrink: 0;" @click="bindPddSn({ cid: activeConv.cid, external_item_id: activeConv.external_item_id, order_id: activeConv.order.order_id })">绑定单号</button>
-            <button v-if="activeConv.order.fulfillment_state === 'needs_pdd_order'" class="btn btn-soft btn-sm" style="flex-shrink: 0;" @click="ignoreFulfillment({ cid: activeConv.cid, external_item_id: activeConv.external_item_id, xianyu_order_id: activeConv.order.order_id })">无需代拍</button>
+          <div
+            v-else-if="activeConv.order.platform === 'pdd' && activeConv.order.seller_ordered && !activeConv.order.seller_shipped && !activeConv.order.is_refunding && activeConv.order.upstream_order_no"
+            class="row-between wrap"
+            style="gap: 6px; font-size: 11px; color: var(--sub);"
+          >
+            <span>已保存单号，可开启 PDD 自动查物流回填</span>
+            <button
+              class="btn btn-blue-soft btn-sm"
+              style="padding: 4px 8px; font-size: 11px;"
+              :disabled="fulfillBusyId === (activeConv.order.fulfillment_id || activeConv.cid)"
+              @click="enablePddTracking({ cid: activeConv.cid, external_item_id: activeConv.external_item_id, fulfillment_id: activeConv.order.fulfillment_id, upstream_order_no: activeConv.order.upstream_order_no })"
+            >开启PDD自动追物流</button>
           </div>
         </template>
       </div>
@@ -1714,6 +1855,10 @@
       </div>
       <div v-for="o in (historyModal.data.orders || [])" :key="o.cid" style="border-top: 1px solid var(--border); padding-top: 6px; font-size: 12px;">
         <div>订单 {{ o.order_id || o.cid }} · {{ o.peer_nick }} · <strong>{{ o.status_name || o.trade_state }}</strong></div>
+        <div v-if="o.upstream_order_no" style="color: var(--text);">
+          采购单号：<strong>{{ o.upstream_order_no }}</strong>
+          <button class="link-btn" style="padding: 0 4px;" @click="copyText(o.upstream_order_no)">复制</button>
+        </div>
         <div v-if="o.pdd_order_sn" style="color: var(--blue);">
           PDD: {{ o.pdd_order_sn }} | 运单: {{ o.pdd_tracking_number || '等待中' }}
           <span v-if="o.last_checked_at" style="color: var(--muted);"> · 拉取 {{ formatDateTimeSec(o.last_checked_at) }}</span>

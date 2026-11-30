@@ -21,7 +21,8 @@ from .events import EventBus
 from .im_service import ChannelIMService, serialize_conversation
 from .order_service import OrderService
 from .pdd_buyer import PddBuyerService, PddFulfillmentService, create_pdd_buyer_router
-from .repo import WorkbenchRepository, iso_utc
+from .pdd_buyer.contracts import normalize_pdd_order_sn
+from .repo import WorkbenchRepository, is_order_active, iso_utc
 from .service import WorkbenchService
 from .shelf_service import ShelfService
 from .upstream_guard import UpstreamGuard
@@ -78,6 +79,15 @@ class PublishRequest(BaseModel):
 
 class DownshelfRequest(BaseModel):
     external_item_id: str = Field(..., min_length=1, max_length=64)
+
+
+class OrderShipConfirmRequest(BaseModel):
+    shipped: bool = Field(True)
+
+
+class OrderPlacedConfirmRequest(BaseModel):
+    ordered: bool = Field(True)
+    upstream_order_no: str = Field("", max_length=128)
 
 
 class ReconcilePreviewRequest(BaseModel):
@@ -328,15 +338,24 @@ def create_app(
             order_by_cid=order_by_cid,
         )
 
-        fulfillment_todos: List[Dict[str, Any]] = []
+        active_orders: List[Dict[str, Any]] = []
         for o in orders:
-            if o.get("fulfillment_state") not in ("needs_pdd_order", "waiting_pdd_ship", "shipping_xianyu", "paused_error"):
+            if not is_order_active(o):
                 continue
             item = PddFulfillmentService._serialize(o)
             ext_id = str(o.get("external_item_id") or "")
             pinfo = post_by_id.get(ext_id) or {}
             item["cloud_detail_url"] = pinfo.get("cloud_detail_url") or ""
-            fulfillment_todos.append(item)
+            item["item_url"] = pinfo.get("item_url") or (f"https://www.goofish.com/item?id={ext_id}" if ext_id else "")
+            active_orders.append(item)
+        _STAGE_PRIORITY = {"refunding": 4, "to_order": 3, "ordered_waiting_ship": 2, "shipped": 1, "unpaid": 0}
+        active_orders.sort(
+            key=lambda x: (_STAGE_PRIORITY.get(str(x.get("order_stage") or ""), 1), str(x.get("updated_at") or "")),
+            reverse=True,
+        )
+        fulfillment_todos = [x for x in active_orders if x["needs_reminder"]]
+        to_order_orders = sum(1 for x in active_orders if x.get("order_stage") == "to_order")
+        waiting_ship_orders = sum(1 for x in active_orders if x.get("order_stage") == "ordered_waiting_ship")
 
         jobs = shelf.list_jobs(owner, channel)["jobs"]
         active_jobs = [j for j in jobs if j.get("status") in ("queued", "running")]
@@ -353,6 +372,10 @@ def create_app(
                     "alerts": len(alerts),
                     "chats_attention": len(inbox_chats),
                     "fulfillment_todos": len(fulfillment_todos),
+                    "order_reminders": len(fulfillment_todos),
+                    "to_order_orders": to_order_orders,
+                    "waiting_ship_orders": waiting_ship_orders,
+                    "active_orders": len(active_orders),
                     "republish_alerts": len(republish_alerts),
                     "online_posts": posts_res["counts"]["online"],
                     "sold_posts": posts_res["counts"]["sold"],
@@ -361,6 +384,7 @@ def create_app(
                 },
                 "alerts": alerts,
                 "inbox_chats": inbox_chats,
+                "active_orders": active_orders,
                 "fulfillment_todos": fulfillment_todos,
                 "republish_alerts": republish_alerts,
             },
@@ -668,6 +692,68 @@ def create_app(
         if not ok_live:
             raise HTTPException(status_code=409, detail=msg or "实时查单暂不可用，请先确认闲鱼账号和消息通道在线")
         return {"status": "success", "data": {"conversation": serialize_conversation(conv, order_doc), "message": msg}}
+
+    @app.post("/api/channels/{channel}/orders/{cid}/ship-confirm")
+    def confirm_channel_order_shipped(channel: str, cid: str, req: OrderShipConfirmRequest, request: Request):
+        owner = _uid(request)
+        clean_ch = str(channel or "xianyu").strip().lower()
+        clean_cid = str(cid or "").strip()
+        saved = _orders().set_seller_shipped(owner, clean_ch, clean_cid, shipped=bool(req.shipped))
+        if not saved:
+            raise HTTPException(status_code=404, detail="未找到对应有效订单")
+        return {"status": "success", "data": {"order": PddFulfillmentService._serialize(saved)}}
+
+    @app.post("/api/channels/{channel}/orders/{cid}/order-confirm")
+    def confirm_channel_order_placed(channel: str, cid: str, req: OrderPlacedConfirmRequest, request: Request):
+        owner = _uid(request)
+        clean_ch = str(channel or "xianyu").strip().lower()
+        clean_cid = str(cid or "").strip()
+        try:
+            saved = _orders().set_seller_ordered(
+                owner,
+                clean_ch,
+                clean_cid,
+                ordered=bool(req.ordered),
+                upstream_order_no=req.upstream_order_no,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not saved:
+            raise HTTPException(status_code=404, detail="未找到对应有效订单")
+
+        pdd_tracking_started = False
+        pdd_tracking_note = ""
+        saved_no = str(saved.get("upstream_order_no") or "").strip()
+        if (
+            bool(req.ordered)
+            and saved.get("platform") == "pdd"
+            and not saved.get("pdd_order_sn")
+            and not saved.get("is_shipped")
+            and normalize_pdd_order_sn(saved_no)
+        ):
+            try:
+                _pdd_fulfill().bind_order(
+                    owner,
+                    channel=clean_ch,
+                    external_item_id=str(saved.get("external_item_id") or ""),
+                    cid=clean_cid,
+                    pdd_order_sn=saved_no,
+                )
+                saved = _orders().get_order(owner, clean_ch, clean_cid) or saved
+                pdd_tracking_started = True
+            except HTTPException as exc:
+                pdd_tracking_note = str(exc.detail or "")
+
+        return {
+            "status": "success",
+            "data": {
+                "order": PddFulfillmentService._serialize(saved),
+                "pdd_tracking_started": pdd_tracking_started,
+                "pdd_tracking_note": pdd_tracking_note,
+            },
+        }
 
     @app.post("/api/channels/{channel}/conversations/{cid}/read")
     def mark_conversation_read(channel: str, cid: str, request: Request):

@@ -43,13 +43,15 @@ createApp({
       account: { bound: false, online: false, nickname: '', im_state: 'stopped', im_message: '' },
       pdd_account: { bound: false, online: false, nickname: '', message: '' },
       active_jobs: [],
-      counts: { alerts: 0, chats_attention: 0, fulfillment_todos: 0, republish_alerts: 0, online_posts: 0, sold_posts: 0, ready_listings: 0, draft_listings: 0 },
+      counts: { alerts: 0, chats_attention: 0, fulfillment_todos: 0, order_reminders: 0, to_order_orders: 0, waiting_ship_orders: 0, active_orders: 0, republish_alerts: 0, online_posts: 0, sold_posts: 0, ready_listings: 0, draft_listings: 0 },
       alerts: [],
       inbox_chats: [],
+      active_orders: [],
       fulfillment_todos: [],
       republish_alerts: [],
     });
     const pddSnInputs = reactive({});
+    const orderNoInputs = reactive({});
     const fulfillBusyId = ref('');
     const orderRefreshing = ref(false);
     const syncing = ref(false);
@@ -57,7 +59,7 @@ createApp({
     const todoTotalBadge = computed(() => (
       Number(overview.counts.alerts || 0)
       + Number(overview.counts.chats_attention || 0)
-      + Number(overview.counts.fulfillment_todos || 0)
+      + Number(overview.counts.order_reminders ?? overview.counts.fulfillment_todos ?? 0)
       + Number(overview.counts.republish_alerts || 0)
     ));
 
@@ -658,6 +660,116 @@ createApp({
         showToast('已解绑单号');
         await refreshAfterFulfillmentOp();
       } catch (e) { showToast(e.message); }
+    };
+
+    const confirmOrderPlaced = async (ord) => {
+      if (!ord || !ord.cid) return;
+      const no = (orderNoInputs[ord.cid] || '').trim();
+      if (!no) return showToast('请先输入上游采购订单号（方便后续追溯）', 3500);
+      const busyKey = ord.fulfillment_id || ord.cid;
+      if (fulfillBusyId.value) return;
+      fulfillBusyId.value = busyKey;
+      try {
+        const res = await api(`/api/channels/xianyu/orders/${encodeURIComponent(ord.cid)}/order-confirm`, {
+          method: 'POST',
+          body: JSON.stringify({ ordered: true, upstream_order_no: no }),
+        });
+        delete orderNoInputs[ord.cid];
+        if (res && res.pdd_tracking_started) {
+          showToast('已记录采购单号，并已开启拼多多自动追物流');
+        } else if (res && res.pdd_tracking_note) {
+          showToast(`已记录采购单号（未开启PDD自动追单：${res.pdd_tracking_note}）`, 4000);
+        } else {
+          showToast('已标记为「已下单 · 待发货」，拿到快递单号填回闲鱼后点我已发货');
+        }
+        await refreshAfterFulfillmentOp();
+      } catch (e) {
+        showToast(e.message, 4000);
+      } finally {
+        fulfillBusyId.value = '';
+      }
+    };
+
+    const cancelOrderPlaced = async (ord) => {
+      if (!ord || !ord.cid) return;
+      const busyKey = ord.fulfillment_id || ord.cid;
+      if (fulfillBusyId.value) return;
+      fulfillBusyId.value = busyKey;
+      try {
+        const prevNo = ord.upstream_order_no || '';
+        await api(`/api/channels/xianyu/orders/${encodeURIComponent(ord.cid)}/order-confirm`, {
+          method: 'POST',
+          body: JSON.stringify({ ordered: false }),
+        });
+        if (prevNo) orderNoInputs[ord.cid] = prevNo;
+        showToast('已撤回为未下单，可修改单号后重新确认');
+        await refreshAfterFulfillmentOp();
+      } catch (e) {
+        showToast(e.message, 4000);
+      } finally {
+        fulfillBusyId.value = '';
+      }
+    };
+
+    const enablePddTracking = async (ord) => {
+      if (!ord || !ord.cid) return;
+      const sn = String(ord.upstream_order_no || '').trim();
+      if (!sn) return showToast('请先输入拼多多单号');
+      const busyKey = ord.fulfillment_id || ord.cid;
+      if (fulfillBusyId.value) return;
+      fulfillBusyId.value = busyKey;
+      try {
+        await api('/api/pdd-buyer/fulfillments/bind', {
+          method: 'POST',
+          body: JSON.stringify({
+            channel: 'xianyu',
+            external_item_id: ord.external_item_id,
+            cid: ord.cid,
+            pdd_order_sn: sn,
+          }),
+        });
+        showToast('已开启拼多多自动追物流');
+        await refreshAfterFulfillmentOp();
+      } catch (e) {
+        showToast(e.message, 4000);
+      } finally {
+        fulfillBusyId.value = '';
+      }
+    };
+
+    const confirmOrderShipped = async (ord, shipped = true) => {
+      if (!ord || !ord.cid) return;
+      const busyKey = ord.fulfillment_id || ord.cid;
+      if (fulfillBusyId.value) return;
+      fulfillBusyId.value = busyKey;
+      try {
+        await api(`/api/channels/xianyu/orders/${encodeURIComponent(ord.cid)}/ship-confirm`, {
+          method: 'POST',
+          body: JSON.stringify({ shipped: Boolean(shipped) }),
+        });
+        showToast(shipped ? '已标记发货，取消强制提醒' : '已撤回为未发货，恢复强制提醒');
+        await refreshAfterFulfillmentOp();
+      } catch (e) {
+        showToast(e.message, 4000);
+      } finally {
+        fulfillBusyId.value = '';
+      }
+    };
+
+    const refreshOrderCard = async (ord) => {
+      if (!ord || !ord.cid) return;
+      const busyKey = ord.fulfillment_id || ord.cid;
+      if (fulfillBusyId.value) return;
+      fulfillBusyId.value = busyKey;
+      try {
+        await api(`/api/channels/xianyu/conversations/${encodeURIComponent(ord.cid)}/order/refresh`, { method: 'POST' });
+        showToast('已刷新闲鱼订单状态');
+        await refreshAfterFulfillmentOp();
+      } catch (e) {
+        showToast(e.message, 4000);
+      } finally {
+        fulfillBusyId.value = '';
+      }
     };
 
     const retryRepublish = async (extId) => {
@@ -1502,7 +1614,7 @@ createApp({
 
     return {
       authed, activeTab, toast, loginForm, loginLoading, me, shopBindPhone,
-      overview, pddSnInputs, fulfillBusyId, orderRefreshing, syncing, todoTotalBadge,
+      overview, pddSnInputs, orderNoInputs, fulfillBusyId, orderRefreshing, syncing, todoTotalBadge,
       listingMode, listingStatus, listingSortBy, listingSearch, listingFilters, listings, listingsPage, listingsHasMore, listingsLoading, listingCounts, filteredListings,
       poolSource, evalSourceType, evalSortBy, favSortBy, poolIncludeAll, evalFilters, favFilters,
       candidates, candidatesPage, candidatesTotal, candidatesHasMore, candidatesLoading, favNeedsBinding,
@@ -1515,7 +1627,7 @@ createApp({
       qrModal, pddModal, reconcileModal, linkModal, filteredLinkChoices, historyModal, zoomUrl, openZoom,
       formatTime, formatDateTimeSec, formatTimeOnly, formatMoney, formatRate, hasCommission, imStateText, fulfillStateText, fulfillBadgeClass, logKindText, logOutcomeText, postStatusText, isListingPublishable, scrollToSection,
       switchTab, doLogin, doLogout, triggerSync, downshelfPost, clearPostDownshelfError, downshelfAllAlerts,
-      bindPddSn, ignoreFulfillment, syncFulfillment, retryFulfillment, unbindFulfillment, retryRepublish, disableItemRepublish,
+      bindPddSn, ignoreFulfillment, syncFulfillment, retryFulfillment, unbindFulfillment, confirmOrderPlaced, cancelOrderPlaced, enablePddTracking, confirmOrderShipped, refreshOrderCard, retryRepublish, disableItemRepublish,
       loadListings, loadCandidates, loadPosts, loadLogs,
       draftCandidate, dismissCandidate, openEditor, closeEditor, toggleTemplate, regenerateCopy,
       onUploadImage, saveEditor, saveAndPublish, dismissEditingItem, dismissListing, restoreListing, clearEditorFailure, openChatFromEditor, downshelfFromEditor, publishListing, clearItemFailure,

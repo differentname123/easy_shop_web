@@ -30,7 +30,18 @@ from .events import (
     EventBus,
 )
 from .im_service import ChannelIMService
-from .repo import WorkbenchRepository, _parse_utc_dt, normalize_platform, parse_nonneg_float
+from .repo import (
+    WorkbenchRepository,
+    _parse_utc_dt,
+    get_order_stage,
+    get_order_upstream_no,
+    is_order_active,
+    is_order_seller_ordered,
+    is_order_seller_shipped,
+    normalize_platform,
+    order_needs_forced_reminder,
+    parse_nonneg_float,
+)
 
 logger = logging.getLogger("xianyu_workbench.order_service")
 
@@ -227,6 +238,11 @@ class OrderService:
             "last_checked_at": None,
             "next_poll_at": None,
             "shipped_at": None,
+            "seller_ordered": False,
+            "seller_ordered_at": None,
+            "upstream_order_no": "",
+            "seller_shipped": False,
+            "seller_shipped_at": None,
             "created_at": now,
         }
         self.repo.orders_col.update_one(
@@ -254,6 +270,139 @@ class OrderService:
                 )
         return saved
 
+    def set_seller_shipped(
+        self,
+        owner: str,
+        channel: str,
+        cid: str,
+        *,
+        shipped: bool,
+    ) -> Optional[Dict[str, Any]]:
+        """工作台显式确认或撤回已发货标记，仅此操作可解除未结束订单的强制提醒。"""
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "xianyu").strip().lower()
+        clean_cid = str(cid or "").strip()
+        if not (clean_owner and clean_ch and clean_cid):
+            return None
+        existing = self.repo.get_order(clean_owner, clean_ch, clean_cid)
+        if not existing or not str(existing.get("order_id") or "").strip():
+            return None
+        now = datetime.now(timezone.utc)
+        flag = bool(shipped)
+        self.repo.orders_col.update_one(
+            {"owner": clean_owner, "channel": clean_ch, "cid": clean_cid},
+            {
+                "$set": {
+                    "seller_shipped": flag,
+                    "seller_shipped_at": now if flag else None,
+                    "updated_at": now,
+                }
+            },
+        )
+        self.repo.append_log({
+            "owner": clean_owner,
+            "channel": clean_ch,
+            "kind": "ship",
+            "outcome": "success",
+            "external_item_id": str(existing.get("external_item_id") or ""),
+            "listing_id": str(existing.get("listing_id") or ""),
+            "cid": clean_cid,
+            "order_id": str(existing.get("order_id") or ""),
+            "reason": "页面已确认发货" if flag else "页面已撤回未发货状态",
+            "detail": {"seller_shipped": flag},
+        })
+        return self.repo.get_order(clean_owner, clean_ch, clean_cid)
+
+    def set_seller_ordered(
+        self,
+        owner: str,
+        channel: str,
+        cid: str,
+        *,
+        ordered: bool,
+        upstream_order_no: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """阶段 1->2：确认或撤回已下单（确认时强制记录上游采购单号，方便全平台后续追溯）。"""
+        clean_owner = str(owner or "").strip()
+        clean_ch = str(channel or "xianyu").strip().lower()
+        clean_cid = str(cid or "").strip()
+        if not (clean_owner and clean_ch and clean_cid):
+            return None
+        existing = self.repo.get_order(clean_owner, clean_ch, clean_cid)
+        if not existing or not str(existing.get("order_id") or "").strip():
+            return None
+
+        now = datetime.now(timezone.utc)
+        if ordered:
+            clean_no = str(upstream_order_no or "").strip()
+            if not clean_no:
+                raise ValueError("请先输入上游采购订单号，方便后续追溯")
+            self.repo.orders_col.update_one(
+                {"owner": clean_owner, "channel": clean_ch, "cid": clean_cid},
+                {
+                    "$set": {
+                        "seller_ordered": True,
+                        "seller_ordered_at": now,
+                        "upstream_order_no": clean_no,
+                        "updated_at": now,
+                    }
+                },
+            )
+            self.repo.append_log({
+                "owner": clean_owner,
+                "channel": clean_ch,
+                "kind": "ship",
+                "outcome": "success",
+                "external_item_id": str(existing.get("external_item_id") or ""),
+                "listing_id": str(existing.get("listing_id") or ""),
+                "cid": clean_cid,
+                "order_id": str(existing.get("order_id") or ""),
+                "reason": f"页面已确认下单（采购单号 {clean_no}）",
+                "detail": {"seller_ordered": True, "upstream_order_no": clean_no},
+            })
+        else:
+            if is_order_seller_shipped(existing) or existing.get("fulfillment_state") == "shipping_xianyu":
+                raise RuntimeError("该订单已确认发货或正在自动发货，请先撤回未发货")
+            set_fields: Dict[str, Any] = {
+                "seller_ordered": False,
+                "seller_ordered_at": None,
+                "upstream_order_no": "",
+                "updated_at": now,
+            }
+            if existing.get("pdd_order_sn"):
+                back_state = (
+                    "needs_pdd_order"
+                    if existing.get("platform") == "pdd" and existing.get("is_paid") and not existing.get("is_refunding")
+                    else "not_required"
+                )
+                set_fields.update({
+                    "fulfillment_state": back_state,
+                    "pdd_order_sn": "",
+                    "pdd_status_prompt": "",
+                    "pdd_tracking_number": "",
+                    "pdd_courier_name": "",
+                    "fulfillment_error_code": "",
+                    "fulfillment_message": "已撤回未下单并解除拼多多追单",
+                    "next_poll_at": None,
+                })
+            self.repo.orders_col.update_one(
+                {"owner": clean_owner, "channel": clean_ch, "cid": clean_cid},
+                {"$set": set_fields},
+            )
+            self.repo.append_log({
+                "owner": clean_owner,
+                "channel": clean_ch,
+                "kind": "ship",
+                "outcome": "success",
+                "external_item_id": str(existing.get("external_item_id") or ""),
+                "listing_id": str(existing.get("listing_id") or ""),
+                "cid": clean_cid,
+                "order_id": str(existing.get("order_id") or ""),
+                "reason": "页面已撤回未下单状态",
+                "detail": {"seller_ordered": False},
+            })
+        return self.repo.get_order(clean_owner, clean_ch, clean_cid)
+
     # =========================================================================
     # 主动防漏单监听（IM 同步 / 宕机恢复 / 店铺同步已售 / 60s 未付巡检）
     # =========================================================================
@@ -271,7 +420,7 @@ class OrderService:
             needs_recover = bool(
                 is_initial
                 and existing is not None
-                and existing.get("trade_state") in ("unpaid", "ordered", "unknown")
+                and existing.get("trade_state") in ("unpaid", "paid_to_ship", "shipped", "ordered", "refunding", "unknown")
             )
             if has_signal or needs_recover:
                 self.schedule_refresh(owner, channel, ext_id, cid)
@@ -289,20 +438,31 @@ class OrderService:
                 self.schedule_refresh(owner, channel, ext_id, cid)
 
     def run_maintenance_tick(self, owner: str, channel: str) -> None:
-        """60s 轻量兜底巡检：只检查最近 48h 内仍处于 `unpaid` 待付款状态的订单，防静默付款漏单。"""
+        """轻量巡检：60s 复核 48h 内未付款订单；15m 兜底刷新未结束生命周期订单状态。"""
         now = datetime.now(timezone.utc)
-        recheck_cutoff = now - timedelta(seconds=60)
-        stale_cutoff = now - timedelta(hours=48)
+        unpaid_cutoff = now - timedelta(seconds=60)
+        unpaid_stale = now - timedelta(hours=48)
+        active_cutoff = now - timedelta(minutes=15)
+        active_stale = now - timedelta(days=30)
         orders = self.repo.list_orders(owner, channel, limit=100)
         checked = 0
         for o in orders:
-            if o.get("trade_state") != "unpaid":
+            if o.get("is_closed"):
                 continue
+            ts = str(o.get("trade_state") or "").strip().lower()
             checked_dt = _parse_utc_dt(o.get("checked_at"))
             created_dt = _parse_utc_dt(o.get("created_at")) or checked_dt
-            if created_dt is not None and created_dt < stale_cutoff:
-                continue
-            if checked_dt is not None and checked_dt > recheck_cutoff:
+            if ts == "unpaid":
+                if created_dt is not None and created_dt < unpaid_stale:
+                    continue
+                if checked_dt is not None and checked_dt > unpaid_cutoff:
+                    continue
+            elif ts in ("paid_to_ship", "shipped", "ordered", "refunding"):
+                if created_dt is not None and created_dt < active_stale:
+                    continue
+                if checked_dt is not None and checked_dt > active_cutoff:
+                    continue
+            else:
                 continue
             ext_id = str(o.get("external_item_id") or "").strip()
             cid = str(o.get("cid") or "").strip()

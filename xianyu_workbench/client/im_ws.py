@@ -597,7 +597,8 @@ def parse_trade_headinfo(data: Any) -> Dict[str, Any]:
     is_completed = any(k in f"{order_status_name} {middle_tips}" for k in ("交易成功", "已确认收货"))
     is_unpaid = any(k in f"{order_status_name} {middle_tips}" for k in ("等待买家付款", "待付款", "未付款"))
     is_shipped = is_completed or any(
-        k in f"{order_status_name} {middle_tips}" for k in ("已发货", "等待买家确认收货", "待收货", "已揽收")
+        k in f"{order_status_name} {middle_tips}"
+        for k in ("已发货", "已发出", "等待买家确认收货", "还没确认收货", "未确认收货", "待收货", "已揽收")
     )
     is_paid_to_ship = (not is_unpaid and not is_closed and not is_shipped) and (
         any(k in combined for k in ("等待卖家发货", "待发货", "买家已付款", "去发货"))

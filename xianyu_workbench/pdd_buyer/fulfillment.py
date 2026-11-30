@@ -19,6 +19,13 @@ import uuid
 
 from fastapi import HTTPException
 
+from ..repo import (
+    get_order_stage,
+    get_order_upstream_no,
+    is_order_seller_ordered,
+    is_order_seller_shipped,
+    order_needs_forced_reminder,
+)
 from .contracts import PddAccountStatus, PddOfflineError, PddOrderLogistics, normalize_pdd_order_sn
 
 logger = logging.getLogger("xianyu_workbench.pdd_buyer.fulfillment")
@@ -107,7 +114,22 @@ class PddFulfillmentService:
             "cid": str(doc.get("cid") or ""),
             "peer_nick": str(doc.get("peer_nick") or ""),
             "item_title": str(doc.get("item_title") or ""),
+            "platform": str(doc.get("platform") or ""),
+            "price": float(doc.get("price") or 0.0),
             "xianyu_order_id": str(doc.get("order_id") or ""),
+            "trade_state": str(doc.get("trade_state") or ""),
+            "status_name": str(doc.get("status_name") or ""),
+            "is_paid": bool(doc.get("is_paid")),
+            "is_shipped": bool(doc.get("is_shipped")),
+            "is_refunding": bool(doc.get("is_refunding")),
+            "is_closed": bool(doc.get("is_closed")),
+            "upstream_order_no": get_order_upstream_no(doc),
+            "seller_ordered": is_order_seller_ordered(doc),
+            "seller_ordered_at": _iso_utc(doc.get("seller_ordered_at")),
+            "seller_shipped": is_order_seller_shipped(doc),
+            "seller_shipped_at": _iso_utc(doc.get("seller_shipped_at")),
+            "order_stage": get_order_stage(doc),
+            "needs_reminder": order_needs_forced_reminder(doc),
             "pdd_order_sn": str(doc.get("pdd_order_sn") or ""),
             "state": str(doc.get("fulfillment_state") or "not_required"),
             "pdd_status_prompt": str(doc.get("pdd_status_prompt") or ""),
@@ -121,6 +143,7 @@ class PddFulfillmentService:
             "last_error_code": str(doc.get("fulfillment_error_code") or ""),
             "last_message": str(doc.get("fulfillment_message") or ""),
             "poll_count": int(doc.get("poll_count") or 0),
+            "checked_at": _iso_utc(doc.get("checked_at")),
             "last_checked_at": _iso_utc(doc.get("last_checked_at")),
             "next_poll_at": _iso_utc(doc.get("next_poll_at")),
             "shipped_at": _iso_utc(doc.get("shipped_at")),
@@ -291,6 +314,9 @@ class PddFulfillmentService:
                         "order_id": xianyu_order_id,
                         "peer_nick": str(order_doc.get("peer_nick") or cur.get("peer_nick") or ""),
                         "item_title": str(order_doc.get("item_title") or cur.get("item_title") or ""),
+                        "upstream_order_no": clean_sn,
+                        "seller_ordered": True,
+                        "seller_ordered_at": cur.get("seller_ordered_at") or now,
                         "pdd_order_sn": clean_sn,
                         "fulfillment_state": "waiting_pdd_ship",
                         "pdd_status_prompt": "已绑定，等待后台查单",
@@ -642,6 +668,8 @@ class PddFulfillmentService:
                         "fulfillment_error_code": "",
                         "fulfillment_message": msg,
                         "shipped_at": done_at,
+                        "seller_shipped": True,
+                        "seller_shipped_at": done_at,
                         "updated_at": done_at,
                     }
                 },

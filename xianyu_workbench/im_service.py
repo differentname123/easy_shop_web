@@ -26,7 +26,14 @@ from .channels import ChannelRegistry
 from .client.im_ws import XianyuIMHub, sanitize_peer_nick
 from .client.seller import validate_reply_text
 from .events import EVENT_IM_CONVERSATIONS_SYNCED, EventBus
-from .repo import WorkbenchRepository, iso_utc
+from .repo import (
+    WorkbenchRepository,
+    get_order_stage,
+    get_order_upstream_no,
+    is_order_seller_ordered,
+    is_order_seller_shipped,
+    iso_utc,
+)
 
 logger = logging.getLogger("xianyu_workbench.im_service")
 _MAX_CHAT_IMAGE_BYTES = 5 * 1024 * 1024
@@ -90,6 +97,12 @@ def serialize_conversation(c: Dict[str, Any], order_doc: Optional[Dict[str, Any]
             "last_checked_at": iso_utc(order_doc.get("last_checked_at")),
             "next_poll_at": iso_utc(order_doc.get("next_poll_at")),
             "shipped_at": iso_utc(order_doc.get("shipped_at")),
+            "upstream_order_no": get_order_upstream_no(order_doc),
+            "seller_ordered": is_order_seller_ordered(order_doc),
+            "seller_ordered_at": iso_utc(order_doc.get("seller_ordered_at")),
+            "seller_shipped": is_order_seller_shipped(order_doc),
+            "seller_shipped_at": iso_utc(order_doc.get("seller_shipped_at")),
+            "order_stage": get_order_stage(order_doc),
         }
     return {
         "cid": str(c.get("cid") or ""),
