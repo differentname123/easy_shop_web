@@ -35,8 +35,8 @@ LOGGER = logging.getLogger("xianyu_workbench.auto_reply")
 AUTO_REPLY_PROMPT_PATH = WORKBENCH_DIR / "prompts" / "auto_reply.txt"
 DEFAULT_MAX_MESSAGE_AGE_SEC = 86400.0
 PAID_NOTICE_MAX_AGE_SEC = 48 * 3600.0
-PAID_NOTICE_TEXT = "收到啦 已经帮你提交订单了 这边物流更新会稍微有点延迟 后续都会正常显示的 别担心"
-SELF_BUY_LINK_SUFFIX = "你看一下这个价格，看自己有没有这个优惠；如果没有的话，可以直接在这里下单让我帮你拍。"
+PAID_NOTICE_TEXT = "收到 已下单安排发货 物流更新会慢半拍 晚点就同步上来了"
+SELF_BUY_LINK_SUFFIX = "点开看看自己有没有券 没有的话直接在这边拍 我帮你下"
 _ROLE_LABELS = {"peer": "买家", "me": "我", "system": "系统"}
 
 

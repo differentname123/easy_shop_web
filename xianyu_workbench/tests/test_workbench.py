@@ -1546,24 +1546,26 @@ def test_default_dual_templates_and_compliance_pass_through(tmp_path):
     with TestClient(app) as client:
         assert client.post("/api/auth/login", json={"username": "alice", "password": "pass123"}).status_code == 200
         me = client.get("/api/auth/me").json()["data"]
-        assert me["default_template_ids"] == ["buy_options", "direct_fast"]
+        assert me["default_template_ids"] == ["buy_options", "detail_link", "direct_fast"]
         tpls = client.get("/api/copy-templates").json()["data"]
-        assert tpls["default_template_ids"] == ["buy_options", "direct_fast"]
-        assert [t["id"] for t in tpls["templates"][:2]] == ["buy_options", "direct_fast"]
+        assert tpls["default_template_ids"] == ["buy_options", "detail_link", "direct_fast"]
+        assert [t["id"] for t in tpls["templates"][:3]] == ["buy_options", "detail_link", "direct_fast"]
         tpl_map = {t["id"]: t for t in tpls["templates"]}
         assert tpl_map["direct_fast"]["is_default"] is True
+        assert tpl_map["detail_link"]["is_default"] is True
         assert tpl_map["buy_options"]["is_default"] is True
 
         draft = client.post(
             "/api/items/draft",
             json={"platform": "jd", "product_id": "tpl_item_1", "auto_generate_copy": False},
         ).json()["data"]
-        assert draft["template_ids"] == ["buy_options", "direct_fast"]
-        assert "【购买方式】支持直接在这里拍下，按你的收货地址安排发出；也可以私聊找我，发你同款参考去看看自己的优惠价。" in draft["full_description"]
+        assert draft["template_ids"] == ["buy_options", "detail_link", "direct_fast"]
+        assert "直接拍就行，按收货地址直发；也能私我拿优惠方式自己下单。" in draft["full_description"]
+        assert "想看详细参数、规格或优惠的，直接私我要商品链接，点开就能看全。" in draft["full_description"]
+        assert "下单就发，下单就发！" in draft["full_description"]
         assert "代下单" not in draft["full_description"]
         assert "优惠入口" not in draft["full_description"]
-        assert "商品在架就是有货，看中直接拍" in draft["full_description"]
-        assert draft["full_description"].index("【购买方式】") < draft["full_description"].index("商品在架就是有货，看中直接拍")
+        assert draft["full_description"].index("直接拍就行") < draft["full_description"].index("私我要商品链接") < draft["full_description"].index("下单就发，下单就发！")
 
         clean_t, clean_d, replaced = sanitize_content(draft["title"] or "测试商品", draft["full_description"])
         assert clean_d == draft["full_description"]

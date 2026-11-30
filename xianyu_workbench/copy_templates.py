@@ -6,10 +6,10 @@ import re
 from typing import Any, Dict, List, Optional
 
 DEFAULT_TEMPLATE_ID = "buy_options"
-DEFAULT_TEMPLATE_IDS: List[str] = [DEFAULT_TEMPLATE_ID, "direct_fast"]
+DEFAULT_TEMPLATE_IDS: List[str] = [DEFAULT_TEMPLATE_ID, "detail_link", "direct_fast"]
 NONE_TEMPLATE_ID = "none"
 
-# 精选 9 个全品类全价位通用模板（6 个吸引买家亮点 + 3 个提前说清须知；零售后赔付引导，支持多选按序空行分隔拼接）
+# 精选 10 个全品类全价位通用模板（7 个吸引买家亮点 + 3 个提前说清须知；短句有力，支持多选按序空行分隔拼接）
 COPY_TEMPLATES: List[Dict[str, str]] = [
     {
         "id": "buy_options",
@@ -17,17 +17,26 @@ COPY_TEMPLATES: List[Dict[str, str]] = [
         "group_label": "吸引与服务承诺",
         "name": "获取方式",
         "badge": "默认推荐",
-        "summary": "支持直接拍下按收货地址发出，或私聊发同款参考自查优惠价",
-        "content": "【购买方式】支持直接在这里拍下，按你的收货地址安排发出；也可以私聊找我，发你同款参考去看看自己的优惠价。",
+        "summary": "直接拍下按地址直发，或私我要优惠方式自己下单",
+        "content": "直接拍就行，按收货地址直发；也能私我拿优惠方式自己下单。",
+    },
+    {
+        "id": "detail_link",
+        "group": "attract",
+        "group_label": "吸引与服务承诺",
+        "name": "链接看详情",
+        "badge": "默认推荐",
+        "summary": "详细参数、规格或优惠可私我要直接链接自己看全",
+        "content": "想看详细参数、规格或优惠的，直接私我要商品链接，点开就能看全。",
     },
     {
         "id": "direct_fast",
         "group": "attract",
         "group_label": "吸引与服务承诺",
-        "name": "全自动秒发",
+        "name": "现货速发",
         "badge": "默认推荐",
-        "summary": "在架即有货直接拍，24h自动接单马上发货同步单号、非偏远包邮",
-        "content": "商品在架就是有货，看中直接拍！24小时自动接单，拍下马上安排发出并同步单号，非偏远包邮。",
+        "summary": "在架就有货，下单就发！非偏远包邮、同步单号",
+        "content": "在架就有货，下单就发，下单就发！非偏远包邮，单号直接同步。",
     },
     {
         "id": "brand_auth",
@@ -35,8 +44,8 @@ COPY_TEMPLATES: List[Dict[str, str]] = [
         "group_label": "吸引与服务承诺",
         "name": "官旗查单保真",
         "badge": "透明溯源",
-        "summary": "官旗直发不经手，全新原封正品可发带地址订单截图",
-        "content": "品牌官方旗舰店直发，不经个人转手，全新原封正品；拍下可提供带您收货地址的官方订单截图，透明更放心。",
+        "summary": "品牌官旗直发全新原封，可提供带收货地址的下单截图",
+        "content": "品牌官旗直发，全新原封不经手，拍下可发带地址的下单截图。",
     },
     {
         "id": "spec_note",
@@ -44,8 +53,8 @@ COPY_TEMPLATES: List[Dict[str, str]] = [
         "group_label": "吸引与服务承诺",
         "name": "规格款式任选",
         "badge": "自由搭配",
-        "summary": "多款式/型号/规格支持备注或私聊选款，未备注发主图款",
-        "content": "有多种款式、型号或规格需要的朋友，拍下时留言备注或私聊告诉我要哪款就行，未备注默认发主图经典款。",
+        "summary": "其他规格或颜色支持拍下备注/私聊选款，未备注发主图款",
+        "content": "要其他规格或颜色，拍下备注或私聊我；没备注默认发主图款。",
     },
     {
         "id": "fresh_batch",
@@ -53,8 +62,8 @@ COPY_TEMPLATES: List[Dict[str, str]] = [
         "group_label": "吸引与服务承诺",
         "name": "官方全新批次",
         "badge": "拒绝旧货",
-        "summary": "官方仓按近期最新出库批次直发，全新未拆非积压旧货",
-        "content": "官方仓按近期最新出库批次直发，全新未拆封，不是积压旧货，日常自用或囤货都很放心。",
+        "summary": "官方仓最新批次直发，全新未拆封非库存旧货",
+        "content": "官方仓最新批次直发，全新未拆封，不是库存旧货。",
     },
     {
         "id": "vip_service",
@@ -62,8 +71,8 @@ COPY_TEMPLATES: List[Dict[str, str]] = [
         "group_label": "吸引与服务承诺",
         "name": "其他商品问价",
         "badge": "跨品好价引流",
-        "summary": "引导买家私信发图/发商品名查更多品类惊喜好价，多接单",
-        "content": "平时有其他想买的商品，不管哪类都可以直接发图或名称私信问我，我这边一般都有惊喜好价，多问不吃亏～",
+        "summary": "想买别的商品可发图或发名字私聊，顺手帮忙查底价",
+        "content": "平时想买别的东西，发图或发名字私我，能顺手帮你查底价。",
     },
     {
         "id": "no_refund",
@@ -71,8 +80,8 @@ COPY_TEMPLATES: List[Dict[str, str]] = [
         "group_label": "提前说清免纠纷",
         "name": "特价不议不退",
         "badge": "诚意透明",
-        "summary": "微利走量不议价，仓发快不改地址，非质量不退不换",
-        "content": "本身微利走量，标价已经是诚意特惠价啦，不议价见谅；因直发仓出库很快无法拦截或改地址，拍前请核对好信息，发出后非质量问题不退不换。",
+        "summary": "一口价不议，拍前核对好地址；直发出库快非质量不退换",
+        "content": "一口价不议，拍前核对好地址；直发出库快拦不住，非质量问题不退换。",
     },
     {
         "id": "shipping_extra",
@@ -80,8 +89,8 @@ COPY_TEMPLATES: List[Dict[str, str]] = [
         "group_label": "提前说清免纠纷",
         "name": "偏远邮差说明",
         "badge": "运费透明",
-        "summary": "明确新藏蒙青宁甘琼港澳台需先私聊补差价，其余包邮",
-        "content": "非偏远地区全部包邮！新疆、西藏、内蒙古、青海、宁夏、甘肃、海南及港澳台运费确实较高，拍前请先私聊补少量邮差，请勿直接拒收哦。",
+        "summary": "新藏蒙青宁甘琼港澳台拍前私聊补运费，其余包邮",
+        "content": "偏远地区（新藏蒙青宁甘琼港澳台）拍前私聊补运费，其余包邮。",
     },
     {
         "id": "order_guide",
@@ -89,8 +98,8 @@ COPY_TEMPLATES: List[Dict[str, str]] = [
         "group_label": "提前说清免纠纷",
         "name": "拍前先私聊",
         "badge": "锁库存不跑空",
-        "summary": "活动名额和地区库存变动快，拍前问一句确认有货或领入口",
-        "content": "活动名额和部分地区库存实时都在变动，想要的朋友拍前先私聊问我一声，立刻帮你查好库存或发专属下单方式。",
+        "summary": "优惠名额和库存随时会变，拍前私信问一句确认有货再拍",
+        "content": "优惠名额和库存随时会变，拍前私信问一句，确认有货再拍。",
     },
 ]
 

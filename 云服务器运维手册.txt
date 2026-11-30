@@ -366,3 +366,144 @@ mongorestore --uri="mongodb://localUser:localPassword123@localhost:27017/crawler
 
 ### 🚨 故障 6：后端启动报 `localhost:27017: Connection refused` 或 `Authentication failed`
 * **解决：** 执行 `systemctl status mongod` 检查服务存活，再用 `/root/easy_shop_web/mobile_web/.venv/bin/python /root/easy_shop_web/mobile_web/run.py --check-mongo` 自检确认密码与配置一致。
+
+---
+
+## 九、 独立扩展服务：Google 账号验证内网穿透服务 (`ai.easyeverything.cn`)
+
+> ⚠️ **独立性说明**：本服务与商城主站（`mobile_web` / `shop.easyeverything.cn` / `MongoDB` / `Meilisearch`）**完全隔离、零耦合**。云服务器仅作为固定公网入口与 TLS/WebSocket 反向代理，实际程序与浏览器均运行在本地 Windows 电脑上；随时可独立重启、调整安全限流或一键彻底卸载，**绝不影响商城业务运行**。
+
+### 1. 请求链路与端口分工
+* **客户浏览器** ➔ **Nginx (`80/443`, `ai.easyeverything.cn`)** ➔ **本机 `frps` (`127.0.0.1:18088`)** ➔ **TLS 加密隧道 (`TCP:7000`)** ➔ **本地 Windows `frpc.exe`** ➔ **本地 `google_login/web_server.py` (`127.0.0.1:8088`)**
+* **腾讯云防火墙**：除商城已放行的 `22 / 80 / 443` 外，仅额外放行 **`TCP:7000`**（供 `frpc` 连入）；**切勿在公网防火墙放行 `18088`**。
+
+### 2. 云服务器侧独立文件清单（与商城完全分开）
+| 组件 | 路径 / 服务名 | 说明 |
+| :--- | :--- | :--- |
+| **FRP 服务端程序** | `/opt/frp/frps` | `fatedier/frp` v0.72.0 单文件二进制 |
+| **FRP 服务端配置** | `/etc/frp/frps.toml` | 监听 `7000`，开启 `transport.tls.force = true` 与强 `auth.token` 鉴权 |
+| **FRP 守护服务** | `/etc/systemd/system/frps.service` | Systemd 开机自启（`systemctl status frps.service`） |
+| **独立 Nginx 配置** | `/etc/nginx/sites-available/ai.easyeverything.cn.conf` | 仅管 `ai.easyeverything.cn`（禁止放 `default_server` / `server_tokens`，限流区独立命名为 `gverify_*`，避免与 `shop.easyeverything.cn.conf` 冲突；商城 `deploy.sh` 不会修改本文件） |
+| **本地 Windows 端** | `ai_content_pipeline/google_login/web_server.py` | 本地直接运行 `python google_login/web_server.py` 即可同时拉起服务与 `google_login/tunnel/frpc.exe`（本地 `tunnel/` 目录已忽略出 Git） |
+
+### 3. 安全防护与 WebSocket 专用 Nginx 配置模板
+`/etc/nginx/sites-available/ai.easyeverything.cn.conf` 建议保持以下加固配置（含单 IP 限流、连接数限制、扫描器拦截、禁止 `/docs` / `/.env` 探测、`proxy_buffering off` 实时推流与 `360s` 超时覆盖 5 分钟会话）：
+
+```nginx
+# 独立限流区与 HSTS（命名 gverify_* 避免与 shop.easyeverything.cn.conf 冲突）
+limit_req_zone $binary_remote_addr zone=gverify_create:10m rate=1r/s;
+limit_req_zone $binary_remote_addr zone=gverify_api:10m rate=15r/s;
+limit_conn_zone $binary_remote_addr zone=gverify_conn:10m;
+
+map $scheme $gverify_hsts {
+    default "";
+    https "max-age=2592000";
+}
+
+server {
+    listen 80;
+    server_name ai.easyeverything.cn;
+
+    client_max_body_size 2m;
+    limit_req_status 429;
+    limit_conn_status 429;
+    limit_conn gverify_conn 20;
+
+    if ($request_method !~ ^(GET|POST|HEAD|OPTIONS)$) {
+        return 405;
+    }
+
+    # 拦截常见黑产扫描器与脚本探针（放行微信/正常浏览器及 Certbot）
+    if ($http_user_agent ~* "(sqlmap|nikto|nmap|masscan|zgrab|nuclei|scrapy|python-requests|go-http-client|semrushbot|ahrefsbot)") {
+        return 444;
+    }
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+    }
+
+    location = /robots.txt {
+        default_type text/plain;
+        return 200 "User-agent: *\nDisallow: /\n";
+    }
+
+    location ~* ^/(docs|redoc|openapi\.json) {
+        return 404;
+    }
+    location ~ /\.(?!well-known) {
+        return 444;
+    }
+    location ~* \.(php|asp|aspx|jsp|env|git|sql|bak)$ {
+        return 444;
+    }
+
+    # 创建核验任务写接口严格限流（防恶意刷队列）
+    location = /api/tasks {
+        limit_req zone=gverify_create burst=5 nodelay;
+        proxy_pass http://127.0.0.1:18088;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        add_header Strict-Transport-Security $gverify_hsts always;
+    }
+
+    # WebSocket 实时推流与其余 API
+    location ~ ^/(ws|api)/ {
+        limit_req zone=gverify_api burst=40 nodelay;
+        proxy_pass http://127.0.0.1:18088;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 360s;
+        proxy_send_timeout 360s;
+        add_header Strict-Transport-Security $gverify_hsts always;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:18088;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 360s;
+        proxy_send_timeout 360s;
+        add_header Cache-Control "no-cache, no-store, must-revalidate" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Strict-Transport-Security $gverify_hsts always;
+    }
+}
+```
+*(若覆盖修改后需恢复 HTTPS，直接执行 `certbot install --nginx --non-interactive --cert-name ai.easyeverything.cn --domains ai.easyeverything.cn` 或 `certbot --nginx --non-interactive --keep-until-expiring --agree-tos -d ai.easyeverything.cn` 即可把已有证书自动挂回配置，不会重复申请证书。)*
+
+### 4. 日常排查与随时一键停用 / 彻底卸载
+* **查看隧道状态与日志**：
+  ```bash
+  systemctl status frps.service --no-pager
+  journalctl -u frps.service -n 50 --no-pager
+  ss -tlnp | grep -E '7000|18088|443'
+  ```
+* **临时停用（不影响商城）**：
+  ```bash
+  systemctl stop frps.service
+  ```
+* **以后不再使用时的彻底清理（零影响商城）**：
+  ```bash
+  systemctl disable --now frps.service
+  rm -f /etc/systemd/system/frps.service /etc/nginx/sites-enabled/ai.easyeverything.cn.conf /etc/nginx/sites-available/ai.easyeverything.cn.conf
+  rm -rf /opt/frp /etc/frp
+  systemctl daemon-reload && nginx -t && systemctl reload nginx
+  ```
+  *(并在腾讯云防火墙关闭 `TCP:7000`、删除 `ai.easyeverything.cn` 解析记录即可。)*
