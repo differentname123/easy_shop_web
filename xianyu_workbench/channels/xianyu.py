@@ -7,12 +7,13 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
 import threading
 import time
-from typing import Any, Callable, Dict, Generator, List, Optional
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 import uuid
 
 from PIL import Image
@@ -46,6 +47,16 @@ logger = logging.getLogger("xianyu_workbench.channels.xianyu")
 
 QR_LOGIN_TIMEOUT_SEC = 150.0
 MAX_ACTIVE_QR_SESSIONS = 3
+
+
+def _qr_login_headless() -> bool:
+    """控制扫码登录浏览器是否无头运行；默认 True 静默运行，需要现场排查时可设 XY_QR_LOGIN_HEADLESS=0。"""
+    raw = str(os.environ.get("XY_QR_LOGIN_HEADLESS", "") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return True
 
 
 def _now_iso() -> str:
@@ -292,6 +303,120 @@ class _XianyuQrLoginWorker:
         has_persistent_sso = bool(cookies.get("havana_lgc2_77") or cookies.get("_hvn_lgc_"))
         return bool(has_persistent_sso and "保持登录状态" not in str(frame_text or ""))
 
+    @staticmethod
+    def _detect_extra_verification_from_signals(
+        urls: List[str],
+        texts: List[str],
+        *,
+        qr_visible: bool,
+    ) -> Optional[Tuple[str, str]]:
+        """识别扫码确认后的二次安全验证（严格避开正常登录页的“短信登录/手机扫码安全登录”字样）。"""
+        combined = "\n".join(str(t or "") for t in texts if str(t or "").strip())
+        if combined:
+            if any(kw in combined for kw in ("扫脸", "刷脸", "人脸识别", "人脸验证", "人脸核验", "实人认证", "面部识别")):
+                return (
+                    "FACE_VERIFY_REQUIRED",
+                    "闲鱼要求扫脸/人脸安全验证，网页静默扫码无法完成，请用本机浏览器手动登录后再点「检测在线」",
+                )
+            if any(
+                kw in combined
+                for kw in (
+                    "安全验证",
+                    "身份验证",
+                    "验证身份",
+                    "账号保护",
+                    "校验身份",
+                    "拖动滑块",
+                    "向右滑动",
+                    "请按住滑块",
+                    "点击完成验证",
+                    "扫码验证",
+                )
+            ):
+                return (
+                    "EXTRA_VERIFY_REQUIRED",
+                    "闲鱼要求额外安全验证（滑块/身份校验），网页静默扫码无法完成，请用本机浏览器手动登录后再点「检测在线」",
+                )
+            if (not qr_visible) and any(
+                kw in combined
+                for kw in ("短信验证", "手机校验", "验证码已发送", "输入短信验证码", "获取短信验证码", "手机验证")
+            ):
+                return (
+                    "SMS_VERIFY_REQUIRED",
+                    "闲鱼要求短信/手机验证码二次校验，网页静默扫码无法完成，请用本机浏览器手动登录后再点「检测在线」",
+                )
+
+        verify_url_tokens = (
+            "aq.taobao.com",
+            "/iv/",
+            "identity_verify",
+            "face_verify",
+            "biometric",
+            "havanaone/login/validate",
+            "sec.taobao.com",
+            "punish",
+            "baxia",
+        )
+        for u in urls:
+            low = str(u or "").lower()
+            if not low or "mini_login" in low:
+                continue
+            if any(tok in low for tok in verify_url_tokens):
+                return (
+                    "EXTRA_VERIFY_REQUIRED",
+                    "闲鱼跳转到了额外安全验证页面（如扫脸/身份校验），网页静默扫码无法完成，请用本机浏览器手动登录后再点「检测在线」",
+                )
+        return None
+
+    def _is_qr_visible(self, login_frame: Any) -> bool:
+        for selector in ("#qrcode-img", "div.qrcode-img", "#qrcode-img canvas"):
+            try:
+                loc = login_frame.locator(selector).first
+                if loc.count() <= 0 or not loc.is_visible():
+                    continue
+                box = loc.bounding_box()
+                if box and box.get("width", 0) >= 60 and box.get("height", 0) >= 60:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _collect_extra_verification(
+        self,
+        page: Any,
+        login_frame: Any,
+        frame_text: str,
+        *,
+        qr_visible: bool,
+    ) -> Optional[Tuple[str, str]]:
+        urls: List[str] = []
+        texts: List[str] = []
+        if frame_text:
+            texts.append(frame_text)
+        try:
+            if getattr(page, "url", None):
+                urls.append(str(page.url))
+            for f in getattr(page, "frames", None) or []:
+                f_url = str(getattr(f, "url", "") or "")
+                if f_url:
+                    urls.append(f_url)
+                if f is login_frame or "mini_login" in f_url or "xdomain-storage" in f_url:
+                    continue
+                if "goofish.com" in f_url or "taobao.com" in f_url or "aq.taobao.com" in f_url:
+                    sub_txt = self._read_frame_status_text(f)
+                    if sub_txt:
+                        texts.append(sub_txt)
+        except Exception:
+            pass
+        if login_frame is None or not qr_visible:
+            try:
+                main_txt = str(page.evaluate("() => (document.body ? document.body.innerText : '').trim()") or "")
+                if main_txt:
+                    texts.append(main_txt)
+            except Exception:
+                pass
+        return self._detect_extra_verification_from_signals(urls, texts, qr_visible=qr_visible)
+
     def _read_frame_status_text(self, login_frame: Any) -> str:
         try:
             return str(
@@ -330,12 +455,18 @@ class _XianyuQrLoginWorker:
                     auth_tracker: Optional[Dict[str, Any]] = None
                     on_page_cb = None
                     try:
+                        use_headless = _qr_login_headless()
                         context = launch_persistent_context(
-                            p, user_data_dir=str(staging_dir), headless=True
+                            p, user_data_dir=str(staging_dir), headless=use_headless
                         )
                         context.set_default_timeout(30_000)
                         context.set_default_navigation_timeout(30_000)
                         page = context.pages[0] if context.pages else context.new_page()
+                        if not use_headless:
+                            try:
+                                page.bring_to_front()
+                            except Exception:
+                                pass
                         auth_tracker = _attach_auth_tracker(page)
                         if hasattr(context, "on") and callable(auth_tracker.get("_on_response_cb")):
                             def _on_new_page(new_p):
@@ -347,6 +478,8 @@ class _XianyuQrLoginWorker:
                         page.wait_for_timeout(2500)
 
                         last_qr_capture = 0.0
+                        had_qr = False
+                        qr_gone_since: Optional[float] = None
                         while not self._cancel_event.is_set():
                             if time.monotonic() >= self.deadline:
                                 self._set_state("expired", "二维码已超时，请重新生成", clear_qr=True, error_code="TIMEOUT")
@@ -431,8 +564,41 @@ class _XianyuQrLoginWorker:
                                 }
                                 break
 
+                            qr_visible = self._is_qr_visible(login_frame) if login_frame is not None else False
+                            extra_verify = self._collect_extra_verification(
+                                page,
+                                login_frame,
+                                frame_text,
+                                qr_visible=qr_visible,
+                            )
+                            if extra_verify is not None:
+                                err_code, err_msg = extra_verify
+                                logger.warning(f"[闲鱼扫码] 触发额外安全验证 owner={self.owner} code={err_code}")
+                                self._set_state("risk_blocked", err_msg, clear_qr=True, error_code=err_code)
+                                return
+
+                            if (
+                                had_qr
+                                and not qr_visible
+                                and not unb
+                                and not any(k in frame_text for k in ("保持登录状态", "请在手机上确认登录", "扫描成功"))
+                            ):
+                                if qr_gone_since is None:
+                                    qr_gone_since = time.monotonic()
+                                elif time.monotonic() - qr_gone_since >= 15.0:
+                                    logger.warning(f"[闲鱼扫码] 二维码确认后滞留在未知验证步骤 owner={self.owner}")
+                                    self._set_state(
+                                        "risk_blocked",
+                                        "手机确认后页面停留在了额外验证步骤（可能需要扫脸/滑块/验证码），网页静默扫码无法完成，请用本机浏览器手动登录后再点「检测在线」",
+                                        clear_qr=True,
+                                        error_code="EXTRA_VERIFY_REQUIRED",
+                                    )
+                                    return
+                            else:
+                                qr_gone_since = None
+
                             if login_frame is not None:
-                                txt = self._read_frame_status_text(login_frame)
+                                txt = frame_text
                                 if "保持登录状态" in txt:
                                     self._set_state("scanned", "已扫码，正在确认保持长效登录...")
                                 elif "请在手机上确认登录" in txt or "扫描成功" in txt:
@@ -443,6 +609,7 @@ class _XianyuQrLoginWorker:
                                 elif time.monotonic() - last_qr_capture >= 2.5 or self.qr_bytes() is None:
                                     png = self._capture_qr_png(login_frame)
                                     if png:
+                                        had_qr = True
                                         last_qr_capture = time.monotonic()
                                         self._set_state(
                                             "waiting_scan",

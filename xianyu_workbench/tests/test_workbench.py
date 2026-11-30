@@ -3417,3 +3417,56 @@ def test_qr_worker_keep_login_matching_and_stale_expired_rets_recovery(tmp_path)
         login_frame=object(),
         frame_text="",
     ) is True
+
+
+def test_qr_extra_verification_detection_and_default_headless(monkeypatch):
+    """
+    验证扫码确认后二次安全验证识别（扫脸/滑块/短信/跳转URL）及默认恢复无头模式：
+    1. 未设环境变量时默认无头运行（True），设 XY_QR_LOGIN_HEADLESS=0 时切为有头（False）；
+    2. 正常登录页含'短信登录/获取验证码/手机扫码安全登录'且二维码可见时绝不误判；
+    3. 出现扫脸/人脸识别、安全/滑块验证、二维码消失后短信二次校验、或验证页 URL 时准确识别。
+    """
+    from xianyu_workbench.channels.xianyu import _XianyuQrLoginWorker, _qr_login_headless
+
+    monkeypatch.delenv("XY_QR_LOGIN_HEADLESS", raising=False)
+    assert _qr_login_headless() is True
+    monkeypatch.setenv("XY_QR_LOGIN_HEADLESS", "0")
+    assert _qr_login_headless() is False
+
+    normal_login_text = "短信登录 密码登录 获取验证码 手机扫码安全登录 闲鱼APP扫码"
+    assert (
+        _XianyuQrLoginWorker._detect_extra_verification_from_signals(
+            ["https://www.goofish.com/personal", "https://passport.goofish.com/mini_login.htm"],
+            [normal_login_text],
+            qr_visible=True,
+        )
+        is None
+    )
+
+    face = _XianyuQrLoginWorker._detect_extra_verification_from_signals(
+        ["https://passport.goofish.com/mini_login.htm"],
+        ["账号存在风险，请完成扫脸验证（人脸识别）后继续"],
+        qr_visible=False,
+    )
+    assert face is not None and face[0] == "FACE_VERIFY_REQUIRED" and "扫脸" in face[1]
+
+    slider = _XianyuQrLoginWorker._detect_extra_verification_from_signals(
+        ["https://passport.goofish.com/mini_login.htm"],
+        ["请向右滑动滑块完成安全验证"],
+        qr_visible=False,
+    )
+    assert slider is not None and slider[0] == "EXTRA_VERIFY_REQUIRED"
+
+    sms = _XianyuQrLoginWorker._detect_extra_verification_from_signals(
+        ["https://passport.goofish.com/mini_login.htm"],
+        ["请输入短信验证码以完成校验"],
+        qr_visible=False,
+    )
+    assert sms is not None and sms[0] == "SMS_VERIFY_REQUIRED"
+
+    redirect_url = _XianyuQrLoginWorker._detect_extra_verification_from_signals(
+        ["https://passport.goofish.com/iv/identity_verify.htm?biz=1"],
+        [],
+        qr_visible=False,
+    )
+    assert redirect_url is not None and redirect_url[0] == "EXTRA_VERIFY_REQUIRED"

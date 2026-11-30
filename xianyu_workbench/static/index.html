@@ -1720,7 +1720,10 @@
           style="width: 220px; height: 220px; display: block;"
         />
         <div v-else style="padding: 16px; font-size: 12px; color: var(--sub); line-height: 1.5;">
-          <template v-if="['expired', 'error', 'risk_blocked', 'cancelled', 'failed'].includes(qrModal.state)">二维码已失效或暂不可用</template>
+          <template v-if="qrModal.state === 'risk_blocked'">
+            <span style="color: #b45309; font-weight: 700;">需要额外安全验证</span>
+          </template>
+          <template v-else-if="['expired', 'error', 'cancelled', 'failed'].includes(qrModal.state)">二维码已失效或暂不可用</template>
           <template v-else-if="qrModal.state === 'scanned'">已扫码，请在手机上确认...</template>
           <template v-else>正在打开闲鱼生成二维码...</template>
         </div>
