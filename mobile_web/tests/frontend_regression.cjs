@@ -2660,6 +2660,12 @@ test('detail deal_tip card unifies tip display, 1-click tutorial/copywriting cop
   assert.ok(detailHtml.includes(':class="{ expired: isExpiredDealTip }"'));
   assert.ok(detailHtml.includes('class="deal-expired-bar"'));
   assert.ok(detailHtml.includes('class="deal-tip-body" v-if="isDealBodyVisible"'));
+  // 历史好价折叠后，促销引导/佣金奖励爆料入口仍必须在 .deal-tip-body 外部保持可见
+  const dealBodyStart = detailHtml.indexOf('class="deal-tip-body" v-if="isDealBodyVisible"');
+  const cardCommissionSubmitStart = detailHtml.indexOf('<div class="detail-submit-row" v-if="canOperateDetail" @click="goToSubmitDeal">');
+  assert.ok(dealBodyStart >= 0 && cardCommissionSubmitStart > dealBodyStart);
+  assert.ok(detailHtml.slice(dealBodyStart, cardCommissionSubmitStart).includes('class="deal-tip-footnote"'));
+  assert.ok(detailHtml.slice(cardCommissionSubmitStart).includes('原好价已失效'));
   assert.ok(detailCss.includes('.deal-tip-card.expired'));
   assert.ok(detailHtml.includes('dealTip.publish_time'));
   assert.equal(detailHtml.includes('dealTip.updated_at'), false);

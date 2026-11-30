@@ -215,16 +215,16 @@
       </div>
     </div>
 
+    <div class="deal-tip-footnote">提示：内部隐藏券和低价随时可能领完失效，最终券后价与付款金额请以平台结算页为准。</div>
+    </div>
+
     <div class="detail-submit-row" v-if="canOperateDetail" @click="goToSubmitDeal">
       <span class="detail-submit-hint">
         <span class="detail-submit-tag">爆料奖励</span>
-        <span v-if="Number(goods.commission_amount) > 0">有更低价格或新买法？采纳后他人下单预计可得 <b>¥{{ formatMoney(goods.commission_amount) }}</b> 佣金/单（平台推广分成，不加价）</span>
-        <span v-else>有更低价格或新买法？采纳后他人参考下单可得平台佣金奖励（不加价）</span>
+        <span v-if="Number(goods.commission_amount) > 0">{{ isExpiredDealTip ? '原好价已失效，知道当前新低价或新买法？传图通过后' : '有更低价格或新买法？采纳后' }}他人下单预计可得 <b>¥{{ formatMoney(goods.commission_amount) }}</b> 佣金/单（平台推广分成，不加价）</span>
+        <span v-else>{{ isExpiredDealTip ? '原好价已失效，知道当前新低价或新买法？传图通过后' : '有更低价格或新买法？采纳后' }}他人参考下单可得平台佣金奖励（不加价）</span>
       </span>
-      <button type="button" class="detail-submit-pill">✍️ 补充低价 ›</button>
-    </div>
-
-    <div class="deal-tip-footnote">提示：内部隐藏券和低价随时可能领完失效，最终券后价与付款金额请以平台结算页为准。</div>
+      <button type="button" class="detail-submit-pill">{{ isExpiredDealTip ? '✍️ 更新报价 ›' : '✍️ 补充低价 ›' }}</button>
     </div>
   </div>
 
