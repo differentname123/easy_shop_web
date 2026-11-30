@@ -1749,7 +1749,7 @@ def test_candidate_prefilter_brand_title_matching_ranking_and_safe_defaults():
 
     # 2) 默认配置不变量：单次搜索充分利用 30 条回包，且调度入口显式传入 >= 单轮 H5 配额的上下文复用上限（避免第 10 件冷轮转触发 RGV587）
     assert sched.MAX_XIANYU_SEARCH_ITEMS == 30
-    assert sched.LOOP_INTERVAL_HOURS == 0.25
+    assert sched.LOOP_INTERVAL_HOURS == 0.5
 
     pool_init_kwargs = []
 
@@ -1839,6 +1839,38 @@ def test_candidate_prefilter_brand_title_matching_ranking_and_safe_defaults():
 
     picked_ids = {c["product_id"] for c in cands}
     assert picked_ids == {"p_pant_brand", "p_wangzai"}
+
+    # 4) 验证线报源清洗后缺失结构化 brand 字段（如 clean_title 已去除外层盲盒/包含真实品牌名）不被误杀
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    recent_pub = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+    deal_no_meta_brand = _make_sample_deal_doc(
+        product_id="deal_shizuren",
+        category_name="酸辣粉",
+        publish_time=recent_pub,
+        reliability_score=25,
+    )
+    deal_no_meta_brand["name"] = "食族人酸辣粉外层含盲盒赠品"
+    deal_no_meta_brand["brand"] = ""
+    deal_no_meta_brand["deal_info"]["clean_title"] = "食族人 经典重庆酸辣粉 6桶装"
+    deal_no_meta_brand["deal_info"]["format_info"]["decision_keywords"] = []
+
+    fake_deal_cursor = MagicMock()
+    fake_deal_cursor.sort.return_value = [deal_no_meta_brand]
+    fake_repo.col.find.return_value = fake_deal_cursor
+    with patch.object(sched, "ProductRepository", return_value=fake_repo), patch.object(
+        sched,
+        "_batch_verify_live_activity_prices",
+        side_effect=lambda items, **_kw: {(sched.normalize_platform(p), str(pid)): fb for p, pid, _gs, fb in items},
+    ), patch.object(
+        sched, "_verify_live_activity_price", side_effect=lambda _p, _pid, _gs, fb, **_kw: fb
+    ):
+        deal_cands = sched.select_round_candidates_for_source(
+            db=fake_db,
+            hours_window=48,
+            max_categories=20,
+            source_type=sched.SOURCE_TYPE_DEAL_TIP,
+        )
+    assert [c["product_id"] for c in deal_cands] == ["deal_shizuren"]
 
 
 

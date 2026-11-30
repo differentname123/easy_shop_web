@@ -87,7 +87,7 @@ COMPARISON_PROMPT_PATH = os.path.join(PROMPT_DIR, "闲鱼同款比价与性价�
 # 默认运行参数（可在 xianyu_workbench/run_discovery.py 顶部统一覆盖）
 # ==============================================================================
 ENABLE_LOOP = True
-LOOP_INTERVAL_HOURS = 0.25
+LOOP_INTERVAL_HOURS = 0.5
 RISK_COOLDOWN_HOURS = 2.0
 MAX_CONSECUTIVE_BROWSER_FAILS = 2
 ENABLE_OFFICIAL = True
@@ -406,16 +406,20 @@ def _compute_unit_cp(unit_quantities: Dict[str, float], activity_price: float) -
     }
 
 
+_INVALID_BRAND_LABELS = frozenset(
+    {"无", "其他", "无品牌", "无品牌/无注册商标", "品牌随机", "未知", "通用", "other", "none"}
+)
+
+
 def _resolve_candidate_brand(doc: Dict[str, Any], sku_fmt: Dict[str, Any]) -> str:
-    invalid_brands = {"无", "其他", "无品牌", "无品牌/无注册商标", "品牌随机", "未知", "通用", "other", "none"}
     raw_b = str(doc.get("brand") or "").strip()
-    if raw_b and raw_b.lower() not in invalid_brands and not any(w in raw_b for w in ("店", "专营", "旗舰", "超市", "生活馆")):
+    if raw_b and raw_b.lower() not in _INVALID_BRAND_LABELS and not any(w in raw_b for w in ("店", "专营", "旗舰", "超市", "生活馆")):
         return raw_b
 
     for kw in (sku_fmt.get("decision_keywords") or []):
         if isinstance(kw, dict) and str(kw.get("attribute_name") or "").strip() in ("品牌", "厂家", "厂商", "生产品牌"):
             val = str(kw.get("attribute_value") or "").strip()
-            if val and val.lower() not in invalid_brands:
+            if val and val.lower() not in _INVALID_BRAND_LABELS:
                 return val
     return ""
 
@@ -425,7 +429,6 @@ _NON_STANDARD_TITLE_MARKERS: Tuple[str, ...] = (
     "福袋",
     "随机发",
     "款式随机",
-    "颜色随机",
     "颜色款式随机",
     "随机发货",
     "私人定制",
@@ -454,10 +457,10 @@ def _is_brand_in_title(brand: str, title: Any) -> bool:
     return False
 
 
-def _is_non_standard_candidate_title(name: Any, outer_name: Any = "") -> bool:
-    """识别盲盒/随机发/定制类客观无法在闲鱼唯一锁定同款的非标商品。"""
-    combined = f"{name or ''} {outer_name or ''}"
-    return any(marker in combined for marker in _NON_STANDARD_TITLE_MARKERS)
+def _is_non_standard_candidate_title(name: Any) -> bool:
+    """仅基于已清洗主标题识别盲盒/随机发/定制类客观无法在闲鱼唯一锁定同款的非标商品。"""
+    title = str(name or "")
+    return any(marker in title for marker in _NON_STANDARD_TITLE_MARKERS)
 
 
 def _parse_deal_time_utc(val: Any, default_tz: datetime.timezone = _CN_TZ) -> Optional[datetime.datetime]:
@@ -1020,13 +1023,16 @@ def select_round_candidates_for_source(
         if commission_amount < MIN_CANDIDATE_COMMISSION_AMOUNT:
             skipped_low_commission_cnt += 1
             continue
-        if _is_non_standard_candidate_title(doc.get("name"), doc.get("outer_name")):
+        if _is_non_standard_candidate_title(doc.get("name")):
             skipped_low_price_or_nonstd_cnt += 1
             continue
         cat_and_sku = _extract_primary_sku_and_category(doc, act_price)
         if not cat_and_sku:
             continue
-        if not _resolve_candidate_brand(doc, cat_and_sku[1]):
+        raw_brand_lower = str(doc.get("brand") or "").strip().lower()
+        resolved_brand = _resolve_candidate_brand(doc, cat_and_sku[1])
+        # 线报源常见缺失结构化 brand 字段但 clean_title 含知名品牌，故仅明确标记“无品牌”或正式源完全无品牌时跳过
+        if raw_brand_lower in _INVALID_BRAND_LABELS or (src_type == SOURCE_TYPE_OFFICIAL and not resolved_brand):
             skipped_low_price_or_nonstd_cnt += 1
             continue
         by_cat[cat_and_sku[0]].append((doc, cat_and_sku[1], act_price))
