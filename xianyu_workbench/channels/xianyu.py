@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import io
 import logging
 from pathlib import Path
@@ -127,6 +128,7 @@ class _XianyuQrLoginWorker:
         self._state = "starting"
         self._message = "正在打开闲鱼登录页..."
         self._qr_bytes: Optional[bytes] = None
+        self._qr_version = ""
         self._account_id = ""
         self._nickname = ""
         self._error_code = ""
@@ -146,6 +148,7 @@ class _XianyuQrLoginWorker:
                 self._state = "cancelled"
                 self._message = "已取消扫码登录"
                 self._qr_bytes = None
+                self._qr_version = ""
 
     def join(self, timeout: float = 2.0) -> None:
         if self._thread.is_alive():
@@ -168,6 +171,7 @@ class _XianyuQrLoginWorker:
                 state=self._state,
                 message=self._message,
                 has_qr=bool(self._qr_bytes),
+                qr_version=self._qr_version,
                 account_id=self._account_id,
                 nickname=self._nickname,
                 error_code=self._error_code,
@@ -196,8 +200,10 @@ class _XianyuQrLoginWorker:
             self._message = message
             if clear_qr:
                 self._qr_bytes = None
+                self._qr_version = ""
             elif qr_bytes is not None:
                 self._qr_bytes = qr_bytes
+                self._qr_version = hashlib.sha1(qr_bytes).hexdigest()[:12]
             if account_id is not None:
                 self._account_id = account_id
             if nickname is not None:

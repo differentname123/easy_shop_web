@@ -154,7 +154,17 @@ createApp({
     const activeConv = computed(() => (chat.data.conversations || []).find((c) => c.cid === chat.activeCid) || null);
 
     // Modals
-    const qrModal = reactive({ visible: false, sessionId: '', qrSrc: '', message: '等待扫码...' });
+    const qrModal = reactive({
+      visible: false,
+      sessionId: '',
+      state: 'idle',
+      qrSrc: '',
+      qrLoaded: false,
+      qrVersion: '',
+      expiresInSec: 0,
+      loading: false,
+      message: '正在打开闲鱼登录页...',
+    });
     const reconcileModal = reactive({
       visible: false,
       loading: false,
@@ -174,6 +184,8 @@ createApp({
 
     let mainPollTimer = null;
     let qrPollTimer = null;
+    let qrRunSeq = 0;
+    const QR_TERMINAL_STATES = new Set(['success', 'expired', 'risk_blocked', 'error', 'cancelled', 'failed']);
     let copyPollTimer = null;
     let tabHistory = ['todo'];
     let lastBackHintAt = 0;
@@ -1262,38 +1274,141 @@ createApp({
       } catch (e) { showToast(e.message); }
     };
 
+    const stopQrPolling = () => {
+      if (qrPollTimer) {
+        clearTimeout(qrPollTimer);
+        qrPollTimer = null;
+      }
+    };
+
+    const applyQrSnapshot = (snap, sessionId) => {
+      const state = String((snap && snap.state) || 'starting');
+      const hasQr = Boolean(snap && snap.has_qr);
+      const ver = String((snap && snap.qr_version) || '');
+      qrModal.state = state;
+      qrModal.message = (snap && snap.message) || state;
+      qrModal.expiresInSec = Number((snap && snap.expires_in_sec) || 0);
+      if (hasQr && !QR_TERMINAL_STATES.has(state) && sessionId) {
+        const targetVer = ver || 'ready';
+        if (!qrModal.qrSrc || (ver && qrModal.qrVersion !== targetVer)) {
+          qrModal.qrVersion = targetVer;
+          qrModal.qrLoaded = false;
+          qrModal.qrSrc = `/api/channels/xianyu/login/qr/${encodeURIComponent(sessionId)}?v=${encodeURIComponent(targetVer)}&t=${Date.now()}`;
+        }
+      } else {
+        qrModal.qrSrc = '';
+        qrModal.qrLoaded = false;
+        qrModal.qrVersion = '';
+      }
+    };
+
+    const onQrImgError = () => {
+      qrModal.qrSrc = '';
+      qrModal.qrLoaded = false;
+      qrModal.qrVersion = '';
+    };
+
     const startXianyuQr = async () => {
+      stopQrPolling();
+      const runId = ++qrRunSeq;
+      qrModal.visible = true;
+      qrModal.loading = true;
+      qrModal.state = 'starting';
+      qrModal.sessionId = '';
+      qrModal.qrSrc = '';
+      qrModal.qrLoaded = false;
+      qrModal.qrVersion = '';
+      qrModal.expiresInSec = 0;
+      qrModal.message = '正在打开闲鱼登录页，请稍候...';
+      ensureHistoryGuard();
+
       try {
         const s = await api('/api/channels/xianyu/login/start', { method: 'POST' });
-        qrModal.sessionId = s.session_id;
-        qrModal.message = s.message || '请用闲鱼 App 扫码';
-        qrModal.qrSrc = `/api/channels/xianyu/login/qr/${s.session_id}?t=${Date.now()}`;
-        qrModal.visible = true;
-        ensureHistoryGuard();
-        if (qrPollTimer) clearInterval(qrPollTimer);
-        qrPollTimer = setInterval(async () => {
-          if (!qrModal.visible) { clearInterval(qrPollTimer); return; }
-          try {
-            const st = await api(`/api/channels/xianyu/login/status/${qrModal.sessionId}`);
-            qrModal.message = st.message || st.state;
-            if (st.state === 'success') {
-              clearInterval(qrPollTimer);
-              qrModal.visible = false;
-              showToast('闲鱼登录成功！');
-              await loadOverview();
-            } else if (st.state === 'expired' || st.state === 'failed' || st.state === 'risk_blocked') {
-              clearInterval(qrPollTimer);
+        if (runId !== qrRunSeq || !qrModal.visible) {
+          if (s && s.session_id) {
+            api('/api/channels/xianyu/login/cancel', { method: 'POST', body: JSON.stringify({ session_id: s.session_id }) }).catch(() => {});
+          }
+          return;
+        }
+        qrModal.loading = false;
+        qrModal.sessionId = s.session_id || '';
+        applyQrSnapshot(s, qrModal.sessionId);
+
+        if (s.state === 'success') {
+          qrModal.visible = false;
+          showToast('闲鱼登录成功！');
+          await loadOverview();
+          return;
+        }
+        if (QR_TERMINAL_STATES.has(s.state)) {
+          return;
+        }
+
+        const schedulePoll = (failCount = 0) => {
+          stopQrPolling();
+          qrPollTimer = setTimeout(async () => {
+            if (runId !== qrRunSeq || !qrModal.visible || !qrModal.sessionId) return;
+            const sid = qrModal.sessionId;
+            try {
+              const st = await api(`/api/channels/xianyu/login/status/${encodeURIComponent(sid)}`);
+              if (runId !== qrRunSeq || !qrModal.visible) return;
+              applyQrSnapshot(st, sid);
+              if (st.state === 'success') {
+                stopQrPolling();
+                qrModal.visible = false;
+                showToast('闲鱼登录成功！');
+                await loadOverview();
+                return;
+              }
+              if (QR_TERMINAL_STATES.has(st.state)) {
+                stopQrPolling();
+                return;
+              }
+              schedulePoll(0);
+            } catch (err) {
+              if (runId !== qrRunSeq || !qrModal.visible) return;
+              const msg = String((err && err.message) || '');
+              const nextFail = failCount + 1;
+              if (msg.includes('不存在') || msg.includes('清理') || nextFail >= 5) {
+                stopQrPolling();
+                qrModal.state = 'error';
+                qrModal.qrSrc = '';
+                qrModal.qrLoaded = false;
+                qrModal.qrVersion = '';
+                qrModal.message = msg || '获取扫码状态失败，请点击重新获取';
+                return;
+              }
+              schedulePoll(nextFail);
             }
-          } catch (_) {}
-        }, 1500);
-      } catch (e) { showToast(e.message); }
+          }, 1200);
+        };
+        schedulePoll(0);
+      } catch (e) {
+        if (runId !== qrRunSeq) return;
+        qrModal.loading = false;
+        qrModal.state = 'error';
+        qrModal.qrSrc = '';
+        qrModal.qrLoaded = false;
+        qrModal.qrVersion = '';
+        qrModal.message = (e && e.message) || '启动扫码失败，请重试';
+      }
     };
 
     const closeQrModal = async () => {
+      ++qrRunSeq;
+      stopQrPolling();
+      const sid = qrModal.sessionId;
+      const shouldCancel = Boolean(sid && !QR_TERMINAL_STATES.has(qrModal.state));
       qrModal.visible = false;
-      if (qrPollTimer) clearInterval(qrPollTimer);
-      if (qrModal.sessionId) {
-        api('/api/channels/xianyu/login/cancel', { method: 'POST', body: JSON.stringify({ session_id: qrModal.sessionId }) }).catch(() => {});
+      qrModal.loading = false;
+      qrModal.sessionId = '';
+      qrModal.state = 'idle';
+      qrModal.qrSrc = '';
+      qrModal.qrLoaded = false;
+      qrModal.qrVersion = '';
+      qrModal.expiresInSec = 0;
+      if (shouldCancel) {
+        api('/api/channels/xianyu/login/cancel', { method: 'POST', body: JSON.stringify({ session_id: sid }) }).catch(() => {});
       }
     };
 
@@ -1451,7 +1566,7 @@ createApp({
       if (favFilterTimer) clearTimeout(favFilterTimer);
       if (listingFilterTimer) clearTimeout(listingFilterTimer);
       if (mainPollTimer) clearInterval(mainPollTimer);
-      if (qrPollTimer) clearInterval(qrPollTimer);
+      stopQrPolling();
       if (copyPollTimer) clearInterval(copyPollTimer);
       jobWatchTimers.forEach((t) => clearInterval(t));
       jobWatchTimers.clear();
@@ -1479,7 +1594,7 @@ createApp({
       openReconcile, applyReconcile,
       openChatByItem, refreshChat, selectChatConv, markChatRead, onChatEnter, sendChatText, onPickChatImg, toggleChatListingAi, openEditorFromChat, loadChatLogs, refreshConvOrder, switchChatPost, closeChat,
       openLinkModal, confirmLink, openHistory,
-      startXianyuQr, closeQrModal, checkXianyuStatus, reconnectIm, saveShopBinding,
+      startXianyuQr, closeQrModal, onQrImgError, checkXianyuStatus, reconnectIm, saveShopBinding,
     };
   },
 }).mount('#app');

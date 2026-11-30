@@ -46,6 +46,7 @@ class QrLoginSnapshot:
     state: str  # starting | waiting_scan | scanned | success | expired | risk_blocked | error | cancelled
     message: str = ""
     has_qr: bool = False
+    qr_version: str = ""
     account_id: str = ""
     nickname: str = ""
     error_code: str = ""

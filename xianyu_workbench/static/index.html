@@ -1709,10 +1709,38 @@
   <!-- ==================== 弹窗们：扫码、对账、关联、历史、看图 ==================== -->
   <div v-if="qrModal.visible" class="modal-mask center" @click.self="closeQrModal">
     <div class="modal-card" style="text-align: center;">
-      <div style="font-weight: 800; font-size: 16px; margin-bottom: 8px;">闲鱼扫码登录</div>
-      <img v-if="qrModal.qrSrc" :src="qrModal.qrSrc" style="width: 220px; height: 220px; border: 1px solid var(--border); border-radius: 10px;" />
-      <div style="font-size: 12px; color: var(--sub); margin: 10px 0;">{{ qrModal.message }}</div>
-      <button class="btn btn-soft btn-block" @click="closeQrModal">关闭</button>
+      <div style="font-weight: 800; font-size: 16px; margin-bottom: 10px;">闲鱼扫码登录</div>
+      <div style="width: 220px; height: 220px; margin: 0 auto; position: relative; border: 1px solid var(--border); border-radius: 10px; background: #fafafa; display: flex; align-items: center; justify-content: center; overflow: hidden;">
+        <img
+          v-if="qrModal.qrSrc"
+          :src="qrModal.qrSrc"
+          alt="闲鱼登录二维码"
+          @load="qrModal.qrLoaded = true"
+          @error="onQrImgError"
+          style="width: 220px; height: 220px; display: block;"
+        />
+        <div v-else style="padding: 16px; font-size: 12px; color: var(--sub); line-height: 1.5;">
+          <template v-if="['expired', 'error', 'risk_blocked', 'cancelled', 'failed'].includes(qrModal.state)">二维码已失效或暂不可用</template>
+          <template v-else-if="qrModal.state === 'scanned'">已扫码，请在手机上确认...</template>
+          <template v-else>正在打开闲鱼生成二维码...</template>
+        </div>
+      </div>
+      <div style="font-size: 12px; color: var(--sub); margin: 10px 0 4px;">{{ qrModal.message }}</div>
+      <div v-if="qrModal.state === 'waiting_scan' && qrModal.expiresInSec > 0" style="font-size: 11px; color: var(--muted); margin-bottom: 10px;">
+        剩余 {{ qrModal.expiresInSec }} 秒
+      </div>
+      <div v-else style="margin-bottom: 10px;"></div>
+      <div class="col" style="gap: 8px;">
+        <button
+          v-if="['expired', 'error', 'risk_blocked', 'cancelled', 'failed'].includes(qrModal.state)"
+          class="btn btn-primary btn-block"
+          :disabled="qrModal.loading"
+          @click="startXianyuQr"
+        >
+          {{ qrModal.loading ? '重新生成中...' : '重新获取二维码' }}
+        </button>
+        <button class="btn btn-soft btn-block" @click="closeQrModal">关闭</button>
+      </div>
     </div>
   </div>
 

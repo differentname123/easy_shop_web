@@ -3174,3 +3174,147 @@ def test_unified_order_lifecycle_forced_reminder_and_ship_confirm(tmp_path):
     env["im"].shutdown()
     env["shelf"].shutdown()
     hub.shutdown()
+
+
+def test_qr_login_async_image_readiness_versioning_and_frontend_contract(tmp_path):
+    """
+    真实异步扫码生命周期与前端防裂图契约验证：
+    1. 模拟真实 starting(has_qr=False) -> /qr 返回 404 -> waiting_scan(has_qr=True, qr_version) -> /qr 返回 200 PNG -> expired 清零；
+    2. 校验 _XianyuQrLoginWorker._set_state 维护 qr_version（同图不变、新图变更、clear_qr/cancel 清零）；
+    3. 静态校验 app.js 不再在 /login/start 后无条件抢跑赋值 qrModal.qrSrc，且导出 onQrImgError 与终止态集合。
+    """
+    from xianyu_workbench.channels.xianyu import _XianyuQrLoginWorker
+
+    worker = _XianyuQrLoginWorker(
+        session_id="qr_ver_test",
+        owner="alice",
+        profile_dir=tmp_path / "alice",
+    )
+    assert worker.snapshot().has_qr is False
+    assert worker.snapshot().qr_version == ""
+
+    img_v1 = b"\x89PNG\r\n\x1a\nQR_V1"
+    img_v2 = b"\x89PNG\r\n\x1a\nQR_V2"
+    worker._set_state("waiting_scan", "请扫码", qr_bytes=img_v1)
+    s1 = worker.snapshot()
+    assert s1.has_qr is True
+    assert len(s1.qr_version) == 12
+
+    worker._set_state("waiting_scan", "请扫码", qr_bytes=img_v1)
+    assert worker.snapshot().qr_version == s1.qr_version
+
+    worker._set_state("waiting_scan", "二维码已刷新", qr_bytes=img_v2)
+    s2 = worker.snapshot()
+    assert s2.qr_version and s2.qr_version != s1.qr_version
+
+    worker._set_state("expired", "已过期", clear_qr=True)
+    s3 = worker.snapshot()
+    assert s3.has_qr is False
+    assert s3.qr_version == ""
+    assert worker.qr_bytes() is None
+
+    worker2 = _XianyuQrLoginWorker(
+        session_id="qr_ver_cancel",
+        owner="alice",
+        profile_dir=tmp_path / "alice2",
+    )
+    worker2._set_state("waiting_scan", "请扫码", qr_bytes=img_v1)
+    assert worker2.snapshot().qr_version != ""
+    worker2.cancel()
+    assert worker2.snapshot().state == "cancelled"
+    assert worker2.snapshot().has_qr is False
+    assert worker2.snapshot().qr_version == ""
+
+    class _AsyncRealisticChannel(_FakeChannelAdapter):
+        def __init__(self, profiles_root):
+            super().__init__(profiles_root)
+            self.cur_state = "starting"
+            self.cur_version = ""
+            self.cur_has_qr = False
+
+        def start_qr_login(self, username: str) -> QrLoginSnapshot:
+            self.profile_dir_for(username)
+            sid = "qr_async_real"
+            self._poll_idx[sid] = 0
+            self.cur_state = "starting"
+            self.cur_version = ""
+            self.cur_has_qr = False
+            return QrLoginSnapshot(
+                session_id=sid,
+                channel=self.channel_code,
+                state="starting",
+                message="正在打开闲鱼登录页...",
+                has_qr=False,
+                qr_version="",
+                expires_in_sec=150,
+            )
+
+        def get_qr_login_status(self, username: str, session_id: str) -> Optional[QrLoginSnapshot]:
+            if session_id not in self._poll_idx:
+                return None
+            return QrLoginSnapshot(
+                session_id=session_id,
+                channel=self.channel_code,
+                state=self.cur_state,
+                message="二维码已超时" if self.cur_state == "expired" else ("请扫码" if self.cur_has_qr else "正在加载"),
+                has_qr=self.cur_has_qr,
+                qr_version=self.cur_version,
+                expires_in_sec=0 if self.cur_state == "expired" else 120,
+            )
+
+        def get_qr_image_bytes(self, username: str, session_id: str) -> Optional[bytes]:
+            if session_id not in self._poll_idx or not self.cur_has_qr:
+                return None
+            return b"\x89PNG\r\n\x1a\nFAKE_QR"
+
+    adapter = _AsyncRealisticChannel(tmp_path / "data" / "channel_profiles")
+    env = _build_env(tmp_path, adapters=[adapter])
+    cmd_create_user(env["repo"], username="alice", password="pass123")
+    app = env["app"]
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "alice", "password": "pass123"}).status_code == 200
+        start_res = client.post("/api/channels/xianyu/login/start").json()["data"]
+        sid = start_res["session_id"]
+        assert start_res["state"] == "starting"
+        assert start_res["has_qr"] is False
+        assert start_res["qr_version"] == ""
+        assert client.get(f"/api/channels/xianyu/login/qr/{sid}").status_code == 404
+
+        st1 = client.get(f"/api/channels/xianyu/login/status/{sid}").json()["data"]
+        assert st1["state"] == "starting" and st1["has_qr"] is False
+        assert client.get(f"/api/channels/xianyu/login/qr/{sid}").status_code == 404
+
+        adapter.cur_state = "waiting_scan"
+        adapter.cur_has_qr = True
+        adapter.cur_version = "ver_a1"
+        st2 = client.get(f"/api/channels/xianyu/login/status/{sid}").json()["data"]
+        assert st2["state"] == "waiting_scan" and st2["has_qr"] is True and st2["qr_version"] == "ver_a1"
+        img_resp = client.get(f"/api/channels/xianyu/login/qr/{sid}")
+        assert img_resp.status_code == 200 and img_resp.headers["content-type"].startswith("image/png")
+
+        adapter.cur_version = "ver_b2"
+        st3 = client.get(f"/api/channels/xianyu/login/status/{sid}").json()["data"]
+        assert st3["qr_version"] == "ver_b2"
+
+        adapter.cur_state = "expired"
+        adapter.cur_has_qr = False
+        adapter.cur_version = ""
+        st4 = client.get(f"/api/channels/xianyu/login/status/{sid}").json()["data"]
+        assert st4["state"] == "expired" and st4["has_qr"] is False and st4["qr_version"] == ""
+        assert client.get(f"/api/channels/xianyu/login/qr/{sid}").status_code == 404
+
+    env["orders"].shutdown()
+    env["auto_reply"].shutdown()
+    env["im"].shutdown()
+    env["shelf"].shutdown()
+    env["svc"].shutdown()
+
+    static_dir = Path(__file__).resolve().parents[1] / "static"
+    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+    index_html = (static_dir / "index.html").read_text(encoding="utf-8")
+    assert "applyQrSnapshot" in app_js
+    assert "onQrImgError" in app_js
+    assert "'error', 'cancelled'" in app_js
+    assert "if (hasQr && !QR_TERMINAL_STATES.has(state)" in app_js
+    assert "@error=\"onQrImgError\"" in index_html
+    assert "重新获取二维码" in index_html
