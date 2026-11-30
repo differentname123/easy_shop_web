@@ -27,15 +27,21 @@
         global.document.title = '商品详情 - 内部捡漏';
       }
     };
+    let jumpFallbackModalTimer = null;
+    const clearJumpFallbackModal = () => {
+      global.clearTimeout(jumpFallbackModalTimer);
+      jumpFallbackModalTimer = null;
+    };
     const commandModal = ref({ visible: false, text: '', wechatGuide: false });
     const closeCommandModal = () => {
+      clearJumpFallbackModal();
       commandModal.value = { visible: false, text: '', wechatGuide: false };
     };
     const copyCommandFromModal = () => {
       if (!commandModal.value.text) return;
       browser.copyText(
         commandModal.value.text,
-        commandModal.value.wechatGuide ? `口令已复制，请打开${platformName.value} App 领券下单` : `领券口令与链接已复制，可前往${platformName.value}领券下单`,
+        `已复制，打开${platformName.value} App 即可购买`,
       );
     };
     let requestedCode = '';
@@ -736,10 +742,9 @@
       const key = JSON.stringify([payload, snapshot.token]);
       if (pendingConversion && pendingConversion.key === key && session.isCurrent(pendingConversion.session)) return pendingConversion.promise;
       const generation = ++conversionGeneration;
-      browser.startSmartLoading(title || '正在获取内部领券口令与链接...', [
-        `正在向${platformName.value}申请隐藏券与下单链接...`,
-        '正在核对当前券额与到手价...',
-        '生成后可复制口令或直达官方页面...', `最终到手价与优惠请以${platformName.value}结算页为准...`,
+      browser.startSmartLoading(title || `正在前往${platformName.value}...`, [
+        `正在打开${platformName.value}官方页面...`,
+        '请稍候，马上就好...',
       ]);
       const promise = (async () => {
         try {
@@ -789,7 +794,11 @@
       isPromoterMode.value = session.promoterMode();
     };
     const refreshAuthorization = () => {
-      if (!disposed && !global.document.hidden) {
+      if (global.document && global.document.hidden) {
+        clearJumpFallbackModal();
+        return;
+      }
+      if (!disposed) {
         syncPromoterModeFromSession();
         return recheck.refresh();
       }
@@ -806,6 +815,7 @@
     };
     const executeJumpToBuy = info => {
       if (!canUse(info)) return;
+      clearJumpFallbackModal();
       const content = info.command_text || info.promotion_token || info.final_link;
       if (browser.shouldBlockDirectJump && browser.shouldBlockDirectJump(info, '')) {
         if (content) {
@@ -814,16 +824,28 @@
             text: content,
             wechatGuide: true,
           };
-          browser.copyText(content, `口令已复制，请打开${platformName.value} App 领券下单`);
+          browser.copyText(content, `已复制，打开${platformName.value} App 即可购买`);
         } else {
           browser.showToast('暂无有效跳转链接或口令');
         }
         return;
       }
       if (content) {
-        browser.copyText(content, `口令已复制，正在前往${platformName.value}领券...`);
+        browser.copyText(content, `正在打开${platformName.value}...`);
       }
       browser.jumpToLink(info, '', () => canUse(info));
+      if (content) {
+        jumpFallbackModalTimer = global.setTimeout(() => {
+          jumpFallbackModalTimer = null;
+          if (!canUse(info) || (global.document && global.document.hidden)) return;
+          commandModal.value = {
+            visible: true,
+            text: content,
+            wechatGuide: false,
+          };
+          browser.copyText(content, `已复制，打开${platformName.value} App 即可购买`);
+        }, 1800);
+      }
     };
     const executeCopyPromoteLink = (info, successTip) => {
       if (!canUse(info)) return;
@@ -834,13 +856,13 @@
           text: content,
           wechatGuide: false,
         };
-        browser.copyText(content, successTip || `领券口令与链接已复制，可前往${platformName.value}领券下单`);
+        browser.copyText(content, successTip || `已复制，打开${platformName.value} App 即可购买`);
       }
       else browser.showToast('暂无有效口令');
     };
     const handleJumpToBuy = async () => {
       if (!canOperateDetail.value) return;
-      const info = await handleGenerateLink(`正在连接${platformName.value}领券通道...`, '获取购买链接失败，请重试');
+      const info = await handleGenerateLink(`正在前往${platformName.value}...`, '获取购买链接失败，请重试');
       if (disposed || !info) return;
       if (info.need_auth) {
         showAuthorization(info, 'buy');
@@ -850,7 +872,7 @@
     };
     const handleCopyPromoteLink = async () => {
       if (!canOperateDetail.value) return;
-      const info = await handleGenerateLink(`正在获取${platformName.value}领券口令与链接...`);
+      const info = await handleGenerateLink('正在准备复制内容...');
       if (disposed || !info) return;
       if (info.need_auth) {
         showAuthorization(info, 'copy');

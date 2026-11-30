@@ -466,11 +466,6 @@
   padding: 2px 7px;
   border-radius: 6px;
 }
-.deal-tip-card.expired .deal-tip-submit-link {
-  color: #4b5563;
-  background: #f3f4f6;
-  border-color: #d1d5db;
-}
 .deal-expired-bar {
   display: flex;
   align-items: center;
@@ -542,17 +537,6 @@
   gap: 6px;
   margin-left: auto;
   flex-shrink: 0;
-}
-.deal-tip-submit-link {
-  font-size: 11px;
-  font-weight: 600;
-  color: #e02e24;
-  background: #fff1f0;
-  border: 1px solid #ffc9c2;
-  padding: 2px 8px;
-  border-radius: 12px;
-  cursor: pointer;
-  white-space: nowrap;
 }
 .deal-tip-badge {
   display: inline-flex;
@@ -867,4 +851,8 @@
   padding: 4px 12px;
   border-radius: 14px;
   pointer-events: none;
+}
+.detail-bottom-nav .btn-buy-now {
+  font-size: 14px;
+  padding: 11px 12px;
 }

@@ -2665,7 +2665,7 @@ test('detail deal_tip card unifies tip display, 1-click tutorial/copywriting cop
   const cardCommissionSubmitStart = detailHtml.indexOf('<div class="detail-submit-row" v-if="canOperateDetail" @click="goToSubmitDeal">');
   assert.ok(dealBodyStart >= 0 && cardCommissionSubmitStart > dealBodyStart);
   assert.ok(detailHtml.slice(dealBodyStart, cardCommissionSubmitStart).includes('class="deal-tip-footnote"'));
-  assert.ok(detailHtml.slice(cardCommissionSubmitStart).includes('原好价已失效'));
+  assert.ok(detailHtml.slice(cardCommissionSubmitStart).includes('我要爆料'));
   assert.ok(detailCss.includes('.deal-tip-card.expired'));
   assert.ok(detailHtml.includes('dealTip.publish_time'));
   assert.equal(detailHtml.includes('dealTip.updated_at'), false);
@@ -3720,7 +3720,7 @@ test('detail goToSubmitDeal and standalone submit_deal controller + HTML contrac
   const submitHtml = fs.readFileSync(path.join(root, 'static', 'submit_deal.html'), 'utf8');
   assert.ok(indexHtml.includes("window.location.href='/submit_deal'"));
   assert.ok(detailHtml.includes('goToSubmitDeal'));
-  assert.ok(detailHtml.includes('去爆料') && detailHtml.includes('更新报价') && detailHtml.includes('补充低价'));
+  assert.ok(detailHtml.includes('我要爆料') && detailHtml.includes('更新报价'));
   assert.ok(detailHtml.includes('佣金'));
   assert.ok(!detailHtml.includes('补充更低价'));
   assert.ok(submitHtml.includes('onSelectImages'));
@@ -4350,13 +4350,17 @@ test('non-promoter buyer UX lowers cognitive burden, fixes 375px layout overflow
   assert.ok(submitHtml.includes('<span>使用说明与奖励规则</span>'));
 });
 
-test('detail minimal novice-clarity HTML/CSS contracts preserve all deal-submit UX and remove confusing jargon', () => {
+test('detail minimal novice-clarity HTML/CSS contracts preserve all deal-submit UX and remove confusing jargon', async () => {
   const detailHtml = fs.readFileSync(path.join(root, 'static', 'detail.html'), 'utf8');
   const detailCss = fs.readFileSync(path.join(root, 'static', 'css', 'detail.css'), 'utf8');
+  const detailJs = fs.readFileSync(path.join(scripts, 'detail.js'), 'utf8');
 
   assert.ok(detailHtml.includes('<span>我的</span>') && !detailHtml.includes('<span>账户</span>'));
   assert.ok(!detailHtml.includes('👛'));
-  assert.ok(detailHtml.includes('<span>复制去买</span>'));
+  assert.equal(detailHtml.includes('btn-copy-command'), false);
+  assert.equal(detailHtml.includes('deal-tip-submit-link'), false);
+  assert.ok(detailHtml.includes('✍️ 我要爆料 ›'));
+  assert.equal(detailHtml.includes('想买到攻略里的'), false);
   assert.ok(detailHtml.includes('<span>去{{ platformName }}领券买</span>'));
   assert.ok(detailHtml.includes('>复制去领</button>') && detailHtml.includes('去领券 ›'));
   assert.ok(detailHtml.includes('不用手动粘贴搜索'));
@@ -4365,6 +4369,45 @@ test('detail minimal novice-clarity HTML/CSS contracts preserve all deal-submit 
   assert.equal(detailHtml.includes('淘宝网页'), false);
   assert.match(detailCss, /\.deal-aux-title\s*\{[^}]*-webkit-line-clamp:\s*2;/);
   assert.equal(/\.deal-step-item\s*\{[^}]*word-break:\s*all\s*;/.test(detailCss), false);
+  assert.ok(detailJs.includes('正在打开${platformName.value}...'));
+  assert.ok(detailJs.includes('已复制，打开${platformName.value} App 即可购买'));
+  assert.equal(detailJs.includes('领券口令与链接'), false);
+
+  // Single-button buy flow: auto-opens copy modal after 1800ms if jump did not hide page
+  const hStay = harness({ url: 'https://shop.test/detail?item=p1_STAY' });
+  hStay.load('detail');
+  const initStay = hStay.mounted[0]();
+  await hStay.finish(0, { status: 'success', data: { item_code: 'p1_STAY', platform: 'taobao', platform_name: '淘宝', name: 'Test', price: 19.9 } });
+  await initStay;
+  const buyStay = hStay.page.handleJumpToBuy();
+  await flush();
+  await hStay.finish(1, { status: 'success', final_link: 'https://buy.test/tb', promotion_token: '￥STAY￥', command_text: '￥STAY￥' });
+  await buyStay;
+  assert.equal(hStay.page.commandModal.value.visible, false);
+  const fallbackModalTimer = [...hStay.timers.values()].find(t => t.delay === 1800);
+  assert.ok(fallbackModalTimer, 'schedules 1800ms fallback copy modal on jump');
+  fallbackModalTimer.callback();
+  assert.equal(hStay.page.commandModal.value.visible, true);
+  assert.equal(hStay.page.commandModal.value.wechatGuide, false);
+  assert.equal(hStay.page.commandModal.value.text, '￥STAY￥');
+  assert.equal(hStay.copied.at(-1), '￥STAY￥');
+  hStay.page.dispose();
+
+  // If App wakes and hides page before 1800ms, cancel fallback copy modal
+  const hLeft = harness({ url: 'https://shop.test/detail?item=p1_LEFT' });
+  hLeft.load('detail');
+  const initLeft = hLeft.mounted[0]();
+  await hLeft.finish(0, { status: 'success', data: { item_code: 'p1_LEFT', platform: 'taobao', platform_name: '淘宝', name: 'Test', price: 19.9 } });
+  await initLeft;
+  const buyLeft = hLeft.page.handleJumpToBuy();
+  await flush();
+  await hLeft.finish(1, { status: 'success', final_link: 'https://buy.test/tb', promotion_token: '￥LEFT￥', command_text: '￥LEFT￥' });
+  await buyLeft;
+  hLeft.context.document.hidden = true;
+  hLeft.fire('visibilitychange');
+  assert.equal([...hLeft.timers.values()].some(t => t.delay === 1800), false, 'clears fallback modal timer once page hides');
+  assert.equal(hLeft.page.commandModal.value.visible, false);
+  hLeft.page.dispose();
 });
 
 

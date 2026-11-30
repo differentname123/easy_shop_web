@@ -103,10 +103,10 @@
     <div class="detail-submit-row" v-if="!dealTip && canOperateDetail" @click="goToSubmitDeal">
       <span class="detail-submit-hint">
         <span class="detail-submit-tag">爆料奖励</span>
-        <span v-if="Number(goods.commission_amount) > 0">发现更低买法？传图通过后他人下单预计可得 <b>¥{{ formatMoney(goods.commission_amount) }}</b> 佣金/单（平台推广分成，不加价）</span>
-        <span v-else>发现更低买法？传图通过后他人参考下单可得平台佣金奖励（不加价）</span>
+        <span v-if="Number(goods.commission_amount) > 0">发现更低价、新买法或更新报价？传图通过后他人下单预计可得 <b>¥{{ formatMoney(goods.commission_amount) }}</b> 佣金/单（平台推广分成，不加价）</span>
+        <span v-else>发现更低价、新买法或更新报价？传图通过后他人参考下单可得平台佣金奖励（不加价）</span>
       </span>
-      <button type="button" class="detail-submit-pill">✍️ 去爆料 ›</button>
+      <button type="button" class="detail-submit-pill">✍️ 我要爆料 ›</button>
     </div>
   </div>
 
@@ -118,7 +118,6 @@
       </span>
       <div class="deal-tip-header-right">
         <span class="deal-tip-time" v-if="dealTip.publish_time">{{ dealTip.publish_time }}</span>
-        <button type="button" class="deal-tip-submit-link" v-if="canOperateDetail" @click="goToSubmitDeal">✍️ 更新报价 ›</button>
       </div>
     </div>
 
@@ -221,10 +220,10 @@
     <div class="detail-submit-row" v-if="canOperateDetail" @click="goToSubmitDeal">
       <span class="detail-submit-hint">
         <span class="detail-submit-tag">爆料奖励</span>
-        <span v-if="Number(goods.commission_amount) > 0">{{ isExpiredDealTip ? '原好价已失效，知道当前新低价或新买法？传图通过后' : '有更低价格或新买法？采纳后' }}他人下单预计可得 <b>¥{{ formatMoney(goods.commission_amount) }}</b> 佣金/单（平台推广分成，不加价）</span>
-        <span v-else>{{ isExpiredDealTip ? '原好价已失效，知道当前新低价或新买法？传图通过后' : '有更低价格或新买法？采纳后' }}他人参考下单可得平台佣金奖励（不加价）</span>
+        <span v-if="Number(goods.commission_amount) > 0">发现更低价、新买法或更新报价？传图通过后他人下单预计可得 <b>¥{{ formatMoney(goods.commission_amount) }}</b> 佣金/单（平台推广分成，不加价）</span>
+        <span v-else>发现更低价、新买法或更新报价？传图通过后他人参考下单可得平台佣金奖励（不加价）</span>
       </span>
-      <button type="button" class="detail-submit-pill">{{ isExpiredDealTip ? '✍️ 更新报价 ›' : '✍️ 补充低价 ›' }}</button>
+      <button type="button" class="detail-submit-pill">✍️ 我要爆料 ›</button>
     </div>
   </div>
 
@@ -283,13 +282,7 @@
     </div>
 
     <div class="detail-nav-actions">
-      <!-- 复制去买 (口令+短链一体，直接打开商品平台APP或网页) -->
-      <button class="btn-copy-command" @click="handleCopyPromoteLink">
-        <span>📋</span>
-        <span>复制去买</span>
-      </button>
-
-      <!-- 立即领券下单 (按需转链，优先唤起商品平台 APP) -->
+      <!-- 立即领券购买 (自动复制口令并优先唤起商品平台 APP，未跳转时自动弹窗引导复制) -->
       <button class="btn-buy-now" @click="handleJumpToBuy">
         <span>⚡</span>
         <span>去{{ platformName }}领券买</span>
@@ -333,9 +326,6 @@
       </div>
       <div class="sheet-scroll-body" style="padding: 10px 0 18px;">
         <div class="command-preview-box">{{ commandModal.text }}</div>
-        <p v-if="dealTip && !isExpiredDealTip && dealTip.deal_price !== null && dealTip.deal_price !== undefined && Number(dealTip.deal_price) > 0 && Number(dealTip.deal_price) < Number(goods?.price)" style="font-size:12px;color:#9a3412;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:8px 10px;margin:10px 0 0;line-height:1.5;">
-          💡 直接领券为 <b>¥{{ formatMoney(goods.price) }}</b>；想买到攻略里的 <b>¥{{ formatMoney(dealTip.deal_price) }}</b>，下单前请先按详情页步骤领红包/凑单。
-        </p>
         <p v-if="commandModal.wechatGuide" style="font-size:12px;color:#d46b08;background:#fff7e6;border:1px solid #ffd591;border-radius:8px;padding:8px 10px;margin:10px 0 14px;line-height:1.55;">
           微信内无法直接打开{{ platformName }}。点下方按钮复制上方内容后，打开手机 <b>{{ platformName }} App</b>，等 1~2 秒就会自动弹出该商品领券购买（不用手动粘贴搜索）。
         </p>
