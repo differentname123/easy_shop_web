@@ -1556,9 +1556,11 @@ def test_default_dual_templates_and_compliance_pass_through(tmp_path):
             json={"platform": "jd", "product_id": "tpl_item_1", "auto_generate_copy": False},
         ).json()["data"]
         assert draft["template_ids"] == ["buy_options", "direct_fast"]
-        assert "【获取方式】支持直接拍下，由我帮你代下单直发到你的收货地址" in draft["full_description"]
+        assert "【购买方式】支持直接在这里拍下，按你的收货地址安排发出；也可以私聊找我，发你同款参考去看看自己的优惠价。" in draft["full_description"]
+        assert "代下单" not in draft["full_description"]
+        assert "优惠入口" not in draft["full_description"]
         assert "商品在架就是有货，看中直接拍" in draft["full_description"]
-        assert draft["full_description"].index("【获取方式】") < draft["full_description"].index("商品在架就是有货，看中直接拍")
+        assert draft["full_description"].index("【购买方式】") < draft["full_description"].index("商品在架就是有货，看中直接拍")
 
         clean_t, clean_d, replaced = sanitize_content(draft["title"] or "测试商品", draft["full_description"])
         assert clean_d == draft["full_description"]

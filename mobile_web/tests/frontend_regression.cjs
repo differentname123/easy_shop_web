@@ -3714,7 +3714,7 @@ test('detail goToSubmitDeal and standalone submit_deal controller + HTML contrac
   const submitHtml = fs.readFileSync(path.join(root, 'static', 'submit_deal.html'), 'utf8');
   assert.ok(indexHtml.includes("window.location.href='/submit_deal'"));
   assert.ok(detailHtml.includes('goToSubmitDeal'));
-  assert.ok(detailHtml.includes('爆料最新价'));
+  assert.ok(detailHtml.includes('去爆料') && detailHtml.includes('更新报价') && detailHtml.includes('补充低价'));
   assert.ok(detailHtml.includes('佣金'));
   assert.ok(!detailHtml.includes('补充更低价'));
   assert.ok(submitHtml.includes('onSelectImages'));
@@ -3739,7 +3739,7 @@ test('detail goToSubmitDeal and standalone submit_deal controller + HTML contrac
   bTools.openCommissionHelp();
   assert.equal(bTools.isCommissionHelpOpen.value, true);
   assert.ok(Array.isArray(bTools.commissionFaqSections) && bTools.commissionFaqSections.length >= 3);
-  assert.ok(bTools.commissionFaqSections.some(sec => sec.items.some(item => item.includes('人工再次审查'))));
+  assert.ok(bTools.commissionFaqSections.some(sec => sec.items.some(item => item.includes('人工核验'))));
   bTools.closeCommissionHelp();
   assert.equal(bTools.isCommissionHelpOpen.value, false);
   assert.ok(submitHtml.includes('必填，1~3 张'));
@@ -4073,8 +4073,8 @@ test('E2E audit fixes: safe return redirect, detail error layout, PDD sign-only 
 
   for (const htmlName of ['index.html', 'detail.html', 'favorites.html', 'submit_deal.html', 'group_help.html']) {
     const content = fs.readFileSync(path.join(root, 'static', htmlName), 'utf8');
-    assert.ok(content.includes('?v=ux-20261130-2'), `${htmlName} bumped asset version`);
-    assert.ok(!content.includes('?v=ux-20261130-1'), `${htmlName} has no stale asset version`);
+    assert.ok(content.includes('?v=ux-20261130-3'), `${htmlName} bumped asset version`);
+    assert.ok(!content.includes('?v=ux-20261130-2'), `${htmlName} has no stale asset version`);
   }
 });
 
@@ -4228,7 +4228,7 @@ test('promoter_mode opt-in gates card commissions, channel authorization prompts
   const submitHtml = fs.readFileSync(path.join(root, 'static', 'submit_deal.html'), 'utf8');
 
   // 1. 缩略图佣金、收益统计、推广订单、渠道备案卡片均仅在主动开启推手模式后渲染
-  assert.ok(indexHtml.includes('class="promoter-mode-card" v-if="isLoggedIn"'));
+  assert.ok(indexHtml.includes('class="promoter-mode-card" :class="{ \'is-active\': isPromoterMode }" v-if="isLoggedIn"'));
   assert.ok(indexHtml.includes('<template v-if="isLoggedIn && isPromoterMode">'));
   assert.equal((indexHtml.match(/v-if="isLoggedIn && isPromoterMode && Number\(item\.commission_amount\) > 0" class="card-commission-pill"/g) || []).length, 2);
   assert.ok(detailHtml.includes('class="commission-pill-detail" v-if="isLoggedIn && isPromoterMode && Number(goods.commission_amount) > 0"'));
@@ -4303,6 +4303,45 @@ test('promoter_mode opt-in gates card commissions, channel authorization prompts
   hDet.fire('pageshow', {});
   assert.equal(hDet.page.isPromoterMode.value, true);
   hDet.page.dispose();
+});
+
+test('non-promoter buyer UX lowers cognitive burden, fixes 375px layout overflow guards, and removes suspicious jargon', () => {
+  const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
+  const detailHtml = fs.readFileSync(path.join(root, 'static', 'detail.html'), 'utf8');
+  const submitHtml = fs.readFileSync(path.join(root, 'static', 'submit_deal.html'), 'utf8');
+  const styleCss = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
+  const detailCss = fs.readFileSync(path.join(root, 'static', 'css', 'detail.css'), 'utf8');
+
+  // 1. 买家界面清除“实名/话术/转专属口令/推广短链/立即开通”等制造风险焦虑的措辞
+  assert.equal(submitHtml.includes('已实名锁定主商品'), false);
+  assert.ok(submitHtml.includes('已锁定当前商品'));
+  assert.equal(detailHtml.includes('复制话术'), false);
+  assert.ok(detailHtml.includes('复制原文'));
+  assert.equal(indexHtml.includes('转专属口令'), false);
+  assert.equal(indexHtml.includes('推广短链'), false);
+  assert.equal(indexHtml.includes('立即开通并登录'), false);
+  assert.ok(indexHtml.includes('立即注册并登录'));
+
+  // 2. 非推手买家不看到 UID / 邀请码徽章及“公共领券通道”割裂提示，且注册邀请码仅在有需要时展示
+  assert.ok(indexHtml.includes('<div class="badges-wrap" v-if="isPromoterMode">'));
+  assert.ok(indexHtml.includes('<span v-else class="universal-attr-tag public">✓ 直连官方平台</span>'));
+  assert.ok(indexHtml.includes('v-if="isRegisterMode && (formInviteCode || showInviteField)"'));
+
+  // 3. 详情页明确解释直接领券价与攻略实付价的差额，弹窗同步提醒且保留“不加价”声明与爆料佣金激励
+  assert.ok(detailHtml.includes('deal-price-explain'));
+  assert.ok(detailHtml.includes('平台推广分成，不加价'));
+
+  // 4. 375px 移动端防重叠与防裁切布局守卫
+  assert.match(styleCss, /\.goods-footer\s*\{[^}]*flex-wrap:\s*wrap;/);
+  assert.match(styleCss, /\.goods-price-box\s*\{[^}]*min-width:\s*max-content;/);
+  assert.match(styleCss, /\.detail-nav-actions\s*\{[^}]*min-width:\s*0;/);
+  assert.match(detailCss, /\.deal-tip-badge\s*\{[^}]*white-space:\s*nowrap;/);
+
+  // 5. 使用说明弹窗标题与底部声明按推手模式分流，非推手买手零风险表述一致
+  const modalTernary = "isPromoterMode ? '佣金结算与常见问题' : '使用说明与奖励规则'";
+  assert.ok(indexHtml.includes(modalTernary) && detailHtml.includes(modalTernary));
+  assert.ok(indexHtml.includes('平台不加价也不扣费') && detailHtml.includes('平台不加价也不扣费'));
+  assert.ok(submitHtml.includes('<span>使用说明与奖励规则</span>'));
 });
 
 

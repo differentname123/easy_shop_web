@@ -13,9 +13,9 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261130-2">
-  <link rel="stylesheet" href="/static/css/detail.css?v=ux-20261130-2">
-  <script src="/static/js/vue.global.prod.js?v=ux-20261130-2"></script>
+  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261130-3">
+  <link rel="stylesheet" href="/static/css/detail.css?v=ux-20261130-3">
+  <script src="/static/js/vue.global.prod.js?v=ux-20261130-3"></script>
   <style>
     .submit-deal-page { padding-top: calc(48px + var(--safe-top)); padding-bottom: 36px; min-height: 100vh; background: var(--bg-page); max-width: 540px; margin: 0 auto; }
     .submit-anchor-card { display: flex; gap: 10px; align-items: center; }
@@ -127,7 +127,7 @@
                 <span>当前参考价</span>
                 <span class="submit-anchor-ref-num">¥{{ formatMoney(goods.price) }}</span>
                 <span class="submit-commission-pill" v-if="Number(goods.commission_amount) > 0" role="button" tabindex="0" style="cursor:pointer" @click="openCommissionHelp">佣金 ¥{{ formatMoney(goods.commission_amount) }} ?</span>
-                <span class="submit-lock-tag">已实名锁定主商品</span>
+                <span class="submit-lock-tag">已锁定当前商品</span>
               </div>
             </div>
           </div>
@@ -330,7 +330,7 @@
   <div class="modal-backdrop" v-if="isCommissionHelpOpen" @click.self="closeCommissionHelp">
     <div class="sheet-dialog">
       <div class="sheet-header">
-        <span>佣金结算与常见问题</span>
+        <span>使用说明与奖励规则</span>
         <button type="button" class="sheet-close" aria-label="关闭" @click="closeCommissionHelp">×</button>
       </div>
       <div class="sheet-scroll-body">
@@ -340,7 +340,7 @@
             <li v-for="(item, iIdx) in sec.items" :key="iIdx">{{ item }}</li>
           </ul>
         </div>
-        <p class="faq-footnote">商品展示佣金仅供参考，订单佣金与最终金额以平台结算为准；平台已结算佣金不代表可提现余额，本页面不提供提现或资金账本。</p>
+        <p class="faq-footnote">说明：爆料奖励来源于电商平台正常推广分成，商品不额外加价；参考金额以电商平台最终核定为准，本页面不提供提现或资金账本。</p>
       </div>
       <div class="pop-action-btns" style="margin-top:10px;flex-shrink:0;">
         <button type="button" class="btn-primary-block" @click="closeCommissionHelp">我知道了</button>
@@ -351,10 +351,10 @@
   <div class="toast-box" v-if="toastMessage">{{ toastMessage }}</div>
 </div>
 
-<script src="/static/js/api.js?v=ux-20261130-2"></script>
-<script src="/static/js/session.js?v=ux-20261130-2"></script>
-<script src="/static/js/format.js?v=ux-20261130-2"></script>
-<script src="/static/js/browser.js?v=ux-20261130-2"></script>
-<script src="/static/js/submit_deal.js?v=ux-20261130-2"></script>
+<script src="/static/js/api.js?v=ux-20261130-3"></script>
+<script src="/static/js/session.js?v=ux-20261130-3"></script>
+<script src="/static/js/format.js?v=ux-20261130-3"></script>
+<script src="/static/js/browser.js?v=ux-20261130-3"></script>
+<script src="/static/js/submit_deal.js?v=ux-20261130-3"></script>
 </body>
 </html>

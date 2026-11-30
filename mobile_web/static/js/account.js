@@ -11,7 +11,7 @@
     const isLoggedIn = ref(false), uid = ref(''), userProfile = ref(emptyProfile());
     const isPromoterMode = ref(session.promoterMode ? session.promoterMode() : false);
     const isTogglingPromoterMode = ref(false);
-    const isRegisterMode = ref(false), formPhone = ref(''), formPassword = ref(''), formNickname = ref(''), formInviteCode = ref('');
+    const isRegisterMode = ref(false), showInviteField = ref(false), formPhone = ref(''), formPassword = ref(''), formNickname = ref(''), formInviteCode = ref('');
     const isSubmittingAuth = ref(false), isAuthModalOpen = ref(false), currentAuthInfo = ref(null), isCheckingAuth = ref(false);
     const orderPlatform = ref('pdd'), orderDays = ref(7), isSyncingOrders = ref(false), userOrdersData = ref(emptyOrders());
     const orderMessage = ref('');
@@ -71,7 +71,7 @@
       if (notify || wasLoggedIn) {
         clearUniversalConvert();
         formPassword.value = ''; formNickname.value = ''; formInviteCode.value = '';
-        isRegisterMode.value = false;
+        isRegisterMode.value = false; showInviteField.value = false;
       }
       if (notify && !disposed) showToast('已安全退出登录');
     };
@@ -267,7 +267,7 @@
     const handleUniversalConvert = async () => {
       if (disposed || universalLoading.value) return;
       const text = (universalInput.value || '').trim();
-      if (!text) return showToast('请先粘贴商品链接、推广短链或口令文案');
+      if (!text) return showToast('请先粘贴商品链接或分享口令文案');
       if (typeof shop.extractInternalShareRoute === 'function') {
         const internalRoute = shop.extractInternalShareRoute(text, global.location ? global.location.origin : '');
         if (internalRoute) {
@@ -297,9 +297,9 @@
           } else if (data.resolution_kind === 'degraded_product') {
             showToast('已生成下单通道，商品卡片因上游限流暂未返回，可稍后重试详情');
           } else if (data.resolution_kind === 'coupon_or_venue') {
-            showToast('已识别为领券/会场链接并生成专属通道');
+            showToast('已为您找到官方领券或活动会场入口');
           } else {
-            showToast('转链与商品解析成功！');
+            showToast('已查到优惠与官方下单入口！');
           }
         } else if (response.status === 401) {
           invalidSession();
@@ -359,7 +359,7 @@
     };
     return {
       isLoggedIn, uid, userProfile, isPromoterMode, isTogglingPromoterMode, togglePromoterMode, syncPromoterModeFromSession,
-      isRegisterMode, formPhone, formPassword, formNickname, formInviteCode,
+      isRegisterMode, showInviteField, formPhone, formPassword, formNickname, formInviteCode,
       isSubmittingAuth, handleRegisterOrLogin, handleLogout, fetchUserInfo, shareSiteInvite,
       isAuthModalOpen, currentAuthInfo, isCheckingAuth, handleCheckAndGetAuth, handleRecheckAuth, closeAccountAuth, openAccountAuth,
       refreshAuthorization: recheck.refresh, resumePendingAuthorization, supportsPlatform, requiresAuthorization,

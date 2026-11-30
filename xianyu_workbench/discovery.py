@@ -27,6 +27,7 @@ import sys
 import time
 import unicodedata
 from collections import defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
@@ -97,7 +98,10 @@ DEAL_SCAN_HOURS_WINDOW = 48
 MAX_CATEGORIES_PER_ROUND = 10
 MAX_XIANYU_SEARCH_ITEMS = 30
 MAX_DETAIL_CHECKS_PER_CATEGORY = 2
-MAX_LIVE_H5_DETAILS_PER_ROUND = 18
+MAX_LIVE_H5_DETAILS_PER_ROUND = 16
+H5_MIN_INTERVAL_PER_LIVE_ITEM_SEC = 65.0
+DEFAULT_STEP1_MAX_WORKERS = 5
+DEFAULT_STEP3_MAX_WORKERS = 4
 MIN_CANDIDATE_COMMISSION_AMOUNT = 1.0
 MIN_CANDIDATE_ACTIVITY_PRICE = 5.0
 XIANYU_DETAIL_CACHE_DAYS = 7
@@ -1215,7 +1219,6 @@ def _prepare_coarse_items_for_llm(
             "display_price": x.get("price"),
             "want_cnt": x.get("want_cnt"),
             "is_free_shipping": x.get("is_free_shipping"),
-            "seller_nick": x.get("seller_nick"),
             "area": x.get("area"),
         })
     return coarse_items_for_llm, raw_card_map, valid_coarse_ids
@@ -1707,7 +1710,46 @@ def _save_xianyu_item_details(
 # ==============================================================================
 # 单商品完整闭环执行（步骤1资格与关键字 -> 搜索 -> 步骤2初筛 -> 前2详情 -> 步骤3终审）
 # ==============================================================================
-def compare_candidate_with_xianyu(
+def _prepare_candidate_step1(candidate: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """执行候选商品第 1 步资格审查与搜索词生成；若不具备资格或网关失败则返回提前终止记录。"""
+    cand = dict(candidate)
+    if str(cand.get("search_keyword") or "").strip():
+        return cand, None
+
+    is_elig, main_kw, backup_kw, elig_reason, step1_meta = evaluate_candidate_eligibility_and_keywords(cand)
+    cand["search_keyword"] = main_kw
+    cand["backup_search_keyword"] = backup_kw
+    cand["selection_reason"] = elig_reason
+    cand["llm_keyword_output"] = step1_meta
+    if is_elig:
+        return cand, None
+
+    step1_llm_failed = bool(step1_meta.get("llm_failed"))
+    early_record = _build_final_record(
+        candidate=cand,
+        used_keyword="",
+        search_res={"ok": True},
+        coarse_items_for_llm=[],
+        step2_comparable_ids=[],
+        step2_llm_meta={},
+        xianyu_items_for_llm=[],
+        llm_data={
+            "has_comparable_item": False,
+            "comparable_item_ids": [],
+            "best_xianyu_item_id": "",
+            "llm_winner": "llm_error" if step1_llm_failed else "ineligible",
+            "llm_reason": elig_reason if step1_llm_failed else f"[不具备比价资格] {elig_reason}",
+        },
+        llm_call_meta={},
+        browser_aborted=False,
+        debug_browser=False,
+        ineligible=not step1_llm_failed,
+        llm_aborted=step1_llm_failed,
+    )
+    return cand, early_record
+
+
+def _collect_xianyu_evidence_for_candidate(
     candidate: Dict[str, Any],
     search_user_data_dir: str = SEARCH_USER_DATA_DIR,
     guest_user_data_dir: str = GUEST_USER_DATA_DIR,
@@ -1718,42 +1760,17 @@ def compare_candidate_with_xianyu(
     detail_cache_days: int = XIANYU_DETAIL_CACHE_DAYS,
     browser_pool: Optional[XianyuRoundBrowserPool] = None,
     screenshot_dir: Optional[str] = DEFAULT_SCREENSHOT_DIR,
-) -> Dict[str, Any]:
-    """对单个候选商品一次性串行跑完：资格审查与搜词 -> 闲鱼搜索 -> 同款初筛 -> 前2款详情补齐 -> 大模型终审比价。"""
-    cand = dict(candidate)
+    prepared_step1: Optional[Tuple[Dict[str, Any], Optional[Dict[str, Any]]]] = None,
+    before_live_h5: Optional[Callable[[int], None]] = None,
+    after_live_h5: Optional[Callable[[int], None]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """执行第 1~2 步及详情采集；直接终止返回 `(record, None)`，待第 3 步终审则返回 `(None, step3_ctx)`。"""
+    cand, early_rec = prepared_step1 if prepared_step1 is not None else _prepare_candidate_step1(candidate)
+    if early_rec is not None:
+        early_rec["xianyu_audit_trail"]["browser_mode"] = "headless" if not debug_browser else "headed"
+        return early_rec, None
+
     cat_name = str(cand.get("category_name") or "").strip()
-
-    # 第 1 次大模型调用：若尚未提取搜索关键字，先审查该商品是否有资格进行比价并生成关键字
-    if not str(cand.get("search_keyword") or "").strip():
-        is_elig, main_kw, backup_kw, elig_reason, step1_meta = evaluate_candidate_eligibility_and_keywords(cand)
-        cand["search_keyword"] = main_kw
-        cand["backup_search_keyword"] = backup_kw
-        cand["selection_reason"] = elig_reason
-        cand["llm_keyword_output"] = step1_meta
-        if not is_elig:
-            step1_llm_failed = bool(step1_meta.get("llm_failed"))
-            return _build_final_record(
-                candidate=cand,
-                used_keyword="",
-                search_res={"ok": True},
-                coarse_items_for_llm=[],
-                step2_comparable_ids=[],
-                step2_llm_meta={},
-                xianyu_items_for_llm=[],
-                llm_data={
-                    "has_comparable_item": False,
-                    "comparable_item_ids": [],
-                    "best_xianyu_item_id": "",
-                    "llm_winner": "llm_error" if step1_llm_failed else "ineligible",
-                    "llm_reason": elig_reason if step1_llm_failed else f"[不具备比价资格] {elig_reason}",
-                },
-                llm_call_meta={},
-                browser_aborted=False,
-                debug_browser=debug_browser,
-                ineligible=not step1_llm_failed,
-                llm_aborted=step1_llm_failed,
-            )
-
     kw = str(cand["search_keyword"]).strip()
     backup_kw = str(cand.get("backup_search_keyword") or "").strip()
 
@@ -1779,6 +1796,8 @@ def compare_candidate_with_xianyu(
     if cand.get("deal_highlight_text"):
         my_candidate_for_llm["card_highlight"] = cand["deal_highlight_text"]
 
+    # Step 2 仅按标题与品牌做同款初筛，不参与单价算式核算，剔除 pre_cleaned_reference 减少干扰与上下文体积
+    my_candidate_for_step2 = {k: v for k, v in my_candidate_for_llm.items() if k != "pre_cleaned_reference"}
     pool_kw = {"browser_pool": browser_pool} if browser_pool is not None else {}
 
     def _run_search(target_kw: str, label: str) -> Dict[str, Any]:
@@ -1821,7 +1840,7 @@ def compare_candidate_with_xianyu(
     )
     search_res = _run_search(kw, "闲鱼小号搜索")
     if not search_res.get("ok"):
-        return _build_search_aborted_record(kw, search_res)
+        return _build_search_aborted_record(kw, search_res), None
 
     raw_items = search_res.get("items") or []
     used_backup = False
@@ -1832,7 +1851,7 @@ def compare_candidate_with_xianyu(
         logger.info(f"🔄 [步骤2/搜索词扩召回] 分类=【{cat_name}】 | 主词【{kw}】仅返回 {len(raw_items)} 条，切换备用词【{backup_kw}】重搜...")
         retry_res = _run_search(backup_kw, "备用词搜索")
         if not retry_res.get("ok"):
-            return _build_search_aborted_record(backup_kw, retry_res)
+            return _build_search_aborted_record(backup_kw, retry_res), None
         if len(retry_res.get("items") or []) > len(raw_items):
             search_res, raw_items, kw = retry_res, retry_res.get("items") or [], backup_kw
 
@@ -1851,25 +1870,25 @@ def compare_candidate_with_xianyu(
             fallback_error="闲鱼搜索正常返回 0 条商品",
             browser_aborted=False,
             debug_browser=debug_browser,
-        )
+        ), None
 
     # 第 2 次大模型调用：从概览选出真正可比的同款商品 ID
     coarse_items_for_llm, raw_card_map, valid_coarse_ids = _prepare_coarse_items_for_llm(raw_items)
     step2_comp_ids, step2_llm_meta, step2_reason = _filter_comparable_xianyu_items_by_llm(
-        my_candidate_for_llm, coarse_items_for_llm, valid_coarse_ids
+        my_candidate_for_step2, coarse_items_for_llm, valid_coarse_ids
     )
 
     if not step2_comp_ids and not step2_llm_meta.get("llm_failed") and not used_backup and backup_kw and backup_kw != kw:
         logger.info(f"🔄 [步骤2/初筛0同款触发备用词重搜] 分类=【{cat_name}】 | 主词【{kw}】初筛同款为0，切换备用词【{backup_kw}】重搜...")
         retry_res = _run_search(backup_kw, "初筛后备用词搜索")
         if not retry_res.get("ok"):
-            return _build_search_aborted_record(backup_kw, retry_res)
+            return _build_search_aborted_record(backup_kw, retry_res), None
         retry_items = retry_res.get("items") or []
         if retry_items:
             search_res, raw_items, kw = retry_res, retry_items, backup_kw
             coarse_items_for_llm, raw_card_map, valid_coarse_ids = _prepare_coarse_items_for_llm(raw_items)
             step2_comp_ids, step2_llm_meta, step2_reason = _filter_comparable_xianyu_items_by_llm(
-                my_candidate_for_llm, coarse_items_for_llm, valid_coarse_ids
+                my_candidate_for_step2, coarse_items_for_llm, valid_coarse_ids
             )
 
     if not step2_comp_ids:
@@ -1894,7 +1913,7 @@ def compare_candidate_with_xianyu(
             browser_aborted=False,
             debug_browser=debug_browser,
             llm_aborted=step2_llm_failed,
-        )
+        ), None
 
     # 仅保留前 max_detail_checks（默认前 2 个）可比商品补充详情：7天内库里有详情直接复用，缺失才拉取
     ids_to_fetch = step2_comp_ids[:max_detail_checks] if max_detail_checks > 0 else step2_comp_ids
@@ -1930,6 +1949,8 @@ def compare_candidate_with_xianyu(
                 f"📦 [步骤3/无痕H5免登录拉取详情] 分类=【{cat_name}】 | AI初筛同款={len(step2_comp_ids)}款 -> "
                 f"仅保留前 {len(ids_to_fetch)} 款拉取详情..."
             )
+        if callable(before_live_h5):
+            before_live_h5(len(missing_ids))
         det_kwargs: Dict[str, Any] = {
             "item_ids": missing_ids,
             "user_data_dir": guest_user_data_dir,
@@ -1941,6 +1962,8 @@ def compare_candidate_with_xianyu(
         batch_det_res = get_xianyu_item_details_batch(**det_kwargs)
         live_details_map = batch_det_res.get("details_by_id") or {}
         detail_live_fetched_count = sum(1 for v in live_details_map.values() if isinstance(v, dict) and v.get("ok"))
+        if callable(after_live_h5):
+            after_live_h5(max(detail_live_fetched_count, len(live_details_map) or len(missing_ids)))
         if detail_live_fetched_count > 0:
             _save_xianyu_item_details(items_col, live_details_map)
 
@@ -2044,14 +2067,37 @@ def compare_candidate_with_xianyu(
             detail_live_fetched_count=detail_live_fetched_count,
             browser_aborted=is_session_abort,
             debug_browser=debug_browser,
-        )
+        ), None
 
-    # 第 3 次大模型调用：结合完整详情校准双方真实规格，直接以大模型最终给出的比例与胜负为准
+    return None, {
+        "cand": cand,
+        "cat_name": cat_name,
+        "kw": kw,
+        "search_res": search_res,
+        "coarse_items_for_llm": coarse_items_for_llm,
+        "step2_comp_ids": step2_comp_ids,
+        "step2_llm_meta": step2_llm_meta,
+        "my_candidate_for_llm": my_candidate_for_llm,
+        "detailed_items_for_llm": detailed_items_for_llm,
+        "valid_detailed_ids": valid_detailed_ids,
+        "batch_det_res": batch_det_res,
+        "detail_failed_count": detail_failed_count,
+        "detail_cache_hit_count": detail_cache_hit_count,
+        "detail_live_fetched_count": detail_live_fetched_count,
+        "debug_browser": debug_browser,
+        "details_by_id": details_by_id,
+    }
+
+
+def _finalize_step3_comparison(step3_ctx: Dict[str, Any]) -> Dict[str, Any]:
+    """【大模型第 3 次调用】：结合完整详情校准双方真实规格，生成最终性价比比较与入库记录。"""
     prompt_template = read_file_to_str(COMPARISON_PROMPT_PATH)
+    cat_name = step3_ctx["cat_name"]
+    valid_detailed_ids = step3_ctx["valid_detailed_ids"]
     comparison_payload = {
         "current_date": datetime.datetime.now(_CN_TZ).strftime("%Y-%m-%d"),
-        "my_candidate_product": my_candidate_for_llm,
-        "xianyu_detailed_items": detailed_items_for_llm,
+        "my_candidate_product": step3_ctx["my_candidate_for_llm"],
+        "xianyu_detailed_items": step3_ctx["detailed_items_for_llm"],
     }
     base_prompt = (
         f"{prompt_template}\n"
@@ -2073,25 +2119,59 @@ def compare_candidate_with_xianyu(
         )
 
     return _build_final_record(
-        candidate=cand,
-        used_keyword=kw,
-        search_res=search_res,
-        coarse_items_for_llm=coarse_items_for_llm,
-        step2_comparable_ids=step2_comp_ids,
-        step2_llm_meta=step2_llm_meta,
-        xianyu_items_for_llm=detailed_items_for_llm,
+        candidate=step3_ctx["cand"],
+        used_keyword=step3_ctx["kw"],
+        search_res=step3_ctx["search_res"],
+        coarse_items_for_llm=step3_ctx["coarse_items_for_llm"],
+        step2_comparable_ids=step3_ctx["step2_comp_ids"],
+        step2_llm_meta=step3_ctx["step2_llm_meta"],
+        xianyu_items_for_llm=step3_ctx["detailed_items_for_llm"],
         llm_data=validated_llm_data,
         llm_call_meta=llm_call_meta,
         fallback_error="" if ok else last_error_msg,
-        batch_det_res=batch_det_res,
-        detail_failed_count=detail_failed_count,
-        detail_cache_hit_count=detail_cache_hit_count,
-        detail_live_fetched_count=detail_live_fetched_count,
+        batch_det_res=step3_ctx["batch_det_res"],
+        detail_failed_count=step3_ctx["detail_failed_count"],
+        detail_cache_hit_count=step3_ctx["detail_cache_hit_count"],
+        detail_live_fetched_count=step3_ctx["detail_live_fetched_count"],
         browser_aborted=False,
-        debug_browser=debug_browser,
+        debug_browser=step3_ctx["debug_browser"],
         llm_aborted=not ok,
-        details_by_id=details_by_id,
+        details_by_id=step3_ctx["details_by_id"],
     )
+
+
+def compare_candidate_with_xianyu(
+    candidate: Dict[str, Any],
+    search_user_data_dir: str = SEARCH_USER_DATA_DIR,
+    guest_user_data_dir: str = GUEST_USER_DATA_DIR,
+    max_search_items: int = MAX_XIANYU_SEARCH_ITEMS,
+    max_detail_checks: int = MAX_DETAIL_CHECKS_PER_CATEGORY,
+    debug_browser: bool = False,
+    items_col: Optional[Any] = None,
+    detail_cache_days: int = XIANYU_DETAIL_CACHE_DAYS,
+    browser_pool: Optional[XianyuRoundBrowserPool] = None,
+    screenshot_dir: Optional[str] = DEFAULT_SCREENSHOT_DIR,
+) -> Dict[str, Any]:
+    """对单个候选商品跑完：资格审查与搜词 -> 闲鱼搜索 -> 同款初筛 -> 前2款详情补齐 -> 大模型终审比价。"""
+    early_rec, step3_ctx = _collect_xianyu_evidence_for_candidate(
+        candidate=candidate,
+        search_user_data_dir=search_user_data_dir,
+        guest_user_data_dir=guest_user_data_dir,
+        max_search_items=max_search_items,
+        max_detail_checks=max_detail_checks,
+        debug_browser=debug_browser,
+        items_col=items_col,
+        detail_cache_days=detail_cache_days,
+        browser_pool=browser_pool,
+        screenshot_dir=screenshot_dir,
+    )
+    if early_rec is not None:
+        return early_rec
+    assert step3_ctx is not None
+    return _finalize_step3_comparison(step3_ctx)
+
+
+_DEFAULT_COMPARE_CANDIDATE_WITH_XIANYU = compare_candidate_with_xianyu
 
 
 def _build_final_record(
@@ -2624,6 +2704,9 @@ def run_discovery_cycle(
     max_consecutive_browser_fails: int = MAX_CONSECUTIVE_BROWSER_FAILS,
     max_live_h5_details: Optional[int] = None,
     screenshot_dir: Optional[str] = DEFAULT_SCREENSHOT_DIR,
+    h5_pacing_sec: float = H5_MIN_INTERVAL_PER_LIVE_ITEM_SEC,
+    step1_max_workers: int = DEFAULT_STEP1_MAX_WORKERS,
+    step3_max_workers: int = DEFAULT_STEP3_MAX_WORKERS,
 ) -> List[Dict[str, Any]]:
     global _LAST_CYCLE_ABORTED_BY_RISK
     _LAST_CYCLE_ABORTED_BY_RISK = False
@@ -2640,6 +2723,9 @@ def run_discovery_cycle(
         if max_live_h5_details is None
         else int(max_live_h5_details)
     )
+    eff_h5_pacing_sec = max(0.0, float(h5_pacing_sec or 0.0))
+    eff_step1_workers = max(1, int(step1_max_workers or 1))
+    eff_step3_workers = max(1, int(step3_max_workers or 1))
     detail_cap_desc = f"前{max_detail_checks}款" if max_detail_checks > 0 else "全部"
     browser_mode_desc = "无头静默(headless)" if not debug_browser else "有头窗口(headed)"
     enabled_desc_parts = []
@@ -2653,7 +2739,7 @@ def run_discovery_cycle(
         f"\n{'=' * 96}\n"
         f"🚀 [闲鱼高性价比商品探测与比价任务/启动] 批次={batch_id} | 启用商品源=[{enabled_desc}] (1:1交替) | "
         f"单源类别上限={max_categories if max_categories > 0 else '全部'} | "
-        f"执行模式=(单商品全流程串行闭环, 补充详情上限={detail_cap_desc}, 详情缓存={detail_cache_days}天) | "
+        f"执行模式=(单线程浏览器+Step1/Step3并发[{eff_step1_workers}/{eff_step3_workers}], 补充详情上限={detail_cap_desc}, 详情缓存={detail_cache_days}天) | "
         f"浏览器模式={browser_mode_desc} | 搜索小号=<{search_user_data_dir}> | 详情模式=纯内存无痕H5\n"
         f"{'=' * 96}"
     )
@@ -2691,103 +2777,251 @@ def run_discovery_cycle(
             return []
 
         total_candidates = len(candidates)
-        records: List[Dict[str, Any]] = []
+        use_pipeline = compare_candidate_with_xianyu is _DEFAULT_COMPARE_CANDIDATE_WITH_XIANYU
+
+        prepared_step1_map: Dict[int, Tuple[Dict[str, Any], Optional[Dict[str, Any]]]] = {}
+        if use_pipeline and eff_step1_workers > 1:
+            need_step1 = [
+                (idx, cand)
+                for idx, cand in enumerate(candidates, 1)
+                if not str(cand.get("search_keyword") or "").strip()
+            ]
+            if len(need_step1) > 1:
+                workers_1 = min(eff_step1_workers, len(need_step1))
+                logger.info(
+                    f"⚡ [步骤1/并发预审] 正在以 {workers_1} 并发对 {len(need_step1)} 个候选执行独立单品资格与搜索词提取..."
+                )
+                with ThreadPoolExecutor(max_workers=workers_1) as step1_pool:
+                    futs_1 = {
+                        idx: step1_pool.submit(_prepare_candidate_step1, dict(cand))
+                        for idx, cand in need_step1
+                    }
+                    for idx, fut in futs_1.items():
+                        prepared_step1_map[idx] = fut.result()
+
+        records_by_idx: Dict[int, Dict[str, Any]] = {}
+        pending_step3: Dict[int, Future] = {}
         consecutive_fails = 0
         round_live_h5_fetched = 0
+        last_live_h5_done_ts = 0.0
+        last_live_h5_count = 0
+
+        def _before_live_h5(_need_count: int) -> None:
+            if eff_h5_pacing_sec > 0 and last_live_h5_done_ts > 0.0 and last_live_h5_count > 0:
+                earliest_next = last_live_h5_done_ts + last_live_h5_count * eff_h5_pacing_sec
+                wait_sec = earliest_next - time.monotonic()
+                if wait_sec > 0:
+                    logger.info(
+                        f"⏳ [H5防风控节流] 上轮已实时拉取 {last_live_h5_count} 款，"
+                        f"平滑等待 {wait_sec:.1f}s（控制 <= {60.0 / eff_h5_pacing_sec:.2f} 次/分钟）..."
+                    )
+                    time.sleep(wait_sec)
+
+        def _after_live_h5(done_count: int) -> None:
+            nonlocal last_live_h5_done_ts, last_live_h5_count
+            last_live_h5_done_ts = time.monotonic()
+            last_live_h5_count = max(1, int(done_count))
+
+        def _finalize_and_persist_record(idx: int, rec: Dict[str, Any]) -> Tuple[bool, bool, bool]:
+            rec["batch_id"] = batch_id
+            rec_src_type = _normalize_source_type(rec.get("source_type"))
+            rec["source_type"] = rec_src_type
+            records_by_idx[idx] = rec
+
+            audit = rec.get("xianyu_audit_trail") or {}
+            src_lbl = _source_label(rec_src_type)
+            is_hard_stop = bool(audit.get("is_risk_blocked") or audit.get("is_account_offline"))
+            if audit.get("browser_aborted"):
+                logger.warning(
+                    f"⚠️ [跳过入库][{src_lbl}] 分类=【{rec['category_name']}】 | 商品=[{rec['platform'].upper()}:{rec['product_id']}] "
+                    f"因闲鱼浏览器检索异常中断，暂不写入比价记录库，保留后续轮次重试机会"
+                )
+                logger.info(_format_single_comparison_card(idx, total_candidates, rec))
+                return True, False, is_hard_stop
+            if audit.get("llm_aborted"):
+                logger.warning(
+                    f"⚠️ [跳过入库][{src_lbl}] 分类=【{rec['category_name']}】 | 商品=[{rec['platform'].upper()}:{rec['product_id']}] "
+                    f"因大模型网关调用或输出校验异常，暂不写入比价记录库，保留后续轮次重试机会"
+                )
+                logger.info(_format_single_comparison_card(idx, total_candidates, rec))
+                return False, True, is_hard_stop
+
+            eval_col.update_one(
+                {"platform": rec["platform"], "product_id": rec["product_id"], "source_type": rec_src_type},
+                {"$set": rec},
+                upsert=True,
+            )
+            logger.info(_format_single_comparison_card(idx, total_candidates, rec))
+            return False, False, is_hard_stop
+
+        def _apply_record_and_check_abort(idx: int, rec: Dict[str, Any]) -> bool:
+            """汇总完成记录的 H5 计数、落库日志与熔断状态；若需立即中断本轮返回 True。"""
+            global _LAST_CYCLE_ABORTED_BY_RISK
+            nonlocal consecutive_fails, round_live_h5_fetched
+            round_live_h5_fetched += int(
+                (rec.get("xianyu_audit_trail") or {}).get("step3_detail_live_fetched_count") or 0
+            )
+            is_b_abort, is_l_abort, is_hard_stop = _finalize_and_persist_record(idx, rec)
+            if is_b_abort:
+                consecutive_fails += 1
+                if is_hard_stop or consecutive_fails >= max_fails:
+                    _LAST_CYCLE_ABORTED_BY_RISK = True
+                    remaining = total_candidates - idx
+                    logger.error(
+                        f"\n{'!' * 96}\n"
+                        f"🛑 [整轮熔断保护已触发] 分类=【{rec['category_name']}】检测到风控/掉线或连续失败({consecutive_fails}次)！\n"
+                        f"   └── 已立即停止本轮剩余 {remaining}/{total_candidates} 个候选商品的后续处理，进入静默冷却保护！\n"
+                        f"{'!' * 96}"
+                    )
+                    return True
+                return False
+
+            if not is_l_abort:
+                consecutive_fails = 0
+            if is_hard_stop:
+                _LAST_CYCLE_ABORTED_BY_RISK = True
+                remaining = total_candidates - idx
+                logger.error(
+                    f"\n{'!' * 96}\n"
+                    f"🛑 [详情风控熔断保护已触发] 分类=【{rec['category_name']}】详情拉取期间检测到闲鱼风控拦截！\n"
+                    f"   └── {'立即停止' if is_l_abort else '当前已比价结果已保存，立即停止'}本轮剩余 {remaining}/{total_candidates} 个候选商品处理，进入静默冷却保护！\n"
+                    f"{'!' * 96}"
+                )
+                return True
+            return False
+
+        def _drain_step3(wait_all: bool = False) -> None:
+            for p_idx in list(pending_step3.keys()):
+                fut = pending_step3[p_idx]
+                if not wait_all and not fut.done():
+                    continue
+                pending_step3.pop(p_idx, None)
+                try:
+                    rec = fut.result()
+                except Exception as exc:
+                    c_fallback = candidates[p_idx - 1]
+                    logger.exception(f"⚠️ [步骤3/并发终审未捕获异常] 分类=【{c_fallback.get('category_name')}】 | 异常={exc}")
+                    rec = _build_final_record(
+                        candidate=c_fallback,
+                        used_keyword=str(c_fallback.get("search_keyword") or ""),
+                        search_res={"ok": True},
+                        coarse_items_for_llm=[],
+                        step2_comparable_ids=[],
+                        step2_llm_meta={},
+                        xianyu_items_for_llm=[],
+                        llm_data={
+                            "has_comparable_item": False,
+                            "comparable_item_ids": [],
+                            "best_xianyu_item_id": "",
+                            "llm_winner": "llm_error",
+                            "llm_reason": f"步骤3并发终审异常: {exc}",
+                        },
+                        llm_call_meta={},
+                        fallback_error=str(exc),
+                        browser_aborted=False,
+                        debug_browser=debug_browser,
+                        llm_aborted=True,
+                    )
+                _finalize_and_persist_record(p_idx, rec)
 
         h5_ctx_limit = max(20, effective_max_live_h5) if effective_max_live_h5 > 0 else 20
-        with XianyuRoundBrowserPool(max_h5_items_per_context=h5_ctx_limit) as browser_pool:
-            for idx, cand in enumerate(candidates, 1):
-                src_lbl = _source_label(cand.get("source_type"))
-                logger.info(
-                    f"\n>>> ▶️ [开始处理第 {idx}/{total_candidates} 个候选商品][{src_lbl}] "
-                    f"分类=【{cand['category_name']}】(库内{cand.get('category_item_count', '-')}款) | "
-                    f"候选商品=【{cand['name'][:40]}】(¥{cand['activity_price']:.2f})"
-                )
-                rec = compare_candidate_with_xianyu(
-                    candidate=cand,
-                    search_user_data_dir=search_user_data_dir,
-                    guest_user_data_dir=guest_user_data_dir,
-                    max_search_items=max_search_items,
-                    max_detail_checks=max_detail_checks,
-                    debug_browser=debug_browser,
-                    items_col=items_col,
-                    detail_cache_days=detail_cache_days,
-                    browser_pool=browser_pool,
-                    screenshot_dir=screenshot_dir,
-                )
-                rec["batch_id"] = batch_id
-                rec_src_type = _normalize_source_type(rec.get("source_type"))
-                rec["source_type"] = rec_src_type
-                records.append(rec)
-
-                audit = rec.get("xianyu_audit_trail") or {}
-                round_live_h5_fetched += int(audit.get("step3_detail_live_fetched_count") or 0)
-                is_hard_stop = bool(audit.get("is_risk_blocked") or audit.get("is_account_offline"))
-                if audit.get("browser_aborted"):
-                    consecutive_fails += 1
-                    logger.warning(
-                        f"⚠️ [跳过入库][{src_lbl}] 分类=【{rec['category_name']}】 | 商品=[{rec['platform'].upper()}:{rec['product_id']}] "
-                        f"因闲鱼浏览器检索异常中断，暂不写入比价记录库，保留后续轮次重试机会"
-                    )
-                    logger.info(_format_single_comparison_card(idx, total_candidates, rec))
-
-                    if is_hard_stop or consecutive_fails >= max_fails:
-                        _LAST_CYCLE_ABORTED_BY_RISK = True
-                        remaining = total_candidates - idx
-                        logger.error(
-                            f"\n{'!' * 96}\n"
-                            f"🛑 [整轮熔断保护已触发] 分类=【{rec['category_name']}】检测到风控/掉线或连续失败({consecutive_fails}次)！\n"
-                            f"   └── 已立即停止本轮剩余 {remaining}/{total_candidates} 个候选商品的后续处理，进入静默冷却保护！\n"
-                            f"{'!' * 96}"
-                        )
-                        break
-                elif audit.get("llm_aborted"):
-                    logger.warning(
-                        f"⚠️ [跳过入库][{src_lbl}] 分类=【{rec['category_name']}】 | 商品=[{rec['platform'].upper()}:{rec['product_id']}] "
-                        f"因大模型网关调用或输出校验异常，暂不写入比价记录库，保留后续轮次重试机会"
-                    )
-                    logger.info(_format_single_comparison_card(idx, total_candidates, rec))
-                    if is_hard_stop:
-                        _LAST_CYCLE_ABORTED_BY_RISK = True
-                        remaining = total_candidates - idx
-                        logger.error(
-                            f"\n{'!' * 96}\n"
-                            f"🛑 [详情风控熔断保护已触发] 分类=【{rec['category_name']}】详情拉取期间检测到闲鱼风控拦截！\n"
-                            f"   └── 立即停止本轮剩余 {remaining}/{total_candidates} 个候选商品处理，进入静默冷却保护！\n"
-                            f"{'!' * 96}"
-                        )
-                        break
-                else:
-                    consecutive_fails = 0
-                    eval_col.update_one(
-                        {"platform": rec["platform"], "product_id": rec["product_id"], "source_type": rec_src_type},
-                        {"$set": rec},
-                        upsert=True,
-                    )
-                    logger.info(_format_single_comparison_card(idx, total_candidates, rec))
-                    if is_hard_stop:
-                        _LAST_CYCLE_ABORTED_BY_RISK = True
-                        remaining = total_candidates - idx
-                        logger.error(
-                            f"\n{'!' * 96}\n"
-                            f"🛑 [详情风控熔断保护已触发] 分类=【{rec['category_name']}】详情拉取期间检测到闲鱼风控拦截！\n"
-                            f"   └── 当前已比价结果已保存，立即停止本轮剩余 {remaining}/{total_candidates} 个候选商品处理，进入静默冷却保护！\n"
-                            f"{'!' * 96}"
-                        )
-                        break
-
-                if (
-                    effective_max_live_h5 > 0
-                    and round_live_h5_fetched >= effective_max_live_h5
-                    and idx < total_candidates
-                ):
+        step3_pool: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=eff_step3_workers)
+            if (use_pipeline and eff_step3_workers > 1)
+            else None
+        )
+        try:
+            with XianyuRoundBrowserPool(max_h5_items_per_context=h5_ctx_limit) as browser_pool:
+                for idx, cand in enumerate(candidates, 1):
+                    _drain_step3(wait_all=False)
+                    src_lbl = _source_label(cand.get("source_type"))
                     logger.info(
-                        f"🛡️ [单轮H5配额温和收尾] 本轮已实时新拉 {round_live_h5_fetched} 款闲鱼H5详情（达温和预算 {effective_max_live_h5} 款），"
-                        f"主动收尾保护出口IP，剩余 {total_candidates - idx} 个候选留待下一轮继续。"
+                        f"\n>>> ▶️ [开始处理第 {idx}/{total_candidates} 个候选商品][{src_lbl}] "
+                        f"分类=【{cand['category_name']}】(库内{cand.get('category_item_count', '-')}款) | "
+                        f"候选商品=【{cand['name'][:40]}】(¥{cand['activity_price']:.2f})"
                     )
-                    break
 
+                    if not use_pipeline:
+                        rec = compare_candidate_with_xianyu(
+                            candidate=cand,
+                            search_user_data_dir=search_user_data_dir,
+                            guest_user_data_dir=guest_user_data_dir,
+                            max_search_items=max_search_items,
+                            max_detail_checks=max_detail_checks,
+                            debug_browser=debug_browser,
+                            items_col=items_col,
+                            detail_cache_days=detail_cache_days,
+                            browser_pool=browser_pool,
+                            screenshot_dir=screenshot_dir,
+                        )
+                        if _apply_record_and_check_abort(idx, rec):
+                            break
+                    else:
+                        early_rec, step3_ctx = _collect_xianyu_evidence_for_candidate(
+                            candidate=cand,
+                            search_user_data_dir=search_user_data_dir,
+                            guest_user_data_dir=guest_user_data_dir,
+                            max_search_items=max_search_items,
+                            max_detail_checks=max_detail_checks,
+                            debug_browser=debug_browser,
+                            items_col=items_col,
+                            detail_cache_days=detail_cache_days,
+                            browser_pool=browser_pool,
+                            screenshot_dir=screenshot_dir,
+                            prepared_step1=prepared_step1_map.get(idx),
+                            before_live_h5=_before_live_h5,
+                            after_live_h5=_after_live_h5,
+                        )
+                        if early_rec is not None:
+                            if _apply_record_and_check_abort(idx, early_rec):
+                                break
+                        else:
+                            assert step3_ctx is not None
+                            consecutive_fails = 0
+                            round_live_h5_fetched += int(step3_ctx.get("detail_live_fetched_count") or 0)
+                            s_res = step3_ctx["search_res"]
+                            b_res = step3_ctx.get("batch_det_res") or {}
+                            is_hard_stop = bool(
+                                s_res.get("is_risk_blocked")
+                                or b_res.get("is_risk_blocked")
+                                or s_res.get("error_code") == "ACCOUNT_OFFLINE"
+                                or (s_res.get("is_offline") and not s_res.get("is_risk_blocked"))
+                            )
+                            if step3_pool is not None:
+                                pending_step3[idx] = step3_pool.submit(_finalize_step3_comparison, step3_ctx)
+                            else:
+                                rec = _finalize_step3_comparison(step3_ctx)
+                                _finalize_and_persist_record(idx, rec)
+
+                            if is_hard_stop:
+                                _LAST_CYCLE_ABORTED_BY_RISK = True
+                                remaining = total_candidates - idx
+                                logger.error(
+                                    f"\n{'!' * 96}\n"
+                                    f"🛑 [详情风控熔断保护已触发] 分类=【{step3_ctx['cat_name']}】详情拉取期间检测到闲鱼风控拦截！\n"
+                                    f"   └── 当前已比价结果已保存，立即停止本轮剩余 {remaining}/{total_candidates} 个候选商品处理，进入静默冷却保护！\n"
+                                    f"{'!' * 96}"
+                                )
+                                break
+
+                    if (
+                        effective_max_live_h5 > 0
+                        and round_live_h5_fetched >= effective_max_live_h5
+                        and idx < total_candidates
+                    ):
+                        logger.info(
+                            f"🛡️ [单轮H5配额温和收尾] 本轮已实时新拉 {round_live_h5_fetched} 款闲鱼H5详情（达温和预算 {effective_max_live_h5} 款），"
+                            f"主动收尾保护出口IP，剩余 {total_candidates - idx} 个候选留待下一轮继续。"
+                        )
+                        break
+
+            # 浏览器池已退出并释放串行锁，再等待仍在运行的第 3 步并发终审完成落库
+            _drain_step3(wait_all=True)
+        finally:
+            if step3_pool is not None:
+                step3_pool.shutdown(wait=True)
+
+        records = [records_by_idx[i] for i in sorted(records_by_idx)]
         elapsed = time.monotonic() - t0
         if records:
             logger.info(_format_batch_summary_report(batch_id, elapsed, records))

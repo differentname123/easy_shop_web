@@ -13,9 +13,9 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261130-2">
-  <link rel="stylesheet" href="/static/css/detail.css?v=ux-20261130-2">
-  <script src="/static/js/vue.global.prod.js?v=ux-20261130-2"></script>
+  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261130-3">
+  <link rel="stylesheet" href="/static/css/detail.css?v=ux-20261130-3">
+  <script src="/static/js/vue.global.prod.js?v=ux-20261130-3"></script>
   <style>
     .fav-page { padding-top: calc(48px + var(--safe-top)); padding-bottom: 32px; min-height: 100vh; background: var(--bg-page); max-width: 540px; margin: 0 auto; }
     .fav-list { padding: 10px; display: flex; flex-direction: column; gap: 10px; }
@@ -45,7 +45,7 @@
     </button>
     <span class="detail-nav-title">我的收藏<span v-if="isLoggedIn && total > 0"> ({{ total }})</span></span>
     <button class="detail-nav-btn" @click="goHome">
-      <span>首页</span>
+      <span>今日捡漏</span>
     </button>
   </header>
 
@@ -58,7 +58,7 @@
 
   <div class="fav-empty" v-else-if="!loading && items.length === 0">
     <div style="margin-bottom:14px;">还没有收藏商品，去今日捡漏逛逛吧</div>
-    <button class="btn-primary-block" style="max-width:200px;margin:0 auto;" @click="goHome">去逛好价</button>
+    <button class="btn-primary-block" style="max-width:200px;margin:0 auto;" @click="goHome">去今日捡漏</button>
   </div>
 
   <div class="fav-list" v-else>
@@ -98,10 +98,10 @@
   <div class="toast-box" v-if="toastMessage">{{ toastMessage }}</div>
 </div>
 
-<script src="/static/js/api.js?v=ux-20261130-2"></script>
-<script src="/static/js/session.js?v=ux-20261130-2"></script>
-<script src="/static/js/format.js?v=ux-20261130-2"></script>
-<script src="/static/js/browser.js?v=ux-20261130-2"></script>
-<script src="/static/js/favorites.js?v=ux-20261130-2"></script>
+<script src="/static/js/api.js?v=ux-20261130-3"></script>
+<script src="/static/js/session.js?v=ux-20261130-3"></script>
+<script src="/static/js/format.js?v=ux-20261130-3"></script>
+<script src="/static/js/browser.js?v=ux-20261130-3"></script>
+<script src="/static/js/favorites.js?v=ux-20261130-3"></script>
 </body>
 </html>
