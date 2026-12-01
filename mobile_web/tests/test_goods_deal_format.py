@@ -158,20 +158,24 @@ def test_build_deal_product_desc_strips_urls_and_tokens():
 
 
 def test_check_format_info_validates_and_sanitizes_card_highlight():
+    # 取消黑名单拦截后：上游传回的文本高光仅做脱敏/空值占位符清洗，不再悄悄抹空
     ok_repeat, res_repeat, _, _ = gif.check_format_info([_sample_valid_llm_item("s1", 96.0, card_highlight="到手96元")], ["s1"])
-    assert ok_repeat and res_repeat["s1"]["card_highlight"] is None
+    assert ok_repeat and res_repeat["s1"]["card_highlight"] == "到手96元"
 
     ok_unit, res_unit, _, _ = gif.check_format_info([_sample_valid_llm_item("s1b", 13.0, card_highlight="0.67元/包")], ["s1b"])
     assert ok_unit and res_unit["s1b"]["card_highlight"] == "0.67元/包"
 
     ok_micro, res_micro, _, _ = gif.check_format_info([_sample_valid_llm_item("s1c", 5.5, card_highlight="0.04元/张")], ["s1c"])
-    assert ok_micro and res_micro["s1c"]["card_highlight"] is None
+    assert ok_micro and res_micro["s1c"]["card_highlight"] == "0.04元/张"
 
     ok_null, res_null, _, _ = gif.check_format_info([_sample_valid_llm_item("s2", 96.0, card_highlight=None)], ["s2"])
     assert ok_null and res_null["s2"]["card_highlight"] is None
 
+    ok_null_tok, res_null_tok, _, _ = gif.check_format_info([_sample_valid_llm_item("s2b", 96.0, card_highlight=" null ")], ["s2b"])
+    assert ok_null_tok and res_null_tok["s2b"]["card_highlight"] is None
+
     ok_fluff, res_fluff, _, _ = gif.check_format_info([_sample_valid_llm_item("s3", 29.9, card_highlight=" 好价推荐 ")], ["s3"])
-    assert ok_fluff and res_fluff["s3"]["card_highlight"] is None
+    assert ok_fluff and res_fluff["s3"]["card_highlight"] == "好价推荐"
 
     bad_type = _sample_valid_llm_item("s4", 29.9)
     bad_type["card_highlight"] = 123

@@ -165,27 +165,6 @@ def unreliable_product_mongo_filter() -> Dict[str, Any]:
     }
 
 
-_REPEAT_PRICE_HIGHLIGHT_RE = re.compile(
-    r"^(?:(?:仅需?|到手|实付|现价|特惠|折后|券后|低至|参考价?|总价)\s*)?[¥￥]?\d+(?:\.\d+)?\s*[元块]$"
-)
-_BANNED_UNIT_HIGHLIGHT_RE = re.compile(
-    r"^\d+(?:\.\d+)?\s*[元块]\s*/\s*(?:\d*\s*(?:g|克|ml|毫升)|百[克升]|张|抽)$",
-    re.IGNORECASE,
-)
-
-
-def strip_redundant_card_highlight(raw_val: Any) -> str:
-    """剔除只复读总价的废话亮点（如 `到手41.9元`）及反直觉微观单位（如 `元/张`、`元/100g`），完整保留 `0.67元/包` 等直观单价。"""
-    if not isinstance(raw_val, str):
-        return ""
-    text = raw_val.strip()
-    if not text:
-        return ""
-    if _REPEAT_PRICE_HIGHLIGHT_RE.fullmatch(text) or _BANNED_UNIT_HIGHLIGHT_RE.fullmatch(text):
-        return ""
-    return text
-
-
 def _fmt_card_amount(val: float) -> str:
     rounded = round(float(val), 2)
     if abs(rounded - round(rounded)) <= 1e-6:
@@ -226,8 +205,8 @@ def enrich_product_summary_value(item: Dict[str, Any]) -> Dict[str, Any]:
     """
     统一卡片价值呈现规则（SSOT，好价列表与全网搜共用）：
     - 主价始终采用稳妥官方价 `price`，前缀区分 `券后` / `特惠`；
-    - 保留 `0.67元/包` 等高冲击直观单位单价，剔除 `到手X元` 复读废话；
-    - 无单位单价时按 100 法则生成可控真实折扣/大券亮点（<100 突出几折/领券，>=100 突出直降额）；
+    - 保留上游产出的高光短标并按需轻量融合大额隐藏券，不做下游内容黑名单拦截；
+    - 无预设高光短标时按 100 法则生成可控真实折扣/大券亮点（<100 突出几折/领券，>=100 突出直降额）；
     - 仅在 `1.05~4.0x` 且省超 1 元时展示划线原价（超 4 倍虚标且有券时回退至 `price + coupon_amount`）。
     """
     if not isinstance(item, dict):
@@ -258,7 +237,8 @@ def enrich_product_summary_value(item: Dict[str, Any]) -> Dict[str, Any]:
             compare_price = round(price + coupon, 2)
 
     is_deal_tip = bool(out.get("is_deal_tip") is True)
-    clean_hl = strip_redundant_card_highlight(out.get("deal_highlight"))
+    raw_hl = out.get("deal_highlight")
+    clean_hl = raw_hl.strip() if isinstance(raw_hl, str) else ""
     highlight_badge = ""
 
     if clean_hl:

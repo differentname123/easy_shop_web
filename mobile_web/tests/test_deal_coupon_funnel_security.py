@@ -934,9 +934,10 @@ def test_shop_m_jd_whitelist_and_false_positive_coupon_gates():
     assert rebuild_clean_official_venue_url("https://store.taobao.com/shop/view_shop.htm?spm=bad") is None
     assert DealPoolCleaner._is_explicit_coupon_target({"clean_input": "https://store.taobao.com/shop/view_shop.htm?user_number_id=221234"}) is False
 
-    # 1c. _sanitize_card_highlight 清洗截断与空洞套话剔除
+    # 1c. _sanitize_card_highlight 脱敏、占位符归空与 16 字截断（不再做套话黑名单拦截）
     assert DealPoolCleaner._sanitize_card_highlight("【到手4.9/件】[#L1] https://u.jd.com/abc") == "到手4.9/件"
-    assert DealPoolCleaner._sanitize_card_highlight("好价推荐") == ""
+    assert DealPoolCleaner._sanitize_card_highlight("好价推荐") == "好价推荐"
+    assert DealPoolCleaner._sanitize_card_highlight("null") == ""
     assert len(DealPoolCleaner._sanitize_card_highlight("拍4件叠加满200减20补贴到手价仅19.9元")) <= 16
 
     # 2. 端到端回归：

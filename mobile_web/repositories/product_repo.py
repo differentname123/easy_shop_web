@@ -35,7 +35,6 @@ from models.product import (
     normalize_jd_material_url,
     normalize_platform,
     resolve_item_identity,
-    strip_redundant_card_highlight,
     utc_millis,
 )
 from config import PROMOTION_LINK_TTL, logger, promotion_link_ttl_for_platform
@@ -803,13 +802,13 @@ class ProductRepository(BaseRepository):
             sku_p = cls._positive_finite_float(fmt_obj.get("price"))
             if cur_p is not None and sku_p is not None and abs(cur_p - sku_p) > 0.01:
                 return ""
-            return strip_redundant_card_highlight(fmt_obj.get("card_highlight"))
+            return cls._clean_highlight_text(fmt_obj.get("card_highlight"))
 
         first_fallback = ""
         for sku_dict in fmt_obj.values():
             if not isinstance(sku_dict, dict):
                 continue
-            hl = strip_redundant_card_highlight(sku_dict.get("card_highlight"))
+            hl = cls._clean_highlight_text(sku_dict.get("card_highlight"))
             if not hl:
                 continue
             sku_p = cls._positive_finite_float(sku_dict.get("price"))
@@ -820,21 +819,25 @@ class ProductRepository(BaseRepository):
                 first_fallback = hl
         return first_fallback
 
+    @staticmethod
+    def _clean_highlight_text(raw_val: Any) -> str:
+        return raw_val.strip() if isinstance(raw_val, str) else ""
+
     @classmethod
     def _resolve_deal_highlight(cls, deal_info: Any) -> str:
-        """提取线报高光：优先采用线报清洗 `deal_info.card_highlight`，缺失/空或为废话复读时回退至 `deal_info.format_info.card_highlight`。"""
+        """提取线报高光：优先采用线报规范清洗 `deal_info.format_info.card_highlight`，缺失/空或过期时回退至线报初审 `deal_info.card_highlight`。"""
         if not isinstance(deal_info, dict):
             return ""
-        card_hl = strip_redundant_card_highlight(deal_info.get("card_highlight"))
-        if card_hl:
-            return card_hl
-        return cls._extract_format_info_highlight(
+        fmt_hl = cls._extract_format_info_highlight(
             deal_info.get("format_info"),
             format_status=deal_info.get("format_status"),
             need_reformat=(deal_info.get("need_reformat") is True),
             current_price=deal_info.get("deal_price"),
             format_price=deal_info.get("format_deal_price"),
         )
+        if fmt_hl:
+            return fmt_hl
+        return cls._clean_highlight_text(deal_info.get("card_highlight"))
 
     @classmethod
     def _resolve_card_highlight(
@@ -844,7 +847,7 @@ class ProductRepository(BaseRepository):
         is_active_deal: bool,
         activity_price: Optional[float] = None,
     ) -> str:
-        """统一卡片亮点优先级：活跃线报优先 `deal_info.card_highlight` -> `deal_info.format_info.card_highlight`，否则读取官方 `format_info` 亮点。"""
+        """统一卡片亮点优先级：活跃线报优先 `deal_info.format_info.card_highlight` -> `deal_info.card_highlight`，否则读取官方 `format_info` 亮点。"""
         if is_active_deal:
             deal_info = doc.get("deal_info") if isinstance(doc.get("deal_info"), dict) else {}
             deal_hl = cls._resolve_deal_highlight(deal_info)

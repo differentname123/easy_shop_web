@@ -1799,7 +1799,7 @@ class TestProductRepository(unittest.TestCase):
         self.assertIn("JD-PLAIN-FMT-55", overlays)
         self.assertNotIn("JD-STALE-FMT-44", overlays)
         self.assertNotIn("JD-EXPIRED-99", overlays)
-        self.assertEqual(overlays["JD-DEAL-88"]["deal_highlight"], "1.65元/瓶")
+        self.assertEqual(overlays["JD-DEAL-88"]["deal_highlight"], "2.0元/瓶")
         self.assertTrue(overlays["JD-DEAL-88"]["is_deal_tip"])
         self.assertEqual(overlays["JD-DEAL-88"]["deal_publish_time"], "2026-11-21 11:30")
         self.assertEqual(overlays["JD-FMT-77"]["deal_highlight"], "1.82元/瓶")
@@ -1809,10 +1809,10 @@ class TestProductRepository(unittest.TestCase):
         self.assertFalse(overlays["JD-PLAIN-FMT-55"]["is_deal_tip"])
         self.assertEqual(overlays["JD-PLAIN-FMT-55"]["deal_publish_time"], "")
 
-        # 验证外层严选列表同样遵循：线报优先 card_highlight -> 缺失回退 deal_info.format_info -> 普通已洗品读取官方 format_info，改价/过期品不亮标
+        # 验证外层严选列表同样遵循：线报优先 deal_info.format_info.card_highlight -> 缺失回退 deal_info.card_highlight -> 普通已洗品读取官方 format_info，改价/过期品不亮标
         boom_res = self.repo.query_boom_products(platform="jd")
         by_id = {d["product_id"]: d for d in boom_res["data"]}
-        self.assertEqual(by_id["JD-DEAL-88"]["deal_highlight"], "1.65元/瓶")
+        self.assertEqual(by_id["JD-DEAL-88"]["deal_highlight"], "2.0元/瓶")
         self.assertTrue(by_id["JD-DEAL-88"]["is_deal_tip"])
         self.assertEqual(by_id["JD-FMT-77"]["deal_highlight"], "1.82元/瓶")
         self.assertTrue(by_id["JD-FMT-77"]["is_deal_tip"])
@@ -1822,11 +1822,26 @@ class TestProductRepository(unittest.TestCase):
         self.assertEqual(by_id["JD-STALE-FMT-44"]["deal_highlight"], "")
         self.assertEqual(by_id["JD-EXPIRED-99"]["deal_highlight"], "")
 
-        # 验证详情视图也不暴露内部 updated_at 及 unit_deal_price，且空 card_highlight 回退 deal_info.format_info.card_highlight
+        # 验证详情视图也复用同一优先级：优先 deal_info.format_info.card_highlight，失效/缺失时回退 deal_info.card_highlight
+        deal_tip_88 = self.repo._extract_deal_tip(self.col.docs[0])
+        self.assertIsNotNone(deal_tip_88)
+        self.assertEqual(deal_tip_88["card_highlight"], "2.0元/瓶")
         fmt_tip = self.repo._extract_deal_tip(self.col.docs[1])
         self.assertIsNotNone(fmt_tip)
         self.assertEqual(fmt_tip["card_highlight"], "1.82元/瓶")
         self.assertNotIn("unit_deal_price", fmt_tip)
+        fallback_tip = self.repo._extract_deal_tip({
+            "deal_info": {
+                "is_deal_tip": True,
+                "deal_price": 19.8,
+                "card_highlight": "1.65元/瓶",
+                "format_status": "failed",
+                "format_deal_price": 19.8,
+                "format_info": {"price": 19.8, "card_highlight": "2.0元/瓶"},
+            }
+        })
+        self.assertIsNotNone(fallback_tip)
+        self.assertEqual(fallback_tip["card_highlight"], "1.65元/瓶")
         no_pub_tip = self.repo._extract_deal_tip({
             "updated_at": datetime.datetime(2026, 11, 21, 4, 0, 0),
             "deal_info": {"is_deal_tip": True, "deal_price": 19.9, "updated_at": datetime.datetime(2026, 11, 21, 5, 0, 0)},
@@ -1845,7 +1860,7 @@ class TestProductRepository(unittest.TestCase):
             {"platform": "jd", "goods_id": "JD-PLAIN-00", "goods_sign": "SIGN-00", "name": "普通品", "price": 10.0, "original_price": 10.0},
         ]
         enriched = svc._overlay_deal_card_info("jd", items)
-        self.assertEqual(enriched[0]["deal_highlight"], "1.65元/瓶")
+        self.assertEqual(enriched[0]["deal_highlight"], "2.0元/瓶")
         self.assertTrue(enriched[0]["is_deal_tip"])
         self.assertEqual(enriched[0]["deal_publish_time"], "2026-11-21 11:30")
         self.assertEqual(enriched[1]["deal_highlight"], "1.82元/瓶")
@@ -2322,7 +2337,7 @@ class TestProductRepository(unittest.TestCase):
         self.assertGreater(self.col.docs[0]["updated_at"], ts_initial)
 
     def test_card_value_enrichment_strips_fluff_preserves_unit_and_guards_fake_orig(self):
-        """验证卡片价值字段收敛规则：保留直观单价、清掉到手复读、防4倍虚标、落盘100法则及unbuyable叠加。"""
+        """验证卡片价值字段规则：保留上游高光（不再黑名单悄悄抹除）、防4倍虚标、无高光时落盘100法则及unbuyable叠加。"""
         import cache
         from services.product_service import ProductService
 
@@ -2337,20 +2352,20 @@ class TestProductRepository(unittest.TestCase):
                 "deal_info": {"is_deal_tip": True, "deal_price": 11.0, "card_highlight": "0.67元/包", "publish_ts": 1795800000.0},
             },
             {
-                # 2. 原亮点为“到手41.9元”废话 -> 剔除废话后自动展示4.6折与50元隐藏券
+                # 2. 原高光为 None（无高光）-> 走优惠券/折扣兜底展示 4.6 折与 50 元隐藏券
                 "platform": "pdd", "product_id": "CARD_REPEAT_CPN", "name": "欧莱雅小蜜罐",
                 "activity_price": 41.9, "original_price": 91.9, "coupon_amount": 50.0,
                 "mall_name": "欧莱雅", "sales_tip": "2.4万+", "channel_type": 5, "updated_at": now,
                 "format_status": "success", "format_activity_price": 41.9,
-                "format_info": {"CARD_REPEAT_CPN_0": {"sku_id": "CARD_REPEAT_CPN_0", "price": 41.9, "card_highlight": "到手41.9元"}},
+                "format_info": {"CARD_REPEAT_CPN_0": {"sku_id": "CARD_REPEAT_CPN_0", "price": 41.9, "card_highlight": None}},
             },
             {
-                # 3. 高客单 >=100 大件 -> 100法则突出绝对直降金额
+                # 3. 高客单 >=100 大件且无高光 -> 100法则突出绝对直降金额
                 "platform": "jd", "product_id": "CARD_BIG_TICKET", "name": "大疆相机",
                 "activity_price": 1898.0, "original_price": 2198.0, "coupon_amount": 300.0,
                 "mall_name": "DJI大疆智选官方旗舰店", "sales_tip": "20000", "channel_type": 5, "updated_at": now,
                 "format_status": "success", "format_activity_price": 1898.0,
-                "format_info": {"CARD_BIG_TICKET_0": {"sku_id": "CARD_BIG_TICKET_0", "price": 1898.0, "card_highlight": "到手1898元"}},
+                "format_info": {"CARD_BIG_TICKET_0": {"sku_id": "CARD_BIG_TICKET_0", "price": 1898.0, "card_highlight": None}},
             },
             {
                 # 4. 超4倍畸形原价（如 129.9 vs 29.9）有真实券 -> 安全回退至 price+coupon=56.9
@@ -2359,14 +2374,14 @@ class TestProductRepository(unittest.TestCase):
                 "mall_name": "妇炎洁洗护旗舰店", "sales_tip": "3万+", "channel_type": 5, "updated_at": now,
             },
             {
-                # 5. 超4倍畸形原价无券 + 到手99元矛盾线报 + 元/张微观单位 -> 均拦截干净
+                # 5. 超4倍畸形原价无券且无高光 -> 拦截虚标原价与弱优惠，输出空高光
                 "platform": "taobao", "product_id": "CARD_CONTRADICT", "name": "浴巾",
                 "activity_price": 13.5, "original_price": 99.0, "coupon_amount": 0.0,
                 "sales_tip": "500", "channel_type": 5, "updated_at": now,
-                "deal_info": {"is_deal_tip": True, "deal_price": 99.0, "card_highlight": "到手99元", "publish_ts": 1795800000.0},
+                "deal_info": {"is_deal_tip": True, "deal_price": 99.0, "card_highlight": "", "publish_ts": 1795800000.0},
             },
             {
-                # 6. 元/张微观单位 + 仅省1元微弱优惠 -> 不留0.04元/张，也不虚标只减1元
+                # 6. 取消黑名单后：上游如实输出 "0.04元/张" 时直接保留，不再被悄悄抹成空
                 "platform": "jd", "product_id": "CARD_MICRO_TRIVIAL", "name": "手帕纸",
                 "activity_price": 78.5, "original_price": 79.5, "coupon_amount": 1.0,
                 "sales_tip": "200", "channel_type": 5, "updated_at": now,
@@ -2401,7 +2416,7 @@ class TestProductRepository(unittest.TestCase):
         self.assertEqual(by_id["CARD_CONTRADICT"]["price_label"], "特惠")
         self.assertEqual(by_id["CARD_CONTRADICT"]["trust_note"], "")
 
-        self.assertEqual(by_id["CARD_MICRO_TRIVIAL"]["deal_highlight"], "")
+        self.assertEqual(by_id["CARD_MICRO_TRIVIAL"]["deal_highlight"], "0.04元/张")
         self.assertEqual(by_id["CARD_MICRO_TRIVIAL"]["compare_price"], 0.0)
         self.assertFalse(by_id["CARD_MICRO_TRIVIAL"]["is_reliable"])
 
