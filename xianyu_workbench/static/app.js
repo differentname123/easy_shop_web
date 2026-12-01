@@ -162,6 +162,7 @@ createApp({
       qrLoaded: false,
       qrVersion: '',
       expiresInSec: 0,
+      browserVisible: false,
       loading: false,
       message: '正在打开闲鱼登录页...',
     });
@@ -1286,6 +1287,7 @@ createApp({
       const hasQr = Boolean(snap && snap.has_qr);
       const ver = String((snap && snap.qr_version) || '');
       qrModal.state = state;
+      qrModal.browserVisible = Boolean(snap && snap.browser_visible);
       qrModal.message = (snap && snap.message) || state;
       qrModal.expiresInSec = Number((snap && snap.expires_in_sec) || 0);
       if (hasQr && !QR_TERMINAL_STATES.has(state) && sessionId) {
@@ -1319,7 +1321,8 @@ createApp({
       qrModal.qrLoaded = false;
       qrModal.qrVersion = '';
       qrModal.expiresInSec = 0;
-      qrModal.message = '正在打开闲鱼登录页，请稍候...';
+      qrModal.browserVisible = false;
+      qrModal.message = '正在打开闲鱼浏览器登录窗口，请稍候...';
       ensureHistoryGuard();
 
       try {
@@ -1407,6 +1410,7 @@ createApp({
       qrModal.qrLoaded = false;
       qrModal.qrVersion = '';
       qrModal.expiresInSec = 0;
+      qrModal.browserVisible = false;
       if (shouldCancel) {
         api('/api/channels/xianyu/login/cancel', { method: 'POST', body: JSON.stringify({ session_id: sid }) }).catch(() => {});
       }

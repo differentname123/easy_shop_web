@@ -43,7 +43,7 @@ class ChannelAccountStatus:
 class QrLoginSnapshot:
     session_id: str
     channel: str
-    state: str  # starting | waiting_scan | scanned | success | expired | risk_blocked | error | cancelled
+    state: str  # starting | waiting_scan | scanned | verifying | success | expired | risk_blocked | error | cancelled
     message: str = ""
     has_qr: bool = False
     qr_version: str = ""
@@ -51,6 +51,7 @@ class QrLoginSnapshot:
     nickname: str = ""
     error_code: str = ""
     expires_in_sec: int = 0
+    browser_visible: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

@@ -3432,14 +3432,20 @@ def test_qr_worker_keep_login_matching_and_stale_expired_rets_recovery(tmp_path)
 
 def test_qr_extra_verification_detection_and_default_headless(monkeypatch):
     """
-    验证扫码确认后二次安全验证识别（扫脸/滑块/短信/跳转URL）及默认恢复无头模式：
-    1. 未设环境变量时默认无头运行（True），设 XY_QR_LOGIN_HEADLESS=0 时切为有头（False）；
+    验证扫码确认后二次安全验证识别（扫脸/滑块/短信/跳转URL）及默认有头弹窗策略：
+    1. 未设环境变量且具备桌面显示时默认有头弹窗运行（False），无头服务器（无 DISPLAY）安全回退无头（True），XY_QR_LOGIN_HEADLESS=1/0 优先级最高；
     2. 正常登录页含'短信登录/获取验证码/手机扫码安全登录'且二维码可见时绝不误判；
     3. 出现扫脸/人脸识别、安全/滑块验证、二维码消失后短信二次校验、或验证页 URL 时准确识别。
     """
+    import xianyu_workbench.channels.xianyu as xianyu_mod
     from xianyu_workbench.channels.xianyu import _XianyuQrLoginWorker, _qr_login_headless
 
     monkeypatch.delenv("XY_QR_LOGIN_HEADLESS", raising=False)
+    monkeypatch.setattr(xianyu_mod, "_has_gui_display", lambda: True)
+    assert _qr_login_headless() is False
+    monkeypatch.setattr(xianyu_mod, "_has_gui_display", lambda: False)
+    assert _qr_login_headless() is True
+    monkeypatch.setenv("XY_QR_LOGIN_HEADLESS", "1")
     assert _qr_login_headless() is True
     monkeypatch.setenv("XY_QR_LOGIN_HEADLESS", "0")
     assert _qr_login_headless() is False
@@ -3481,6 +3487,267 @@ def test_qr_extra_verification_detection_and_default_headless(monkeypatch):
         qr_visible=False,
     )
     assert redirect_url is not None and redirect_url[0] == "EXTRA_VERIFY_REQUIRED"
+
+
+def test_qr_headed_login_handles_multiple_verifications_without_aborting(tmp_path, monkeypatch):
+    """
+    验证有头弹窗登录在面对连续多次安全验证时绝不中断/关窗，且全部完成后正常落盘：
+    1. 初始阶段展示二维码且 browser_visible=True；
+    2. 第 1 次验证（baxia 滑块 iframe + MTOP RGV587_ERROR）触发时进入 verifying 状态，不退出、不关闭浏览器，并清除旧 risk_rets；
+    3. 第 2 次验证（跳转 aq.taobao.com 短信校验，即便已有中间态 unb/cookie2）不被误判为已登录或踢回个人页；
+    4. 通过前两次验证后回到个人页点击「保持」并在结算阶段遭遇第 3 次校验，仍退回 verifying 等人工处理，完成后 success 并替换 profile 目录；
+    5. 验证手动关闭弹窗浏览器时返回 cancelled (WINDOW_CLOSED)，以及前端 UI 契约完整。
+    """
+    from contextlib import contextmanager
+    import io
+    from PIL import Image
+    import xianyu_workbench.channels.xianyu as xianyu_mod
+    from xianyu_workbench.channels.xianyu import _XianyuQrLoginWorker
+
+    buf = io.BytesIO()
+    Image.new("RGB", (120, 120), (10, 20, 30)).save(buf, format="PNG")
+    fake_qr_png = buf.getvalue()
+
+    class _FakeBtn:
+        def __init__(self, text: str) -> None:
+            self._text = text
+            self.clicks = 0
+
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def is_visible(self) -> bool:
+            return True
+
+        def inner_text(self) -> str:
+            return self._text
+
+        def click(self) -> None:
+            self.clicks += 1
+
+    class _FakeQrLoc:
+        def __init__(self, visible: bool) -> None:
+            self._visible = visible
+
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1 if self._visible else 0
+
+        def is_visible(self) -> bool:
+            return self._visible
+
+        def bounding_box(self) -> Dict[str, int]:
+            return {"width": 120, "height": 120} if self._visible else {"width": 0, "height": 0}
+
+        def screenshot(self, type: str = "png") -> bytes:
+            return fake_qr_png
+
+    class _FakeFrame:
+        def __init__(self, url: str, text: str, *, qr_visible: bool = False, keep_btn: Optional[_FakeBtn] = None) -> None:
+            self.url = url
+            self._text = text
+            self._qr_visible = qr_visible
+            self._keep_btn = keep_btn
+
+        def evaluate(self, _expr: str) -> str:
+            return self._text
+
+        def locator(self, selector: str):
+            if selector in ("#qrcode-img", "div.qrcode-img", "#qrcode-img canvas"):
+                return _FakeQrLoc(self._qr_visible)
+            if "keep-login-confirm-btn" in selector and self._keep_btn is not None:
+                return self._keep_btn
+            return _FakeQrLoc(False)
+
+    scenario = {"step": 0, "gotos": [], "observed_states": []}
+    keep_btn = _FakeBtn("保持")
+    tracker: Dict[str, Any] = {
+        "user_id": "",
+        "display_name": "",
+        "expired_rets": [],
+        "risk_rets": [],
+        "guest_login_blocked_rets": [],
+        "failed_apis": [],
+    }
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.closed = False
+            self.url = "https://www.goofish.com/personal"
+            self.frames: List[Any] = []
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        def bring_to_front(self) -> None:
+            pass
+
+        def goto(self, url: str, wait_until: str = "domcontentloaded") -> None:
+            scenario["gotos"].append((scenario["step"], url))
+            self.url = url
+
+        def evaluate(self, _expr: str) -> str:
+            if scenario["step"] == 2:
+                return "请输入短信验证码以完成校验"
+            return ""
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            scenario["step"] += 1
+            st = scenario["step"]
+            if st == 1:
+                # 第 0->1：显示二维码
+                self.url = "https://www.goofish.com/personal"
+                self.frames = [_FakeFrame("https://passport.goofish.com/mini_login.htm", "手机扫码安全登录", qr_visible=True)]
+            elif st == 2:
+                # 第 1 次验证：触发滑块 frame + RGV587_ERROR
+                self.url = "https://www.goofish.com/personal"
+                self.frames = [
+                    _FakeFrame("https://passport.goofish.com/mini_login.htm", "请向右滑动滑块完成安全验证", qr_visible=False),
+                    _FakeFrame("https://sec.taobao.com/baxia_slider", "拖动滑块"),
+                ]
+                tracker["risk_rets"].append("mtop.test -> RGV587_ERROR")
+            elif st == 3:
+                # 第 2 次验证：跳转 aq.taobao.com 短信校验，且已带中间态 unb+cookie2
+                self.url = "https://aq.taobao.com/iv/identity_verify.htm"
+                self.frames = []
+            elif st == 4:
+                # 回到个人页，出现「保持登录状态」按钮
+                self.url = "https://www.goofish.com/personal"
+                self.frames = [
+                    _FakeFrame("https://passport.goofish.com/mini_login.htm", "保持登录状态", qr_visible=False, keep_btn=keep_btn)
+                ]
+            elif st == 5:
+                # 点击保持后进入结算前：再次触发第 3 次滑块验证
+                self.url = "https://www.goofish.com/personal"
+                self.frames = [_FakeFrame("https://sec.taobao.com/punish", "滑动验证")]
+                tracker["risk_rets"].append("mtop.nav -> RGV587_ERROR")
+            elif st >= 6:
+                # 全部验证通过，拿到长效凭证与昵称
+                self.url = "https://www.goofish.com/personal"
+                self.frames = []
+                tracker["display_name"] = "测试闲鱼号"
+
+    class _FakeContext:
+        def __init__(self) -> None:
+            self.page = _FakePage()
+            self.pages = [self.page]
+            self.closed = False
+
+        def set_default_timeout(self, _ms: int) -> None:
+            pass
+
+        def set_default_navigation_timeout(self, _ms: int) -> None:
+            pass
+
+        def new_page(self):
+            return self.page
+
+        def cookies(self) -> List[Dict[str, str]]:
+            st = scenario["step"]
+            if st >= 6:
+                return [
+                    {"name": "unb", "value": "99887766"},
+                    {"name": "cookie2", "value": "ck2_ok"},
+                    {"name": "havana_lgc2_77", "value": "sso_ok"},
+                ]
+            if st >= 3:
+                # 第 2 次验证期间仅出现中间态 unb + cookie2，绝不能误判登录成功或跳离 aq.taobao.com
+                return [
+                    {"name": "unb", "value": "99887766"},
+                    {"name": "cookie2", "value": "ck2_mid"},
+                ]
+            return []
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakePlaywrightCM:
+        def __init__(self, ctx: _FakeContext) -> None:
+            self._ctx = ctx
+
+        def __enter__(self):
+            return object()
+
+        def __exit__(self, *args):
+            return False
+
+    fake_ctx = _FakeContext()
+
+    @contextmanager
+    def _fake_lock(**_kwargs):
+        yield
+
+    monkeypatch.setattr(xianyu_mod, "_acquire_serial_browser_lock", _fake_lock)
+    monkeypatch.setattr(xianyu_mod, "sync_playwright", lambda: _FakePlaywrightCM(fake_ctx))
+    monkeypatch.setattr(
+        xianyu_mod,
+        "launch_persistent_context",
+        lambda _p, user_data_dir, headless=False: fake_ctx,
+    )
+    monkeypatch.setattr(xianyu_mod, "_attach_auth_tracker", lambda _page: tracker)
+    monkeypatch.setattr(xianyu_mod, "_detach_tracker_from_context", lambda *_args: None)
+
+    profile_dir = tmp_path / "profiles" / "xianyu" / "alice"
+    worker = _XianyuQrLoginWorker(
+        session_id="qr_multi_verify",
+        owner="alice",
+        profile_dir=profile_dir,
+        headless=False,
+    )
+    orig_set_state = worker._set_state
+
+    def _recording_set_state(state, message, **kwargs):
+        scenario["observed_states"].append((state, message))
+        return orig_set_state(state, message, **kwargs)
+
+    monkeypatch.setattr(worker, "_set_state", _recording_set_state)
+    worker._run()
+
+    snap = worker.snapshot()
+    assert snap.browser_visible is True
+    assert snap.state == "success"
+    assert snap.account_id == "99887766"
+    assert snap.nickname == "测试闲鱼号"
+    assert keep_btn.clicks == 1
+    assert profile_dir.is_dir()
+    # 验证第 2 次验证停留在 aq.taobao.com 期间未被 page.goto 强制打断
+    assert not any(step == 3 and "goofish.com/personal" in url for step, url in scenario["gotos"])
+    assert any(st == "waiting_scan" for st, _ in scenario["observed_states"])
+    assert sum(1 for st, _ in scenario["observed_states"] if st == "verifying") >= 2
+
+    # 测试用户手动关闭弹出浏览器窗口时干净标记为 cancelled (WINDOW_CLOSED)
+    fake_ctx2 = _FakeContext()
+    fake_ctx2.page.closed = True
+    monkeypatch.setattr(xianyu_mod, "sync_playwright", lambda: _FakePlaywrightCM(fake_ctx2))
+    monkeypatch.setattr(
+        xianyu_mod,
+        "launch_persistent_context",
+        lambda _p, user_data_dir, headless=False: fake_ctx2,
+    )
+    worker_closed = _XianyuQrLoginWorker(
+        session_id="qr_win_closed",
+        owner="alice",
+        profile_dir=tmp_path / "profiles" / "xianyu" / "alice_closed",
+        headless=False,
+    )
+    worker_closed._run()
+    closed_snap = worker_closed.snapshot()
+    assert closed_snap.state == "cancelled"
+    assert closed_snap.error_code == "WINDOW_CLOSED"
+
+    static_dir = Path(__file__).resolve().parents[1] / "static"
+    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+    index_html = (static_dir / "index.html").read_text(encoding="utf-8")
+    assert "browserVisible" in app_js
+    assert "qrModal.state === 'verifying'" in index_html
+    assert "闲鱼浏览器登录" in index_html
 
 
 def test_publish_image_download_resilience_and_ephemeral_media_filter(tmp_path, monkeypatch):

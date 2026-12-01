@@ -11,9 +11,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
+from urllib.parse import urlsplit
 import uuid
 
 from PIL import Image
@@ -45,18 +47,68 @@ from .base import (
 
 logger = logging.getLogger("xianyu_workbench.channels.xianyu")
 
-QR_LOGIN_TIMEOUT_SEC = 150.0
+QR_LOGIN_TIMEOUT_SEC = 300.0
 MAX_ACTIVE_QR_SESSIONS = 3
+
+_EXTRA_VERIFY_URL_TOKENS: Tuple[str, ...] = (
+    "aq.taobao.com",
+    "/iv/",
+    "identity_verify",
+    "face_verify",
+    "biometric",
+    "havanaone/login/validate",
+    "sec.taobao.com",
+    "punish",
+    "baxia",
+)
+
+_AUTH_ONLY_HOSTS = frozenset({
+    "passport.goofish.com",
+    "login.taobao.com",
+    "passport.taobao.com",
+    "aq.taobao.com",
+    "sec.taobao.com",
+})
+
+
+def _has_gui_display() -> bool:
+    """判断当前运行环境是否具备桌面图形显示能力（Linux 无 DISPLAY/WAYLAND_DISPLAY 时回退无头）。"""
+    if os.name == "nt" or sys.platform == "darwin":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
 def _qr_login_headless() -> bool:
-    """控制扫码登录浏览器是否无头运行；默认 True 静默运行，需要现场排查时可设 XY_QR_LOGIN_HEADLESS=0。"""
+    """
+    控制登录浏览器是否无头运行：
+    - 显式环境变量 `XY_QR_LOGIN_HEADLESS=1/0` 优先级最高；
+    - 未显式设置时，桌面环境默认弹出真实浏览器（False），便于人工处理滑块/短信/多次安全验证；
+    - 无头服务器环境（Linux 无 DISPLAY/WAYLAND_DISPLAY）自动安全回退无头（True）。
+    """
     raw = str(os.environ.get("XY_QR_LOGIN_HEADLESS", "") or "").strip().lower()
     if raw in ("1", "true", "yes", "on"):
         return True
     if raw in ("0", "false", "no", "off"):
         return False
-    return True
+    return not _has_gui_display()
+
+
+def _is_verifying_or_auth_url(url: str) -> bool:
+    """判断当前页面 URL 是否仍处于淘宝/闲鱼登录页或二次安全验证流程中。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if any(tok in low for tok in _EXTRA_VERIFY_URL_TOKENS):
+        return True
+    host = (urlsplit(low).hostname or "").strip(".")
+    return host in _AUTH_ONLY_HOSTS
+
+
+def _is_closed_target_error(exc: Exception) -> bool:
+    """判断异常是否由用户手动关闭浏览器窗口/标签页引起。"""
+    low = str(exc or "").lower()
+    return "closed" in low and any(tok in low for tok in ("target", "page", "context", "browser"))
 
 
 def _now_iso() -> str:
@@ -116,7 +168,7 @@ def _replace_profile_dir(staging_dir: Path, target_dir: Path) -> None:
 
 
 class _XianyuQrLoginWorker:
-    """单线程独占 Playwright 生命周期的闲鱼扫码登录工作器。"""
+    """单线程独占 Playwright 生命周期的闲鱼登录工作器（默认桌面有头弹窗，支持多步人工验证）。"""
 
     def __init__(
         self,
@@ -125,19 +177,25 @@ class _XianyuQrLoginWorker:
         owner: str,
         profile_dir: Path,
         timeout_sec: float = QR_LOGIN_TIMEOUT_SEC,
+        headless: Optional[bool] = None,
         on_before_replace: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.session_id = session_id
         self.owner = owner
         self.profile_dir = profile_dir
         self.timeout_sec = max(30.0, float(timeout_sec or QR_LOGIN_TIMEOUT_SEC))
+        self.headless = _qr_login_headless() if headless is None else bool(headless)
         self._on_before_replace = on_before_replace
         self.deadline = time.monotonic() + self.timeout_sec
 
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._state = "starting"
-        self._message = "正在打开闲鱼登录页..."
+        self._message = (
+            "正在打开闲鱼登录页..."
+            if self.headless
+            else "正在弹出浏览器并加载闲鱼登录页..."
+        )
         self._qr_bytes: Optional[bytes] = None
         self._qr_version = ""
         self._account_id = ""
@@ -187,6 +245,7 @@ class _XianyuQrLoginWorker:
                 nickname=self._nickname,
                 error_code=self._error_code,
                 expires_in_sec=0 if self._is_terminal_state(self._state) else rem,
+                browser_visible=not self.headless,
             )
 
     def qr_bytes(self) -> Optional[bytes]:
@@ -294,7 +353,10 @@ class _XianyuQrLoginWorker:
         auth_tracker: Dict[str, Any],
         login_frame: Any,
         frame_text: str = "",
+        page_url: str = "",
     ) -> bool:
+        if _is_verifying_or_auth_url(page_url):
+            return False
         unb = str(cookies.get("unb") or auth_tracker.get("user_id") or "").strip()
         if not unb or not cookies.get("cookie2"):
             return False
@@ -346,22 +408,11 @@ class _XianyuQrLoginWorker:
                     "闲鱼要求短信/手机验证码二次校验，网页静默扫码无法完成，请用本机浏览器手动登录后再点「检测在线」",
                 )
 
-        verify_url_tokens = (
-            "aq.taobao.com",
-            "/iv/",
-            "identity_verify",
-            "face_verify",
-            "biometric",
-            "havanaone/login/validate",
-            "sec.taobao.com",
-            "punish",
-            "baxia",
-        )
         for u in urls:
             low = str(u or "").lower()
             if not low or "mini_login" in low:
                 continue
-            if any(tok in low for tok in verify_url_tokens):
+            if any(tok in low for tok in _EXTRA_VERIFY_URL_TOKENS):
                 return (
                     "EXTRA_VERIFY_REQUIRED",
                     "闲鱼跳转到了额外安全验证页面（如扫脸/身份校验），网页静默扫码无法完成，请用本机浏览器手动登录后再点「检测在线」",
@@ -425,6 +476,240 @@ class _XianyuQrLoginWorker:
         except Exception:
             return ""
 
+    @staticmethod
+    def _is_page_closed(page: Any) -> bool:
+        fn = getattr(page, "is_closed", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return True
+        return False
+
+    @classmethod
+    def _open_pages(cls, context: Any) -> List[Any]:
+        return [
+            pg
+            for pg in list(getattr(context, "pages", None) or [])
+            if not cls._is_page_closed(pg)
+        ]
+
+    def _collect_risk_and_verify(
+        self,
+        open_pages: List[Any],
+        page: Any,
+        auth_tracker: Dict[str, Any],
+        login_frame: Any,
+        frame_text: str,
+        *,
+        qr_visible: bool,
+    ) -> Tuple[List[str], Optional[Tuple[str, str]]]:
+        risk: List[str] = []
+        for p_item in open_pages:
+            risk = _extract_risk_reasons(p_item, auth_tracker)
+            if risk:
+                break
+        extra_verify = self._collect_extra_verification(
+            page,
+            login_frame,
+            frame_text,
+            qr_visible=qr_visible,
+        )
+        if extra_verify is None:
+            for alt_p in reversed(open_pages):
+                if alt_p is page:
+                    continue
+                extra_verify = self._collect_extra_verification(
+                    alt_p,
+                    None,
+                    "",
+                    qr_visible=False,
+                )
+                if extra_verify is not None:
+                    break
+        return risk, extra_verify
+
+    @staticmethod
+    def _format_headed_verify_message(
+        extra_verify: Optional[Tuple[str, str]],
+        risk: List[str],
+    ) -> str:
+        if extra_verify is not None:
+            code = extra_verify[0]
+            if code == "FACE_VERIFY_REQUIRED":
+                return "闲鱼需要扫脸/人脸安全验证，请在弹出的浏览器窗口中按提示操作，完成后将自动继续"
+            if code == "SMS_VERIFY_REQUIRED":
+                return "闲鱼需要短信/手机验证码校验，请在弹出的浏览器窗口中填写并提交（支持多次验证），完成后将自动继续"
+        if risk:
+            return "检测到滑块/安全风控校验，请在弹出的浏览器窗口中手动完成验证（支持多次验证），完成后将自动继续"
+        return "检测到额外安全验证（滑块/短信/身份校验等），请在弹出的浏览器窗口中手动处理，完成后将自动继续"
+
+    def _settle_post_login(
+        self,
+        context: Any,
+        page: Any,
+        auth_tracker: Dict[str, Any],
+        cookies: Dict[str, str],
+        unb: str,
+        *,
+        use_headless: bool,
+    ) -> Tuple[str, Any]:
+        """核验长效登录凭证与昵称；有头模式下若触发二次验证则退回主循环交由人工继续处理。"""
+        self._set_state("scanned", "已确认登录，正在校验长效凭证...", clear_qr=True)
+        has_persistent_sso = bool(
+            cookies.get("havana_lgc2_77") or cookies.get("_hvn_lgc_")
+        )
+        settle_deadline = time.monotonic() + 6.0
+        while time.monotonic() < settle_deadline and not self._cancel_event.is_set():
+            open_now = self._open_pages(context)
+            if not open_now:
+                self._set_state(
+                    "cancelled",
+                    "浏览器登录窗口已关闭，登录已取消",
+                    clear_qr=True,
+                    error_code="WINDOW_CLOSED",
+                )
+                return "terminal", None
+            if page not in open_now:
+                page = open_now[-1]
+            lf_now = self._find_login_frame(page)
+            if lf_now is not None:
+                self._click_keep_login_if_visible(lf_now)
+            if not use_headless:
+                ft_now = self._read_frame_status_text(lf_now) if lf_now is not None else ""
+                qv_now = self._is_qr_visible(lf_now) if lf_now is not None else False
+                risk_now, extra_now = self._collect_risk_and_verify(
+                    open_now, page, auth_tracker, lf_now, ft_now, qr_visible=qv_now
+                )
+                auth_url_now = any(
+                    _is_verifying_or_auth_url(getattr(p_item, "url", ""))
+                    for p_item in open_now
+                )
+                if risk_now or extra_now is not None or (lf_now is None and auth_url_now):
+                    auth_tracker["risk_rets"].clear()
+                    return "verify_continue", self._format_headed_verify_message(extra_now, risk_now)
+            cookies = self._read_cookies(context)
+            has_persistent_sso = bool(
+                cookies.get("havana_lgc2_77") or cookies.get("_hvn_lgc_")
+            )
+            if has_persistent_sso and auth_tracker.get("display_name"):
+                break
+            page.wait_for_timeout(300)
+
+        if self._cancel_event.is_set():
+            return "terminal", None
+
+        if (not has_persistent_sso) and (not use_headless):
+            auth_tracker["risk_rets"].clear()
+            try:
+                page.goto(GOOFISH_PERSONAL_URL, wait_until="domcontentloaded")
+                page.wait_for_timeout(1500)
+            except Exception as exc:
+                if _is_closed_target_error(exc):
+                    raise
+            open_now = self._open_pages(context)
+            if not open_now:
+                self._set_state(
+                    "cancelled",
+                    "浏览器登录窗口已关闭，登录已取消",
+                    clear_qr=True,
+                    error_code="WINDOW_CLOSED",
+                )
+                return "terminal", None
+            if page not in open_now:
+                page = open_now[-1]
+            cookies = self._read_cookies(context)
+            has_persistent_sso = bool(
+                cookies.get("havana_lgc2_77") or cookies.get("_hvn_lgc_")
+            )
+            if not has_persistent_sso:
+                lf_check = self._find_login_frame(page)
+                ft_check = self._read_frame_status_text(lf_check) if lf_check is not None else ""
+                qv_check = self._is_qr_visible(lf_check) if lf_check is not None else False
+                risk_check, extra_check = self._collect_risk_and_verify(
+                    open_now, page, auth_tracker, lf_check, ft_check, qr_visible=qv_check
+                )
+                if (
+                    lf_check is not None
+                    or risk_check
+                    or extra_check is not None
+                    or any(_is_verifying_or_auth_url(getattr(p_item, "url", "")) for p_item in open_now)
+                ):
+                    auth_tracker["risk_rets"].clear()
+                    return (
+                        "verify_continue",
+                        "尚未检测到长效登录态，请在弹出的浏览器窗口中继续完成登录或验证（注意点击「保持登录」）",
+                    )
+
+        if not has_persistent_sso:
+            logger.warning(
+                f"[闲鱼扫码] 未获取到长效持久化 Cookie (havana_lgc2_77/_hvn_lgc_), owner={self.owner}"
+            )
+            self._set_state(
+                "error",
+                "未获取到闲鱼长效登录凭证（保持登录未生效），请重新登录并确认「保持登录状态」",
+                clear_qr=True,
+                error_code="NO_PERSISTENT_SESSION",
+            )
+            return "terminal", None
+
+        if (not auth_tracker.get("display_name") or auth_tracker.get("expired_rets")) and not self._cancel_event.is_set():
+            auth_tracker["risk_rets"].clear()
+            try:
+                page.goto(GOOFISH_PERSONAL_URL, wait_until="domcontentloaded")
+                refresh_deadline = time.monotonic() + 3.5
+                while time.monotonic() < refresh_deadline and not self._cancel_event.is_set():
+                    if auth_tracker.get("display_name") or _extract_risk_reasons(page, auth_tracker):
+                        break
+                    page.wait_for_timeout(250)
+            except Exception as exc:
+                if (not use_headless) and _is_closed_target_error(exc):
+                    raise
+            open_now = self._open_pages(context)
+            if not open_now:
+                self._set_state(
+                    "cancelled",
+                    "浏览器登录窗口已关闭，登录已取消",
+                    clear_qr=True,
+                    error_code="WINDOW_CLOSED",
+                )
+                return "terminal", None
+            if page not in open_now:
+                page = open_now[-1]
+            lf_after = self._find_login_frame(page)
+            ft_after = self._read_frame_status_text(lf_after) if lf_after is not None else ""
+            qv_after = self._is_qr_visible(lf_after) if lf_after is not None else False
+            risk_after, extra_after = self._collect_risk_and_verify(
+                open_now, page, auth_tracker, lf_after, ft_after, qr_visible=qv_after
+            )
+            auth_url_after = any(
+                _is_verifying_or_auth_url(getattr(p_item, "url", ""))
+                for p_item in open_now
+            )
+            if risk_after or extra_after is not None or (not use_headless and (lf_after is not None or auth_url_after)):
+                if not use_headless:
+                    auth_tracker["risk_rets"].clear()
+                    return "verify_continue", self._format_headed_verify_message(extra_after, risk_after)
+                if risk_after:
+                    self._set_state(
+                        "risk_blocked",
+                        f"触发闲鱼安全校验（{risk_after[0]}），已自动停止，请稍后再试",
+                        clear_qr=True,
+                        error_code="RISK_CONTROL_BLOCKED",
+                    )
+                    return "terminal", None
+                assert extra_after is not None
+                self._set_state("risk_blocked", extra_after[1], clear_qr=True, error_code=extra_after[0])
+                return "terminal", None
+            cookies = self._read_cookies(context)
+            unb = str(cookies.get("unb") or auth_tracker.get("user_id") or unb).strip()
+
+        page.wait_for_timeout(500)
+        return "ok", {
+            "account_id": unb,
+            "nickname": str(auth_tracker.get("display_name") or "").strip(),
+        }
+
     def _run(self) -> None:
         if sync_playwright is None:
             self._set_state(
@@ -435,8 +720,9 @@ class _XianyuQrLoginWorker:
             )
             return
 
+        use_headless = self.headless
         profile_str = str(self.profile_dir)
-        # 每次扫码均从全新的临时目录启动，确保必弹「保持登录状态」且不被历史「不保持」污染
+        # 每次登录均从全新的临时目录启动，确保必弹「保持登录状态」且不被历史「不保持」污染
         staging_dir = self.profile_dir.with_name(f"{self.profile_dir.name}.staging_{self.session_id}")
         pending_success: Optional[Dict[str, str]] = None
 
@@ -449,20 +735,20 @@ class _XianyuQrLoginWorker:
             ):
                 if self._cancel_event.is_set():
                     return
+                self.deadline = time.monotonic() + self.timeout_sec
                 staging_dir.mkdir(parents=True, exist_ok=True)
                 with sync_playwright() as p:
                     context = None
                     auth_tracker: Optional[Dict[str, Any]] = None
                     on_page_cb = None
                     try:
-                        use_headless = _qr_login_headless()
                         context = launch_persistent_context(
                             p, user_data_dir=str(staging_dir), headless=use_headless
                         )
                         context.set_default_timeout(30_000)
                         context.set_default_navigation_timeout(30_000)
                         page = context.pages[0] if context.pages else context.new_page()
-                        if not use_headless:
+                        if not use_headless and hasattr(page, "bring_to_front"):
                             try:
                                 page.bring_to_front()
                             except Exception:
@@ -475,117 +761,133 @@ class _XianyuQrLoginWorker:
                             context.on("page", on_page_cb)
 
                         page.goto(GOOFISH_PERSONAL_URL, wait_until="domcontentloaded")
-                        page.wait_for_timeout(2500)
+                        if not use_headless and hasattr(page, "bring_to_front"):
+                            try:
+                                page.bring_to_front()
+                            except Exception:
+                                pass
+                        page.wait_for_timeout(2000)
 
                         last_qr_capture = 0.0
                         had_qr = False
                         qr_gone_since: Optional[float] = None
                         while not self._cancel_event.is_set():
                             if time.monotonic() >= self.deadline:
-                                self._set_state("expired", "二维码已超时，请重新生成", clear_qr=True, error_code="TIMEOUT")
+                                self._set_state("expired", "登录已超时，请重新发起登录", clear_qr=True, error_code="TIMEOUT")
                                 return
 
-                            risk = _extract_risk_reasons(page, auth_tracker)
-                            if risk:
+                            open_pages = self._open_pages(context)
+                            if not open_pages:
                                 self._set_state(
-                                    "risk_blocked",
-                                    f"触发闲鱼安全校验（{risk[0]}），已自动停止，请稍后再试",
+                                    "cancelled",
+                                    "浏览器登录窗口已关闭，登录已取消",
                                     clear_qr=True,
-                                    error_code="RISK_CONTROL_BLOCKED",
+                                    error_code="WINDOW_CLOSED",
                                 )
                                 return
+                            if page not in open_pages:
+                                page = open_pages[-1]
 
                             cookies = self._read_cookies(context)
                             login_frame = self._find_login_frame(page)
+                            if login_frame is None and len(open_pages) > 1:
+                                for alt_p in reversed(open_pages):
+                                    cand_f = self._find_login_frame(alt_p)
+                                    if cand_f is not None:
+                                        login_frame = cand_f
+                                        page = alt_p
+                                        break
                             unb = str(cookies.get("unb") or auth_tracker.get("user_id") or "").strip()
                             frame_text = self._read_frame_status_text(login_frame) if login_frame is not None else ""
+                            qr_visible = self._is_qr_visible(login_frame) if login_frame is not None else False
 
                             if login_frame is not None and self._click_keep_login_if_visible(login_frame):
-                                self._set_state("scanned", "已扫码，正在确认保持长效登录...")
+                                self._set_state("scanned", "已确认登录，正在保持长效登录...")
                                 page.wait_for_timeout(600)
                                 continue
 
-                            if self._is_post_login_ready(cookies, auth_tracker, login_frame, frame_text):
-                                self._set_state("scanned", "手机已确认登录，正在校验长效凭证...", clear_qr=True)
-                                has_persistent_sso = bool(
-                                    cookies.get("havana_lgc2_77") or cookies.get("_hvn_lgc_")
-                                )
-                                settle_deadline = time.monotonic() + 6.0
-                                while time.monotonic() < settle_deadline and not self._cancel_event.is_set():
-                                    if has_persistent_sso and auth_tracker.get("display_name"):
-                                        break
-                                    page.wait_for_timeout(300)
-                                    lf_now = self._find_login_frame(page)
-                                    if lf_now is not None:
-                                        self._click_keep_login_if_visible(lf_now)
-                                    cookies = self._read_cookies(context)
-                                    has_persistent_sso = bool(
-                                        cookies.get("havana_lgc2_77") or cookies.get("_hvn_lgc_")
-                                    )
-
-                                if not has_persistent_sso:
-                                    logger.warning(
-                                        f"[闲鱼扫码] 未获取到长效持久化 Cookie (havana_lgc2_77/_hvn_lgc_), owner={self.owner}"
-                                    )
-                                    self._set_state(
-                                        "error",
-                                        "未获取到闲鱼长效登录凭证（保持登录未生效），请重新扫码",
-                                        clear_qr=True,
-                                        error_code="NO_PERSISTENT_SESSION",
-                                    )
-                                    return
-
-                                if (not auth_tracker.get("display_name") or auth_tracker.get("expired_rets")) and not self._cancel_event.is_set():
-                                    try:
-                                        page.goto(GOOFISH_PERSONAL_URL, wait_until="domcontentloaded")
-                                        refresh_deadline = time.monotonic() + 3.5
-                                        while time.monotonic() < refresh_deadline and not self._cancel_event.is_set():
-                                            if auth_tracker.get("display_name") or _extract_risk_reasons(page, auth_tracker):
-                                                break
-                                            page.wait_for_timeout(250)
-                                    except Exception:
-                                        pass
-                                    risk_after = _extract_risk_reasons(page, auth_tracker)
-                                    if risk_after:
-                                        self._set_state(
-                                            "risk_blocked",
-                                            f"触发闲鱼安全校验（{risk_after[0]}），已自动停止，请稍后再试",
-                                            clear_qr=True,
-                                            error_code="RISK_CONTROL_BLOCKED",
-                                        )
-                                        return
-                                    cookies = self._read_cookies(context)
-                                    unb = str(cookies.get("unb") or auth_tracker.get("user_id") or unb).strip()
-
-                                page.wait_for_timeout(500)
-                                pending_success = {
-                                    "account_id": unb,
-                                    "nickname": str(auth_tracker.get("display_name") or "").strip(),
-                                }
-                                break
-
-                            qr_visible = self._is_qr_visible(login_frame) if login_frame is not None else False
-                            extra_verify = self._collect_extra_verification(
+                            risk, extra_verify = self._collect_risk_and_verify(
+                                open_pages,
                                 page,
+                                auth_tracker,
                                 login_frame,
                                 frame_text,
                                 qr_visible=qr_visible,
                             )
-                            if extra_verify is not None:
-                                err_code, err_msg = extra_verify
-                                logger.warning(f"[闲鱼扫码] 触发额外安全验证 owner={self.owner} code={err_code}")
-                                self._set_state("risk_blocked", err_msg, clear_qr=True, error_code=err_code)
-                                return
+                            if risk or extra_verify is not None:
+                                if use_headless:
+                                    if risk:
+                                        self._set_state(
+                                            "risk_blocked",
+                                            f"触发闲鱼安全校验（{risk[0]}），已自动停止，请稍后再试",
+                                            clear_qr=True,
+                                            error_code="RISK_CONTROL_BLOCKED",
+                                        )
+                                        return
+                                    assert extra_verify is not None
+                                    err_code, err_msg = extra_verify
+                                    logger.warning(f"[闲鱼扫码] 触发额外安全验证 owner={self.owner} code={err_code}")
+                                    self._set_state("risk_blocked", err_msg, clear_qr=True, error_code=err_code)
+                                    return
+
+                                # 有头弹窗模式：不中断浏览器，清除已触发的 MTOP 历史风控码，交由用户连续手动处理多次验证
+                                auth_tracker["risk_rets"].clear()
+                                qr_gone_since = None
+                                png_during_verify = (
+                                    self._capture_qr_png(login_frame)
+                                    if (qr_visible and login_frame is not None and self.qr_bytes() is None)
+                                    else None
+                                )
+                                self._set_state(
+                                    "verifying",
+                                    self._format_headed_verify_message(extra_verify, risk),
+                                    qr_bytes=png_during_verify,
+                                    clear_qr=not qr_visible,
+                                )
+                                page.wait_for_timeout(400)
+                                continue
+
+                            auth_url_pending = any(
+                                _is_verifying_or_auth_url(getattr(p_item, "url", ""))
+                                for p_item in open_pages
+                            )
+                            if (not auth_url_pending) and self._is_post_login_ready(
+                                cookies,
+                                auth_tracker,
+                                login_frame,
+                                frame_text,
+                                str(getattr(page, "url", "") or ""),
+                            ):
+                                settle_status, settle_payload = self._settle_post_login(
+                                    context,
+                                    page,
+                                    auth_tracker,
+                                    cookies,
+                                    unb,
+                                    use_headless=use_headless,
+                                )
+                                if settle_status == "ok":
+                                    pending_success = settle_payload
+                                    break
+                                if settle_status == "terminal":
+                                    return
+                                qr_gone_since = None
+                                self._set_state(
+                                    "verifying",
+                                    str(settle_payload or "检测到安全验证，请在弹出的浏览器窗口中手动处理"),
+                                    clear_qr=True,
+                                )
+                                page.wait_for_timeout(400)
+                                continue
 
                             if (
-                                had_qr
-                                and not qr_visible
+                                not qr_visible
                                 and not unb
                                 and not any(k in frame_text for k in ("保持登录状态", "请在手机上确认登录", "扫描成功"))
                             ):
                                 if qr_gone_since is None:
                                     qr_gone_since = time.monotonic()
-                                elif time.monotonic() - qr_gone_since >= 15.0:
+                                elif use_headless and had_qr and (time.monotonic() - qr_gone_since >= 15.0):
                                     logger.warning(f"[闲鱼扫码] 二维码确认后滞留在未知验证步骤 owner={self.owner}")
                                     self._set_state(
                                         "risk_blocked",
@@ -594,6 +896,12 @@ class _XianyuQrLoginWorker:
                                         error_code="EXTRA_VERIFY_REQUIRED",
                                     )
                                     return
+                                elif (not use_headless) and (time.monotonic() - qr_gone_since >= 2.0):
+                                    self._set_state(
+                                        "verifying",
+                                        "请在弹出的浏览器窗口中继续完成登录或安全验证（支持多次验证），完成后将自动保存",
+                                        clear_qr=True,
+                                    )
                             else:
                                 qr_gone_since = None
 
@@ -604,18 +912,35 @@ class _XianyuQrLoginWorker:
                                 elif "请在手机上确认登录" in txt or "扫描成功" in txt:
                                     self._set_state("scanned", "已扫码，请在手机闲鱼 App 点击确认登录")
                                 elif "二维码已失效" in txt or "已过期" in txt:
-                                    self._set_state("expired", "二维码已失效，请点击刷新重扫", clear_qr=True, error_code="QR_EXPIRED")
-                                    return
-                                elif time.monotonic() - last_qr_capture >= 2.5 or self.qr_bytes() is None:
+                                    if use_headless:
+                                        self._set_state("expired", "二维码已失效，请点击刷新重扫", clear_qr=True, error_code="QR_EXPIRED")
+                                        return
+                                    self._set_state(
+                                        "verifying",
+                                        "浏览器内二维码已失效，请在弹出浏览器中点击刷新二维码，或改用短信/密码登录",
+                                        clear_qr=True,
+                                    )
+                                elif qr_visible and (
+                                    time.monotonic() - last_qr_capture >= 2.5
+                                    or self.qr_bytes() is None
+                                    or self.snapshot().state != "waiting_scan"
+                                ):
                                     png = self._capture_qr_png(login_frame)
                                     if png:
                                         had_qr = True
                                         last_qr_capture = time.monotonic()
-                                        self._set_state(
-                                            "waiting_scan",
-                                            "请用手机闲鱼 App 扫一扫，或长按保存二维码后在闲鱼相册扫码",
-                                            qr_bytes=png,
+                                        scan_msg = (
+                                            "请用手机闲鱼 App 扫一扫，或长按保存二维码后在闲鱼相册扫码"
+                                            if use_headless
+                                            else "请用手机闲鱼 App 扫码，或在弹出的浏览器窗口中登录/处理多次安全验证"
                                         )
+                                        self._set_state("waiting_scan", scan_msg, qr_bytes=png)
+                            elif (not use_headless) and auth_url_pending:
+                                self._set_state(
+                                    "verifying",
+                                    "正在浏览器中处理登录/安全验证，完成后将自动保存",
+                                    clear_qr=True,
+                                )
 
                             page.wait_for_timeout(400)
                     finally:
@@ -650,13 +975,23 @@ class _XianyuQrLoginWorker:
                 error_code="LOCK_TIMEOUT",
             )
         except Exception as exc:
-            logger.exception(f"[闲鱼扫码登录异常] owner={self.owner}: {exc}")
-            self._set_state(
-                "error",
-                f"闲鱼扫码绑定失败：{exc}",
-                clear_qr=True,
-                error_code="QR_WORKER_ERROR",
-            )
+            if self._cancel_event.is_set():
+                self._set_state("cancelled", "已取消登录", clear_qr=True)
+            elif (not use_headless) and _is_closed_target_error(exc):
+                self._set_state(
+                    "cancelled",
+                    "浏览器登录窗口已关闭，登录已取消",
+                    clear_qr=True,
+                    error_code="WINDOW_CLOSED",
+                )
+            else:
+                logger.exception(f"[闲鱼扫码登录异常] owner={self.owner}: {exc}")
+                self._set_state(
+                    "error",
+                    f"闲鱼扫码绑定失败：{exc}",
+                    clear_qr=True,
+                    error_code="QR_WORKER_ERROR",
+                )
         finally:
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
@@ -688,12 +1023,14 @@ class XianyuChannelAdapter(SellingChannel):
         deal_image_dir: Optional[Path] = None,
         publish_fail_dir: Optional[Path] = None,
         login_timeout_sec: float = QR_LOGIN_TIMEOUT_SEC,
+        headless: Optional[bool] = None,
     ) -> None:
         super().__init__(profiles_root)
         self.upload_dir = Path(upload_dir) if upload_dir is not None else None
         self.deal_image_dir = Path(deal_image_dir) if deal_image_dir is not None else None
         self.publish_fail_dir = Path(publish_fail_dir) if publish_fail_dir is not None else None
         self.login_timeout_sec = login_timeout_sec
+        self.headless = headless
         self._sessions_lock = threading.Lock()
         self._sessions: Dict[str, _XianyuQrLoginWorker] = {}
         self._before_profile_replace_cb: Optional[Callable[[str], None]] = None
@@ -736,6 +1073,7 @@ class XianyuChannelAdapter(SellingChannel):
             owner=username,
             profile_dir=profile_dir,
             timeout_sec=self.login_timeout_sec,
+            headless=self.headless,
             on_before_replace=self._before_profile_replace_cb,
         )
         with self._sessions_lock:
