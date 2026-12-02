@@ -455,7 +455,7 @@ def query_boom_products_page(
             category=category,
             keyword=cleaned_kw,
             sort_by=sort_by,
-            projection=summary_projection,
+            projection=cost_perf_projection,
             boom_filter=boom_filter,
             max_candidates=search_limit,
             search_fn=search_fn,

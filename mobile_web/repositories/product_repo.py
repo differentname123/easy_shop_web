@@ -351,7 +351,11 @@ class ProductRepository(BaseRepository):
             "deal_info.reliability_score", "deal_info.price_is_reliable",
         ), 1),
     }
-    _COST_PERFORMANCE_PROJECTION = _SUMMARY_PROJECTION
+    _COST_PERFORMANCE_PROJECTION = {
+        **_SUMMARY_PROJECTION,
+        "deal_info.raw_tip_title": 1,
+        "deal_info.clean_title": 1,
+    }
 
     @staticmethod
     def _displayable_content_filter() -> Dict[str, Any]:

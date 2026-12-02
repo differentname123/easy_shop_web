@@ -8,6 +8,7 @@ import datetime
 import re
 import threading
 import time
+from collections import Counter
 from threading import RLock
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -33,7 +34,7 @@ _LAST_AVAILABILITY_CHECK = 0.0
 _IS_AVAILABLE = False
 _AVAILABILITY_CACHE_TTL = 10.0  # 健康检测缓存 10 秒，避免高频 I/O 阻塞主线程
 
-MEILI_SCHEMA_VERSION = 5
+MEILI_SCHEMA_VERSION = 6
 DEFAULT_MEILI_SYNC_INTERVAL_SECONDS = 120.0
 DEFAULT_MEILI_SYNC_INITIAL_DELAY_SECONDS = 5.0
 _ACTIVE_PRODUCTS_QUERY: Dict[str, Any] = {
@@ -64,6 +65,15 @@ _IDENTITY_PART_SPLIT_RE = re.compile(r"[/／、,，(（)）]+")
 _ASCII_ALNUM_RE = re.compile(r"^[a-z0-9][a-z0-9 ._-]*$")
 _QUERY_BOUNDARY_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-z]+|[0-9]+(?:\.[0-9]+)?")
 _ALNUM_BOUNDARY_RE = re.compile(r"([a-z])(\d)", re.IGNORECASE)
+_FALSE_SUFFIX_COMPOUNDS: Dict[str, Tuple[str, ...]] = {
+    "手机": ("洗手机",),
+    "奶粉": ("豆奶粉",),
+}
+_NON_HUMAN_DOMAIN_MARKERS: Tuple[str, ...] = ("宠物", "兽用", "狗用", "猫用", "狗狗", "猫咪", "羊羔", "幼犬", "幼猫")
+_NON_HUMAN_QUERY_ALLOW: Tuple[str, ...] = ("宠", "兽", "狗", "犬", "猫", "羊羔")
+_TOY_DOMAIN_MARKERS: Tuple[str, ...] = ("玩具", "仿真", "模型")
+_SPECIAL_CLEAN_MARKERS: Tuple[str, ...] = ("擦鞋", "洗车", "擦车")
+_DISPOSABLE_MARKER = "一次性"
 
 
 def _extract_deal_search_titles(doc: Any) -> List[str]:
@@ -283,7 +293,7 @@ def _matches_identity_list(
 
 
 def _expand_cjk_right_suffixes(phrases: Sequence[str]) -> str:
-    """仅对短纯中文本体做右中心语后缀展开（如 生鲜牛肉 -> 生鲜牛肉 鲜牛肉 牛肉），缓解分词边界漏召回。"""
+    """仅对短纯中文本体做右中心语后缀展开（如 生鲜牛肉 -> 生鲜牛肉 鲜牛肉 牛肉），排除跨词边界假后缀。"""
     tokens: List[str] = []
     for raw in phrases:
         phrase = str(raw or "").strip()
@@ -294,8 +304,11 @@ def _expand_cjk_right_suffixes(phrases: Sequence[str]) -> str:
         if _PURE_CJK_RE.fullmatch(phrase) and 3 <= len(phrase) <= 6:
             for start in range(1, len(phrase) - 1):
                 suffix = phrase[start:]
-                if len(suffix) >= 2 and suffix not in tokens:
-                    tokens.append(suffix)
+                if len(suffix) < 2 or suffix in tokens:
+                    continue
+                if any(phrase.endswith(bad) for bad in _FALSE_SUFFIX_COMPOUNDS.get(suffix, ())):
+                    continue
+                tokens.append(suffix)
     return " ".join(tokens)
 
 
@@ -482,24 +495,36 @@ def is_meili_available(force_check: bool = False) -> bool:
 DEFAULT_SYNONYMS: Dict[str, List[str]] = {
     "可乐": ["可口可乐", "百事可乐"],
     "鲜牛肉": ["生鲜牛肉", "原切牛肉"],
-    "生鲜牛肉": ["鲜牛肉"],
+    "生鲜牛肉": ["鲜牛肉", "原切牛肉"],
     "纯牛奶": ["纯奶"],
-    "抽纸": ["面巾纸", "抽纸巾"],
-    "卷纸": ["卷筒纸", "卫生纸"],
-    "卫生纸": ["卷纸", "卷筒纸", "厕纸"],
-    "湿巾": ["湿纸巾", "婴儿湿巾"],
+    "抽纸": ["抽纸巾"],
+    "抽纸巾": ["抽纸"],
+    "卷纸": ["卷筒纸"],
+    "卷筒纸": ["卷纸"],
+    "卫生纸": ["卷纸", "卷筒纸"],
+    "湿巾": ["湿纸巾"],
+    "湿纸巾": ["湿巾"],
     "酸奶": ["发酵乳", "风味发酵乳"],
     "咖啡": ["美式咖啡", "拿铁咖啡", "速溶咖啡"],
     "洗洁精": ["洗洁剂", "餐具洗涤剂"],
     "洗发水": ["洗发露"],
+    "洗发露": ["洗发水"],
     "沐浴露": ["沐浴乳", "沐浴液"],
+    "沐浴乳": ["沐浴露", "沐浴液"],
+    "沐浴液": ["沐浴露", "沐浴乳"],
     "牙膏": ["洁齿膏"],
-    "方便面": ["泡面", "速食面"],
-    "挂面": ["面条", "手排面"],
+    "方便面": ["泡面"],
+    "泡面": ["方便面"],
     "充电宝": ["移动电源"],
+    "移动电源": ["充电宝"],
     "数据线": ["充电线", "快充线"],
+    "充电线": ["数据线", "快充线"],
+    "快充线": ["数据线", "充电线"],
     "耳机": ["蓝牙耳机", "无线耳机"],
+    "蓝牙耳机": ["无线耳机"],
+    "无线耳机": ["蓝牙耳机"],
     "手机": ["智能手机"],
+    "智能手机": ["手机"],
     "苹果手机": ["iPhone"],
 }
 
@@ -686,15 +711,83 @@ def _extract_item_search_fields(item: Dict[str, Any]) -> Tuple[str, str, List[st
     return name, brand, primary, secondary, " ".join(title_parts)
 
 
-def _match_modifier_head(query_lower: str, entities_lower: Sequence[str], mod_haystack: str) -> bool:
-    """检查 '修饰词+核心本体' 拆分（如 苹果+手机、伊利+纯牛奶、鲜+牛肉）是否命中。"""
-    if len(query_lower) < 3 or not entities_lower:
+def _is_false_suffix_match(entity: str, target: str) -> bool:
+    """判断 entity 是否命中了跨词边界假后缀（如 自动洗手机 vs 手机、豆奶粉 vs 奶粉）。"""
+    return any(entity.endswith(bad) for bad in _FALSE_SUFFIX_COMPOUNDS.get(target, ()))
+
+
+def _entity_matches_head(entity: str, target: str) -> bool:
+    """检查本体名是否精确匹配或以 target 为右中心语结尾（排除跨词边界假后缀）。"""
+    if not entity or not target:
         return False
-    for split_i in range(1, len(query_lower) - 1):
-        mod = query_lower[:split_i]
-        head = query_lower[split_i:]
-        if len(head) >= 2 and any(e == head or e.endswith(head) for e in entities_lower):
-            if mod in mod_haystack:
+    if entity == target:
+        return True
+    if entity.endswith(target):
+        return not _is_false_suffix_match(entity, target)
+    return False
+
+
+def _is_domain_mismatch_e0(e0: str, ql: str, q_variants: Sequence[str]) -> bool:
+    """检查第一主本体是否属于非人用/玩具/擦鞋擦车专用场景（仅当用户查询未显式提及时返回 True）。"""
+    if not e0 or any(e0 == qv for qv in q_variants):
+        return False
+    if any(m in e0 for m in _NON_HUMAN_DOMAIN_MARKERS) and not any(a in ql for a in _NON_HUMAN_QUERY_ALLOW):
+        return True
+    if any(m in e0 for m in _TOY_DOMAIN_MARKERS) and not any(m in ql for m in _TOY_DOMAIN_MARKERS):
+        return True
+    if any(m in e0 for m in _SPECIAL_CLEAN_MARKERS) and not any(m in ql for m in ("鞋", "车")):
+        return True
+    return False
+
+
+def _match_modifier_head(
+    q_variants: Sequence[str],
+    entities_lower: Sequence[str],
+    mod_haystack: str,
+) -> Optional[str]:
+    """检查 '修饰词(>=2字)+核心本体(>=2字)' 拆分（如 苹果+手机、伊利+纯牛奶、生鲜+牛肉）是否命中并返回核心本体词。"""
+    if not entities_lower:
+        return None
+    for qv in q_variants:
+        if len(qv) < 4:
+            continue
+        for split_i in range(2, len(qv) - 1):
+            mod = qv[:split_i]
+            head = qv[split_i:]
+            if len(head) >= 2 and any(_entity_matches_head(e, head) for e in entities_lower):
+                if mod in mod_haystack:
+                    return head
+    return None
+
+
+def _matches_brand_identity(
+    tokens: Sequence[str],
+    ql: str,
+    raw_vals: Sequence[str],
+    *,
+    allow_cjk_prefix: bool = False,
+) -> bool:
+    """严格品牌/系列/型号匹配：仅使用原始查询词，仅在纯品牌词场景允许中文前缀（如 瑞幸 -> 瑞幸咖啡）。"""
+    parts = _split_identity_parts(raw_vals)
+    if not parts:
+        return False
+    if len(tokens) >= 2:
+        if any(all(t in p for t in tokens) for p in parts):
+            return True
+        joined = " ".join(parts)
+        return all(t in joined for t in tokens)
+    for part in parts:
+        if part == ql:
+            return True
+        if len(ql) >= 2 and part.startswith(ql):
+            next_ch = part[len(ql)]
+            if _ASCII_ALNUM_RE.fullmatch(ql):
+                if next_ch in " -_" or next_ch.isalnum():
+                    return True
+            elif ql[-1].isdigit():
+                if next_ch in " -_号代款版" or next_ch.isdigit():
+                    return True
+            elif allow_cjk_prefix:
                 return True
     return False
 
@@ -704,13 +797,10 @@ def partition_search_candidates(
     items: Sequence[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    极简相关性分桶（SSOT）：不修改性价比/时间排序逻辑，仅在排序前净化候选集。
-    - 无清洗数据时平滑退化为无容错标题/品牌精准命中（绝不依赖 AI 字段存在）；
-    - 自动支持无空格中英数混写边界切词与词元级同义词（如 `可乐888`、`iphone17`）；
-    - 有可选 `core_entities` 时按中文右中心语 (`endswith`) 与自身身份属性区分，并对“全词命中且主本体与 L1 同类”商品做同品类免杀：
-      L1 (strict_items): 主本体直击 / 修饰词+主本体 / 明确品牌·系列·型号·品种命中 / 同品类共识与免杀
-      L2 (secondary_items): 次本体直击 / 本体衍生品包含（如 牛肉 -> 牛肉丸、牛肉辣酱）
-      L3 (fallback_items): 仅标题蹭词且本体无关（如狗粮、手机壳、充电线、猫砂）
+    相关性三层分桶（SSOT）：在性价比/时间排序前净化候选集，绝不把低相关/跨品类噪音放进 L1 参与比价。
+    - L1 (strict_items): 第一主本体直击 / 修饰词+第一主本体 / 严格品牌·系列·型号·品种命中 / 高共识同品类免杀
+    - L2 (secondary_items): 伴生主本体（非上位词时）/ 次本体 / 衍生品 / 跨场景专用品降级 / 充足L1下的未清洗品
+    - L3 (fallback_items): 仅标题蹭词且本体无关（如挂面、狗粮、手机壳、猫砂）
     """
     raw_q = str(keyword or "").strip()
     if not raw_q or not items:
@@ -719,16 +809,25 @@ def partition_search_candidates(
     ql = raw_q.lower()
     tokens = extract_query_tokens(ql)
     token_variants_list = [expand_token_variants(t) for t in tokens]
-    syn_list = [str(s).strip().lower() for s in DEFAULT_SYNONYMS.get(raw_q, []) if str(s or "").strip()]
+    syn_list = [
+        str(s).strip().lower()
+        for s in DEFAULT_SYNONYMS.get(raw_q, DEFAULT_SYNONYMS.get(ql, []))
+        if str(s or "").strip()
+    ]
     q_variants = list(dict.fromkeys([ql] + syn_list))
 
-    tagged: List[Tuple[Dict[str, Any], int, bool, List[str], List[str], bool]] = []
+    # (item, tier, name_brand_ok, title_ok, literal_title_ok, e0, p_l, bm_prefix_hit, var_hit)
+    tagged: List[Tuple[Dict[str, Any], int, bool, bool, bool, str, List[str], bool, bool]] = []
+    unformatted_items: List[Tuple[Dict[str, Any], bool]] = []
+    e0_direct_hits = 0
+    e0_mod_hits = 0
+    p_rest_hits = 0
     head_entity_hits = 0
     dk_identity_hits = 0
     bm_hits = 0
     var_hits = 0
-    bm_entities: set = set()
-    var_entities: set = set()
+    bm_e0s: Counter = Counter()
+    var_e0s: Counter = Counter()
 
     for item in items:
         if not isinstance(item, dict):
@@ -737,142 +836,231 @@ def partition_search_candidates(
         dk_bm_vals, var_vals = _extract_dk_identity_attributes(item)
         bm_vals = ([brand] if brand and brand not in dk_bm_vals else []) + dk_bm_vals
         if not name and not brand and not primary and not secondary and not bm_vals and not var_vals and not title_haystack:
-            tagged.append((item, 1, True, [], [], False))
+            tagged.append((item, 1, True, True, True, "", [], False, False))
             continue
 
         brand_l = brand.lower()
         p_l = [p.lower() for p in primary]
         s_l = [s.lower() for s in secondary]
         all_e = p_l + s_l
+        e0 = p_l[0] if p_l else ""
+        p_rest = p_l[1:] if len(p_l) > 1 else []
         own_all_l = [v.lower() for v in (bm_vals + var_vals)]
 
         if len(tokens) >= 2:
+            literal_title_ok = all(t in title_haystack for t in tokens)
+            title_ok = all(any(tv in title_haystack for tv in t_vars) for t_vars in token_variants_list)
             name_brand_ok = all(
                 any(tv in title_haystack or tv in brand_l for tv in t_vars)
                 for t_vars in token_variants_list
             )
         else:
-            name_brand_ok = any(qv in title_haystack or qv in brand_l for qv in q_variants)
+            literal_title_ok = ql in title_haystack
+            title_ok = any(qv in title_haystack for qv in q_variants)
+            name_brand_ok = title_ok or any(qv in brand_l for qv in q_variants)
 
-        # Case A: 尚无清洗数据的商品，无缝退化为标题/品牌精准命中
+        # Case A: 尚无清洗数据的商品单独暂存，避免冲毁已清洗商品的首屏排序
         if not all_e:
-            tagged.append((item, 1 if name_brand_ok else 3, name_brand_ok, p_l, all_e, False))
+            unformatted_items.append((item, name_brand_ok))
             continue
 
-        dk_bm_hit = _matches_identity_list(tokens, q_variants, dk_bm_vals)
-        bm_hit = (
-            dk_bm_hit
-            or bool(len(tokens) == 1 and brand_l and (ql == brand_l or (len(ql) >= 2 and ql in brand_l)))
-            or (len(tokens) >= 2 and bool(brand_l) and _matches_identity_list(tokens, q_variants, [brand]))
-        )
-        var_hit = _matches_identity_list(tokens, q_variants, var_vals)
+        dk_bm_hit = _matches_brand_identity(tokens, ql, dk_bm_vals, allow_cjk_prefix=False)
+        brand_field_hit = bool(brand_l) and _matches_brand_identity(tokens, ql, [brand], allow_cjk_prefix=False)
+        bm_hit = dk_bm_hit or brand_field_hit
+        bm_prefix_hit = (not bm_hit) and _matches_brand_identity(tokens, ql, bm_vals, allow_cjk_prefix=True)
+        var_hit = _matches_identity_list(tokens, [ql], var_vals)
+
+        tier = 3
+        is_d_e0 = False
+        is_mod_e0 = False
+        is_pr = False
+        is_head_ent = False
 
         # Case B: 多词或中英数混写边界查询（如 "伊利 纯牛奶"、"iPhone 17"、"可乐888"）
         if len(tokens) >= 2:
             searchable_blob = f"{title_haystack} {brand_l} {' '.join(all_e)} {' '.join(own_all_l)}"
             if not all(any(tv in searchable_blob for tv in t_vars) for t_vars in token_variants_list):
-                tagged.append((item, 3, name_brand_ok, p_l, all_e, False))
+                tagged.append((item, 3, name_brand_ok, title_ok, literal_title_ok, e0, p_l, False, False))
                 continue
-            head = tokens[-1]
-            tier = 3
-            is_head_ent = False
-            if any(e == head or e.endswith(head) for e in p_l):
+            head_vars = token_variants_list[-1]
+            if any(_entity_matches_head(e0, hv) for hv in head_vars):
                 tier = 1
+                is_d_e0 = True
+                is_head_ent = True
+            elif any(_entity_matches_head(e, hv) for hv in head_vars for e in p_rest):
+                if any(e0.startswith(hv) for hv in head_vars):
+                    tier = 1
+                    is_d_e0 = True
+                else:
+                    tier = 15
+                    is_pr = True
                 is_head_ent = True
             elif bm_hit:
                 tier = 1
-            elif any(e == head or e.endswith(head) for e in s_l):
+            elif any(_entity_matches_head(e, hv) for hv in head_vars for e in s_l):
                 tier = 2
                 is_head_ent = True
-            elif any(head in e for e in all_e):
+            elif any(hv in e and not _is_false_suffix_match(e, hv) for hv in head_vars for e in all_e):
                 tier = 2
-            if is_head_ent:
-                head_entity_hits += 1
-            if dk_bm_hit or var_hit:
-                dk_identity_hits += 1
-            if bm_hit:
-                bm_hits += 1
-                bm_entities.update(p_l)
-            if var_hit:
-                var_hits += 1
-                var_entities.update(p_l)
-            tagged.append((item, tier, name_brand_ok, p_l, all_e, var_hit))
-            continue
+        else:
+            # Case C: 单词查询
+            mod_haystack = f"{brand_l} {title_haystack} {' '.join(all_e)} {' '.join(own_all_l)}"
+            if any(_entity_matches_head(e0, qv) for qv in q_variants):
+                tier = 1
+                is_d_e0 = True
+                is_head_ent = True
+            elif _match_modifier_head(q_variants, [e0], mod_haystack):
+                tier = 1
+                is_mod_e0 = True
+                is_head_ent = True
+            else:
+                pr_direct = any(_entity_matches_head(e, qv) for qv in q_variants for e in p_rest)
+                pr_mod_head = None if pr_direct else _match_modifier_head(q_variants, p_rest, mod_haystack)
+                if pr_direct or pr_mod_head:
+                    match_heads = q_variants if pr_direct else [pr_mod_head]  # type: ignore[list-item]
+                    if any(e0.startswith(mh) for mh in match_heads):
+                        tier = 1
+                        is_d_e0 = True
+                    else:
+                        tier = 15
+                        is_pr = True
+                    is_head_ent = True
+                elif bm_hit:
+                    tier = 1
+                elif (
+                    any(_entity_matches_head(e, qv) for qv in q_variants for e in s_l)
+                    or _match_modifier_head(q_variants, s_l, mod_haystack)
+                ):
+                    tier = 2
+                    is_head_ent = True
+                elif any(qv in e and not _is_false_suffix_match(e, qv) for qv in q_variants for e in all_e):
+                    tier = 2
 
-        # Case C: 单词查询
-        mod_haystack = f"{brand_l} {title_haystack} {' '.join(all_e)} {' '.join(own_all_l)}"
-        tier = 3
-        is_head_ent = False
-
-        if any(e == qv or e.endswith(qv) for qv in q_variants for e in p_l):
-            tier = 1
-            is_head_ent = True
-        elif _match_modifier_head(ql, p_l, mod_haystack):
-            tier = 1
-            is_head_ent = True
-        elif (
-            len(ql) >= 4
-            and len(q_variants) > 1
-            and any(e == ql[-2:] or e.endswith(ql[-2:]) for e in p_l)
-            and any(qv in title_haystack or qv in brand_l or qv in " ".join(own_all_l) for qv in q_variants[1:])
-        ):
-            tier = 1
-            is_head_ent = True
-        elif bm_hit:
-            tier = 1
-        elif any(e == qv or e.endswith(qv) for qv in q_variants for e in s_l) or _match_modifier_head(ql, s_l, mod_haystack):
-            tier = 2
-            is_head_ent = True
-        elif any(qv in e for qv in q_variants for e in all_e):
-            tier = 2
-
+        if is_d_e0:
+            e0_direct_hits += 1
+        if is_mod_e0:
+            e0_mod_hits += 1
+        if is_pr:
+            p_rest_hits += 1
         if is_head_ent:
             head_entity_hits += 1
         if dk_bm_hit or var_hit:
             dk_identity_hits += 1
         if bm_hit:
             bm_hits += 1
-            bm_entities.update(p_l)
+            if e0:
+                bm_e0s[e0] += 1
         if var_hit:
             var_hits += 1
-            var_entities.update(p_l)
-        tagged.append((item, tier, name_brand_ok, p_l, all_e, var_hit))
+            if e0:
+                var_e0s[e0] += 1
+        tagged.append((item, tier, name_brand_ok, title_ok, literal_title_ok, e0, p_l, bm_prefix_hit, var_hit))
 
-    strict_items: List[Dict[str, Any]] = []
-    secondary_items: List[Dict[str, Any]] = []
-    fallback_candidates: List[Tuple[Dict[str, Any], bool, List[str]]] = []
-    l1_primary_entities: set = set()
+    allow_cjk_brand_prefix = head_entity_hits == 0
+    promote_p_rest = p_rest_hits > (e0_direct_hits + e0_mod_hits)
     promote_brand_or_model = head_entity_hits == 0 and dk_identity_hits == 0
     variety_allowed = var_hits > 0 and var_hits >= head_entity_hits
     active_identity_hits = bm_hits + (var_hits if variety_allowed else 0)
     is_identity_dominant = active_identity_hits > 0 and active_identity_hits >= head_entity_hits
-    consensus_entities = set(bm_entities)
+    consensus_entities = set(bm_e0s.keys())
     if variety_allowed:
-        consensus_entities.update(var_entities)
+        consensus_entities.update(var_e0s.keys())
 
-    for item, tier, name_brand_ok, p_l, item_entities, var_hit in tagged:
-        if (
+    pre_strict: List[Tuple[Dict[str, Any], str]] = []
+    secondary_items: List[Dict[str, Any]] = []
+    fallback_candidates: List[Tuple[Dict[str, Any], bool, bool, str]] = []
+    l1_e0_counts: Counter = Counter()
+    l1_pl_counts: Counter = Counter()
+
+    for item, tier, name_brand_ok, title_ok, literal_title_ok, e0, p_l, bm_prefix_hit, var_hit in tagged:
+        in_l1 = (
             tier == 1
+            or (tier == 15 and promote_p_rest)
+            or (allow_cjk_brand_prefix and bm_prefix_hit)
             or (promote_brand_or_model and name_brand_ok)
             or (variety_allowed and var_hit)
             or (
                 is_identity_dominant
                 and name_brand_ok
                 and consensus_entities
-                and _matches_consensus_entity(item_entities, consensus_entities)
+                and _matches_consensus_entity([e0] if e0 else [], consensus_entities)
             )
-        ):
-            strict_items.append(item)
-            l1_primary_entities.update(p_l)
-        elif tier == 2:
+        )
+        if in_l1:
+            if _is_domain_mismatch_e0(e0, ql, q_variants):
+                secondary_items.append(item)
+            else:
+                pre_strict.append((item, e0))
+                if e0:
+                    l1_e0_counts[e0] += 1
+                for pe in p_l:
+                    l1_pl_counts[pe] += 1
+        elif tier == 15 or tier == 2:
             secondary_items.append(item)
         else:
-            fallback_candidates.append((item, name_brand_ok, p_l))
+            fallback_candidates.append((item, title_ok, literal_title_ok, e0))
+
+    strict_items: List[Dict[str, Any]] = []
+    if _DISPOSABLE_MARKER not in ql and pre_strict:
+        disp_count = sum(1 for _, e0 in pre_strict if _DISPOSABLE_MARKER in e0)
+        demote_disposable = 0 < disp_count and (disp_count / len(pre_strict)) < 0.30
+    else:
+        demote_disposable = False
+
+    for item, e0 in pre_strict:
+        if demote_disposable and _DISPOSABLE_MARKER in e0:
+            secondary_items.append(item)
+        else:
+            strict_items.append(item)
+
+    l1_total = len(strict_items)
+    min_consensus = 1 if l1_total <= 3 else max(2, int(l1_total * 0.25))
+    entity_source_counts = l1_e0_counts if e0_direct_hits > 0 else l1_pl_counts
+    rescue_entities = {e for e, c in entity_source_counts.items() if c >= min_consensus}
+
+    # 细分风味/变体词（如 红烧牛肉面 -> 多数真实商品 e0 为 方便面）：若字面命中标题且共享末字品类词的候选中，
+    # 存在数量不少于当前 L1（且 >=2）的高占比真实本体，则纳入救援集合以免高占比主力被单个长尾实体卡死。
+    head_tok = tokens[-1] if tokens else ql
+    if len(head_tok) >= 3 and _PURE_CJK_RE.fullmatch(head_tok):
+        fb_literal_e0_counts: Counter = Counter()
+        for _fb_item, _title_ok, fb_literal_ok, fb_e0 in fallback_candidates:
+            if (
+                fb_literal_ok
+                and fb_e0
+                and len(fb_e0) >= 2
+                and fb_e0[-1] == head_tok[-1]
+                and not _is_domain_mismatch_e0(fb_e0, ql, q_variants)
+            ):
+                fb_literal_e0_counts[fb_e0] += 1
+        dominant_floor = max(2, l1_total)
+        for fb_e0, cnt in fb_literal_e0_counts.items():
+            if cnt >= dominant_floor:
+                rescue_entities.add(fb_e0)
 
     fallback_items: List[Dict[str, Any]] = []
-    for item, name_brand_ok, p_l in fallback_candidates:
-        if l1_primary_entities and name_brand_ok and any(pe in l1_primary_entities for pe in p_l):
-            strict_items.append(item)
+    for item, title_ok, literal_title_ok, e0 in fallback_candidates:
+        rescue_title_ok = title_ok if (len(tokens) >= 2 or e0_direct_hits == 0) else literal_title_ok
+        if (
+            rescue_entities
+            and rescue_title_ok
+            and e0
+            and e0 in rescue_entities
+            and not _is_domain_mismatch_e0(e0, ql, q_variants)
+        ):
+            if demote_disposable and _DISPOSABLE_MARKER in e0:
+                secondary_items.append(item)
+            else:
+                strict_items.append(item)
+        else:
+            fallback_items.append(item)
+
+    put_unformatted_in_l1 = len(strict_items) <= 2
+    for item, nb_ok in unformatted_items:
+        if nb_ok:
+            if put_unformatted_in_l1:
+                strict_items.append(item)
+            else:
+                secondary_items.append(item)
         else:
             fallback_items.append(item)
 

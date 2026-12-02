@@ -69,7 +69,7 @@ class TestSearchMeili(unittest.TestCase):
         self.assertFalse(res["is_user_collected"])
         self.assertFalse(res["is_reliable"])
         self.assertEqual(res["channel_type"], 1)
-        self.assertEqual(MEILI_SCHEMA_VERSION, 5)
+        self.assertEqual(MEILI_SCHEMA_VERSION, 6)
         self.assertTrue(format_meili_doc({
             "platform": "pdd", "product_id": "P_UC", "name": "万能转链品", "is_user_collected": True,
         })["is_user_collected"])
@@ -853,6 +853,182 @@ class TestProductRepoMeiliIntegration(unittest.TestCase):
         meili_expired = format_meili_doc(expired_doc)
         self.assertIn("888ml 12瓶", meili_expired["search_alias"])
         self.assertNotIn("口味任选", meili_expired["search_alias"])
+
+    def test_partition_search_candidates_anti_pollution_and_domain_guards(self):
+        """验证单点防污染、第一主本体分层、假后缀隔离、跨场景降级及品牌/上位词界限。"""
+        from infrastructure.search_meili import _expand_cjk_right_suffixes
+
+        # 1. 方便面/泡面：绝不被单条含“面条”的方便面污染而把挂面捞进 L1；干脆面作为伴生主本体入 L2
+        noodle_docs = [
+            {"product_id": "N1", "name": "今麦郎方便面泡面袋装", "core_entities_raw": ["方便面", "泡面"]},
+            {"product_id": "N2", "name": "白象方便面大骨面", "core_entities_raw": ["方便面", "泡面"]},
+            {"product_id": "N3", "name": "康师傅红烧牛肉面整箱", "core_entities_raw": ["方便面", "泡面"]},
+            {"product_id": "N4", "name": "统一汤达人方便面", "core_entities_raw": ["方便面"]},
+            {"product_id": "N_OUTLIER", "name": "白象早餐面鸡蛋味一箱", "core_entities_raw": ["早餐面", "方便面", "面条"]},
+            {"product_id": "GUA1", "name": "金沙河原味挂面早餐速食面5斤", "core_entities_raw": ["挂面", "面条"]},
+            {"product_id": "GUA2", "name": "金龙鱼空心挂面早餐方便速食面条", "core_entities_raw": ["挂面", "面条"]},
+            {"product_id": "SNACK", "name": "比比赞掌心干脆面干吃方便面", "core_entities_raw": ["干脆面", "方便面"]},
+        ]
+        for kw in ("方便面", "泡面"):
+            l1, l2, l3 = partition_search_candidates(kw, noodle_docs)
+            l1_ids = [d["product_id"] for d in l1]
+            self.assertEqual(l1_ids, ["N1", "N2", "N3", "N4"], kw)
+            self.assertEqual([d["product_id"] for d in l2], ["N_OUTLIER", "SNACK"], kw)
+            self.assertEqual([d["product_id"] for d in l3], ["GUA1", "GUA2"], kw)
+
+        # 2. 卷纸 & 抽纸 & 维达 抽纸：拦截手帕纸/跨品类抽纸
+        tissue_docs = [
+            {"product_id": "ROLL", "name": "雨森无芯卷纸卫生纸12卷", "core_entities_raw": ["卷纸", "卫生纸"], "brand": "雨森"},
+            {"product_id": "DRAW", "name": "维达细韧抽纸24包卫生纸", "core_entities_raw": ["抽纸", "面巾纸"], "brand": "维达"},
+            {"product_id": "HANK", "name": "维达手帕纸小包纸巾迷你抽纸卫生纸", "core_entities_raw": ["手帕纸", "纸巾"], "brand": "维达"},
+        ]
+        l1_r, _l2_r, l3_r = partition_search_candidates("卷纸", tissue_docs)
+        self.assertEqual([d["product_id"] for d in l1_r], ["ROLL"])
+        self.assertNotIn("HANK", [d["product_id"] for d in l1_r])
+        self.assertNotIn("DRAW", [d["product_id"] for d in l1_r])
+
+        for kw in ("抽纸", "维达 抽纸"):
+            l1_d, _l2_d, _l3_d = partition_search_candidates(kw, tissue_docs)
+            self.assertEqual([d["product_id"] for d in l1_d], ["DRAW"], kw)
+
+        # 3. 牛肉干 & 鲜牛肉：拆分修饰词要求 >=2 字，防“牛+肉干”误中猪肉干及“鲜+牛肉”误中锁鲜熟牛肉
+        meat_docs = [
+            {"product_id": "PORK", "name": "恒臣珍风干猪肉干边角料鸡牛肉干", "core_entities_raw": ["风干猪肉干", "猪肉条"]},
+            {"product_id": "BEEF_JERKY", "name": "张飞麻辣牛肉干500g", "core_entities_raw": ["麻辣牛肉干", "牛肉干"]},
+            {"product_id": "FRESH_RAW", "name": "四方小灶进口原切牛肋条肉1kg生鲜牛肉", "core_entities_raw": ["牛肋条肉", "生鲜牛肉"]},
+            {"product_id": "FRESH_B2", "name": "大庄园进口原切牛腱子生鲜牛肉", "core_entities_raw": ["牛腱子", "生鲜牛肉"]},
+            {"product_id": "COOKED_LOCK", "name": "保真正宗五香牛肉真空锁鲜即食熟食牛肉", "core_entities_raw": ["牛肉"]},
+        ]
+        l1_bj, _l2_bj, l3_bj = partition_search_candidates("牛肉干", meat_docs[:2])
+        self.assertEqual([d["product_id"] for d in l1_bj], ["BEEF_JERKY"])
+        self.assertEqual([d["product_id"] for d in l3_bj], ["PORK"])
+
+        l1_fb, _l2_fb, _l3_fb = partition_search_candidates("鲜牛肉", meat_docs[2:])
+        self.assertEqual([d["product_id"] for d in l1_fb], ["FRESH_RAW", "FRESH_B2"])
+        self.assertNotIn("COOKED_LOCK", [d["product_id"] for d in l1_fb])
+
+        # 4. 假后缀隔离 & 跨场景降级：自动洗手机、豆奶粉、儿童玩具手机、宠物羊奶粉、擦鞋湿巾
+        self.assertNotIn("手机", _expand_cjk_right_suffixes(["自动洗手机"]).split())
+        self.assertNotIn("奶粉", _expand_cjk_right_suffixes(["豆奶粉"]).split())
+
+        phone_guard_docs = [
+            {"product_id": "PH1", "name": "朵唯4G学生手机", "core_entities_raw": ["手机", "学生手机"]},
+            {"product_id": "WASH", "name": "米家自动洗手机泡沫洗手机", "core_entities_raw": ["自动洗手机"]},
+            {"product_id": "TOY", "name": "儿童仿真手机玩具早教电话", "core_entities_raw": ["儿童仿真手机玩具", "玩具手机"]},
+        ]
+        l1_ph, l2_ph, l3_ph = partition_search_candidates("手机", phone_guard_docs)
+        self.assertEqual([d["product_id"] for d in l1_ph], ["PH1"])
+        self.assertIn("WASH", [d["product_id"] for d in l3_ph])
+        self.assertIn("TOY", [d["product_id"] for d in l2_ph])
+
+        milk_powder_docs = [
+            {"product_id": "MP1", "name": "京东京造纯牛奶粉1kg", "core_entities_raw": ["牛奶粉", "奶粉"]},
+            {"product_id": "SOY", "name": "维维豆奶粉660g*2袋", "core_entities_raw": ["豆奶粉"]},
+            {"product_id": "PET_MP", "name": "幼犬宠物羊奶粉400g", "core_entities_raw": ["宠物羊奶粉", "羊奶粉"]},
+        ]
+        l1_mp, l2_mp, l3_mp = partition_search_candidates("奶粉", milk_powder_docs)
+        self.assertEqual([d["product_id"] for d in l1_mp], ["MP1"])
+        self.assertIn("PET_MP", [d["product_id"] for d in l2_mp])
+        self.assertIn("SOY", [d["product_id"] for d in l3_mp])
+        # 显式搜索限定词必须留在 L1
+        self.assertEqual([d["product_id"] for d in partition_search_candidates("豆奶粉", milk_powder_docs)[0]], ["SOY"])
+        self.assertEqual([d["product_id"] for d in partition_search_candidates("宠物羊奶粉", milk_powder_docs)[0]], ["PET_MP"])
+
+        wipe_docs = [
+            {"product_id": "W1", "name": "德佑便携纯水湿巾30包", "core_entities_raw": ["湿巾", "湿纸巾"]},
+            {"product_id": "SHOE_W", "name": "答菲擦鞋湿巾小白鞋清洁湿巾", "core_entities_raw": ["擦鞋湿巾"]},
+            {"product_id": "TOILET_W", "name": "丝飘湿厕纸清洁湿巾", "core_entities_raw": ["湿厕纸", "湿巾"]},
+        ]
+        l1_w, l2_w, _ = partition_search_candidates("湿巾", wipe_docs)
+        self.assertEqual([d["product_id"] for d in l1_w], ["W1"])
+        self.assertEqual({d["product_id"] for d in l2_w}, {"SHOE_W", "TOILET_W"})
+        self.assertEqual([d["product_id"] for d in partition_search_candidates("擦鞋湿巾", wipe_docs)[0]], ["SHOE_W"])
+
+        # 5. 少数派一次性用品降级 vs 多数派保留
+        underwear_docs = [
+            {"product_id": f"UW{i}", "name": f"纯棉男士内裤#{i}", "core_entities_raw": ["内裤"]}
+            for i in range(4)
+        ] + [
+            {"product_id": "UW_DISP", "name": "一次性内裤旅行免洗5条", "core_entities_raw": ["一次性内裤"]},
+        ]
+        l1_uw, l2_uw, _ = partition_search_candidates("内裤", underwear_docs)
+        self.assertEqual([d["product_id"] for d in l1_uw], [f"UW{i}" for i in range(4)])
+        self.assertEqual([d["product_id"] for d in l2_uw], ["UW_DISP"])
+        self.assertEqual([d["product_id"] for d in partition_search_candidates("一次性内裤", underwear_docs)[0]], ["UW_DISP"])
+
+        cup_docs = [
+            {"product_id": "C1", "name": "加厚纸杯50只", "core_entities_raw": ["纸杯"]},
+            {"product_id": "C_DISP", "name": "加厚一次性纸杯100只", "core_entities_raw": ["一次性纸杯", "纸杯"]},
+        ]
+        l1_cup, _, _ = partition_search_candidates("纸杯", cup_docs)
+        self.assertEqual([d["product_id"] for d in l1_cup], ["C1", "C_DISP"])
+
+        # 6. 可乐/品牌前缀/上位词/共识免杀/未清洗降级
+        cola_docs = [
+            {"product_id": "COKE", "name": "百事可乐300ml*24瓶", "core_entities_raw": ["可乐", "汽水"], "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "百事可乐"}]}},
+            {"product_id": "ELEC", "name": "百事可乐维动力电解质水450ml*15瓶", "core_entities_raw": ["电解质水", "运动饮料"], "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "百事可乐"}]}},
+            {"product_id": "FANTA", "name": "芬达橙味888ml*12瓶", "brand": "Coca-Cola/可口可乐", "core_entities_raw": ["碳酸饮料"], "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "芬达"}]}},
+        ]
+        l1_coke, _, l3_coke = partition_search_candidates("可乐", cola_docs)
+        self.assertEqual([d["product_id"] for d in l1_coke], ["COKE"])
+        self.assertEqual({d["product_id"] for d in l3_coke}, {"ELEC", "FANTA"})
+
+        power_docs = [
+            {"product_id": "PB1", "name": "科希帝充电宝20000毫安", "core_entities_raw": ["充电宝", "移动电源"]},
+            {"product_id": "WARM", "name": "迪士尼暖手宝充电宝二合一", "core_entities_raw": ["暖手宝", "充电宝"]},
+        ]
+        l1_pb, l2_pb, _ = partition_search_candidates("充电宝", power_docs)
+        self.assertEqual([d["product_id"] for d in l1_pb], ["PB1"])
+        self.assertEqual([d["product_id"] for d in l2_pb], ["WARM"])
+
+        oil_docs = [
+            {"product_id": "O1", "name": "福临门食用油调和油5L", "core_entities_raw": ["食用油"]},
+            {"product_id": "O2", "name": "金龙鱼花生油食用油5L", "core_entities_raw": ["花生油", "食用油"]},
+            {"product_id": "O3", "name": "鲁花菜籽油食用油5L", "core_entities_raw": ["菜籽油", "食用油"]},
+        ]
+        l1_oil, _, _ = partition_search_candidates("食用油", oil_docs)
+        self.assertEqual([d["product_id"] for d in l1_oil], ["O1", "O2", "O3"])
+
+        brand_prefix_docs = [
+            {"product_id": "MANGO_REAL", "name": "海南小台农芒果4.5斤", "core_entities_raw": ["芒果"]},
+            {"product_id": "MANGO_TV", "name": "芒果TV会员年卡", "core_entities_raw": ["视频会员"], "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "芒果TV"}]}},
+            {"product_id": "LUCKIN", "name": "瑞幸咖啡浓缩咖啡液", "core_entities_raw": ["浓缩咖啡液"], "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "瑞幸咖啡"}]}},
+        ]
+        l1_mg, _, l3_mg = partition_search_candidates("芒果", brand_prefix_docs[:2])
+        self.assertEqual([d["product_id"] for d in l1_mg], ["MANGO_REAL"])
+        self.assertEqual([d["product_id"] for d in l3_mg], ["MANGO_TV"])
+        l1_lk, _, _ = partition_search_candidates("瑞幸", brand_prefix_docs[2:])
+        self.assertEqual([d["product_id"] for d in l1_lk], ["LUCKIN"])
+
+        # 7. 红烧牛肉面高占比共识留存 & 苹果隔离第三方有线耳机 & 未清洗商品分流
+        flavor_docs = [
+            {"product_id": f"IML{i}", "name": f"康师傅红烧牛肉面#{i}", "core_entities_raw": ["方便面", "泡面"]}
+            for i in range(4)
+        ] + [
+            {"product_id": "LI_XIAN_SHENG", "name": "李先生招牌红烧牛肉面", "core_entities_raw": ["红烧牛肉面"]},
+        ]
+        l1_fl, _, _ = partition_search_candidates("红烧牛肉面", flavor_docs)
+        self.assertEqual(len(l1_fl), 5)
+
+        apple_docs = [
+            {"product_id": f"AP{i}", "name": f"陕西红富士苹果#{i}", "core_entities_raw": ["苹果"]}
+            for i in range(4)
+        ] + [
+            {"product_id": "EAR", "name": "品胜有线耳机适用安卓苹果", "brand": "品胜", "core_entities_raw": ["有线耳机"]},
+        ]
+        l1_ap, _, l3_ap = partition_search_candidates("苹果", apple_docs)
+        self.assertEqual([d["product_id"] for d in l1_ap], [f"AP{i}" for i in range(4)])
+        self.assertEqual([d["product_id"] for d in l3_ap], ["EAR"])
+
+        unfmt_docs = [
+            {"product_id": f"FM{i}", "name": f"海南芒果#{i}", "core_entities_raw": ["芒果"]}
+            for i in range(3)
+        ] + [
+            {"product_id": "CANDY_RAW", "name": "网红芒果软糖未清洗", "format_info": None},
+        ]
+        l1_uf, l2_uf, _ = partition_search_candidates("芒果", unfmt_docs)
+        self.assertEqual([d["product_id"] for d in l1_uf], ["FM0", "FM1", "FM2"])
+        self.assertEqual([d["product_id"] for d in l2_uf], ["CANDY_RAW"])
 
 
 if __name__ == "__main__":
