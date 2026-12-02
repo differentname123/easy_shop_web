@@ -3,8 +3,9 @@
 独立可复用的浏览器生命周期与反检测会话管理。
 ==============================================================
 1. 严格禁止依赖或导入 `xianyu_workbench`，保持推广工作台完全独立。
-2. 按账号目录哈希隔离进程内线程锁与 OS 内核文件锁，不同账号互不阻塞。
-3. 持久化上下文（有头登录 / 无头执行）与纯内存无痕上下文（匿名验存）均在 finally 中确定性释放。
+2. 直接接收用户传入的 `user_data_dir` 浏览器目录路径，不做强行重命名或目录包装。
+3. 按目录路径哈希隔离进程内线程锁与 OS 内核文件锁，不同账号目录互不阻塞。
+4. 持久化上下文与纯内存无痕上下文均在 finally 中确定性释放。
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ import re
 import tempfile
 import threading
 import time
-from typing import Any, Dict, Generator, Optional, Tuple
+from typing import Any, Dict, Generator, Optional, Tuple, Union
 
 if os.name == "nt":
     import msvcrt
@@ -34,7 +35,6 @@ except ImportError:
     except ImportError:
         sync_playwright = None  # type: ignore[assignment]
 
-_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 _DEFAULT_DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -50,41 +50,18 @@ _RESOLVED_DESKTOP_UA: Optional[str] = None
 class BrowserLockTimeoutError(TimeoutError):
     """等待账号浏览器目录串行锁超时异常。"""
 
-    def __init__(self, profile_dir: Path, timeout_sec: float) -> None:
-        self.profile_dir = Path(profile_dir)
+    def __init__(self, user_data_dir: Path, timeout_sec: float) -> None:
+        self.user_data_dir = Path(user_data_dir)
         self.timeout_sec = float(timeout_sec)
-        super().__init__(f"等待浏览器目录锁超时 (>{self.timeout_sec:.1f}s): {self.profile_dir}")
+        super().__init__(f"等待浏览器目录锁超时 (>{self.timeout_sec:.1f}s): {self.user_data_dir}")
 
 
-def _validate_segment(value: str, label: str) -> str:
-    cleaned = str(value or "").strip()
-    if not _SAFE_SEGMENT_RE.fullmatch(cleaned) or cleaned in (".", "..") or ".." in cleaned:
-        raise ValueError(f"非法的 {label}: {value!r}（仅允许 1-48 位字母、数字、._- 且不可含路径穿越）")
-    return cleaned
-
-
-def resolve_profiles_root() -> Path:
-    """解析多平台浏览器持久化根目录，支持 PROMO_PROFILES_ROOT 环境变量覆写。"""
-    env_root = os.environ.get("PROMO_PROFILES_ROOT", "").strip()
-    if env_root:
-        return Path(env_root).expanduser().resolve()
-    repo_promo_root = Path(__file__).resolve().parents[1]
-    return (repo_promo_root / "data" / "profiles").resolve()
-
-
-def resolve_profile_dir(
-    platform: str,
-    account_role: str = "default",
-    profiles_root: Optional[Path] = None,
-) -> Path:
-    """按平台与账号角色解析隔离的浏览器 Profile 目录（严格防止路径穿越）。"""
-    safe_platform = _validate_segment(platform, "platform")
-    safe_role = _validate_segment(account_role or "default", "account_role")
-    root = Path(profiles_root).expanduser().resolve() if profiles_root is not None else resolve_profiles_root()
-    target = (root / safe_platform / safe_role).resolve()
-    # 二次确认仍在 root 之下
-    target.relative_to(root)
-    return target
+def normalize_user_data_dir(user_data_dir: Union[str, Path]) -> Path:
+    """校验并规范化用户传入的浏览器数据目录路径。"""
+    raw = str(user_data_dir or "").strip()
+    if not raw:
+        raise ValueError("user_data_dir 不能为空，请传入用于保存登录态的浏览器目录路径")
+    return Path(raw).expanduser().resolve()
 
 
 def resolve_desktop_user_agent() -> str:
@@ -122,8 +99,8 @@ def resolve_desktop_user_agent() -> str:
     return _RESOLVED_DESKTOP_UA
 
 
-def _get_lock_targets(profile_dir: Path) -> Tuple[threading.Lock, Path]:
-    norm = os.path.normcase(os.path.abspath(str(profile_dir)))
+def _get_lock_targets(user_data_dir: Path) -> Tuple[threading.Lock, Path]:
+    norm = os.path.normcase(os.path.abspath(str(user_data_dir)))
     digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
     with _LOCKS_GUARD:
         tlock = _PROFILE_THREAD_LOCKS.get(digest)
@@ -136,14 +113,14 @@ def _get_lock_targets(profile_dir: Path) -> Tuple[threading.Lock, Path]:
 
 @contextmanager
 def acquire_profile_lock(
-    profile_dir: Path,
+    user_data_dir: Union[str, Path],
     timeout_sec: float = 90.0,
 ) -> Generator[None, None, None]:
     """
-    按账号目录隔离的「进程内线程锁 + 跨进程 OS 内核文件锁」。
-    不同账号目录可并发执行，同一账号目录严格串行排队。
+    按浏览器目录隔离的「进程内线程锁 + 跨进程 OS 内核文件锁」。
+    不同目录可并发执行，同一目录严格串行排队。
     """
-    resolved_dir = Path(profile_dir)
+    resolved_dir = normalize_user_data_dir(user_data_dir)
     timeout = max(0.2, float(timeout_sec or 90.0))
     deadline = time.monotonic() + timeout
     thread_lock, lock_file_path = _get_lock_targets(resolved_dir)
@@ -216,17 +193,17 @@ def _build_launch_args(headless: bool) -> list[str]:
 
 @contextmanager
 def open_persistent_page(
-    profile_dir: Path,
+    user_data_dir: Union[str, Path],
     headless: bool = False,
     lock_timeout_sec: float = 90.0,
     viewport: Optional[Dict[str, int]] = None,
 ) -> Generator[Tuple[Any, Any], None, None]:
     """
-    打开挂载指定持久化账号目录的浏览器页面，返回 `(context, page)`。
+    打开挂载指定持久化浏览器目录的页面，返回 `(context, page)`。
     整个生命周期受 `acquire_profile_lock` 保护并在退出时确定性释放资源。
     """
     sp = _require_sync_playwright()
-    resolved_dir = Path(profile_dir)
+    resolved_dir = normalize_user_data_dir(user_data_dir)
     resolved_dir.mkdir(parents=True, exist_ok=True)
 
     with acquire_profile_lock(resolved_dir, timeout_sec=lock_timeout_sec):

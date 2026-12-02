@@ -1030,6 +1030,113 @@ class TestProductRepoMeiliIntegration(unittest.TestCase):
         self.assertEqual([d["product_id"] for d in l1_uf], ["FM0", "FM1", "FM2"])
         self.assertEqual([d["product_id"] for d in l2_uf], ["CANDY_RAW"])
 
+    def test_partition_numeric_and_alnum_model_token_boundaries(self):
+        """中英数混写型号检索必须守住数字与SKU边界，不放行 15000/15%/PG15/P15ZM/2026 等伪命中。"""
+        xiaomi_docs = [
+            {
+                "product_id": "XM15_FMT",
+                "name": "小米（MI）15/15Pro手机正品徕卡光学镜头",
+                "core_entities_raw": ["手机"],
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "小米"}, {"attribute_name": "型号", "attribute_value": "小米15"}]},
+            },
+            {
+                "product_id": "XM15_RAW",
+                "name": "小米（MI）15 256GB 白色手机",
+                "format_info": None,
+            },
+            {
+                "product_id": "PB_15000",
+                "name": "酷态科CP26电能块自带线电芯15000毫安时适用小米",
+                "brand": "酷态科",
+                "core_entities_raw": ["充电宝"],
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "酷态科"}]},
+            },
+            {
+                "product_id": "AC_PG15",
+                "name": "小米空调 巨省电 26款 1.5匹挂机 35GW-PG15/V1A1",
+                "core_entities_raw": ["空调挂机", "空调"],
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "小米"}, {"attribute_name": "型号", "attribute_value": "35GW-PG15/V1A1"}]},
+            },
+            {
+                "product_id": "PB_P15ZM",
+                "name": "小米自带线充电宝10000 22.5w便携",
+                "core_entities_raw": ["充电宝"],
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "小米"}, {"attribute_name": "型号", "attribute_value": "P15ZM"}]},
+            },
+            {
+                "product_id": "NB_15PCT",
+                "name": "【国补至高15%】小米红米笔记本电脑 REDMI Book 14",
+                "core_entities_raw": ["笔记本电脑"],
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "小米"}]},
+            },
+            {
+                "product_id": "WASHER_DEC15",
+                "name": "小米米家Pro波轮洗衣机大容量10kg",
+                "deal_info": {"is_deal_tip": True, "raw_tip_title": "券后764.15元 小米洗衣机"},
+                "core_entities_raw": ["波轮洗衣机", "洗衣机"],
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "小米"}]},
+            },
+        ]
+        l1_xm, l2_xm, l3_xm = partition_search_candidates("小米15", xiaomi_docs)
+        self.assertEqual({d["product_id"] for d in l1_xm}, {"XM15_FMT", "XM15_RAW"})
+        for bad_id in ("PB_15000", "AC_PG15", "PB_P15ZM", "NB_15PCT", "WASHER_DEC15"):
+            self.assertNotIn(bad_id, [d["product_id"] for d in l1_xm])
+        self.assertIn("PB_15000", [d["product_id"] for d in l3_xm])
+        self.assertIn("WASHER_DEC15", [d["product_id"] for d in l3_xm])
+
+        iphone_docs = [
+            {
+                "product_id": "IP17_GLUED",
+                "name": "Apple iPhone17 Pro 256GB 银色手机",
+                "brand": "Apple/苹果",
+                "core_entities_raw": ["iPhone 17 Pro", "手机"],
+                "format_info": {"decision_keywords": [{"attribute_name": "型号", "attribute_value": "iPhone17 Pro"}]},
+            },
+            {
+                "product_id": "IP17_SPACED",
+                "name": "Apple/苹果 iPhone 17 256GB 黑色",
+                "brand": "Apple/苹果",
+                "core_entities_raw": ["iPhone 17", "手机"],
+            },
+        ]
+        l1_ip, _, _ = partition_search_candidates("iPhone 17", iphone_docs)
+        self.assertEqual([d["product_id"] for d in l1_ip], ["IP17_GLUED", "IP17_SPACED"])
+
+        cola888_docs = [
+            {
+                "product_id": "C888_A",
+                "name": "可口可乐 888ml*12瓶整箱",
+                "core_entities_raw": ["可乐", "碳酸饮料"],
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "可口可乐"}]},
+            },
+            {
+                "product_id": "C888_B",
+                "name": "【可口可乐雪碧芬达】888ml12瓶整箱",
+                "core_entities_raw": ["碳酸饮料"],
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "可口可乐"}]},
+            },
+        ]
+        l1_c888, _, _ = partition_search_candidates("可乐888", cola888_docs)
+        self.assertEqual([d["product_id"] for d in l1_c888], ["C888_A", "C888_B"])
+        l1_c12, _, _ = partition_search_candidates("可乐 12瓶", cola888_docs)
+        self.assertEqual([d["product_id"] for d in l1_c12], ["C888_A", "C888_B"])
+
+        rice_docs = [
+            {
+                "product_id": "RICE_2",
+                "name": "十月稻田五常大米稻花香2号 5kg",
+                "core_entities_raw": ["稻花香2号大米", "五常大米"],
+            },
+            {
+                "product_id": "RICE_2026",
+                "name": "2026年新米十月稻田稻花香大米 5kg号装",
+                "core_entities_raw": ["五常大米"],
+            },
+        ]
+        l1_rice, _, l3_rice = partition_search_candidates("稻花香2号", rice_docs)
+        self.assertEqual([d["product_id"] for d in l1_rice], ["RICE_2"])
+        self.assertEqual([d["product_id"] for d in l3_rice], ["RICE_2026"])
+
 
 if __name__ == "__main__":
     unittest.main()

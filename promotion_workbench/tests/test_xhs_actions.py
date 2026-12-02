@@ -1,21 +1,19 @@
 # -*- coding: utf-8 -*-
-"""`promotion_workbench` 浏览器会话锁、小红书解析与 Fail-Closed 动作门禁单元测试。"""
+"""`promotion_workbench` 浏览器会话锁、小红书解析、Fail-Closed 门禁与直跑脚本单元测试。"""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import threading
-import time
 from typing import Any, Dict
 
 import pytest
 
+from promotion_workbench import run_xhs
 from promotion_workbench.browser.session import (
     BrowserLockTimeoutError,
     acquire_profile_lock,
-    resolve_profile_dir,
+    normalize_user_data_dir,
 )
-from promotion_workbench.cli import build_parser, run_cli
 from promotion_workbench.platforms.xhs import (
     XhsActions,
     build_xhs_note_url,
@@ -38,7 +36,6 @@ def test_url_and_token_roundtrip():
     assert parsed_token == token
     assert parsed_src == "pc_search"
 
-    # 兼容 discovery/item 路径与纯 ID
     disc_url = f"https://www.xiaohongshu.com/discovery/item/{nid}?xsec_token=XYZ123"
     assert parse_xhs_note_url(disc_url) == (nid, "XYZ123", "")
     assert parse_xhs_note_url(nid) == (nid, "", "")
@@ -222,32 +219,33 @@ def test_detect_xhs_risk_or_offline():
     assert detect_xhs_risk_or_offline([{"endpoint": "/api/sns/web/v1/search/notes", "status": 200, "code": 300012, "msg": "安全验证"}], "https://www.xiaohongshu.com/search_result")[0] == "RISK_CONTROL_BLOCKED"
     assert detect_xhs_risk_or_offline([{"endpoint": "/api/sns/web/v2/user/me", "status": 200, "code": 0, "body": {"data": {"guest": True}}}], "https://www.xiaohongshu.com/explore")[0] == "ACCOUNT_OFFLINE"
     assert detect_xhs_risk_or_offline([{"endpoint": "/api/sns/web/v1/feed", "status": 200, "code": -100}], "https://www.xiaohongshu.com/explore")[0] == "ACCOUNT_OFFLINE"
+    assert detect_xhs_risk_or_offline([{"endpoint": "/api/sns/web/v2/user/me", "status": 200, "code": -101, "msg": "无登录信息"}], "https://www.xiaohongshu.com/search_result")[0] == "ACCOUNT_OFFLINE"
     assert detect_xhs_risk_or_offline([], "https://www.xiaohongshu.com/explore", has_login_modal=True)[0] == "ACCOUNT_OFFLINE"
     assert detect_xhs_risk_or_offline([{"endpoint": "/api/sns/web/v2/user/me", "status": 200, "code": 0, "body": {"data": {"guest": False, "user_id": "u1"}}}], "https://www.xiaohongshu.com/explore") == ("", "")
 
 
-def test_profile_dir_security_and_locks(tmp_path: Path):
+def test_direct_user_data_dir_and_locks(tmp_path: Path):
     with pytest.raises(ValueError):
-        resolve_profile_dir("xhs", "../escape", profiles_root=tmp_path)
+        normalize_user_data_dir("")
     with pytest.raises(ValueError):
-        resolve_profile_dir("xhs/bad", "reader", profiles_root=tmp_path)
+        normalize_user_data_dir("   ")
 
-    p1 = resolve_profile_dir("xhs", "reader", profiles_root=tmp_path)
-    p2 = resolve_profile_dir("xhs", "poster", profiles_root=tmp_path)
-    assert p1 != p2
-    assert p1.parent.parent == tmp_path.resolve()
+    # 用户可自由使用任意自定义目录名（含中文）
+    d1 = normalize_user_data_dir(tmp_path / "我的小红书读号")
+    d2 = normalize_user_data_dir(tmp_path / "poster_account_2")
+    assert d1 != d2
 
-    # 不同账号目录并行加锁不互阻
-    with acquire_profile_lock(p1, timeout_sec=1.0):
-        with acquire_profile_lock(p2, timeout_sec=1.0):
+    # 不同目录并行加锁互不阻塞
+    with acquire_profile_lock(d1, timeout_sec=1.0):
+        with acquire_profile_lock(d2, timeout_sec=1.0):
             pass
 
-    # 同一账号目录跨线程串行互斥（持锁超时报错）
+    # 同一目录跨线程严格互斥
     entered = threading.Event()
     release = threading.Event()
 
     def _holder():
-        with acquire_profile_lock(p1, timeout_sec=2.0):
+        with acquire_profile_lock(d1, timeout_sec=2.0):
             entered.set()
             release.wait(timeout=2.0)
 
@@ -256,7 +254,7 @@ def test_profile_dir_security_and_locks(tmp_path: Path):
     assert entered.wait(timeout=2.0)
     try:
         with pytest.raises(BrowserLockTimeoutError):
-            with acquire_profile_lock(p1, timeout_sec=0.3):
+            with acquire_profile_lock(d1, timeout_sec=0.3):
                 pass
     finally:
         release.set()
@@ -266,55 +264,42 @@ def test_profile_dir_security_and_locks(tmp_path: Path):
 def test_post_comment_fail_closed_validation(tmp_path: Path):
     actions = XhsActions()
     valid_url = build_xhs_note_url("65a1b2c3d4e5f60718293a4b", "TOK1")
+    user_dir = tmp_path / "poster"
 
-    res_empty = actions.post_comment(valid_url, "   ", dry_run=True)
+    res_empty = actions.post_comment(valid_url, "   ", user_data_dir=user_dir, dry_run=True)
     assert res_empty.ok is False
     assert res_empty.error_code == "EMPTY_CONTENT"
 
-    res_bad_url = actions.post_comment("https://example.com/not_xhs", "测试", dry_run=True)
+    res_bad_url = actions.post_comment("https://example.com/not_xhs", "测试", user_data_dir=user_dir, dry_run=True)
     assert res_bad_url.ok is False
     assert res_bad_url.error_code == "INVALID_URL"
 
+    res_empty_dir = actions.post_comment(valid_url, "测试", user_data_dir="   ", dry_run=True)
+    assert res_empty_dir.ok is False
+    assert res_empty_dir.error_code == "INVALID_ARGUMENT"
+
     missing_img = str(tmp_path / "missing.png")
-    res_img = actions.post_comment(valid_url, "测试", image_paths=[missing_img], dry_run=True)
+    res_img = actions.post_comment(valid_url, "测试", user_data_dir=user_dir, image_paths=[missing_img], dry_run=True)
     assert res_img.ok is False
     assert res_img.error_code == "IMAGE_FILE_NOT_FOUND"
 
 
-def test_cli_comment_defaults_to_dry_run(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
-    parser = build_parser()
-    ns = parser.parse_args([
-        "comment",
-        "--platform", "xhs",
-        "--url", "https://www.xiaohongshu.com/explore/65a1b2c3d4e5f60718293a4b?xsec_token=T",
-        "--text", "测试文案",
-    ])
-    assert ns.confirm_send is False
+def test_run_xhs_defaults_and_dispatch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    assert run_xhs.DRY_RUN is True
+    assert run_xhs.ACTION == "status"
 
-    called: Dict[str, Any] = {}
+    captured: Dict[str, Any] = {}
 
-    def _fake_post_comment(self, **kwargs):
-        called.update(kwargs)
-        from promotion_workbench.platforms.base import PostCommentResult
-        return PostCommentResult(
-            ok=True,
-            platform="xhs",
-            note_url=kwargs["note_url"],
-            note_id="65a1b2c3d4e5f60718293a4b",
-            content=kwargs["content"],
-            dry_run=kwargs["dry_run"],
-            message="dry_run ok",
-        )
+    def _fake_status(self, user_data_dir, headless=True):
+        captured["user_data_dir"] = user_data_dir
+        captured["headless"] = headless
+        from promotion_workbench.platforms.base import AccountStatus
+        return AccountStatus(platform="xhs", user_data_dir=str(user_data_dir), online=True, user_id="u1", nickname="测试号")
 
-    monkeypatch.setattr(XhsActions, "post_comment", _fake_post_comment)
-    rc = run_cli([
-        "comment",
-        "--platform", "xhs",
-        "--url", "https://www.xiaohongshu.com/explore/65a1b2c3d4e5f60718293a4b?xsec_token=T",
-        "--text", "测试文案",
-    ])
-    assert rc == 0
-    assert called["dry_run"] is True
-    assert called["headless"] is False
-    out = json.loads(capsys.readouterr().out)
-    assert out["dry_run"] is True
+    monkeypatch.setattr(XhsActions, "check_account_status", _fake_status)
+    monkeypatch.setattr(run_xhs, "ACTION", "status")
+    monkeypatch.setattr(run_xhs, "READER_DIR", str(tmp_path / "custom_reader"))
+
+    out = run_xhs.run_configured_action()
+    assert out["online"] is True
+    assert out["user_data_dir"] == str(tmp_path / "custom_reader")

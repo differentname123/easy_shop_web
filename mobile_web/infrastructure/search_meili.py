@@ -65,6 +65,7 @@ _IDENTITY_PART_SPLIT_RE = re.compile(r"[/／、,，(（)）]+")
 _ASCII_ALNUM_RE = re.compile(r"^[a-z0-9][a-z0-9 ._-]*$")
 _QUERY_BOUNDARY_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-z]+|[0-9]+(?:\.[0-9]+)?")
 _ALNUM_BOUNDARY_RE = re.compile(r"([a-z])(\d)", re.IGNORECASE)
+_UNIT_NUM_PREFIX_RE = re.compile(r"\d[a-z]+$")
 _FALSE_SUFFIX_COMPOUNDS: Dict[str, Tuple[str, ...]] = {
     "手机": ("洗手机",),
     "奶粉": ("豆奶粉",),
@@ -276,6 +277,29 @@ def _match_single_identity_value(qv: str, part: str) -> bool:
     return False
 
 
+def _token_in_text(
+    tok: str,
+    text: str,
+    all_tokens: Sequence[str] = (),
+) -> bool:
+    """按数字/英文/单位前缀边界匹配词元，避免 '15' 误中 '.15'/'15000'/'15%' 或无关 SKU 代码 'pg15'/'p15zm'。"""
+    if not tok or not text:
+        return False
+    if tok.isdigit():
+        ascii_tokens = [t for t in all_tokens if t and t.isascii() and t.isalpha()]
+        for m in re.finditer(rf"(?<![\d.]){re.escape(tok)}(?![\d.%])", text):
+            start = m.start()
+            if start > 0 and text[start - 1].isascii() and text[start - 1].isalpha():
+                prefix = text[:start]
+                if not any(prefix.endswith(at) for at in ascii_tokens) and not _UNIT_NUM_PREFIX_RE.search(prefix):
+                    continue
+            return True
+        return False
+    if tok.isascii() and tok.isalpha():
+        return bool(re.search(rf"(?<![a-z]){re.escape(tok)}(?![a-z])", text))
+    return tok in text
+
+
 def _matches_identity_list(
     tokens: Sequence[str],
     q_variants: Sequence[str],
@@ -285,10 +309,10 @@ def _matches_identity_list(
     if not parts:
         return False
     if len(tokens) >= 2:
-        if any(all(t in p for t in tokens) for p in parts):
+        if any(all(_token_in_text(t, p, tokens) for t in tokens) for p in parts):
             return True
         joined = " ".join(parts)
-        return all(t in joined for t in tokens)
+        return all(_token_in_text(t, joined, tokens) for t in tokens)
     return any(_match_single_identity_value(qv, p) for qv in q_variants for p in parts)
 
 
@@ -701,13 +725,8 @@ def _extract_item_search_fields(item: Dict[str, Any]) -> Tuple[str, str, List[st
     title_parts: List[str] = []
     for raw_t in [name, *_extract_deal_search_titles(item), str(item.get("search_alias") or "").strip()]:
         tl = str(raw_t or "").lower().strip()
-        if not tl:
-            continue
-        if tl not in title_parts:
+        if tl and tl not in title_parts:
             title_parts.append(tl)
-        spaced = _ALNUM_BOUNDARY_RE.sub(r"\1 \2", tl)
-        if spaced != tl and spaced not in title_parts:
-            title_parts.append(spaced)
     return name, brand, primary, secondary, " ".join(title_parts)
 
 
@@ -772,10 +791,10 @@ def _matches_brand_identity(
     if not parts:
         return False
     if len(tokens) >= 2:
-        if any(all(t in p for t in tokens) for p in parts):
+        if any(all(_token_in_text(t, p, tokens) for t in tokens) for p in parts):
             return True
         joined = " ".join(parts)
-        return all(t in joined for t in tokens)
+        return all(_token_in_text(t, joined, tokens) for t in tokens)
     for part in parts:
         if part == ql:
             return True
@@ -848,10 +867,20 @@ def partition_search_candidates(
         own_all_l = [v.lower() for v in (bm_vals + var_vals)]
 
         if len(tokens) >= 2:
-            literal_title_ok = all(t in title_haystack for t in tokens)
-            title_ok = all(any(tv in title_haystack for tv in t_vars) for t_vars in token_variants_list)
+            literal_title_ok = all(
+                _token_in_text(t, title_haystack, tokens)
+                for t in tokens
+            )
+            title_ok = all(
+                any(_token_in_text(tv, title_haystack, tokens) for tv in t_vars)
+                for t_vars in token_variants_list
+            )
             name_brand_ok = all(
-                any(tv in title_haystack or tv in brand_l for tv in t_vars)
+                any(
+                    _token_in_text(tv, title_haystack, tokens)
+                    or _token_in_text(tv, brand_l, tokens)
+                    for tv in t_vars
+                )
                 for t_vars in token_variants_list
             )
         else:
@@ -879,7 +908,10 @@ def partition_search_candidates(
         # Case B: 多词或中英数混写边界查询（如 "伊利 纯牛奶"、"iPhone 17"、"可乐888"）
         if len(tokens) >= 2:
             searchable_blob = f"{title_haystack} {brand_l} {' '.join(all_e)} {' '.join(own_all_l)}"
-            if not all(any(tv in searchable_blob for tv in t_vars) for t_vars in token_variants_list):
+            if not all(
+                any(_token_in_text(tv, searchable_blob, tokens) for tv in t_vars)
+                for t_vars in token_variants_list
+            ):
                 tagged.append((item, 3, name_brand_ok, title_ok, literal_title_ok, e0, p_l, False, False))
                 continue
             head_vars = token_variants_list[-1]

@@ -2,12 +2,12 @@
 """
 公域内容平台通用数据契约与 6 大核心原子动作接口定义。
 ==========================================================
-无论后续上层采用哪种调度框架、AI 模型或业务规则，所有公域平台适配器均须实现同一套原子契约：
-1. open_for_login        : 人工扫码登录持久化（支持读/写号隔离）
-2. check_account_status  : 账号在线与风控巡检
+所有平台适配器直接接收用户传入的 `user_data_dir` 浏览器目录路径，实现同一套原子契约：
+1. open_for_login        : 打开有头浏览器人工扫码登录并持久化到指定目录
+2. check_account_status  : 检测指定目录当前登录与风控状态
 3. search_notes          : 关键词搜索并完整保留跳转凭证（如 xsec_token）
-4. get_note_detail       : 拉取完整图文/视频正文、图片、商业提示与现有评论区
-5. post_comment          : 发送主评论或楼中楼回复（默认支持 dry_run，图评不支持时 Fail-Closed）
+4. get_note_detail       : 拉取完整图文/视频正文、商业提示与现有评论区
+5. post_comment          : 发送主评论或楼中楼回复（支持 dry_run，图评不支持时 Fail-Closed）
 6. verify_comment_visible: 匿名/独立号回查评论公开可见性及后续点赞/追问信号
 """
 from __future__ import annotations
@@ -15,7 +15,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Literal, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional, Union
 
 _BJ_TZ = timezone(timedelta(hours=8))
 
@@ -30,8 +31,7 @@ def now_bj_iso() -> str:
 @dataclass
 class AccountStatus:
     platform: str
-    account_role: str
-    profile_dir: str
+    user_data_dir: str
     online: bool
     user_id: str = ""
     nickname: str = ""
@@ -186,27 +186,27 @@ class PublicPlatformActions(ABC):
     @abstractmethod
     def open_for_login(
         self,
-        account_role: str = "reader",
+        user_data_dir: Union[str, Path],
         timeout_sec: float = 180.0,
     ) -> AccountStatus:
-        """打开有头浏览器等待人工扫码/登录并持久化凭证。"""
+        """打开有头浏览器等待人工扫码/登录并持久化凭证到指定目录。"""
 
     @abstractmethod
     def check_account_status(
         self,
-        account_role: str = "reader",
+        user_data_dir: Union[str, Path],
         headless: bool = True,
     ) -> AccountStatus:
-        """静默检测指定账号目录当前在线状态与风控状态。"""
+        """静默检测指定浏览器目录当前在线状态与风控状态。"""
 
     @abstractmethod
     def search_notes(
         self,
         keyword: str,
+        user_data_dir: Union[str, Path],
         limit: int = 10,
         sort: str = "general",
         note_type: str = "all",
-        account_role: str = "reader",
         headless: bool = True,
     ) -> SearchResult:
         """按关键字、排序与内容类型搜索公域帖子列表。"""
@@ -215,9 +215,9 @@ class PublicPlatformActions(ABC):
     def get_note_detail(
         self,
         note_url: str,
+        user_data_dir: Union[str, Path],
         fetch_comments: bool = True,
         max_comments: int = 20,
-        account_role: str = "reader",
         headless: bool = True,
     ) -> DetailResult:
         """读取指定帖子的完整图文正文、商业带货提示与评论区。"""
@@ -227,10 +227,10 @@ class PublicPlatformActions(ABC):
         self,
         note_url: str,
         content: str,
+        user_data_dir: Union[str, Path],
         reply_to_comment_id: str = "",
         image_paths: Optional[List[str]] = None,
         dry_run: bool = False,
-        account_role: str = "poster",
         headless: bool = False,
     ) -> PostCommentResult:
         """向指定帖子发送主评论或楼中楼回复（支持 dry_run；图评不支持时必须 Fail-Closed 报错）。"""
@@ -241,8 +241,8 @@ class PublicPlatformActions(ABC):
         note_url: str,
         comment_id: str = "",
         expected_text: str = "",
-        viewer_account_role: str = "",
+        viewer_user_data_dir: Union[str, Path] = "",
         max_comments: int = 30,
         headless: bool = True,
     ) -> VerifyCommentResult:
-        """用无痕会话或独立探针号回查评论公开可见性及当前点赞与追问回复。"""
+        """用无痕会话或独立目录探针号回查评论公开可见性及当前点赞与追问回复。"""

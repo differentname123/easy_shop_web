@@ -16,16 +16,16 @@ import json
 from pathlib import Path
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 from ..browser.session import (
     BrowserLockTimeoutError,
     human_pause,
     human_type,
+    normalize_user_data_dir,
     open_ephemeral_page,
     open_persistent_page,
-    resolve_profile_dir,
 )
 from .base import (
     AccountStatus,
@@ -393,8 +393,8 @@ def detect_xhs_risk_or_offline(
         data = body.get("data") if isinstance(body.get("data"), dict) else {}
         if "user/me" in endpoint and data.get("guest") is True:
             return "ACCOUNT_OFFLINE", "user/me 返回 guest=True（未登录或会话失效）"
-        if code == -100:
-            return "ACCOUNT_OFFLINE", f"接口返回未登录状态 code=-100 ({endpoint})"
+        if code in (-100, -101):
+            return "ACCOUNT_OFFLINE", f"接口返回未登录状态 code={code} ({endpoint})"
 
     if has_login_modal:
         return "ACCOUNT_OFFLINE", "页面弹出小红书登录弹窗"
@@ -473,7 +473,7 @@ class XhsActions(PublicPlatformActions):
             if not is_api and status not in (461, 471):
                 return
 
-            endpoint = url.split("?")[0].split("xiaohongshu.com")[-1]
+            endpoint = urlparse(url).path or url.split("?")[0]
             body: Optional[Dict[str, Any]] = None
             if is_api:
                 try:
@@ -585,12 +585,21 @@ class XhsActions(PublicPlatformActions):
 
     def open_for_login(
         self,
-        account_role: str = "reader",
+        user_data_dir: Union[str, Path],
         timeout_sec: float = 180.0,
     ) -> AccountStatus:
-        profile_dir = resolve_profile_dir(self.platform_code, account_role)
         try:
-            with open_persistent_page(profile_dir, headless=False) as (_ctx, page):
+            resolved_dir = normalize_user_data_dir(user_data_dir)
+        except ValueError as exc:
+            return AccountStatus(
+                platform=self.platform_code,
+                user_data_dir=str(user_data_dir or ""),
+                online=False,
+                error_code="INVALID_ARGUMENT",
+                message=str(exc),
+            )
+        try:
+            with open_persistent_page(resolved_dir, headless=False) as (_ctx, page):
                 tracker = self._attach_network_tracker(page)
                 page.goto(XHS_EXPLORE_URL, wait_until="domcontentloaded", timeout=30000)
 
@@ -601,8 +610,7 @@ class XhsActions(PublicPlatformActions):
                         page.wait_for_timeout(1500)
                         return AccountStatus(
                             platform=self.platform_code,
-                            account_role=account_role,
-                            profile_dir=str(profile_dir),
+                            user_data_dir=str(resolved_dir),
                             online=True,
                             user_id=uid,
                             nickname=nickname,
@@ -613,8 +621,7 @@ class XhsActions(PublicPlatformActions):
                 err_code, reason = self._check_risk_or_offline(page, tracker)
                 return AccountStatus(
                     platform=self.platform_code,
-                    account_role=account_role,
-                    profile_dir=str(profile_dir),
+                    user_data_dir=str(resolved_dir),
                     online=False,
                     error_code=err_code or "LOGIN_TIMEOUT",
                     is_risk_blocked=(err_code == "RISK_CONTROL_BLOCKED"),
@@ -623,8 +630,7 @@ class XhsActions(PublicPlatformActions):
         except BrowserLockTimeoutError as exc:
             return AccountStatus(
                 platform=self.platform_code,
-                account_role=account_role,
-                profile_dir=str(profile_dir),
+                user_data_dir=str(resolved_dir),
                 online=False,
                 error_code="LOCK_TIMEOUT",
                 message=str(exc),
@@ -632,8 +638,7 @@ class XhsActions(PublicPlatformActions):
         except Exception as exc:
             return AccountStatus(
                 platform=self.platform_code,
-                account_role=account_role,
-                profile_dir=str(profile_dir),
+                user_data_dir=str(resolved_dir),
                 online=False,
                 error_code="BROWSER_ERROR",
                 message=str(exc),
@@ -641,12 +646,21 @@ class XhsActions(PublicPlatformActions):
 
     def check_account_status(
         self,
-        account_role: str = "reader",
+        user_data_dir: Union[str, Path],
         headless: bool = True,
     ) -> AccountStatus:
-        profile_dir = resolve_profile_dir(self.platform_code, account_role)
         try:
-            with open_persistent_page(profile_dir, headless=headless) as (_ctx, page):
+            resolved_dir = normalize_user_data_dir(user_data_dir)
+        except ValueError as exc:
+            return AccountStatus(
+                platform=self.platform_code,
+                user_data_dir=str(user_data_dir or ""),
+                online=False,
+                error_code="INVALID_ARGUMENT",
+                message=str(exc),
+            )
+        try:
+            with open_persistent_page(resolved_dir, headless=headless) as (_ctx, page):
                 tracker = self._attach_network_tracker(page)
                 page.goto(XHS_EXPLORE_URL, wait_until="domcontentloaded", timeout=30000)
                 online, uid, nickname = self._wait_user_me_online(page, tracker, wait_sec=10.0)
@@ -655,8 +669,7 @@ class XhsActions(PublicPlatformActions):
                 if err_code == "RISK_CONTROL_BLOCKED":
                     return AccountStatus(
                         platform=self.platform_code,
-                        account_role=account_role,
-                        profile_dir=str(profile_dir),
+                        user_data_dir=str(resolved_dir),
                         online=False,
                         error_code="RISK_CONTROL_BLOCKED",
                         is_risk_blocked=True,
@@ -665,8 +678,7 @@ class XhsActions(PublicPlatformActions):
                 if online:
                     return AccountStatus(
                         platform=self.platform_code,
-                        account_role=account_role,
-                        profile_dir=str(profile_dir),
+                        user_data_dir=str(resolved_dir),
                         online=True,
                         user_id=uid,
                         nickname=nickname,
@@ -674,17 +686,15 @@ class XhsActions(PublicPlatformActions):
                     )
                 return AccountStatus(
                     platform=self.platform_code,
-                    account_role=account_role,
-                    profile_dir=str(profile_dir),
+                    user_data_dir=str(resolved_dir),
                     online=False,
                     error_code=err_code or "ACCOUNT_OFFLINE",
-                    message=reason or "未检测到有效登录凭证，请先调用 login 扫码登录",
+                    message=reason or "未检测到有效登录凭证，请先执行 open_for_login 扫码登录",
                 )
         except BrowserLockTimeoutError as exc:
             return AccountStatus(
                 platform=self.platform_code,
-                account_role=account_role,
-                profile_dir=str(profile_dir),
+                user_data_dir=str(resolved_dir),
                 online=False,
                 error_code="LOCK_TIMEOUT",
                 message=str(exc),
@@ -692,8 +702,7 @@ class XhsActions(PublicPlatformActions):
         except Exception as exc:
             return AccountStatus(
                 platform=self.platform_code,
-                account_role=account_role,
-                profile_dir=str(profile_dir),
+                user_data_dir=str(resolved_dir),
                 online=False,
                 error_code="BROWSER_ERROR",
                 message=str(exc),
@@ -808,20 +817,23 @@ class XhsActions(PublicPlatformActions):
     def search_notes(
         self,
         keyword: str,
+        user_data_dir: Union[str, Path],
         limit: int = 10,
         sort: str = "general",
         note_type: str = "all",
-        account_role: str = "reader",
         headless: bool = True,
     ) -> SearchResult:
         kw = str(keyword or "").strip()
         if not kw:
             return SearchResult(ok=False, platform=self.platform_code, keyword=kw, error_code="INVALID_ARGUMENT", message="搜索关键字不能为空")
         max_limit = max(1, min(100, int(limit or 10)))
-        profile_dir = resolve_profile_dir(self.platform_code, account_role)
+        try:
+            resolved_dir = normalize_user_data_dir(user_data_dir)
+        except ValueError as exc:
+            return SearchResult(ok=False, platform=self.platform_code, keyword=kw, error_code="INVALID_ARGUMENT", message=str(exc))
 
         try:
-            with open_persistent_page(profile_dir, headless=headless) as (_ctx, page):
+            with open_persistent_page(resolved_dir, headless=headless) as (_ctx, page):
                 tracker = self._attach_network_tracker(page)
                 target_url = f"{XHS_SEARCH_URL}?keyword={quote(kw)}&source=web_search_result_notes"
                 page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
@@ -975,9 +987,9 @@ class XhsActions(PublicPlatformActions):
     def get_note_detail(
         self,
         note_url: str,
+        user_data_dir: Union[str, Path],
         fetch_comments: bool = True,
         max_comments: int = 20,
-        account_role: str = "reader",
         headless: bool = True,
     ) -> DetailResult:
         raw_url = str(note_url or "").strip()
@@ -986,10 +998,13 @@ class XhsActions(PublicPlatformActions):
             return DetailResult(ok=False, platform=self.platform_code, note_url=raw_url, error_code="INVALID_URL", message="无法从入参解析出有效的小红书 24 位 note_id")
 
         target_url = raw_url if raw_url.startswith("http") else build_xhs_note_url(note_id, xsec_token=xsec_token)
-        profile_dir = resolve_profile_dir(self.platform_code, account_role)
+        try:
+            resolved_dir = normalize_user_data_dir(user_data_dir)
+        except ValueError as exc:
+            return DetailResult(ok=False, platform=self.platform_code, note_url=target_url, error_code="INVALID_ARGUMENT", message=str(exc))
 
         try:
-            with open_persistent_page(profile_dir, headless=headless) as (_ctx, page):
+            with open_persistent_page(resolved_dir, headless=headless) as (_ctx, page):
                 tracker = self._attach_network_tracker(page)
                 page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
 
@@ -1112,10 +1127,10 @@ class XhsActions(PublicPlatformActions):
         self,
         note_url: str,
         content: str,
+        user_data_dir: Union[str, Path],
         reply_to_comment_id: str = "",
         image_paths: Optional[List[str]] = None,
         dry_run: bool = False,
-        account_role: str = "poster",
         headless: bool = False,
     ) -> PostCommentResult:
         raw_url = str(note_url or "").strip()
@@ -1141,10 +1156,13 @@ class XhsActions(PublicPlatformActions):
             normalized_images.append(str(path_obj.resolve()))
 
         target_url = raw_url if raw_url.startswith("http") else build_xhs_note_url(note_id, xsec_token=xsec_token)
-        profile_dir = resolve_profile_dir(self.platform_code, account_role)
+        try:
+            resolved_dir = normalize_user_data_dir(user_data_dir)
+        except ValueError as exc:
+            return PostCommentResult(ok=False, platform=self.platform_code, note_url=target_url, note_id=note_id, error_code="INVALID_ARGUMENT", message=str(exc))
 
         try:
-            with open_persistent_page(profile_dir, headless=headless) as (_ctx, page):
+            with open_persistent_page(resolved_dir, headless=headless) as (_ctx, page):
                 tracker = self._attach_network_tracker(page)
                 page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
 
@@ -1170,7 +1188,7 @@ class XhsActions(PublicPlatformActions):
                         note_id=note_id,
                         dry_run=dry_run,
                         error_code="ACCOUNT_OFFLINE",
-                        message=reason or f"发评账号 ({account_role}) 未登录或已掉线，请先扫码登录",
+                        message=reason or f"发评账号目录 ({resolved_dir}) 未登录或已掉线，请先扫码登录",
                         is_offline=True,
                     )
 
@@ -1320,7 +1338,7 @@ class XhsActions(PublicPlatformActions):
         note_url: str,
         comment_id: str = "",
         expected_text: str = "",
-        viewer_account_role: str = "",
+        viewer_user_data_dir: Union[str, Path] = "",
         max_comments: int = 30,
         headless: bool = True,
     ) -> VerifyCommentResult:
@@ -1333,9 +1351,10 @@ class XhsActions(PublicPlatformActions):
 
         target_url = raw_url if raw_url.startswith("http") else build_xhs_note_url(note_id, xsec_token=xsec_token)
 
+        viewer_dir_raw = str(viewer_user_data_dir or "").strip()
         ctx_mgr = (
-            open_persistent_page(resolve_profile_dir(self.platform_code, viewer_account_role), headless=headless)
-            if str(viewer_account_role or "").strip()
+            open_persistent_page(normalize_user_data_dir(viewer_dir_raw), headless=headless)
+            if viewer_dir_raw
             else open_ephemeral_page(headless=headless)
         )
 
@@ -1370,7 +1389,7 @@ class XhsActions(PublicPlatformActions):
                         verdict="inconclusive",
                         scanned_comments=0,
                         error_code="COMMENTS_NOT_LOADED",
-                        message="未能拉取到评论接口数据（可能访客态被登录墙拦截），建议传入独立探针账号 --viewer-account",
+                        message="未能拉取到评论接口数据（可能访客态被登录墙拦截），建议传入独立探针目录 viewer_user_data_dir",
                     )
 
                 matched = match_verified_comment(comments, comment_id=comment_id, expected_text=expected_text)
