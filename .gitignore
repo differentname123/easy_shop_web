@@ -46,6 +46,3 @@ temp*.json
 
 # Xianyu workbench runtime media
 xianyu_workbench/data/
-
-# Promotion workbench runtime profiles & data
-promotion_workbench/data/
