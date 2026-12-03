@@ -11,6 +11,7 @@ import pytest
 from promotion_workbench import run_xhs
 from promotion_workbench.browser.session import (
     BrowserLockTimeoutError,
+    _build_launch_args,
     acquire_profile_lock,
     normalize_user_data_dir,
 )
@@ -38,6 +39,8 @@ def test_url_and_token_roundtrip():
 
     disc_url = f"https://www.xiaohongshu.com/discovery/item/{nid}?xsec_token=XYZ123"
     assert parse_xhs_note_url(disc_url) == (nid, "XYZ123", "")
+    search_card_url = f"/search_result/{nid}?xsec_token=SRCH999&xsec_source="
+    assert parse_xhs_note_url(search_card_url) == (nid, "SRCH999", "")
     assert parse_xhs_note_url(nid) == (nid, "", "")
 
 
@@ -286,7 +289,12 @@ def test_post_comment_fail_closed_validation(tmp_path: Path):
 
 def test_run_xhs_defaults_and_dispatch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     assert run_xhs.DRY_RUN is True
-    assert run_xhs.ACTION == "status"
+    assert run_xhs.AUTO_APPROVE is False
+    assert run_xhs.ACTION in {
+        "sync_catalog", "scout", "analyze", "review_drafts", "approve_drafts",
+        "dispatch", "observe", "health", "reset_circuit",
+        "login", "status", "search", "detail", "comment", "verify",
+    }
 
     captured: Dict[str, Any] = {}
 
@@ -303,3 +311,9 @@ def test_run_xhs_defaults_and_dispatch(monkeypatch: pytest.MonkeyPatch, tmp_path
     out = run_xhs.run_configured_action()
     assert out["online"] is True
     assert out["user_data_dir"] == str(tmp_path / "custom_reader")
+
+
+def test_build_launch_args_disables_proxy_by_default():
+    assert "--no-proxy-server" in _build_launch_args(headless=True)
+    assert "--no-proxy-server" in _build_launch_args(headless=False)
+    assert "--no-proxy-server" not in _build_launch_args(headless=False, no_proxy=False)

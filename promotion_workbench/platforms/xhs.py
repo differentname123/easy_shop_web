@@ -44,7 +44,7 @@ XHS_EXPLORE_URL = "https://www.xiaohongshu.com/explore"
 XHS_SEARCH_URL = "https://www.xiaohongshu.com/search_result"
 
 _HEX_ID_RE = re.compile(r"^[0-9a-fA-F]{24}$")
-_EXPLORE_PATH_RE = re.compile(r"/(?:explore|discovery/item)/([0-9a-fA-F]{24})")
+_EXPLORE_PATH_RE = re.compile(r"/(?:explore|discovery/item|search_result)/([0-9a-fA-F]{24})")
 _COUNT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([万wW千kK]?)")
 
 _RISK_API_CODES = frozenset({300011, 300012, 300013})
@@ -467,6 +467,12 @@ class XhsActions(PublicPlatformActions):
         }
 
         def _on_response(resp: Any) -> None:
+            try:
+                req = getattr(resp, "request", None)
+                if req is not None and str(getattr(req, "method", "") or "").upper() == "OPTIONS":
+                    return
+            except Exception:
+                pass
             url = str(getattr(resp, "url", "") or "")
             status = int(getattr(resp, "status", 200) or 200)
             is_api = "/api/sns/web/" in url
@@ -494,15 +500,15 @@ class XhsActions(PublicPlatformActions):
 
             if not isinstance(body, dict):
                 return
-            if "/api/sns/web/v2/user/me" in url:
+            if "/user/me" in endpoint:
                 tracker["user_me"] = body
-            elif "/api/sns/web/v1/search/notes" in url:
+            elif "/search/notes" in endpoint:
                 tracker["search_payloads"].append(body)
-            elif "/api/sns/web/v1/feed" in url:
+            elif "/feed" in endpoint:
                 tracker["feed_payloads"].append(body)
-            elif "/api/sns/web/v2/comment/page" in url:
+            elif "/comment/page" in endpoint or "/comment/sub/page" in endpoint:
                 tracker["comment_payloads"].append(body)
-            elif "/api/sns/web/v1/comment/post" in url:
+            elif "/comment/post" in endpoint:
                 tracker["post_comment_payloads"].append(body)
 
         page.on("response", _on_response)
@@ -545,18 +551,53 @@ class XhsActions(PublicPlatformActions):
             return True, uid, nickname
         return False, "", ""
 
-    def _wait_user_me_online(self, page: Any, tracker: Dict[str, Any], wait_sec: float = 8.0) -> Tuple[bool, str, str]:
+    def _wait_user_me_online(self, page: Any, tracker: Dict[str, Any], wait_sec: float = 18.0) -> Tuple[bool, str, str]:
         deadline = time.monotonic() + wait_sec
         while time.monotonic() < deadline:
             online, uid, nickname = self._parse_user_me(tracker)
             if online:
                 return True, uid, nickname
-            # 若已收到明确的 guest=True 响应且未处于扫码等待，提前结束
+            # 详情页直达 SSR 时可能不重发 user/me，但评论接口 data.user_id 会返回当前登录用户 ID
+            for cp in tracker.get("comment_payloads") or []:
+                cdata = cp.get("data") if isinstance(cp, dict) and isinstance(cp.get("data"), dict) else {}
+                cuid = str(cdata.get("user_id") or "").strip()
+                if cuid and cp.get("code") in (0, None):
+                    has_login, _ = self._inspect_dom_flags(page)
+                    if not has_login:
+                        return True, cuid, ""
+            # 若已收到明确的 guest=True 或 code=-100/-101 响应且未处于扫码等待，提前结束
             payload = tracker.get("user_me")
-            if isinstance(payload, dict) and isinstance(payload.get("data"), dict) and payload["data"].get("guest") is True:
-                return False, "", ""
+            if isinstance(payload, dict):
+                data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+                if data.get("guest") is True or payload.get("code") in (-100, -101):
+                    return False, "", ""
             page.wait_for_timeout(250)
         return self._parse_user_me(tracker)
+
+    @staticmethod
+    def _collect_page_toasts(page: Any) -> str:
+        """采集页面可见的报错/频控/敏感词 Toast 提示文本，辅助观测者提前感知风险。"""
+        try:
+            texts = page.evaluate(
+                """() => {
+                    const sels = ['.reds-toast', '[class*="toast"]', '[class*="Toast"]', '.error-msg', '[class*="risk"]'];
+                    const out = [];
+                    for (const sel of sels) {
+                        for (const el of document.querySelectorAll(sel)) {
+                            const s = window.getComputedStyle(el);
+                            if (!s || s.display === 'none' || s.visibility === 'hidden') continue;
+                            const r = el.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) continue;
+                            const t = (el.innerText || '').trim().replace(/\\s+/g, ' ');
+                            if (t && t.length <= 120 && !out.includes(t)) out.push(t);
+                        }
+                    }
+                    return out.slice(0, 4);
+                }"""
+            )
+            return " | ".join(str(x) for x in (texts or []) if x)
+        except Exception:
+            return ""
 
     def _check_risk_or_offline(self, page: Any, tracker: Dict[str, Any]) -> Tuple[str, str]:
         has_login, has_captcha = self._inspect_dom_flags(page)
@@ -764,18 +805,19 @@ class XhsActions(PublicPlatformActions):
                 human_pause(0.4, 0.8)
 
     def _dom_fallback_search_items(self, page: Any) -> List[NoteSummary]:
-        """当首屏为 SSR 且未捕获 XHR 时，从 DOM 卡片提取基础帖子摘要（保留带 xsec_token 的 href）。"""
+        """当首屏为 SSR 且未捕获 XHR 时，从 DOM 卡片提取基础帖子摘要（优先保留含 xsec_token 的 href）。"""
         try:
             raw_cards = page.evaluate(
                 """() => {
                     const out = [];
-                    for (const a of document.querySelectorAll('section.note-item a[href*="/explore/"], a.cover[href*="/explore/"]')) {
-                        const href = a.getAttribute('href') || '';
-                        const card = a.closest('section.note-item') || a.parentElement;
-                        const titleEl = card ? card.querySelector('.title, .footer .title span') : null;
-                        const authorEl = card ? card.querySelector('.author .name') : null;
-                        const likeEl = card ? card.querySelector('.like-wrapper .count') : null;
-                        const imgEl = card ? card.querySelector('img') : null;
+                    for (const card of document.querySelectorAll('section.note-item')) {
+                        const tokLink = card.querySelector('a[href*="xsec_token"]');
+                        const anyLink = tokLink || card.querySelector('a.cover, a.title, a[href*="/explore/"], a[href*="/search_result/"]');
+                        const href = anyLink ? (anyLink.getAttribute('href') || '') : '';
+                        const titleEl = card.querySelector('.title, .footer .title span');
+                        const authorEl = card.querySelector('.author .name');
+                        const likeEl = card.querySelector('.like-wrapper .count');
+                        const imgEl = card.querySelector('img');
                         out.push({
                             href,
                             title: titleEl ? titleEl.innerText.trim() : '',
@@ -794,17 +836,17 @@ class XhsActions(PublicPlatformActions):
         seen: set[str] = set()
         for row in raw_cards or []:
             href = str(row.get("href") or "")
-            full_url = href if href.startswith("http") else f"https://www.xiaohongshu.com{href}"
-            nid, token, src = parse_xhs_note_url(full_url)
+            nid, token, src = parse_xhs_note_url(href)
             if not nid or nid in seen:
                 continue
             seen.add(nid)
+            canonical_url = build_xhs_note_url(nid, xsec_token=token, xsec_source=src or "pc_search")
             items.append(
                 NoteSummary(
                     platform="xhs",
                     note_id=nid,
                     title=str(row.get("title") or ""),
-                    note_url=full_url,
+                    note_url=canonical_url,
                     xsec_token=token,
                     xsec_source=src or "pc_search",
                     author_name=str(row.get("author") or ""),
@@ -813,6 +855,80 @@ class XhsActions(PublicPlatformActions):
                 )
             )
         return items
+
+    def _dom_extract_note_detail(self, page: Any, target_url: str) -> Optional[NoteDetail]:
+        """直接从小红书详情页 SSR DOM 提取完整正文、图片、作者、标签与互动数。"""
+        url_id, url_token, _ = parse_xhs_note_url(target_url)
+        if not url_id:
+            return None
+        try:
+            raw = page.evaluate(
+                """() => {
+                    const pick = (sel) => {
+                        const el = document.querySelector(sel);
+                        return el ? (el.innerText || '').trim() : '';
+                    };
+                    const title = pick('#detail-title, .note-content .title');
+                    const desc = pick('#detail-desc, .note-content .desc');
+                    const author = pick('.author-wrapper .username, .info .username');
+                    const authorHref = (() => {
+                        const a = document.querySelector('.author-wrapper a[href*="/user/profile/"]');
+                        return a ? (a.getAttribute('href') || '') : '';
+                    })();
+                    const likes = pick('.engage-bar-style .like-wrapper .count, .like-wrapper .count');
+                    const collects = pick('.engage-bar-style .collect-wrapper .count, .collect-wrapper .count');
+                    const commentsText = pick('.engage-bar-style .chat-wrapper .count, .comments-container .total, .total');
+                    const imgs = [];
+                    for (const img of document.querySelectorAll('.swiper-slide img, .note-slider-img, .media-container img')) {
+                        const src = img.getAttribute('src') || '';
+                        if (src && !imgs.includes(src)) imgs.push(src);
+                    }
+                    const tags = [];
+                    for (const a of document.querySelectorAll('a#hash-tag, a.tag')) {
+                        const t = (a.innerText || '').trim().replace(/^#/, '');
+                        if (t && !tags.includes(t)) tags.push(t);
+                    }
+                    const hasVideo = Boolean(document.querySelector('video, .player-container, [class*="xgplayer"]'));
+                    const hasGoods = Boolean(document.querySelector('.goods-card, [class*="goods-card"], [class*="commodity"]'));
+                    return { title, desc, author, authorHref, likes, collects, commentsText, imgs, tags, hasVideo, hasGoods };
+                }"""
+            )
+        except Exception:
+            return None
+
+        if not isinstance(raw, dict):
+            return None
+        title = str(raw.get("title") or "").strip()
+        desc = str(raw.get("desc") or "").strip()
+        imgs = [str(u) for u in (raw.get("imgs") or []) if str(u).strip()]
+        if not title and not desc and not imgs:
+            return None
+
+        author_id = ""
+        m_uid = re.search(r"/user/profile/([0-9a-zA-Z]+)", str(raw.get("authorHref") or ""))
+        if m_uid:
+            author_id = m_uid.group(1)
+
+        tags = [str(t).strip() for t in (raw.get("tags") or []) if str(t).strip()]
+        has_commercial = bool(raw.get("hasGoods")) or any(kw in f"{title} {desc}" for kw in _COMMERCIAL_HINT_KEYWORDS)
+
+        return NoteDetail(
+            platform="xhs",
+            note_id=url_id,
+            note_url=target_url,
+            xsec_token=url_token,
+            title=title,
+            desc=desc,
+            note_type="video" if raw.get("hasVideo") else ("image" if imgs else "unknown"),
+            author_id=author_id,
+            author_name=str(raw.get("author") or "").strip(),
+            images=imgs,
+            tags=tags,
+            liked_count=parse_xhs_count(raw.get("likes")),
+            collected_count=parse_xhs_count(raw.get("collects")),
+            comment_count=parse_xhs_count(raw.get("commentsText")),
+            has_commercial_hint=has_commercial,
+        )
 
     def search_notes(
         self,
@@ -838,7 +954,7 @@ class XhsActions(PublicPlatformActions):
                 target_url = f"{XHS_SEARCH_URL}?keyword={quote(kw)}&source=web_search_result_notes"
                 page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
 
-                deadline = time.monotonic() + 10.0
+                deadline = time.monotonic() + 18.0
                 while time.monotonic() < deadline:
                     if tracker["search_payloads"]:
                         break
@@ -1009,7 +1125,7 @@ class XhsActions(PublicPlatformActions):
                 page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
 
                 detail: Optional[NoteDetail] = None
-                deadline = time.monotonic() + 10.0
+                deadline = time.monotonic() + 14.0
                 while time.monotonic() < deadline:
                     if tracker["feed_payloads"]:
                         detail = parse_xhs_note_detail(tracker["feed_payloads"][-1], note_url=target_url)
@@ -1023,27 +1139,35 @@ class XhsActions(PublicPlatformActions):
                     err_code, _ = self._check_risk_or_offline(page, tracker)
                     if err_code:
                         break
+                    # 小红书 /explore/<id>?xsec_token=... 首屏常以 SSR HTML 直出（不发 /feed，__INITIAL_STATE__ 亦可能为空）
+                    dom_detail = self._dom_extract_note_detail(page, target_url=target_url)
+                    if dom_detail is not None:
+                        detail = dom_detail
+                        break
                     page.wait_for_timeout(250)
 
                 err_code, reason = self._check_risk_or_offline(page, tracker)
                 if detail is None and err_code:
+                    toast = self._collect_page_toasts(page)
+                    full_reason = f"{reason} | Toast: {toast}" if toast else reason
                     return DetailResult(
                         ok=False,
                         platform=self.platform_code,
                         note_url=target_url,
                         error_code=err_code,
-                        message=reason,
+                        message=full_reason,
                         is_offline=(err_code == "ACCOUNT_OFFLINE"),
                         is_risk_blocked=(err_code == "RISK_CONTROL_BLOCKED"),
                     )
 
                 if detail is None:
+                    toast = self._collect_page_toasts(page)
                     return DetailResult(
                         ok=False,
                         platform=self.platform_code,
                         note_url=target_url,
                         error_code="NOTE_NOT_FOUND",
-                        message="未能解析到笔记详情（可能已删除、无 xsec_token 或被限流）",
+                        message=f"未能解析到笔记详情（可能已删除、无 xsec_token 或被限流）{f' | Toast: {toast}' if toast else ''}",
                     )
 
                 if fetch_comments and max_comments > 0:
@@ -1104,7 +1228,7 @@ class XhsActions(PublicPlatformActions):
                 if target.count() > 0:
                     target.scroll_into_view_if_needed()
                     page.wait_for_timeout(300)
-                    reply_btn = target.locator(".reply, span:has-text('回复'), button:has-text('回复')").first
+                    reply_btn = target.locator(".reply.icon-container, .reply, span:has-text('回复'), button:has-text('回复')").first
                     if reply_btn.count() > 0 and reply_btn.is_visible():
                         reply_btn.click()
                         page.wait_for_timeout(300)
@@ -1251,7 +1375,7 @@ class XhsActions(PublicPlatformActions):
                 human_type(page, editor, clean_text)
                 human_pause(0.4, 0.9)
 
-                submit_btn = page.locator("button.submit, button:has-text('发送')").first
+                submit_btn = page.locator("button.btn.submit, button.submit, button:has-text('发送')").first
                 if submit_btn.count() == 0 or not submit_btn.is_visible():
                     return PostCommentResult(
                         ok=False,
@@ -1271,6 +1395,7 @@ class XhsActions(PublicPlatformActions):
                 while time.monotonic() < deadline and len(tracker["post_comment_payloads"]) == before_posts:
                     err_code, reason = self._check_risk_or_offline(page, tracker)
                     if err_code:
+                        toast = self._collect_page_toasts(page)
                         return PostCommentResult(
                             ok=False,
                             platform=self.platform_code,
@@ -1279,13 +1404,14 @@ class XhsActions(PublicPlatformActions):
                             content=clean_text,
                             reply_to_comment_id=reply_to_comment_id,
                             error_code=err_code,
-                            message=reason,
+                            message=f"{reason} | Toast: {toast}" if toast else reason,
                             is_offline=(err_code == "ACCOUNT_OFFLINE"),
                             is_risk_blocked=(err_code == "RISK_CONTROL_BLOCKED"),
                         )
                     page.wait_for_timeout(250)
 
                 if len(tracker["post_comment_payloads"]) == before_posts:
+                    toast = self._collect_page_toasts(page)
                     return PostCommentResult(
                         ok=False,
                         platform=self.platform_code,
@@ -1294,7 +1420,7 @@ class XhsActions(PublicPlatformActions):
                         content=clean_text,
                         reply_to_comment_id=reply_to_comment_id,
                         error_code="COMMENT_RESPONSE_TIMEOUT",
-                        message="已点击发送，但 12s 内未捕获到服务端 /comment/post 响应",
+                        message=f"已点击发送，但 12s 内未捕获到服务端 /comment/post 响应{f' | Toast: {toast}' if toast else ''}",
                     )
 
                 resp_body = tracker["post_comment_payloads"][-1]
@@ -1302,7 +1428,9 @@ class XhsActions(PublicPlatformActions):
                 success = resp_body.get("success")
                 if success is False or code not in (0, None):
                     msg = str(resp_body.get("msg") or "发送评论失败")
-                    is_risk = code in _RISK_API_CODES or "验证" in msg
+                    toast = self._collect_page_toasts(page)
+                    full_msg = f"服务端拒绝评论 (code={code}): {msg}{f' | Toast: {toast}' if toast else ''}"
+                    is_risk = code in _RISK_API_CODES or any(w in full_msg for w in ("验证", "禁言", "违规", "异常"))
                     return PostCommentResult(
                         ok=False,
                         platform=self.platform_code,
@@ -1311,7 +1439,7 @@ class XhsActions(PublicPlatformActions):
                         content=clean_text,
                         reply_to_comment_id=reply_to_comment_id,
                         error_code="RISK_CONTROL_BLOCKED" if is_risk else f"API_ERROR_{code}",
-                        message=f"服务端拒绝评论 (code={code}): {msg}",
+                        message=full_msg,
                         is_risk_blocked=is_risk,
                     )
 

@@ -178,8 +178,10 @@ def _require_sync_playwright():
     return sync_playwright
 
 
-def _build_launch_args(headless: bool) -> list[str]:
+def _build_launch_args(headless: bool, no_proxy: bool = True) -> list[str]:
     args = ["--disable-blink-features=AutomationControlled"]
+    if no_proxy:
+        args.append("--no-proxy-server")
     if headless:
         args.extend([
             "--headless=new",
@@ -197,6 +199,7 @@ def open_persistent_page(
     headless: bool = False,
     lock_timeout_sec: float = 90.0,
     viewport: Optional[Dict[str, int]] = None,
+    no_proxy: bool = True,
 ) -> Generator[Tuple[Any, Any], None, None]:
     """
     打开挂载指定持久化浏览器目录的页面，返回 `(context, page)`。
@@ -214,7 +217,7 @@ def open_persistent_page(
                 "channel": "chrome",
                 "user_data_dir": str(resolved_dir),
                 "headless": headless,
-                "args": _build_launch_args(headless=headless),
+                "args": _build_launch_args(headless=headless, no_proxy=no_proxy),
                 "ignore_default_args": ["--enable-automation"],
             }
             if headless:
@@ -245,6 +248,7 @@ def open_persistent_page(
 def open_ephemeral_page(
     headless: bool = True,
     viewport: Optional[Dict[str, int]] = None,
+    no_proxy: bool = True,
 ) -> Generator[Tuple[Any, Any], None, None]:
     """
     打开纯内存无痕临时浏览器页面（不持久化任何 Cookie/LocalStorage），用于匿名公开可见性验存。
@@ -257,7 +261,7 @@ def open_ephemeral_page(
         browser = pw.chromium.launch(
             channel="chrome",
             headless=headless,
-            args=_build_launch_args(headless=headless),
+            args=_build_launch_args(headless=headless, no_proxy=no_proxy),
             ignore_default_args=["--enable-automation"],
         )
         ctx_kwargs: Dict[str, Any] = {
