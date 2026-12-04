@@ -27,18 +27,17 @@
     @change="onFileSelected"
   />
 
-  <!-- 顶部标题 + 传图发团 + 问号说明 + 搜索框 -->
+  <!-- 顶部标题 + 发团入口 + 帮助 + 搜索框 -->
   <header class="gh-header">
     <div class="gh-title-row">
       <h1 class="gh-title">多人团互助</h1>
       <div class="gh-upload-group">
-        <button class="gh-upload-trigger-btn" @click="triggerUpload">
-          <span>➕ 传海报发团</span>
+        <button type="button" class="gh-upload-trigger-btn" @click="openPublishChoiceModal">
+          <span>+ 发团凑人</span>
         </button>
-        <button class="gh-upload-outline-btn" @click="openTextSubmitModal">
-          <span>📝 口令发团</span>
+        <button type="button" class="gh-help-text-btn" @click="openHelpGuide(null)" aria-label="怎么用">
+          怎么用
         </button>
-        <button class="gh-help-icon-btn" @click="openHelpGuide(null)" title="玩法与海报要求">?</button>
       </div>
     </div>
 
@@ -51,7 +50,7 @@
           enterkeyhint="search"
           autocomplete="off"
           class="gh-search-input"
-          placeholder="搜索商品名称、关键词或团单号..."
+          placeholder="先搜商品看看有没有现成团，拼别人更快"
           v-model="keyword"
           @keydown.enter="onSearchKeydownEnter($event)"
         />
@@ -94,7 +93,7 @@
     </button>
   </nav>
 
-  <!-- ==================== 视图 A：我的团（本地记录，含上传中/已上架/失败记录） ==================== -->
+  <!-- ==================== 视图 A：我的团 ==================== -->
   <main class="gh-list" v-if="filterMode === 'mine'">
     <template v-if="myGroups.length > 0">
       <div
@@ -104,20 +103,15 @@
         @click="onMyGroupCardClick(item)"
       >
         <div
+          v-if="(item.parse_status === 'parsed' && item.poster_url) || item.local_thumb"
           class="gh-thumb-box"
-          @click.stop="(item.parse_status === 'parsed' && item.poster_url) || item.local_thumb ? openFullPoster(item.parse_status === 'parsed' && item.poster_url ? item.poster_url : item.local_thumb) : onMyGroupCardClick(item)"
+          @click.stop="openFullPoster(item.parse_status === 'parsed' && item.poster_url ? item.poster_url : item.local_thumb)"
         >
           <img
-            v-if="(item.parse_status === 'parsed' && item.poster_url) || item.local_thumb"
             :src="item.parse_status === 'parsed' && item.poster_url ? item.poster_url : item.local_thumb"
             alt="拼团图片"
             loading="lazy"
           />
-          <div v-else class="gh-text-card-thumb" :class="item.entry_type === 'link' ? 'is-link' : 'is-token'">
-            <span class="gh-tct-tag">{{ item.entry_type === 'link' ? '链接团' : '口令团' }}</span>
-            <span class="gh-tct-price" v-if="item.group_price">¥{{ item.group_price }}</span>
-            <span class="gh-tct-sub">{{ statusBadgeText(item) }}</span>
-          </div>
         </div>
 
         <div class="gh-card-body">
@@ -127,11 +121,8 @@
               <div class="gh-status-row">
                 <span class="gh-my-status-badge status-pending">
                   <span class="gh-pulse-dot"></span>
-                  {{ item.parse_status === 'uploading' ? '正在核验二维码...' : '已收录 · 正在识别商品名...' }}
+                  {{ item.parse_status === 'uploading' ? '正在核验二维码...' : '识别中，约 10~20 秒后自动上架' }}
                 </span>
-              </div>
-              <div class="gh-my-desc">
-                系统正在后台自动识别商品信息（约10~20秒），识别完成后自动上架展示。
               </div>
             </div>
             <div class="gh-card-footer">
@@ -140,12 +131,12 @@
             </div>
           </template>
 
-          <!-- 状态 2：上传或识别失败（点击可查看原因与示例引导） -->
+          <!-- 状态 2：上传或识别失败 -->
           <template v-else-if="item.parse_status === 'failed'">
             <div>
               <div class="gh-status-row">
-                <span class="gh-my-status-badge status-failed">❌ 上传未成功</span>
-                <span class="gh-link-hint">点击查看原因 ›</span>
+                <span class="gh-my-status-badge status-failed">上传未成功</span>
+                <span class="gh-link-hint">查看原因 ›</span>
               </div>
               <div class="gh-my-desc is-error">
                 {{ item.parse_error || '未识别到有效的拼多多多人团二维码' }}
@@ -164,8 +155,8 @@
                 <span class="gh-my-status-badge" :class="myGroupStatusClass(item)">
                   {{ myGroupStatusText(item) }}
                 </span>
-                <span class="gh-sub-meta">
-                  {{ item.click_count || 0 }}人去过<template v-if="item.group_status === 'active' && item.remaining_seconds > 0 && item.remain_people > 0"> · 差{{ item.remain_people }}人 · 剩{{ formatRemaining(item.remaining_seconds) }}</template>
+                <span class="gh-sub-meta" v-if="item.group_status === 'active' && item.remaining_seconds > 0 && item.remain_people > 0">
+                  差{{ item.remain_people }}人 · 剩{{ formatRemaining(item.remaining_seconds) }}
                 </span>
               </div>
               <h3 class="gh-goods-title">{{ item.goods_name }}</h3>
@@ -211,13 +202,13 @@
 
     <div v-else class="gh-empty-box">
       <div class="gh-empty-title">暂无发团记录</div>
-      <div class="gh-empty-sub">在拼多多开团后可传【多人团分享海报图】，也可直接粘贴【拼团口令 / 官方链接】无图发团。</div>
+      <div class="gh-empty-sub">拼多多开团后，贴拼团口令或传分享海报图就能发到大厅凑人</div>
       <div class="gh-empty-actions">
-        <button class="gh-join-btn" style="padding:9px 20px;font-size:14px" @click="triggerUpload">
-          ➕ 传海报发团
+        <button class="gh-join-btn" style="padding:9px 20px;font-size:14px" @click="openTextSubmitModal">
+          贴口令 / 链接发团
         </button>
-        <button class="gh-join-outline-btn" @click="openTextSubmitModal">
-          📝 无图口令发团
+        <button class="gh-join-outline-btn" @click="triggerUpload">
+          传分享海报图
         </button>
       </div>
     </div>
@@ -225,32 +216,19 @@
 
   <!-- ==================== 视图 B：大厅拼团列表 ==================== -->
   <template v-else>
-    <!-- 新手 2 步快速上手引导条（首次访问默认展开，可一键收起，也可点顶部 ? 随时唤出） -->
-    <div v-if="showOnboardGuide" class="gh-onboard-card">
-      <div class="gh-onboard-head">
-        <span class="gh-onboard-title">👋 新手 2 步快速上手</span>
-        <div class="gh-onboard-actions">
-          <button class="gh-onboard-link" @click="openHelpGuide(null)">看标准海报示例 ›</button>
-          <button class="gh-onboard-close" @click="dismissOnboardGuide" title="收起引导">✕</button>
+    <!-- 核心互助高亮引导（浏览大厅时醒目提示先搜现成团，有搜索词时自动收起） -->
+    <div v-if="!activeKeyword" class="gh-search-first-banner" @click="focusHallSearch">
+      <div class="gh-sfb-main">
+        <div class="gh-sfb-title-row">
+          <span class="gh-sfb-badge">先搜更快</span>
+          <strong class="gh-sfb-title">先搜别人的团，直接拼不用等！</strong>
         </div>
+        <div class="gh-sfb-sub">拼别人现成团秒成，搜不到再点右上角「+ 发团凑人」</div>
       </div>
-      <div class="gh-onboard-grid">
-        <div class="gh-onboard-step">
-          <div class="gh-onboard-step-tag">🛒 1. 怎么参团省钱？</div>
-          <div class="gh-onboard-step-desc">
-            点下方商品查看详情 → 点<b>「去拼多多参团」</b>直达进团 → 拼成后顺手点<b>「我已参团」</b>
-          </div>
-        </div>
-        <div class="gh-onboard-step" @click="openHelpGuide(null)" style="cursor:pointer">
-          <div class="gh-onboard-step-tag">📤 2. 怎么发团凑人？</div>
-          <div class="gh-onboard-step-desc">
-            拼多多开团点<b>「邀请好友」保存完整海报</b> → 点右上角<b>「➕ 传海报发团」</b>
-          </div>
-        </div>
-      </div>
+      <button type="button" class="gh-sfb-cta" @click.stop="focusHallSearch">去搜同款</button>
     </div>
 
-    <!-- 顶部实时识图进度提示条（仅当用户刚上传图片正在后台识图时展示） -->
+    <!-- 实时识图进度提示条（仅当本地有上传识别中任务时展示） -->
     <div
       v-if="localPendingCount > 0"
       class="gh-pending-banner"
@@ -258,9 +236,9 @@
     >
       <span class="gh-pending-banner-text">
         <span class="gh-pulse-dot"></span>
-        您有 {{ localPendingCount }} 个拼团正在识别商品信息（约10~20秒），完成后自动上架
+        {{ localPendingCount }} 个拼团正在识别中，完成后自动上架
       </span>
-      <span class="gh-pending-banner-link">查看进度 ›</span>
+      <span class="gh-pending-banner-link">查看 ›</span>
     </div>
 
     <main class="gh-list" v-if="items.length > 0">
@@ -270,23 +248,15 @@
         class="gh-card"
         @click="openDetail(item)"
       >
-        <div class="gh-thumb-box">
-          <img v-if="item.poster_url" :src="item.poster_url" :alt="item.goods_name" loading="lazy" />
-          <div v-else class="gh-text-card-thumb" :class="item.entry_type === 'link' ? 'is-link' : 'is-token'">
-            <span class="gh-tct-tag">{{ item.entry_type === 'link' ? '官方链接' : '拼团口令' }}</span>
-            <span class="gh-tct-price" v-if="item.group_price">¥{{ item.group_price }}</span>
-            <span class="gh-tct-sub">{{ item.total_people ? item.total_people + '人团' : statusBadgeText(item) }}</span>
-          </div>
+        <div class="gh-thumb-box" v-if="item.poster_url">
+          <img :src="item.poster_url" :alt="item.goods_name" loading="lazy" />
         </div>
 
         <div class="gh-card-body">
           <div>
             <div class="gh-status-row">
               <span class="gh-remain-badge">{{ statusBadgeText(item) }}</span>
-              <span v-if="!item.poster_url" class="gh-entry-badge" :class="{ 'is-link': item.entry_type === 'link' }">
-                {{ item.entry_type === 'link' ? '直达链接' : '口令互助' }}
-              </span>
-              <span class="gh-sub-meta">{{ item.click_count }}人去过 · 剩{{ formatRemaining(item.remaining_seconds) }}</span>
+              <span class="gh-sub-meta">剩{{ formatRemaining(item.remaining_seconds) }}</span>
             </div>
             <h3 class="gh-goods-title">{{ item.goods_name }}</h3>
           </div>
@@ -296,8 +266,8 @@
               <span class="gh-price-val">¥{{ item.group_price }}</span>
               <span class="gh-origin-price" v-if="item.original_price && item.original_price > item.group_price">¥{{ item.original_price }}</span>
             </div>
-            <span class="gh-sub-meta" v-else>{{ item.poster_url ? '价格见图' : '口令参团' }}</span>
-            <button class="gh-join-btn">{{ item.entry_type === 'token' && !resolveH5JoinUrl(item) ? '拿口令' : '去参团' }}</button>
+            <span class="gh-sub-meta" v-else>见详情</span>
+            <button type="button" class="gh-join-btn">{{ (resolveH5JoinUrl(item) || resolveAppWakeUrl(item)) ? '去参团' : '复制口令' }}</button>
           </div>
         </div>
       </div>
@@ -313,29 +283,39 @@
       <div class="gh-empty-title">
         {{ activeKeyword ? '未搜到「' + activeKeyword + '」相关的拼团' : '当前暂无正在凑人的团' }}
       </div>
-      <div class="gh-empty-sub">点击右上角【➕ 传海报发团】或【📝 口令发团】即可立刻上架大厅凑人</div>
+      <div class="gh-empty-sub">点右上角「+ 发团凑人」，贴口令或传分享图即可发布</div>
       <div class="gh-empty-actions">
-        <button class="gh-join-btn" style="padding:9px 20px;font-size:14px" @click="triggerUpload">
-          ➕ 传海报发团
+        <button class="gh-join-btn" style="padding:9px 20px;font-size:14px" @click="openTextSubmitModal">
+          贴口令 / 链接发团
         </button>
-        <button class="gh-join-outline-btn" @click="openTextSubmitModal">
-          📝 无图口令发团
+        <button class="gh-join-outline-btn" @click="triggerUpload">
+          传分享海报图
         </button>
       </div>
     </div>
   </template>
 
-  <!-- ==================== 弹窗 1：拼团详情抽屉（主次分明，极简清爽） ==================== -->
+  <!-- ==================== 弹窗 1：拼团详情抽屉（极致聚焦：看清商品 + 一键复制口令打开拼多多） ==================== -->
   <div class="gh-modal-mask" v-if="selectedGroup" @click.self="closeDetail">
     <div class="gh-sheet">
       <div class="gh-sheet-header">
         <span>拼团详情</span>
-        <button class="gh-sheet-close" @click="closeDetail">×</button>
+        <div class="gh-sheet-header-actions">
+          <button
+            v-if="selectedGroup.group_status === 'active' && selectedGroup.remaining_seconds > 0 && selectedGroup.remain_people > 0"
+            type="button"
+            class="gh-header-share-btn"
+            @click="shareGroup(selectedGroup)"
+          >
+            分享
+          </button>
+          <button type="button" class="gh-sheet-close" @click="closeDetail" aria-label="关闭">×</button>
+        </div>
       </div>
 
       <div class="gh-sheet-content">
-        <!-- 核心商品与价格行（顶部图+价格+参团倒计时状态） -->
-        <div class="gh-detail-top-row">
+        <!-- 核心信息：价格、差几人、剩余时间、完整商品名（仅真实有图时展示海报缩略图） -->
+        <div class="gh-detail-summary" :class="{ 'has-poster': Boolean(selectedGroup.poster_url) }">
           <img
             v-if="selectedGroup.poster_url"
             :src="selectedGroup.poster_url"
@@ -343,158 +323,125 @@
             class="gh-detail-poster-thumb"
             @click="openPosterAndRecord(selectedGroup)"
           />
-          <div v-else class="gh-detail-text-thumb" style="width:76px;height:76px;flex-shrink:0">
-            <div class="gh-text-card-thumb" :class="selectedGroup.entry_type === 'link' ? 'is-link' : 'is-token'">
-              <span class="gh-tct-tag">{{ selectedGroup.entry_type === 'link' ? '官方链接' : '拼团口令' }}</span>
-              <span class="gh-tct-price" v-if="selectedGroup.group_price">¥{{ selectedGroup.group_price }}</span>
-              <span class="gh-tct-sub">{{ selectedGroup.total_people ? selectedGroup.total_people + '人团' : '无图展示' }}</span>
-            </div>
-          </div>
-          <div class="gh-detail-primary-meta">
+          <div class="gh-detail-summary-main">
             <div class="gh-detail-price-row">
-              <span class="gh-detail-price" v-if="selectedGroup.group_price">¥{{ selectedGroup.group_price }}</span>
-              <span
-                class="gh-origin-price"
-                v-if="selectedGroup.original_price && selectedGroup.group_price && selectedGroup.original_price > selectedGroup.group_price"
-              >
-                ¥{{ selectedGroup.original_price }}
-              </span>
-              <span class="gh-remain-badge">{{ statusBadgeText(selectedGroup) }}</span>
+              <div class="gh-detail-price-left">
+                <span class="gh-detail-price" v-if="selectedGroup.group_price">¥{{ selectedGroup.group_price }}</span>
+                <span
+                  class="gh-origin-price"
+                  v-if="selectedGroup.original_price && selectedGroup.group_price && selectedGroup.original_price > selectedGroup.group_price"
+                >
+                  ¥{{ selectedGroup.original_price }}
+                </span>
+                <span class="gh-remain-badge">{{ statusBadgeText(selectedGroup) }}</span>
+              </div>
+              <span class="gh-sub-meta">剩{{ formatRemaining(selectedGroup.remaining_seconds) }}</span>
             </div>
-            <div class="gh-sub-meta">
-              {{ selectedGroup.click_count }}人去过 · 剩{{ formatRemaining(selectedGroup.remaining_seconds) }}
-            </div>
-            <div class="gh-detail-entry-tag">
-              <span class="gh-badge" :class="selectedGroup.poster_url ? 'gh-badge-poster' : 'gh-badge-token'">
-                {{ selectedGroup.poster_url ? '📷 海报扫码团' : (selectedGroup.entry_type === 'link' ? '🔗 链接团' : '📝 口令团') }}
-              </span>
-              <span v-if="selectedGroup.total_people" class="gh-badge-people">{{ selectedGroup.total_people }}人团</span>
-            </div>
+            <div class="gh-detail-full-title">{{ selectedGroup.goods_name || '拼多多拼团商品' }}</div>
           </div>
         </div>
 
-        <!-- 全宽商品完整标题卡（100%全显，无省略截断，彻底解决看不全商品名问题） -->
-        <div class="gh-detail-full-title-box">
-          <div class="gh-detail-full-title">{{ selectedGroup.goods_name || '拼多多拼团商品' }}</div>
-          <div class="gh-ellipsis-tip" v-if="selectedGroup.goods_name && selectedGroup.goods_name.includes('...')">
-            💡 拼多多官方复制口令时已截断长标题，点击去拼多多可看原装商品全名
-          </div>
-          <div class="gh-detail-keywords" v-if="selectedGroup.keywords && selectedGroup.keywords.length">
-            <span v-for="kw in selectedGroup.keywords" :key="kw" class="gh-tag-pill">#{{ kw }}</span>
-          </div>
-        </div>
-
-        <!-- 完整原始分享文案卡片（保证所有文字100%全显并支持一键复制） -->
-        <div class="gh-full-desc-card" v-if="selectedGroup.share_text && selectedGroup.share_text !== selectedGroup.goods_name">
-          <div class="gh-full-desc-header">
-            <span>📋 完整拼单分享文案 / 规格描述</span>
-            <button class="gh-text-btn" style="color:var(--gh-primary);font-weight:700" @click="copyShareText(selectedGroup.share_text, '已复制完整拼单文案！')">
-              复制文案
-            </button>
-          </div>
-          <div class="gh-full-desc-body">{{ selectedGroup.share_text }}</div>
-        </div>
-
-        <!-- 主操作：有数字团单走一键直达，无图口令走一键复制口令（并可手动复制） -->
-        <div class="gh-jump-section">
-          <template v-if="resolveH5JoinUrl(selectedGroup) || resolveAppWakeUrl(selectedGroup)">
-            <button class="gh-btn-app-jump" @click="jumpToApp(selectedGroup)">
-              🚀 去拼多多参团
-            </button>
-          </template>
-          <template v-else>
-            <button class="gh-btn-app-jump" @click="copyGroupToken(selectedGroup)">
-              📋 复制拼团口令（打开拼多多自动弹窗）
-            </button>
-            <div class="gh-token-box" v-if="selectedGroup.share_text || selectedGroup.share_code">
-              {{ selectedGroup.share_text || ('⇥' + selectedGroup.share_code + '⇤') }}
-            </div>
-          </template>
-          <div class="gh-h5-fallback-row">
-            <template v-if="(resolveH5JoinUrl(selectedGroup) || resolveAppWakeUrl(selectedGroup)) && selectedGroup.poster_url">
-              <button class="gh-link-btn" @click="openPosterAndRecord(selectedGroup)">
-                📷 看二维码大图扫码
-              </button>
-            </template>
-            <template v-if="(resolveH5JoinUrl(selectedGroup) || resolveAppWakeUrl(selectedGroup)) && canWakeNativeApp">
-              <span class="gh-link-sep" v-if="selectedGroup.poster_url">|</span>
-              <button class="gh-link-btn" @click="jumpToH5(selectedGroup)">
-                🌐 网页打开
-              </button>
-            </template>
-            <template v-if="(resolveH5JoinUrl(selectedGroup) || resolveAppWakeUrl(selectedGroup)) && (selectedGroup.share_text || selectedGroup.share_code)">
-              <span class="gh-link-sep" v-if="selectedGroup.poster_url || canWakeNativeApp">|</span>
-              <button class="gh-link-btn" @click="copyGroupToken(selectedGroup)">
-                📋 复制口令
-              </button>
-            </template>
-            <template v-if="!(resolveH5JoinUrl(selectedGroup) || resolveAppWakeUrl(selectedGroup)) && canWakeNativeApp">
-              <button class="gh-link-btn" @click="openPddHomeApp(selectedGroup)">
-                📱 唤醒拼多多 App
-              </button>
-            </template>
-            <template v-if="selectedGroup.group_status === 'active' && selectedGroup.remaining_seconds > 0 && selectedGroup.remain_people > 0">
-              <button class="gh-link-btn gh-link-share" @click="shareGroup(selectedGroup)">
-                📤 分享凑人
-              </button>
-            </template>
-          </div>
-        </div>
-
-        <!-- 次级操作 A1：当拼团已超过24小时物理有效期时，不可再上架或下架 -->
+        <!-- 主动作区：只保留最直接的参团方式 -->
         <div
-          class="gh-cocreate-box"
-          v-if="selectedGroup.remaining_seconds <= 0"
+          class="gh-jump-section"
+          v-if="selectedGroup.group_status === 'active' && selectedGroup.remaining_seconds > 0 && selectedGroup.remain_people > 0"
         >
-          <div class="gh-cocreate-header" style="margin-bottom:0">
-            <span class="gh-cocreate-label" style="color:#8c8c8c">
-              ⚪ 该拼团已超过24小时有效期，无法继续参团或重新上架。
-            </span>
-          </div>
+          <!-- 情况 A：有直达拼团链接 / 海报直达 -->
+          <template v-if="resolveH5JoinUrl(selectedGroup) || resolveAppWakeUrl(selectedGroup)">
+            <button type="button" class="gh-btn-app-jump" @click="jumpToApp(selectedGroup)">
+              去拼多多参团
+            </button>
+            <div class="gh-h5-fallback-row" v-if="selectedGroup.poster_url || selectedGroup.share_text || selectedGroup.share_code">
+              <button
+                v-if="selectedGroup.poster_url"
+                type="button"
+                class="gh-link-btn"
+                @click="openPosterAndRecord(selectedGroup)"
+              >
+                看二维码大图
+              </button>
+              <span class="gh-link-sep" v-if="selectedGroup.poster_url && (selectedGroup.share_text || selectedGroup.share_code)">|</span>
+              <button
+                v-if="selectedGroup.share_text || selectedGroup.share_code"
+                type="button"
+                class="gh-link-btn"
+                @click="copyGroupToken(selectedGroup)"
+              >
+                复制口令
+              </button>
+            </div>
+          </template>
+
+          <!-- 情况 B：口令参团（展示口令 + 一键复制/打开拼多多） -->
+          <template v-else>
+            <div
+              class="gh-token-box"
+              :class="{ 'is-copied': copiedGroupId === selectedGroup.group_order_id }"
+              v-if="selectedGroup.share_text || selectedGroup.share_code"
+              @click="copyGroupToken(selectedGroup)"
+            >
+              <div class="gh-token-text">{{ selectedGroup.share_text || ('⇥' + selectedGroup.share_code + '⇤') }}</div>
+              <span class="gh-token-copy-tag">{{ copiedGroupId === selectedGroup.group_order_id ? '已复制 ✓' : '点此复制' }}</span>
+            </div>
+            <button
+              type="button"
+              class="gh-btn-app-jump"
+              @click="canWakeNativeApp ? openPddHomeApp(selectedGroup) : copyGroupToken(selectedGroup)"
+            >
+              <template v-if="copiedGroupId === selectedGroup.group_order_id">
+                {{ canWakeNativeApp ? '✓ 已复制口令，打开拼多多' : '✓ 已复制，去打开拼多多' }}
+              </template>
+              <template v-else>
+                {{ canWakeNativeApp ? '复制口令，打开拼多多' : '复制拼团口令' }}
+              </template>
+            </button>
+            <div class="gh-action-hint">
+              {{ canWakeNativeApp ? '自动复制口令并跳转，如未打开请切去拼多多 App' : '复制后打开「拼多多」App，会自动弹出参团' }}
+            </div>
+          </template>
         </div>
 
-        <!-- 次级操作 A2：仍在有效期内但被标记已拼满或已失效时，仅发团团长本人可恢复上架并触发误标追责 -->
+        <!-- 轻量底部状态区域 -->
+        <div class="gh-status-footer is-muted" v-if="selectedGroup.remaining_seconds <= 0">
+          该拼团已结束
+        </div>
+
         <div
-          class="gh-cocreate-box"
+          class="gh-status-footer"
           v-else-if="selectedGroup.group_status !== 'active' || selectedGroup.remain_people <= 0"
         >
           <template v-if="isMyOwnGroup(selectedGroup.group_order_id)">
-            <div class="gh-cocreate-header">
-              <span class="gh-cocreate-label">该拼团已标记下架（仍在24小时有效期内），如实际未满可一键恢复上架：</span>
+            <div class="gh-feedback-head">
+              <span class="gh-feedback-label">已标记满员或下架，如未满可恢复：</span>
             </div>
-            <div class="gh-feedback-grid" style="grid-template-columns: repeat(2, 1fr);">
+            <div class="gh-feedback-grid is-two">
               <button
-                class="gh-fb-btn fb-joined"
+                type="button"
+                class="gh-fb-btn"
                 :disabled="submittingFeedback"
                 @click="submitFeedback('set_remain', 1)"
               >
-                🔄 未满恢复 (差1人)
+                恢复 (差1人)
               </button>
               <button
-                class="gh-fb-btn fb-joined"
+                type="button"
+                class="gh-fb-btn"
                 :disabled="submittingFeedback"
                 @click="submitFeedback('set_remain', 2)"
               >
-                🔄 未满恢复 (差2人)
+                恢复 (差2人)
               </button>
             </div>
-            <div class="gh-credit-footnote">
-              如该团被他人错误下架，您恢复上架后系统将自动限制该账号的下架权限
-            </div>
           </template>
-          <div v-else class="gh-cocreate-header" style="margin-bottom:0">
-            <span class="gh-cocreate-label" style="color:#8c8c8c">
-              ⚪ 该拼团已标记下架（如实际未满，仅发团团长本人可恢复上架）
-            </span>
-          </div>
+          <span v-else class="gh-feedback-muted-text">该拼团已满或已下架</span>
         </div>
 
-        <!-- 次级操作 B：进行中的拼团简洁状态反馈 -->
-        <div class="gh-cocreate-box" v-else>
-          <div class="gh-cocreate-header">
-            <span class="gh-cocreate-label">参团后可顺手更新状态：</span>
+        <div class="gh-feedback-bar" v-else>
+          <div class="gh-feedback-head">
+            <span class="gh-feedback-label">参团或发现失效可反馈：</span>
             <button
               v-if="selectedGroup.remain_people === 1 && (!selectedGroup.total_people || selectedGroup.total_people >= 3)"
+              type="button"
               class="gh-calibrate-link"
               :disabled="submittingFeedback"
               @click="submitFeedback('set_remain', 2)"
@@ -504,43 +451,90 @@
           </div>
           <div class="gh-feedback-grid">
             <button
+              type="button"
               class="gh-fb-btn fb-joined"
               :disabled="isJoinedBtnDisabled(selectedGroup)"
               @click="requestFeedback('joined_one')"
             >
-              {{ hasJoinedGroup(selectedGroup.group_order_id) ? '✓ 已反馈参团' : '🎉 我已参团' }}
+              {{ hasJoinedGroup(selectedGroup.group_order_id) ? '已反馈参团' : '我已参团' }}
             </button>
             <button
-              class="gh-fb-btn fb-full"
+              type="button"
+              class="gh-fb-btn"
               :disabled="submittingFeedback || isTakedownBlockedForSelected"
               @click="requestFeedback('mark_full')"
             >
-              🔴 人已满
+              人已满
             </button>
             <button
-              class="gh-fb-btn fb-expired"
+              type="button"
+              class="gh-fb-btn"
               :disabled="submittingFeedback || isTakedownBlockedForSelected"
               @click="requestFeedback('mark_expired')"
             >
-              ⚪ 已失效
+              已失效
             </button>
           </div>
           <div class="gh-ban-notice" v-if="isTakedownBlockedForSelected">
-            ⚠️ {{ viewerGuard.reason || '因误标下架他人拼团被团长恢复，您的下架反馈权限当前已被限制（仍可正常浏览、参团和发团）' }}
-          </div>
-          <div class="gh-credit-footnote" v-else>
-            多人团差≥2人点「我已参团」免登录；下架他人拼团需登录，若团长恢复上架将限制误标账号的下架权限
+            {{ viewerGuard.reason || '您的下架反馈权限当前受限（仍可正常参团和发团）' }}
           </div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- ==================== 弹窗 2：问号说明 / 失败原因与示例引导弹窗 ==================== -->
+  <!-- ==================== 弹窗 1B：发团方式选择抽屉（大白话讲清两种发团方式） ==================== -->
+  <div class="gh-modal-mask" style="z-index:240" v-if="publishChoiceVisible" @click.self="closePublishChoiceModal">
+    <div class="gh-sheet">
+      <div class="gh-sheet-header">
+        <span>发我的团凑人</span>
+        <button type="button" class="gh-sheet-close" @click="closePublishChoiceModal" aria-label="关闭">×</button>
+      </div>
+      <div class="gh-sheet-content">
+        <div class="gh-submit-search-hint">
+          <span>发团前先搜别人已开的团，直接拼不用等！</span>
+          <button type="button" class="gh-submit-search-cta" @click="goSearchFromPublishChoice">先去搜同款</button>
+        </div>
+
+        <div class="gh-publish-option-list">
+          <div class="gh-publish-option is-primary" role="button" tabindex="0" @click="choosePublishByText">
+            <div class="gh-po-body">
+              <div class="gh-po-title-row">
+                <strong class="gh-po-title">贴口令 / 链接发团</strong>
+                <span class="gh-po-tag is-rec">推荐 · 最快</span>
+              </div>
+              <div class="gh-po-desc">拼多多开团后点「邀请好友 → 复制口令或链接」，回来粘贴就能发到大厅</div>
+            </div>
+            <span class="gh-po-arrow">›</span>
+          </div>
+
+          <div class="gh-publish-option" role="button" tabindex="0" @click="choosePublishByPoster">
+            <div class="gh-po-body">
+              <div class="gh-po-title-row">
+                <strong class="gh-po-title">传分享海报图发团</strong>
+                <span class="gh-po-tag">自动识图</span>
+              </div>
+              <div class="gh-po-desc">拼多多开团后点「邀请好友 → 保存分享海报图」，选图上传自动识别商品和价格</div>
+              <button type="button" class="gh-po-example-link" @click.stop="openPosterGuideFromPublish">
+                不知道存哪张图？看正确示例 ›
+              </button>
+            </div>
+            <span class="gh-po-arrow">›</span>
+          </div>
+        </div>
+
+        <div class="gh-publish-foot-note">
+          你发布的拼团会优先排在大厅最前面，方便大家帮你更快凑齐
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 弹窗 2：怎么用 / 海报要求与失败原因引导弹窗 ==================== -->
   <div class="gh-modal-mask" style="align-items:center;padding:20px;z-index:250" v-if="helpModal.visible" @click.self="closeHelpGuide">
     <div class="gh-dialog">
       <div class="gh-dialog-title" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-        <span>{{ helpModal.failedItem ? '⚠️ 为什么这张图上传未成功？' : '📌 10秒看懂：如何上传拼团海报？' }}</span>
+        <span>{{ helpModal.failedItem ? '⚠️ 为什么这张图上传未成功？' : '多人团怎么用？' }}</span>
         <button type="button" class="gh-sheet-close" @click="closeHelpGuide" aria-label="关闭">×</button>
       </div>
 
@@ -550,7 +544,16 @@
       </div>
 
       <div class="gh-dialog-body" style="margin-bottom:12px">
-        <p>在拼多多开团后，点击<b>【邀请好友】</b>保存<b>完整分享海报原图</b>：</p>
+        <div class="gh-guide-steps" v-if="!helpModal.failedItem">
+          <div class="gh-guide-step-item">
+            <b>1. 优先拼别人的团（最快）：</b>先在大厅搜商品名，找到同款后点开复制口令，打开拼多多自动弹窗直接拼成。
+          </div>
+          <div class="gh-guide-step-item">
+            <b>2. 搜不到再发自己的团：</b>点右上角「+ 发团凑人」，贴拼团口令或传分享海报图，你发的团会优先排在最前面。
+          </div>
+        </div>
+
+        <p>传图发团时，请在拼多多开团后点<b>【邀请好友】</b>保存<b>完整分享海报原图</b>：</p>
 
         <!-- 内置正误海报可视化对比（无需依赖外部图片，秒看懂） -->
         <div class="gh-poster-compare">
@@ -579,7 +582,7 @@
         </div>
 
         <p style="font-size:12px;color:#646a73">
-          💡 上传后系统自动识别商品名、价格与剩余时间；若大厅已有同款同价在拼商品，还会提醒您直接参团更快拼成！
+          建议先搜大厅有没有同款团，直接拼别人更快；没有再发团，系统会优先把你的团排在前面。
         </p>
       </div>
 
@@ -594,20 +597,17 @@
     </div>
   </div>
 
-  <!-- ==================== 弹窗 3：首次下架诚信提醒（仅首次触发） ==================== -->
+  <!-- ==================== 弹窗 3：首次下架确认提醒（仅首次触发） ==================== -->
   <div class="gh-modal-mask" style="align-items:center;padding:20px;z-index:260" v-if="creditWarnModal.visible" @click.self="cancelCreditWarn">
     <div class="gh-dialog">
-      <div class="gh-dialog-title">🛡️ 诚信反馈提醒（仅提示一次）</div>
+      <div class="gh-dialog-title">确认标记为已满或失效？</div>
       <div class="gh-dialog-body">
-        <p>该操作会<b>直接将此拼团从大厅下架</b>。</p>
-        <p style="margin-top:8px;color:#cf1322;font-weight:600">
-          若该团实际未满、随后被团长本人恢复上架，系统将自动限制您下架他人拼团的权限（仍可正常浏览、参团和发团）。
-        </p>
+        <p>确认后该拼团会立即从大厅下架，请如实确认后再提交。</p>
       </div>
       <div class="gh-dialog-actions">
         <button class="gh-btn-secondary" @click="cancelCreditWarn">取消</button>
         <button class="gh-btn-app-jump" style="padding:10px;font-size:14px" @click="confirmCreditWarnAndSubmit">
-          确认如实反馈
+          确认提交
         </button>
       </div>
     </div>
@@ -623,9 +623,9 @@
     <div class="gh-dialog">
       <!-- 模式 A：匹配到相同价格且名称高度相似的在拼商品 -->
       <template v-if="uploadResultModal.mode === 'matched' && uploadResultModal.matchedGroup">
-        <div class="gh-dialog-title">💡 发现相同的在拼商品！</div>
+        <div class="gh-dialog-title">大厅已有同款拼团</div>
         <div class="gh-dialog-body">
-          <p>大厅中已有<b>同款同价</b>的商品正在凑团，直接去参团可更快拼成发货！您也可以选择继续上传自己的团：</p>
+          <p>直接去拼这个团更快成团，也可以继续发布你的团：</p>
           <div
             class="gh-dialog-goods-card is-matched"
             @click="chooseJoinMatchedGroup"
@@ -638,10 +638,6 @@
                 :alt="uploadResultModal.matchedGroup.goods_name"
                 class="gh-dgc-thumb"
               />
-              <div v-else class="gh-text-card-thumb" style="width:56px;height:56px;font-size:10px" :class="uploadResultModal.matchedGroup.entry_type === 'link' ? 'is-link' : 'is-token'">
-                <span class="gh-tct-tag">{{ uploadResultModal.matchedGroup.entry_type === 'link' ? '链接' : '口令' }}</span>
-                <span class="gh-tct-price" style="font-size:11px" v-if="uploadResultModal.matchedGroup.group_price">¥{{ uploadResultModal.matchedGroup.group_price }}</span>
-              </div>
               <div class="gh-dgc-info">
                 <div class="gh-dgc-price-row">
                   <span class="gh-dgc-price">¥{{ uploadResultModal.matchedGroup.group_price }}</span>
@@ -649,7 +645,6 @@
                 </div>
                 <div class="gh-dgc-sub-row">
                   <span>剩{{ formatRemaining(uploadResultModal.matchedGroup.remaining_seconds) }}</span>
-                  <span>{{ uploadResultModal.matchedGroup.click_count || 0 }}人去过</span>
                 </div>
               </div>
             </div>
@@ -661,23 +656,23 @@
             :disabled="submittingFeedback"
             @click="choosePublishOwnGroup"
           >
-            继续上传我的团
+            仍发我的团
           </button>
           <button
             class="gh-btn-app-jump"
             style="padding:10px;font-size:14px"
             @click="chooseJoinMatchedGroup"
           >
-            🚀 直接去拼这个团
+            去拼这个团
           </button>
         </div>
       </template>
 
       <!-- 模式 B：全新商品审核通过并已上架 -->
       <template v-else-if="uploadResultModal.ownGroup">
-        <div class="gh-dialog-title">🎉 审核通过，您的拼团已上架！</div>
+        <div class="gh-dialog-title">已发布到大厅</div>
         <div class="gh-dialog-body">
-          <p>您的拼团海报已展示在互助大厅，一键复制本团链接发给微信好友/群聊，点开就能直接参团：</p>
+          <p>复制链接发给好友，点开就能参团：</p>
           <div
             class="gh-dialog-goods-card is-own"
             @click="viewPublishedOwnGroup"
@@ -690,10 +685,6 @@
                 :alt="uploadResultModal.ownGroup.goods_name"
                 class="gh-dgc-thumb"
               />
-              <div v-else class="gh-text-card-thumb" style="width:56px;height:56px;font-size:10px" :class="uploadResultModal.ownGroup.entry_type === 'link' ? 'is-link' : 'is-token'">
-                <span class="gh-tct-tag">{{ uploadResultModal.ownGroup.entry_type === 'link' ? '链接' : '口令' }}</span>
-                <span class="gh-tct-price" style="font-size:11px" v-if="uploadResultModal.ownGroup.group_price">¥{{ uploadResultModal.ownGroup.group_price }}</span>
-              </div>
               <div class="gh-dgc-info">
                 <div class="gh-dgc-price-row">
                   <span class="gh-dgc-price">¥{{ uploadResultModal.ownGroup.group_price }}</span>
@@ -701,27 +692,26 @@
                 </div>
                 <div class="gh-dgc-sub-row">
                   <span>剩{{ formatRemaining(uploadResultModal.ownGroup.remaining_seconds) }}</span>
-                  <span>{{ uploadResultModal.ownGroup.click_count || 0 }}人去过</span>
                 </div>
               </div>
             </div>
           </div>
         </div>
         <div class="gh-dialog-actions">
-          <button class="gh-btn-secondary" @click="viewPublishedOwnGroup">查看我的拼团</button>
+          <button class="gh-btn-secondary" @click="viewPublishedOwnGroup">查看详情</button>
           <button
             class="gh-btn-app-jump"
             style="padding:10px;font-size:13.5px"
             @click="sharePublishedOwnGroup"
           >
-            📤 复制链接喊人凑团
+            复制链接喊人
           </button>
         </div>
       </template>
     </div>
   </div>
 
-  <!-- ==================== 弹窗 5：下架他人拼团 10秒快捷登录/注册弹窗（与主站账号互通） ==================== -->
+  <!-- ==================== 弹窗 5：下架他人拼团快捷登录/注册弹窗 ==================== -->
   <div
     class="gh-modal-mask"
     style="align-items:center;padding:20px;z-index:280"
@@ -729,10 +719,10 @@
     @click.self="closeAuthModal"
   >
     <div class="gh-dialog">
-      <div class="gh-dialog-title">🔐 登录后反馈下架状态</div>
+      <div class="gh-dialog-title">登录后提交状态</div>
       <div class="gh-dialog-body" style="margin-bottom:12px">
         <p style="font-size:12.5px;color:#646a73;margin-bottom:10px">
-          浏览、参团、发团及多人团减1人均免登录；仅<b>「将他人拼团下架」</b>需绑定账号以防恶意乱标（与主站账号互通）：
+          为防误标下架他人拼团，标记「人已满 / 已失效」需先登录：
         </p>
 
         <div class="gh-auth-tabs">
@@ -750,7 +740,7 @@
             :class="{ active: authModal.isRegister }"
             @click="authModal.isRegister = true; authModal.errorMsg = ''"
           >
-            新用户快速注册
+            快速注册
           </button>
         </div>
 
@@ -778,7 +768,7 @@
 
       <div class="gh-dialog-actions">
         <button class="gh-btn-secondary" :disabled="authModal.submitting" @click="closeAuthModal">
-          暂不操作
+          取消
         </button>
         <button
           class="gh-btn-app-jump"
@@ -786,7 +776,7 @@
           :disabled="authModal.submitting"
           @click="submitInlineAuth"
         >
-          {{ authModal.submitting ? '提交中...' : (authModal.isRegister ? '注册并继续反馈' : '登录并继续反馈') }}
+          {{ authModal.submitting ? '提交中...' : (authModal.isRegister ? '注册并提交' : '登录并提交') }}
         </button>
       </div>
     </div>
@@ -835,7 +825,7 @@
   <!-- Toast 提示 -->
   <div class="gh-toast" v-if="toastMsg">{{ toastMsg }}</div>
 
-  <!-- ==================== 弹窗 5：无图拼团（口令 / 官方链接直接发布） ==================== -->
+  <!-- ==================== 弹窗 6：发口令 / 链接拼团 ==================== -->
   <div
     class="gh-modal-mask"
     style="align-items:center;padding:20px;z-index:285"
@@ -843,19 +833,23 @@
     @click.self="closeTextSubmitModal"
   >
     <div class="gh-dialog">
-      <div class="gh-dialog-title">📝 无图口令 / 链接发团</div>
+      <div class="gh-dialog-title">发口令 / 链接拼团</div>
       <div class="gh-dialog-body" style="margin-bottom:10px">
+        <div class="gh-submit-search-hint">
+          <span>发团前先搜别人已开的团，直接拼不用等！</span>
+          <button type="button" class="gh-submit-search-cta" @click="goSearchBeforeSubmit">先去搜同款</button>
+        </div>
         <div class="gh-form-field">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
-            <label class="gh-form-label" style="margin-bottom:0">拼多多口令或拼团链接 *</label>
+            <label class="gh-form-label" style="margin-bottom:0">拼多多口令或链接 *</label>
             <button type="button" class="gh-paste-quick-btn" @click="pasteClipboardIntoTextModal">
-              📋 粘贴剪贴板口令
+              粘贴剪贴板
             </button>
           </div>
           <textarea
             class="gh-form-textarea"
             maxlength="500"
-            placeholder="粘贴从拼多多复制的完整口令（含 ⇥...⇤）或官方拼团链接，自动识别名称与价格..."
+            placeholder="粘贴拼多多复制的口令或拼团链接，自动识别名称与价格"
             v-model.trim="textSubmitModal.share_text"
             @input="onTextShareInput"
             @paste="onTextSharePaste"
@@ -870,7 +864,7 @@
             type="text"
             maxlength="120"
             class="gh-auth-input"
-            placeholder="例如：Apple AirPods 4 无线耳机"
+            placeholder="例如：维达超韧抽纸24包"
             v-model.trim="textSubmitModal.goods_name"
           />
         </div>
@@ -899,13 +893,13 @@
           </div>
         </div>
         <div class="gh-form-field" style="margin-bottom:4px">
-          <label class="gh-form-label">几人团（选填，例如 2 或 3）</label>
+          <label class="gh-form-label">几人团（选填）</label>
           <input
             type="number"
             min="0"
             max="50"
             class="gh-auth-input"
-            placeholder="选填，默认不限制"
+            placeholder="如 2 或 3"
             v-model="textSubmitModal.total_people"
           />
         </div>
@@ -922,7 +916,7 @@
           :disabled="textSubmitModal.submitting"
           @click="submitTextGroupForm"
         >
-          {{ textSubmitModal.submitting ? '核验提交中...' : '核验并上架大厅' }}
+          {{ textSubmitModal.submitting ? '提交中...' : '发布到大厅' }}
         </button>
       </div>
     </div>

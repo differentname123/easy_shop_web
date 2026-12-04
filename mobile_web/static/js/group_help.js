@@ -6,7 +6,6 @@
 
   const MY_GROUPS_STORAGE_KEY = 'pdd_gh_my_groups_v1';
   const CREDIT_WARN_ACK_KEY = 'pdd_gh_credit_ack_v1';
-  const ONBOARD_DISMISSED_KEY = 'pdd_gh_onboard_dismissed_v1';
   const JOINED_GROUPS_KEY = 'pdd_gh_joined_gids_v1';
   const RETURN_GROUP_SESSION_KEY = 'pdd_gh_return_group_v1';
   const RETURN_GROUP_TTL_MS = 10 * 60 * 1000;
@@ -32,11 +31,11 @@
       const myGroups = ref([]);
       const joinedGroupIds = ref({});
       const selectedGroup = ref(null);
+      const copiedGroupId = ref('');
       const fullPosterUrl = ref('');
       const toastMsg = browser.toastMessage;
       const fileInputRef = ref(null);
       const searchInputRef = ref(null);
-      const showOnboardGuide = ref(true);
 
       const viewerGuard = ref({
         logged_in: false,
@@ -95,14 +94,8 @@
         };
       };
 
-      const dismissOnboardGuide = () => {
-        showOnboardGuide.value = false;
-        try {
-          global.localStorage.setItem(ONBOARD_DISMISSED_KEY, '1');
-        } catch (_) {}
-      };
-
-      // 问号说明 / 失败原因引导弹窗
+      // 发团方式选择抽屉 & 玩法说明 / 失败原因引导弹窗
+      const publishChoiceVisible = ref(false);
       const helpModal = ref({
         visible: false,
         failedItem: null,
@@ -151,6 +144,7 @@
       });
 
       let pollTimer = null;
+      let focusSearchTimer = null;
       let listGeneration = 0;
       let pushedHistoryCount = 0;
       let ignoreNextPopState = false;
@@ -254,8 +248,13 @@
           textSubmitModal.value.visible = false;
           return;
         }
+        if (publishChoiceVisible.value) {
+          publishChoiceVisible.value = false;
+          return;
+        }
         if (selectedGroup.value) {
           selectedGroup.value = null;
+          copiedGroupId.value = '';
           syncGroupPageTitle(null);
         }
       };
@@ -752,6 +751,9 @@
         if (!selectedGroup.value) {
           pushModalHistory(item.group_order_id || '');
         }
+        if (!selectedGroup.value || selectedGroup.value.group_order_id !== item.group_order_id) {
+          copiedGroupId.value = '';
+        }
         selectedGroup.value = { ...item };
         syncGroupPageTitle(selectedGroup.value);
       };
@@ -759,6 +761,7 @@
       const closeDetail = () => {
         if (!selectedGroup.value) return;
         selectedGroup.value = null;
+        copiedGroupId.value = '';
         syncGroupPageTitle(null);
         popModalHistorySilently();
       };
@@ -853,6 +856,57 @@
       const closeTextSubmitModal = () => {
         if (textSubmitModal.value.submitting) return;
         textSubmitModal.value.visible = false;
+      };
+
+      const focusHallSearch = () => {
+        if (filterMode.value === 'mine') {
+          filterMode.value = 'active';
+          fetchGroups(true);
+        }
+        if (focusSearchTimer) {
+          global.clearTimeout(focusSearchTimer);
+          focusSearchTimer = null;
+        }
+        focusSearchTimer = global.setTimeout(() => {
+          focusSearchTimer = null;
+          if (searchInputRef.value && typeof searchInputRef.value.focus === 'function') {
+            try { searchInputRef.value.focus(); } catch (_) {}
+          }
+        }, 50);
+      };
+
+      const goSearchBeforeSubmit = () => {
+        if (textSubmitModal.value.submitting) return;
+        textSubmitModal.value.visible = false;
+        focusHallSearch();
+      };
+
+      const openPublishChoiceModal = () => {
+        publishChoiceVisible.value = true;
+      };
+
+      const closePublishChoiceModal = () => {
+        publishChoiceVisible.value = false;
+      };
+
+      const choosePublishByText = () => {
+        publishChoiceVisible.value = false;
+        openTextSubmitModal();
+      };
+
+      const choosePublishByPoster = () => {
+        publishChoiceVisible.value = false;
+        triggerUpload();
+      };
+
+      const openPosterGuideFromPublish = () => {
+        publishChoiceVisible.value = false;
+        openHelpGuide(null);
+      };
+
+      const goSearchFromPublishChoice = () => {
+        publishChoiceVisible.value = false;
+        focusHallSearch();
       };
 
       const applyParsedTextToForm = () => {
@@ -1110,11 +1164,16 @@
 
       // ==================== 参团一键直达与计数 (keepalive 防丢失 + 微信/手机浏览器全环境直接跳团，绝不弹截图二次阻断) ====================
       let appFallbackTimer = null;
+      let pddAppWakeTimer = null;
 
       const clearAppFallbackTimer = () => {
         if (appFallbackTimer) {
           global.clearTimeout(appFallbackTimer);
           appFallbackTimer = null;
+        }
+        if (pddAppWakeTimer) {
+          global.clearTimeout(pddAppWakeTimer);
+          pddAppWakeTimer = null;
         }
       };
 
@@ -1139,20 +1198,40 @@
       };
 
       const copyGroupToken = item => {
-        if (!item) return;
+        if (!item) return null;
         const tokenText = String(item.share_text || (item.share_code ? `⇥${item.share_code}⇤` : '')).trim();
         if (!tokenText) {
           showToast('该拼团暂无可复制口令');
-          return;
+          return null;
         }
         recordClick(item.group_order_id);
-        return copyShareText(tokenText, '✅ 拼团口令已复制！请打开【拼多多】App 自动弹窗参团');
+        copiedGroupId.value = String(item.group_order_id || '');
+        return copyShareText(tokenText, '口令已复制，打开拼多多 App 即可自动参团');
       };
 
       const openPddHomeApp = item => {
         if (!item) return;
-        copyGroupToken(item);
-        global.location.href = 'pinduoduo://com.xunmeng.pinduoduo/index.html';
+        clearAppFallbackTimer();
+        const copyPromise = copyGroupToken(item);
+        rememberReturnGroup(item);
+        let launched = false;
+        const launchPdd = () => {
+          if (launched) return;
+          launched = true;
+          if (pddAppWakeTimer) {
+            global.clearTimeout(pddAppWakeTimer);
+            pddAppWakeTimer = null;
+          }
+          if (!(global.document && global.document.hidden)) {
+            global.location.href = 'pinduoduo://com.xunmeng.pinduoduo/index.html';
+          }
+        };
+        if (copyPromise && typeof copyPromise.then === 'function') {
+          pddAppWakeTimer = global.setTimeout(launchPdd, 150);
+          copyPromise.then(launchPdd, launchPdd);
+        } else {
+          launchPdd();
+        }
       };
 
       const isInAppWebView = () => {
@@ -1665,11 +1744,6 @@
         if (global.document && typeof global.document.addEventListener === 'function') {
           global.document.addEventListener('visibilitychange', onDocumentVisibilityChange);
         }
-        try {
-          showOnboardGuide.value = global.localStorage.getItem(ONBOARD_DISMISSED_KEY) !== '1';
-        } catch (_) {
-          showOnboardGuide.value = true;
-        }
         let deepGid = '';
         let fromModalHistory = false;
         try {
@@ -1706,6 +1780,10 @@
           global.document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
         }
         clearAppFallbackTimer();
+        if (focusSearchTimer) {
+          global.clearTimeout(focusSearchTimer);
+          focusSearchTimer = null;
+        }
         if (pollTimer) global.clearInterval(pollTimer);
         browser.dispose();
       });
@@ -1721,12 +1799,12 @@
         submittingFeedback,
         myGroups,
         selectedGroup,
+        copiedGroupId,
         fullPosterUrl,
         toastMsg,
         fileInputRef,
         searchInputRef,
-        showOnboardGuide,
-        dismissOnboardGuide,
+        focusHallSearch,
         viewerGuard,
         isMyOwnGroup,
         isTakedownBlockedForSelected,
@@ -1769,6 +1847,14 @@
         textSubmitModal,
         openTextSubmitModal,
         closeTextSubmitModal,
+        goSearchBeforeSubmit,
+        publishChoiceVisible,
+        openPublishChoiceModal,
+        closePublishChoiceModal,
+        choosePublishByText,
+        choosePublishByPoster,
+        openPosterGuideFromPublish,
+        goSearchFromPublishChoice,
         onTextShareInput,
         onTextSharePaste,
         pasteClipboardIntoTextModal,

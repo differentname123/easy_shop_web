@@ -3253,10 +3253,10 @@ test('Wave 4B frontend fixes: poster_url badge & CSS, cross-origin tok_ routing,
   const groupHelpCss = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
   const styleCss = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
 
-  // 1. poster_url (never poster_path) & badge CSS classes
+  // 1. poster_url (never poster_path) & simplified detail CSS classes
   assert.equal(groupHelpHtml.includes('poster_path'), false);
   assert.ok(groupHelpHtml.includes('selectedGroup.poster_url'));
-  for (const cls of ['.gh-badge {', '.gh-badge-poster {', '.gh-badge-token {']) {
+  for (const cls of ['.gh-detail-summary {', '.gh-token-box {', '.gh-btn-app-jump {']) {
     assert.ok(groupHelpCss.includes(cls), `group_help.css defines ${cls}`);
   }
 
@@ -4408,6 +4408,192 @@ test('detail minimal novice-clarity HTML/CSS contracts preserve all deal-submit 
   assert.equal([...hLeft.timers.values()].some(t => t.delay === 1800), false, 'clears fallback modal timer once page hides');
   assert.equal(hLeft.page.commandModal.value.visible, false);
   hLeft.page.dispose();
+});
+
+test('group_help simplified buyer UX focuses detail on copying token and opening Pinduoduo without clutter', async () => {
+  const groupHelpHtml = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const groupHelpCss = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+
+  // 1. 移除冗余信息卡片、技术提示、标签堆砌与吓人规则脚注，仅保留核心商品信息、口令复制/参团按钮及轻量反馈
+  for (const removed of [
+    'gh-full-desc-card',
+    'gh-detail-keywords',
+    'gh-ellipsis-tip',
+    'gh-detail-entry-tag',
+    'gh-onboard-card',
+    'gh-text-card-thumb',
+    '完整拼单分享文案',
+    '拼多多官方复制口令时已截断长标题',
+    '下架权限',
+    '网页打开',
+    '唤醒拼多多 App',
+  ]) {
+    assert.equal(groupHelpHtml.includes(removed), false, `group_help.html removes clutter: ${removed}`);
+  }
+  for (const deadCss of ['.gh-full-desc-card', '.gh-detail-keywords', '.gh-ellipsis-tip', '.gh-onboard-card', '.gh-text-card-thumb', '.gh-credit-footnote']) {
+    assert.equal(groupHelpCss.includes(deadCss), false, `group_help.css removes unused style: ${deadCss}`);
+  }
+
+  assert.equal(groupHelpHtml.includes('gh-onboard-strip'), false, 'removes faint onboard strip');
+  assert.equal(groupHelpCss.includes('.gh-onboard-strip'), false, 'removes faint onboard strip style');
+  assert.equal(groupHelpHtml.includes('<span>传海报</span>'), false, 'removes cryptic standalone poster label');
+  assert.equal(groupHelpHtml.includes('<span>发口令</span>'), false, 'removes cryptic standalone token label');
+  assert.equal(groupHelpCss.includes('.gh-upload-outline-btn'), false, 'removes unused outline header button style');
+  assert.equal(groupHelpCss.includes('.gh-help-icon-btn'), false, 'removes cryptic ? icon button style');
+  assert.ok(groupHelpHtml.includes('+ 发团凑人'));
+  assert.ok(groupHelpHtml.includes('怎么用'));
+  assert.ok(groupHelpHtml.includes('publishChoiceVisible'));
+  assert.ok(groupHelpHtml.includes('贴口令 / 链接发团'));
+  assert.ok(groupHelpHtml.includes('传分享海报图发团'));
+  assert.ok(groupHelpHtml.includes('多人团怎么用？'));
+  assert.ok(groupHelpHtml.includes('gh-search-first-banner'));
+  assert.ok(groupHelpHtml.includes('先搜更快'));
+  assert.ok(groupHelpHtml.includes('先搜别人的团，直接拼不用等！'));
+  assert.ok(groupHelpHtml.includes('去搜同款'));
+  assert.ok(groupHelpHtml.includes('focusHallSearch'));
+  assert.ok(groupHelpHtml.includes('gh-token-box'));
+  assert.ok(groupHelpHtml.includes('复制口令，打开拼多多'));
+  assert.ok(groupHelpHtml.includes('复制拼团口令'));
+  assert.ok(groupHelpHtml.includes('先搜商品看看有没有现成团，拼别人更快'));
+  assert.ok(groupHelpHtml.includes('goSearchBeforeSubmit'));
+  assert.ok(groupHelpCss.includes('.gh-help-text-btn'));
+  assert.ok(groupHelpCss.includes('.gh-publish-option'));
+  assert.ok(groupHelpCss.includes('.gh-guide-steps'));
+  assert.ok(groupHelpCss.includes('.gh-search-first-banner'));
+  assert.ok(groupHelpCss.includes('.gh-submit-search-hint'));
+  assert.ok(groupHelpCss.includes('.gh-submit-search-cta'));
+
+  // 2. 运行态：微信内复制口令更新 copiedGroupId，切换或关闭详情自动复位
+  const tokenItemA = {
+    group_order_id: 'tok_SimpleA11',
+    entry_type: 'token',
+    goods_name: '维达超韧抽纸整箱24包',
+    group_price: 26.9,
+    remain_people: 1,
+    total_people: 3,
+    remaining_seconds: 18000,
+    share_text: '26.9元拼团购买维达超韧抽纸整箱24包，仅剩1个名额 ⇥SimpleA11⇤',
+    share_code: 'SimpleA11',
+  };
+  const tokenItemB = {
+    group_order_id: 'tok_SimpleB22',
+    entry_type: 'token',
+    goods_name: '农夫山泉矿泉水24瓶',
+    group_price: 19.9,
+    remain_people: 1,
+    total_people: 2,
+    remaining_seconds: 18000,
+    share_text: '19.9元拼团购买农夫山泉矿泉水24瓶 ⇥SimpleB22⇤',
+    share_code: 'SimpleB22',
+  };
+
+  const hWx = harness({ url: 'https://shop.test/group_help' });
+  hWx.context.navigator.userAgent = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) MicroMessenger/8.0.50';
+  hWx.load('group_help');
+  hWx.mounted[0]();
+  await flush();
+  await hWx.finish(0, { status: 'success', data: { items: [tokenItemA, tokenItemB], total: 2, has_more: false } });
+
+  hWx.page.openDetail(tokenItemA);
+  assert.equal(hWx.page.copiedGroupId.value, '');
+  await hWx.page.copyGroupToken(tokenItemA);
+  assert.equal(hWx.copied.at(-1), tokenItemA.share_text);
+  assert.equal(hWx.page.copiedGroupId.value, 'tok_SimpleA11');
+  assert.equal(hWx.requests.at(-1).url, '/api/group_help/click/tok_SimpleA11');
+
+  hWx.page.openDetail(tokenItemB);
+  assert.equal(hWx.page.copiedGroupId.value, '', 'switching detail resets copiedGroupId');
+  await hWx.page.copyGroupToken(tokenItemB);
+  assert.equal(hWx.page.copiedGroupId.value, 'tok_SimpleB22');
+  hWx.page.closeDetail();
+  assert.equal(hWx.page.copiedGroupId.value, '', 'closing detail resets copiedGroupId');
+
+  // 3. 手机系统浏览器：openPddHomeApp 复制口令、记录返回恢复快照并在剪贴板完成后拉起拼多多 App
+  const hMob = harness({ url: 'https://shop.test/group_help' });
+  hMob.context.navigator.userAgent = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) Version/17.0 Mobile/15E148 Safari/604.1';
+  hMob.load('group_help');
+  assert.equal(hMob.page.canWakeNativeApp.value, true);
+  hMob.page.openDetail(tokenItemA);
+  hMob.page.openPddHomeApp(tokenItemA);
+  await flush();
+  assert.equal(hMob.copied.at(-1), tokenItemA.share_text);
+  assert.equal(hMob.page.copiedGroupId.value, 'tok_SimpleA11');
+  assert.equal(hMob.context.location.href, 'pinduoduo://com.xunmeng.pinduoduo/index.html');
+  assert.ok(hMob.context.sessionStorage.getItem('pdd_gh_return_group_v1'), 'remembers return group before waking Pinduoduo');
+
+  // 4. 大厅高亮横幅点击 focusHallSearch 与发口令前「先去搜同款」均切回大厅并聚焦搜索框
+  let focusedSearch = false;
+  hWx.page.searchInputRef.value = { focus() { focusedSearch = true; } };
+  hWx.page.filterMode.value = 'mine';
+  const reqCountBeforeFocus = hWx.requests.length;
+  hWx.page.focusHallSearch();
+  assert.equal(hWx.page.filterMode.value, 'active');
+  assert.equal(hWx.requests.length, reqCountBeforeFocus + 1);
+  assert.ok(hWx.requests.at(-1).url.startsWith('/api/group_help/list'));
+  const directFocusTimer = [...hWx.timers.values()].find(t => t.delay === 50);
+  assert.ok(directFocusTimer, 'focusHallSearch schedules 50ms search input focus timer');
+  directFocusTimer.callback();
+  assert.equal(focusedSearch, true);
+
+  focusedSearch = false;
+  hWx.timers.clear();
+  hWx.page.filterMode.value = 'mine';
+  hWx.page.openTextSubmitModal();
+  assert.equal(hWx.page.textSubmitModal.value.visible, true);
+  const reqCountBeforeSearchJump = hWx.requests.length;
+  hWx.page.goSearchBeforeSubmit();
+  assert.equal(hWx.page.textSubmitModal.value.visible, false);
+  assert.equal(hWx.page.filterMode.value, 'active');
+  assert.equal(hWx.requests.length, reqCountBeforeSearchJump + 1);
+  assert.ok(hWx.requests.at(-1).url.startsWith('/api/group_help/list'));
+  const focusTimer = [...hWx.timers.values()].find(t => t.delay === 50);
+  assert.ok(focusTimer, 'schedules 50ms search input focus timer');
+  focusTimer.callback();
+  assert.equal(focusedSearch, true);
+
+  // 5. 「+ 发团凑人」选择抽屉：打开/返回键关闭/贴口令/传海报直达/看示例/跳去搜索
+  const hPub = harness({ url: 'https://shop.test/group_help' });
+  hPub.load('group_help');
+  hPub.mounted[0]();
+  await flush();
+  await hPub.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+
+  let pickedFileClicks = 0;
+  hPub.page.fileInputRef.value = { value: 'dummy', click: () => { pickedFileClicks += 1; } };
+  hPub.page.openPublishChoiceModal();
+  assert.equal(hPub.page.publishChoiceVisible.value, true);
+  hPub.fire('popstate', {});
+  assert.equal(hPub.page.publishChoiceVisible.value, false);
+
+  hPub.page.openPublishChoiceModal();
+  hPub.page.choosePublishByText();
+  assert.equal(hPub.page.publishChoiceVisible.value, false);
+  assert.equal(hPub.page.textSubmitModal.value.visible, true);
+  hPub.page.closeTextSubmitModal();
+
+  hPub.page.openPublishChoiceModal();
+  hPub.page.choosePublishByPoster();
+  assert.equal(hPub.page.publishChoiceVisible.value, false);
+  assert.equal(pickedFileClicks, 1);
+
+  hPub.page.openPublishChoiceModal();
+  hPub.page.openPosterGuideFromPublish();
+  assert.equal(hPub.page.publishChoiceVisible.value, false);
+  assert.equal(hPub.page.helpModal.value.visible, true);
+  hPub.page.closeHelpGuide();
+
+  let pubFocusedSearch = false;
+  hPub.page.searchInputRef.value = { focus() { pubFocusedSearch = true; } };
+  hPub.timers.clear();
+  hPub.page.filterMode.value = 'mine';
+  hPub.page.openPublishChoiceModal();
+  hPub.page.goSearchFromPublishChoice();
+  assert.equal(hPub.page.publishChoiceVisible.value, false);
+  assert.equal(hPub.page.filterMode.value, 'active');
+  const pubFocusTimer = [...hPub.timers.values()].find(t => t.delay === 50);
+  assert.ok(pubFocusTimer, 'goSearchFromPublishChoice schedules 50ms search input focus timer');
+  pubFocusTimer.callback();
+  assert.equal(pubFocusedSearch, true);
 });
 
 
