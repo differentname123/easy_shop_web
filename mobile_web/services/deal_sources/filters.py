@@ -107,6 +107,7 @@ SOURCE_SELF_HOSTS: frozenset = frozenset({
     "niuza.com",
     "zdzdm.com",
     "baicaio.com",
+    "lanpixia.com",
 })
 
 CONFIRMED_UNSUPPORTED_HOSTS: Tuple[str, ...] = tuple(

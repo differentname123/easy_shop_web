@@ -41,6 +41,7 @@ from .http_client import (
     request_with_retry,
 )
 from .ithome_lapin import IthomeLapinSource
+from .lanpixia import LanpixiaSource
 from .list_detail_base import DetailCircuitBreak, ListDetailDealSource, ListPhaseResult, SkipItem
 from .m_zzzdm import MZzzdmSource
 from .parsing import (
@@ -120,4 +121,5 @@ __all__ = [
     "NiuzaSource",
     "ZdzdmSource",
     "BaicaioSource",
+    "LanpixiaSource",
 ]

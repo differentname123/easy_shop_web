@@ -12,6 +12,7 @@ from .empire_deal import KieesSource, NiuzaSource
 from .guangdiu import GuangdiuSource
 from .haodanku import HaodankuSource
 from .ithome_lapin import IthomeLapinSource
+from .lanpixia import LanpixiaSource
 from .m_zzzdm import MZzzdmSource
 from .tehuicaicai import TehuicaicaiSource
 from .telegram import TelegramChannelSource
@@ -46,6 +47,7 @@ def _init_builtin_sources() -> None:
     register_source(NiuzaSource())
     register_source(ZdzdmSource())
     register_source(BaicaioSource())
+    register_source(LanpixiaSource())
 
 
 def get_source(source_key: str) -> Optional[BaseDealSource]:

@@ -3,12 +3,13 @@
 全新线报采集插件体系 (`services.deal_sources`) 全量离线回归测试。
 ================================================================================
 覆盖范围（100% 离线 Mock HTTP / 无真实网络或 MongoDB）：
-1. 23 频道 / 12 站点声明式配置中心与注册表一致性；
+1. 29 频道 / 13 站点声明式配置中心与注册表一致性；
 2. HTTP 会话隔离工厂 (`direct` vs `proxy`, `close_connection`) 与瞬断重试；
 3. 统一门禁 (`filters`)、HTML 平衡标签解析 (`parsing`)、相对时间解析；
-4. 全部 11 个采集插件类 (`XuandanSource`, `Tuan0818Source`, `MZzzdmSource`,
+4. 全部 12 个采集插件类 (`XuandanSource`, `Tuan0818Source`, `MZzzdmSource`,
    `TelegramChannelSource`, `IthomeLapinSource`, `KieesSource`, `NiuzaSource`,
-   `ZdzdmSource`, `BaicaioSource`, `TehuicaicaiSource`, `GuangdiuSource`, `HaodankuSource`)；
+   `ZdzdmSource`, `BaicaioSource`, `TehuicaicaiSource`, `GuangdiuSource`, `HaodankuSource`,
+   `LanpixiaSource`)；
 5. `deal_pipeline.run_fetch_stage` 会话关闭、策略时间覆盖、全量失效触发条件与失败记账。
 ================================================================================
 """
@@ -34,6 +35,7 @@ from services.deal_sources import (
     HaodankuSource,
     IthomeLapinSource,
     KieesSource,
+    LanpixiaSource,
     MZzzdmSource,
     NiuzaSource,
     TelegramChannelSource,
@@ -63,15 +65,15 @@ def _mk_resp(status_code: int = 200, text: str = "", url: str = "", json_data=No
 
 
 # ------------------------------------------------------------------------------
-# 1. 注册表与 23 频道配置中心完整性验证
+# 1. 注册表与 29 频道配置中心完整性验证
 # ------------------------------------------------------------------------------
 def test_catalog_and_registry_completeness():
-    assert len(DEFAULT_CHANNEL_CONFIGS) == 23
+    assert len(DEFAULT_CHANNEL_CONFIGS) == 29
     active = get_active_channels(DEFAULT_CHANNEL_CONFIGS)
-    assert len(active) == 23
+    assert len(active) == 29
 
     names = [c.name for c in DEFAULT_CHANNEL_CONFIGS]
-    assert len(set(names)) == 23
+    assert len(set(names)) == 29
 
     sources = list_sources()
     for ch in DEFAULT_CHANNEL_CONFIGS:
@@ -150,6 +152,24 @@ def test_catalog_and_registry_completeness():
     assert by_name["白菜哦_编辑推荐"].use_fetch_time_as_publish_time is False
     assert by_name["白菜哦_小时榜"].fetch_mode == "full_sweep"
     assert by_name["白菜哦_小时榜"].use_fetch_time_as_publish_time is True
+
+    # #15 蓝皮虾
+    expected_lpx = {
+        "蓝皮虾_PDD买手精选": (362, 900),
+        "蓝皮虾_PDD壮壮精选": (277, 900),
+        "蓝皮虾_PDD箫启灵精选": (128, 900),
+        "蓝皮虾_JD精选首发": (202, 600),
+        "蓝皮虾_PDD许愿采集": (431, 900),
+        "蓝皮虾_JD富贵精简": (152, 600),
+    }
+    for cname, (sid, interval) in expected_lpx.items():
+        ch_lpx = by_name[cname]
+        assert ch_lpx.site_key == "lanpixia"
+        assert ch_lpx.fetch_mode == "time_window"
+        assert ch_lpx.network_mode == "direct"
+        assert ch_lpx.params["source_id"] == sid
+        assert ch_lpx.interval_seconds == interval
+        assert ch_lpx.lookback_seconds == 3600
 
 
 # ------------------------------------------------------------------------------
@@ -399,9 +419,131 @@ def test_telegram_source_time_window_photos_and_filters():
     assert res["skipped_out_of_window"] == 1  # t_old
     assert len(res["records"]) == 1
     rec = res["records"][0]
-    assert rec["source_item_id"] == "zzzdm_100"
+    assert res["records"][0]["source_item_id"] == "zzzdm_100"
     assert rec["image_url"] == "https://cdn.t.me/prod100.jpg"
     assert "avatar.jpg" not in rec["tutorial_images"]
+
+
+def test_lanpixia_source_pairing_pagination_filtering_and_errors():
+    now_ts = 1_760_000_000.0
+    t_base = int(now_ts)
+
+    # 1) 测试 362 型（先文后图 + msg_type=47 分隔 + 跨页翻页 + 混发 vip.com + <...> 文本 + known_ids + 闲聊过滤）
+    page1_msgs = [
+        # 最新闲聊无锚点（应计入 skipped_no_detail）
+        {"id": "109", "msg_type": 1, "content": "姐妹们今晚还有好价吗", "send_create": t_base - 30},
+        # 群内混发唯品会链接（即使群配置 platform=pinduoduo 也必须拦截 -> skipped_unsupported）
+        {"id": "108", "msg_type": 1, "content": "唯品会特卖 49元\nhttps://t.vip.com/qmieIj", "send_create": t_base - 60},
+        # 已知 ID（应计入 skipped_known）
+        {"id": "107", "msg_type": 1, "content": "已知商品 9.9元\nhttps://p.pinduoduo.com/KNOWN1", "send_create": t_base - 90},
+        # 先文后图模式 + 包含 <10元 尖括号文案（需安全保留链接）
+        {"id": "106", "msg_type": 3, "bigurl": "//wechat.lanpixia.com/img106", "send_create": t_base - 115},
+        {"id": "105", "msg_type": 1, "content": "欧莱雅洁面\n到手<10元 领券https://p.pinduoduo.com/SAFE1 >包邮", "send_create": t_base - 120},
+        {"id": "104", "msg_type": 47, "content": "", "send_create": t_base - 125},
+        # 跨页边界：本页最旧是一条文本（t_base - 3550），配图落在第 2 页末尾（send_create 更早但仍在 60s 缓冲内）
+        {"id": "103", "msg_type": 1, "content": "可复美次抛 19.9元\n下单：https://p.pinduoduo.com/CROSS1", "send_create": t_base - 3550},
+    ]
+    page2_msgs = [
+        # 归属于第 1 页末尾文本 103 的先发配图（比文本早 5 秒，位于第 2 页）
+        {"id": "102", "msg_type": 3, "bigurl": "//wechat.lanpixia.com/img102", "send_create": t_base - 3555},
+        # 超出 1 小时 lookback_seconds 的旧消息（应计入 skipped_out_of_window）
+        {"id": "101", "msg_type": 1, "content": "过期好价 5.9元\nhttps://p.pinduoduo.com/OLD1", "send_create": t_base - 4000},
+    ]
+
+    captured_calls = []
+
+    def fake_lpx_get(url, **kw):
+        captured_calls.append({"url": url, "params": dict(kw.get("params") or {}), "headers": dict(kw.get("headers") or {})})
+        p = kw.get("params") or {}
+        if p.get("send_create") == t_base - 3550:
+            return _mk_resp(200, json_data={"status": len(page2_msgs), "min": t_base - 4000, "max": t_base - 3555, "result": page2_msgs})
+        return _mk_resp(200, json_data={"status": len(page1_msgs), "min": t_base - 3550, "max": t_base - 30, "result": page1_msgs})
+
+    sess = MagicMock()
+    sess.get.side_effect = fake_lpx_get
+    ch_362 = ChannelConfig(
+        name="蓝皮虾_PDD买手精选",
+        site_key="lanpixia",
+        default_url="https://www.lanpixia.com/groupDetail/?platform=pinduoduo&source_id=362&sourceType=group",
+        params={"source_id": 362, "platform": "pinduoduo", "page_size": 50},
+        fetch_mode="time_window",
+        lookback_seconds=3600,
+        max_pages=3,
+        detail_delay_seconds=0.0,
+    )
+    res = LanpixiaSource().fetch(
+        FetchContext(channel=ch_362, session=sess, known_ids={"362_107"}, now_ts=now_ts)
+    ).to_dict()
+
+    assert res["status"] == "ok"
+    assert res["pages_crawled"] == 2
+    assert res["raw_list_count"] == 6  # 109, 108, 107, 105, 103, 101
+    assert res["skipped_no_detail"] == 1  # 109
+    assert res["skipped_unsupported"] == 1  # 108 (t.vip.com)
+    assert res["skipped_known"] == 1  # 107
+    assert res["skipped_out_of_window"] == 1  # 101
+    assert len(res["records"]) == 2
+    assert captured_calls[0]["headers"]["x-appid"] == "2104152554"
+    assert captured_calls[1]["params"]["send_create"] == t_base - 3550
+
+    rec_new, rec_cross = res["records"][0], res["records"][1]
+    assert rec_new["source_item_id"] == "362_105"
+    assert rec_new["platform"] == "pdd"
+    assert rec_new["image_url"] == "https://wechat.lanpixia.com/img106"
+    assert any(lk["url"] == "https://p.pinduoduo.com/SAFE1" for lk in rec_new["extracted_links"])
+    assert rec_cross["source_item_id"] == "362_103"
+    assert rec_cross["image_url"] == "https://wechat.lanpixia.com/img102"
+
+    # 2) 测试「先图后文」多条接近消息（如 277/128/202 群），不串图并正确识别 JD
+    jd_msgs = [
+        {"id": "201", "msg_type": 3, "bigurl": "//wechat.lanpixia.com/jd1", "send_create": t_base - 102},
+        {"id": "202", "msg_type": 1, "content": "京东维达抽纸 19.9元\nhttps://u.jd.com/JDTEST1", "send_create": t_base - 100},
+        {"id": "203", "msg_type": 3, "bigurl": "//wechat.lanpixia.com/jd2", "send_create": t_base - 92},
+        {"id": "204", "msg_type": 1, "content": "京东清风纸巾 29.9元\nhttps://u.jd.com/JDTEST2", "send_create": t_base - 90},
+    ]
+    sess_jd = MagicMock()
+    sess_jd.get.return_value = _mk_resp(200, json_data={"status": 4, "min": t_base - 102, "max": t_base - 90, "result": jd_msgs})
+    ch_202 = ChannelConfig(
+        name="蓝皮虾_JD精选首发",
+        site_key="lanpixia",
+        default_url="https://www.lanpixia.com/groupDetail/?platform=jingdong&source_id=202&sourceType=group",
+        params={"source_id": 202, "platform": "jingdong", "page_size": 50},
+        fetch_mode="time_window",
+        lookback_seconds=3600,
+        max_pages=2,
+        detail_delay_seconds=0.0,
+    )
+    res_jd = LanpixiaSource().fetch(FetchContext(channel=ch_202, session=sess_jd, now_ts=now_ts)).to_dict()
+    assert res_jd["status"] == "ok"
+    assert len(res_jd["records"]) == 2
+    by_sid = {r["source_item_id"]: r for r in res_jd["records"]}
+    assert by_sid["202_202"]["image_url"] == "https://wechat.lanpixia.com/jd1"
+    assert by_sid["202_204"]["image_url"] == "https://wechat.lanpixia.com/jd2"
+    assert by_sid["202_204"]["platform"] == "jd"
+
+    # 3) Fail-Closed 异常与合法空群边界
+    sess_err_appid = MagicMock()
+    sess_err_appid.get.return_value = _mk_resp(200, json_data={"status": -8040, "result": "APPID 请求头不能为空"})
+    r_appid = LanpixiaSource().fetch(FetchContext(channel=ch_202, session=sess_err_appid, now_ts=now_ts)).to_dict()
+    assert r_appid["status"] == "error"
+
+    sess_login = MagicMock()
+    sess_login.get.return_value = _mk_resp(200, json_data={"action": "login", "status": 0, "result": []})
+    r_login = LanpixiaSource().fetch(FetchContext(channel=ch_202, session=sess_login, now_ts=now_ts)).to_dict()
+    assert r_login["status"] == "error"
+
+    sess_429 = MagicMock()
+    sess_429.get.return_value = _mk_resp(429, "Too Many Requests")
+    r_429 = LanpixiaSource().fetch(FetchContext(channel=ch_202, session=sess_429, now_ts=now_ts)).to_dict()
+    assert r_429["status"] == "error"
+    assert r_429["rate_limited"] is True
+
+    sess_empty = MagicMock()
+    sess_empty.get.return_value = _mk_resp(200, json_data={"status": 0, "result": []})
+    r_empty = LanpixiaSource().fetch(FetchContext(channel=ch_202, session=sess_empty, now_ts=now_ts)).to_dict()
+    assert r_empty["status"] == "ok"
+    assert r_empty["raw_list_count"] == 0
+    assert r_empty["allow_empty_ok"] is False
 
 
 def test_ithome_lapin_ajax_pagination_and_app_link_exclusion():
