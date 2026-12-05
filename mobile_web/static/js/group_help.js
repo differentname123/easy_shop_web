@@ -140,6 +140,9 @@
         total_people: '',
         submitting: false,
         errorMsg: '',
+        errorCode: '',
+        warningMsg: '',
+        showGuide: false,
         autoFilledTip: '',
       });
 
@@ -419,14 +422,18 @@
           })
         );
 
-        if (newlyParsedGroup) {
-          openUploadResultModal(newlyParsedGroup);
-          if (newlyParsedGroup.group_status === 'active' && filterMode.value !== 'mine') {
-            fetchGroups(true);
-          }
-        } else if (newlyFailedGroup) {
-          showToast('⚠️ 拼团图片未能通过核验，请点【我的团】查看原因', 3500);
-        } else if (showNotice) {
+          if (newlyParsedGroup) {
+            openUploadResultModal(newlyParsedGroup);
+            if (newlyParsedGroup.group_status === 'active' && filterMode.value !== 'mine') {
+              fetchGroups(true);
+            }
+          } else if (newlyFailedGroup) {
+            if (!textSubmitModal.value.visible && !authModal.value.visible && !uploadResultModal.value.visible) {
+              openHelpGuide(newlyFailedGroup);
+            } else {
+              showToast('⚠️ 拼团图片未能通过核验，请点【我的团】查看原因', 3500);
+            }
+          } else if (showNotice) {
           showToast('已同步最新状态');
         }
         managePendingPoll();
@@ -727,7 +734,16 @@
                 false,
                 localId
               );
-              showToast('⚠️ 图片未能通过核验，请点【我的团】查看原因', 3500);
+              if (!textSubmitModal.value.visible && !authModal.value.visible && !uploadResultModal.value.visible) {
+                openHelpGuide({
+                  ...initialRecord,
+                  goods_name: '上传未成功',
+                  parse_status: 'failed',
+                  parse_error: errMsg,
+                });
+              } else {
+                showToast('⚠️ 图片未能通过核验，请点【我的团】查看原因', 3500);
+              }
             }
           } catch (_) {
             upsertMyGroup(
@@ -838,7 +854,46 @@
         return res;
       };
 
-      const openTextSubmitModal = () => {
+      const detectLikelyWrongPddShare = raw => {
+        const text = String(raw || '').trim();
+        if (!text) return '';
+        if (/⇥\s*[A-Za-z0-9]{6,28}\s*⇤/.test(text)) return '';
+        const urlM = text.match(/https?:\/\/[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+/i);
+        if (!urlM) return '';
+        const url = urlM[0];
+        if (!/(?:pinduoduo|yangkeduo)\.com/i.test(url)) return '';
+        if (/group_order_id=/i.test(url)) return '';
+        if (/\/(?:goods\d*|item|mall_page|duo_coupon_landing)\.html/i.test(url) || /[?&]goods_id=/i.test(url)) {
+          return '这条像是普通商品链接（还没开团），别人点了拼不了。请先付款开团，点「邀请好友」复制口令或链接';
+        }
+        return '';
+      };
+
+      const shouldAutoExpandTextGuide = (errorCode, errorMsg) => {
+        const code = String(errorCode || '').trim();
+        if ([
+          'product_link_not_group',
+          'unresolved_group_link',
+          'missing_token_or_link',
+          'non_pdd_link',
+          'client_missing_share',
+        ].includes(code)) {
+          return true;
+        }
+        const msg = String(errorMsg || '');
+        return /拼团单号|邀请好友|官方域名|⇥/.test(msg);
+      };
+
+      const textGuideTitle = computed(() => {
+        const code = String(textSubmitModal.value.errorCode || '').trim();
+        if (code === 'product_link_not_group') return '贴成了普通商品链接，别人没法拼你的团';
+        if (code === 'unresolved_group_link') return '这条链接里没有拼团单号，发不出去';
+        if (code === 'missing_token_or_link' || code === 'client_missing_share') return '缺少拼多多拼团口令或邀请链接';
+        if (code === 'non_pdd_link') return '请粘贴拼多多官方拼团口令或链接';
+        return '3 步从拼多多复制拼团口令 / 链接';
+      });
+
+      const openTextSubmitModal = (expandGuide = false) => {
         lastAutoFilled = emptyAutoFilled();
         textSubmitModal.value = {
           visible: true,
@@ -849,6 +904,9 @@
           total_people: '',
           submitting: false,
           errorMsg: '',
+          errorCode: '',
+          warningMsg: '',
+          showGuide: Boolean(expandGuide),
           autoFilledTip: '',
         };
       };
@@ -856,6 +914,40 @@
       const closeTextSubmitModal = () => {
         if (textSubmitModal.value.submitting) return;
         textSubmitModal.value.visible = false;
+      };
+
+      const toggleTextGuide = () => {
+        textSubmitModal.value.showGuide = !textSubmitModal.value.showGuide;
+      };
+
+      const openTextGuideInline = () => {
+        textSubmitModal.value.showGuide = true;
+      };
+
+      const clearTextShareInput = () => {
+        lastAutoFilled = emptyAutoFilled();
+        const m = textSubmitModal.value;
+        m.share_text = '';
+        m.errorMsg = '';
+        m.errorCode = '';
+        m.warningMsg = '';
+        m.autoFilledTip = '';
+      };
+
+      const switchTextModalToPoster = () => {
+        if (textSubmitModal.value.submitting) return;
+        textSubmitModal.value.visible = false;
+        triggerUpload();
+      };
+
+      const openTextGuideFromPublish = () => {
+        publishChoiceVisible.value = false;
+        openTextSubmitModal(true);
+      };
+
+      const switchHelpModalToText = () => {
+        closeHelpGuide();
+        openTextSubmitModal(false);
       };
 
       const focusHallSearch = () => {
@@ -912,10 +1004,20 @@
       const applyParsedTextToForm = () => {
         const m = textSubmitModal.value;
         m.errorMsg = '';
+        m.errorCode = '';
         const raw = String(m.share_text || '').trim();
         if (!raw) {
           m.autoFilledTip = '';
+          m.warningMsg = '';
           return;
+        }
+        m.warningMsg = detectLikelyWrongPddShare(raw);
+        if (
+          /⇥\s*[A-Za-z0-9]{6,28}\s*⇤/.test(raw) ||
+          /group_order_id=/i.test(raw) ||
+          /https?:\/\/file-link\.pinduoduo\.com\/[A-Za-z0-9]+/i.test(raw)
+        ) {
+          m.showGuide = false;
         }
         const parsed = smartParsePddShareText(raw);
         let filledCount = 0;
@@ -969,20 +1071,25 @@
         const f = textSubmitModal.value;
         if (f.submitting) return;
         if (!f.share_text) {
-          f.errorMsg = '请先粘贴含 ⇥...⇤ 的拼多多口令或官方拼团链接';
+          f.errorCode = 'client_missing_share';
+          f.errorMsg = '请先粘贴从拼多多「邀请好友」复制的拼团口令或邀请链接';
+          f.showGuide = true;
           return;
         }
         if (!f.goods_name || f.goods_name.length < 2) {
+          f.errorCode = 'invalid_field';
           f.errorMsg = '请填写商品名称（至少 2 个字）';
           return;
         }
         const priceNum = Number(f.group_price);
         if (!Number.isFinite(priceNum) || priceNum <= 0 || priceNum > 50000) {
+          f.errorCode = 'invalid_field';
           f.errorMsg = '请填写有效的拼团价（0 ~ 50000 元）';
           return;
         }
         const remainNum = Number(f.remain_people);
         if (!Number.isInteger(remainNum) || remainNum < 1 || remainNum > 20) {
+          f.errorCode = 'invalid_field';
           f.errorMsg = '还差人数请填写 1 ~ 20 之间的整数';
           return;
         }
@@ -990,6 +1097,7 @@
 
         f.submitting = true;
         f.errorMsg = '';
+        f.errorCode = '';
         try {
           const res = await api.post('/api/group_help/submit_text', {
             share_text: f.share_text,
@@ -1013,9 +1121,14 @@
               openDetail(json.data);
             }
           } else {
+            f.errorCode = String((json && json.error_code) || 'invalid_group_text');
             f.errorMsg = (json && (json.error_msg || json.detail)) || '发布失败，请检查口令或链接内容';
+            if (shouldAutoExpandTextGuide(f.errorCode, f.errorMsg)) {
+              f.showGuide = true;
+            }
           }
         } catch (_) {
+          f.errorCode = 'network_error';
           f.errorMsg = '网络异常，请稍后重试';
         } finally {
           f.submitting = false;
@@ -1845,8 +1958,15 @@
         openUploadResultModal,
         closeUploadResultModal,
         textSubmitModal,
+        textGuideTitle,
         openTextSubmitModal,
         closeTextSubmitModal,
+        toggleTextGuide,
+        openTextGuideInline,
+        clearTextShareInput,
+        switchTextModalToPoster,
+        openTextGuideFromPublish,
+        switchHelpModalToText,
         goSearchBeforeSubmit,
         publishChoiceVisible,
         openPublishChoiceModal,

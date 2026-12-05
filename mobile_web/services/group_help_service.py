@@ -6,6 +6,7 @@ import re
 import secrets
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -34,10 +35,12 @@ from models.group_help import (
     SOURCE_USER_UPLOAD,
     TAKEDOWN_RATE_WINDOW_SECONDS,
     GroupHelpAuthRequiredError,
+    GroupHelpInputError,
     GroupHelpPermissionError,
     format_group_doc,
     is_allowed_pdd_url,
     is_local_group_source,
+    is_pdd_product_link_url,
     is_relist_feedback,
     is_takedown_feedback,
     is_valid_group_order_id,
@@ -124,38 +127,91 @@ def decode_qr_from_image_bytes(image_bytes: bytes) -> str:
     return ""
 
 
+_MAX_REDIRECT_HOPS = 3
+
+
 def resolve_pdd_qr_link(qr_url: str, http_get: Optional[Callable] = None) -> Dict[str, str]:
-    """免登录核验二维码中的拼多多短链，通过 307 重定向提取 group_order_id 等关键元数据。"""
+    """免登录核验二维码或分享链接中的拼多多短链，在官方域名白名单内最多追踪 3 跳提取 group_order_id。"""
     clean_url = str(qr_url or "").strip()
     if not is_allowed_pdd_url(clean_url):
-        raise ValueError("二维码内容不是拼多多官方链接，请上传拼多多【多人团邀请分享图】")
+        raise GroupHelpInputError(
+            "链接不是拼多多官方域名（pinduoduo.com / yangkeduo.com），请上传拼多多【多人团邀请分享图】或官方邀请链接",
+            error_code="non_pdd_link",
+        )
 
-    # 若二维码本身就是包含 group_order_id 的长链接，直接解析
-    if "group_order_id=" in clean_url:
-        parsed = parse_group_redirect_url(clean_url)
-        parsed["short_url"] = clean_url
-        return parsed
+    # 若本身就是包含 group_order_id 的长链接（含一层 URL 编码嵌套），直接解析
+    if "group_order_id" in urllib.parse.unquote(clean_url):
+        try:
+            parsed = parse_group_redirect_url(clean_url)
+            parsed["short_url"] = clean_url
+            return parsed
+        except GroupHelpInputError:
+            pass
+
+    if is_pdd_product_link_url(clean_url):
+        raise GroupHelpInputError(
+            "您粘贴的是拼多多普通商品链接（不是开团后的邀请链接），请先在拼多多付款开团再点「邀请好友」复制口令或链接",
+            error_code="product_link_not_group",
+        )
 
     getter = http_get or requests.get
-    try:
-        resp = getter(clean_url, headers=_DEFAULT_HEADERS, allow_redirects=False, timeout=8)
-    except Exception as exc:
-        raise ValueError(f"核验拼团短链网络超时，请稍后重试 ({type(exc).__name__})") from exc
+    current_url = clean_url
+    visited = {clean_url}
 
-    location = resp.headers.get("Location") or resp.headers.get("location") or ""
-    if resp.status_code in (301, 302, 303, 307, 308) and location:
-        parsed = parse_group_redirect_url(location)
-        parsed["short_url"] = clean_url
-        return parsed
+    for _ in range(_MAX_REDIRECT_HOPS):
+        try:
+            resp = getter(current_url, headers=_DEFAULT_HEADERS, allow_redirects=False, timeout=8)
+        except Exception as exc:
+            raise ValueError(f"核验拼团短链网络超时，请稍后重试 ({type(exc).__name__})") from exc
 
-    # 如果未返回重定向，检查响应体中是否带有 href
-    m_href = re.search(r'href=["\'](https?://[^"\']+group_order_id=\d+[^"\']*)["\']', resp.text or "")
-    if m_href:
-        parsed = parse_group_redirect_url(m_href.group(1).replace("&amp;", "&"))
-        parsed["short_url"] = clean_url
-        return parsed
+        headers = getattr(resp, "headers", None) or {}
+        location = headers.get("Location") or headers.get("location") or ""
+        status_code = int(getattr(resp, "status_code", 0) or 0)
 
-    raise ValueError("该二维码链接无法解析出拼团单号，请确认上传的是【拼多多多人团邀请好友海报】")
+        if status_code in (301, 302, 303, 307, 308) and location:
+            next_url = urllib.parse.urljoin(current_url, str(location).strip())
+            if not is_allowed_pdd_url(next_url):
+                raise GroupHelpInputError(
+                    "重定向目标不是拼多多官方域名链接，已拦截",
+                    error_code="non_pdd_link",
+                )
+            try:
+                parsed = parse_group_redirect_url(next_url)
+                parsed["short_url"] = clean_url
+                return parsed
+            except GroupHelpInputError as exc:
+                if exc.error_code == "product_link_not_group":
+                    raise GroupHelpInputError(
+                        "您粘贴的是拼多多普通商品链接（不是开团后的邀请链接），请先在拼多多付款开团再点「邀请好友」复制口令或链接",
+                        error_code="product_link_not_group",
+                    ) from exc
+            if next_url in visited:
+                break
+            visited.add(next_url)
+            current_url = next_url
+            continue
+
+        body_text = getattr(resp, "text", None) or ""
+        for pat in (
+            r'href=["\'](https?://[^"\']+group_order_id=\d+[^"\']*)["\']',
+            r'(https?://[A-Za-z0-9.\-]*(?:pinduoduo|yangkeduo)\.com[^"\'<>\s]*group_order_id(?:=|%3D)\d{15,24}[^"\'<>\s]*)',
+        ):
+            m_href = re.search(pat, body_text, flags=re.IGNORECASE)
+            if m_href:
+                candidate = m_href.group(1).replace("&amp;", "&")
+                if is_allowed_pdd_url(candidate):
+                    try:
+                        parsed = parse_group_redirect_url(candidate)
+                        parsed["short_url"] = clean_url
+                        return parsed
+                    except ValueError:
+                        pass
+        break
+
+    raise GroupHelpInputError(
+        "该二维码链接无法解析出拼团单号，请确认上传的是【拼多多多人团邀请好友海报】",
+        error_code="unresolved_group_link",
+    )
 
 
 def extract_json_object(raw_text: str) -> Dict[str, Any]:
@@ -322,7 +378,10 @@ class GroupHelpService:
 
         qr_text = decode_qr_from_image_bytes(image_bytes)
         if not qr_text:
-            raise ValueError("未在图片中识别到二维码，请上传拼多多生成的【多人团分享海报图】（需包含右下角二维码）")
+            raise GroupHelpInputError(
+                "未在图片中识别到二维码，请上传拼多多生成的【多人团分享海报图】（需包含右下角二维码）",
+                error_code="qr_not_found",
+            )
 
         link_meta = resolve_pdd_qr_link(qr_text, http_get=self._http_get)
         gid = link_meta["group_order_id"]
@@ -449,10 +508,24 @@ class GroupHelpService:
                 link_meta = resolve_pdd_qr_link(parsed["short_url"], http_get=self._http_get)
                 parsed.update(link_meta)
                 parsed["entry_type"] = ENTRY_TYPE_LINK
+            except GroupHelpInputError as exc:
+                if not parsed["share_code"]:
+                    if exc.error_code == "product_link_not_group":
+                        raise GroupHelpInputError(
+                            "您粘贴的是拼多多普通商品链接（还没开团，别人点了拼不了）。请先在拼多多付款开团，再点「邀请好友」复制拼团口令或邀请链接",
+                            error_code="product_link_not_group",
+                        ) from exc
+                    if exc.error_code == "non_pdd_link":
+                        raise
+                    raise GroupHelpInputError(
+                        "该拼多多链接未能解析出有效拼团单号，请确认是开团后点「邀请好友」复制的链接，或改贴 ⇥...⇤ 拼团口令",
+                        error_code="unresolved_group_link",
+                    ) from exc
             except ValueError as exc:
                 if not parsed["share_code"]:
-                    raise ValueError(
-                        "该拼多多链接未能解析出有效拼团单号，请确认是多人团邀请链接或改贴 ⇥...⇤ 拼团口令"
+                    raise GroupHelpInputError(
+                        "该拼多多链接未能解析出有效拼团单号，请确认是开团后点「邀请好友」复制的链接，或改贴 ⇥...⇤ 拼团口令",
+                        error_code="unresolved_group_link",
                     ) from exc
 
         gid = str(parsed.get("group_order_id") or "").strip()

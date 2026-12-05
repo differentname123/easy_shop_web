@@ -6,12 +6,14 @@ from typing import Tuple
 from fastapi import APIRouter, Path, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from auth import extract_viewer_auth_soft
+from config import logger
 from models.group_help import (
     GROUP_ID_PATH_PATTERN,
     GroupFeedbackRequest,
     GroupHelpAuthRequiredError,
     GroupHelpPermissionError,
     GroupTextSubmitRequest,
+    summarize_group_share_for_log,
 )
 from services.group_help_service import GroupHelpService, GroupHelpWorker
 
@@ -82,12 +84,20 @@ async def _extract_upload_payload(request: Request) -> Tuple[bytes, str, str]:
     return raw, "", ""
 
 
+def _extract_client_ip(request: Request) -> str:
+    return (
+        (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        or (request.client.host if request.client else "")
+    )
+
+
 @router.post("/upload")
 async def upload_group_poster(request: Request):
     """
     上传拼多多多人团二维码分享图片：
     立即在受控工作线程解码二维码 -> 免登录核验 307 重定向提取 group_order_id -> 签发团长口令并写入待解析队列。
     """
+    client_ip = _extract_client_ip(request)
     try:
         uid, _ = extract_viewer_auth_soft(request)
         image_bytes, owner_token, share_text = await _extract_upload_payload(request)
@@ -118,11 +128,18 @@ async def upload_group_poster(request: Request):
             },
         )
     except ValueError as exc:
+        err_code = str(getattr(exc, "error_code", "") or "invalid_poster")
+        logger.warning(
+            "【多人团发团拦截】方式[poster] 客户端[%s] 错误码[%s] 原因<%s>",
+            client_ip,
+            err_code,
+            str(exc)[:180],
+        )
         return JSONResponse(
             status_code=400,
             content={
                 "status": "error",
-                "error_code": "invalid_poster",
+                "error_code": err_code,
                 "error_msg": str(exc),
             },
         )
@@ -132,10 +149,7 @@ async def upload_group_poster(request: Request):
 async def submit_group_text(request: Request, payload: GroupTextSubmitRequest):
     """无图发团：直接提交拼多多 ⇥...⇤ 口令或官方拼团链接，结构化核验后立即写入大厅展示。"""
     uid, _ = extract_viewer_auth_soft(request)
-    client_ip = (
-        (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-        or (request.client.host if request.client else "")
-    )
+    client_ip = _extract_client_ip(request)
     try:
         return await asyncio.to_thread(
             group_help_service.submit_text_group,
@@ -160,11 +174,20 @@ async def submit_group_text(request: Request, payload: GroupTextSubmitRequest):
             },
         )
     except ValueError as exc:
+        err_code = str(getattr(exc, "error_code", "") or "invalid_group_text")
+        logger.warning(
+            "【多人团发团拦截】方式[text] 客户端[%s] 错误码[%s] 输入特征[%s] 商品名长度[%d] 原因<%s>",
+            client_ip,
+            err_code,
+            summarize_group_share_for_log(payload.share_text),
+            len(str(payload.goods_name or "")),
+            str(exc)[:180],
+        )
         return JSONResponse(
             status_code=400,
             content={
                 "status": "error",
-                "error_code": "invalid_group_text",
+                "error_code": err_code,
                 "error_msg": str(exc),
             },
         )

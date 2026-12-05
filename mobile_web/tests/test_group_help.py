@@ -2592,4 +2592,185 @@ def test_local_user_groups_not_blocked_overwritten_or_duplicated_by_external_sou
     assert set(hall_ids[:-1]) == {"tok_LocalWater1", poster_gid, "tok_ExtWater01", ext_num_gid}
 
 
+def test_submit_text_link_fixes_chinese_suffix_multihop_product_detection_and_logging(tmp_path, monkeypatch):
+    """验证：
+    1. 拼多多短链紧跟中文/标点时，不再把中文吞进 URL 导致误杀；
+    2. `file-link.pinduoduo.com/9g:/⇥code⇤` 前缀形态可直接发口令，不浪费外网解析；
+    3. 官网白名单内多跳重定向（<=3跳）与 URL 编码嵌套 group_order_id 可正确解析；站外跳转严格拦截；
+    4. 普通商品页链接（直贴或短链重定向到 goods.html/goods2.html）精确返回 error_code=product_link_not_group；
+    5. 400 拦截日志脱敏记录输入特征与细分错误码。
+    """
+    import logging
+    import config
+    import main as main_module
+    from dataclasses import replace
+
+    repo = GroupHelpRepository(db_instance=_MemoryDB())
+    gid_chinese = "3521999000111222331"
+    gid_multihop = "3521999000111222332"
+    gid_nested = "3521999000111222333"
+
+    class _FakeResp:
+        def __init__(self, status_code=307, location="", text=""):
+            self.status_code = status_code
+            self.headers = {"Location": location} if location else {}
+            self.text = text
+
+    fetched_urls = []
+
+    def _fake_http_get(url, headers=None, allow_redirects=False, timeout=8):
+        assert allow_redirects is False
+        fetched_urls.append(url)
+        if url == "https://file-link.pinduoduo.com/CleanShort":
+            return _FakeResp(307, f"https://mobile.yangkeduo.com/group7.html?group_order_id={gid_chinese}")
+        if url == "https://file-link.pinduoduo.com/Hop1":
+            return _FakeResp(302, "https://mobile.yangkeduo.com/redirect?step=2")
+        if url == "https://mobile.yangkeduo.com/redirect?step=2":
+            return _FakeResp(307, f"https://mobile.yangkeduo.com/group7.html?group_order_id={gid_multihop}")
+        if url == "https://file-link.pinduoduo.com/HopEvil":
+            return _FakeResp(302, "https://evil.example.com/steal")
+        if url == "https://file-link.pinduoduo.com/ProdShort":
+            return _FakeResp(307, "https://mobile.yangkeduo.com/goods2.html?goods_id=987654321")
+        if url == "https://file-link.pinduoduo.com/EmptyShort":
+            return _FakeResp(200, text="<html><body>普通活动页</body></html>")
+        raise AssertionError(f"Unexpected URL fetched: {url}")
+
+    service = GroupHelpService(repo=repo, poster_dir=tmp_path, http_get=_fake_http_get)
+    monkeypatch.setattr(group_help_api, "group_help_service", service)
+    monkeypatch.setattr(
+        main_module,
+        "settings",
+        replace(config.settings, warmup_enabled=False, detail_prefetch_enabled=False),
+    )
+
+    app = create_app()
+    with TestClient(app) as client:
+        # 1. 短链紧跟中文/标点不再吞中文
+        r_cn = client.post(
+            "/api/group_help/submit_text",
+            json={
+                "share_text": "https://file-link.pinduoduo.com/CleanShort快来拼旺仔牛奶，差1人",
+                "goods_name": "旺仔牛奶125ml*18盒",
+                "group_price": 29.0,
+            },
+        )
+        assert r_cn.status_code == 200, r_cn.text
+        assert r_cn.json()["data"]["group_order_id"] == gid_chinese
+        assert fetched_urls[-1] == "https://file-link.pinduoduo.com/CleanShort"
+
+        # 2. `9g:/⇥code⇤` 前缀不发多余 HTTP 请求
+        fetched_before = len(fetched_urls)
+        r_prefix = client.post(
+            "/api/group_help/submit_text",
+            json={
+                "share_text": "https://file-link.pinduoduo.com/9g:/⇥PrefixTok88⇤ 复制并打开拼多多APP，19.9元拼团购买抽纸",
+                "goods_name": "清风抽纸20包",
+                "group_price": 19.9,
+            },
+        )
+        assert r_prefix.status_code == 200, r_prefix.text
+        assert r_prefix.json()["data"]["group_order_id"] == "tok_PrefixTok88"
+        assert len(fetched_urls) == fetched_before
+
+        # 3. 多跳重定向 + 嵌套编码 group_order_id
+        r_hop = client.post(
+            "/api/group_help/submit_text",
+            json={
+                "share_text": "https://file-link.pinduoduo.com/Hop1",
+                "goods_name": "蓝月亮洗衣液",
+                "group_price": 29.9,
+            },
+        )
+        assert r_hop.status_code == 200, r_hop.text
+        assert r_hop.json()["data"]["group_order_id"] == gid_multihop
+
+        nested_url = (
+            "https://mobile.yangkeduo.com/login.html?refer_page_url="
+            + f"https%3A%2F%2Fmobile.yangkeduo.com%2Fgroup7.html%3Fgroup_order_id%3D{gid_nested}"
+        )
+        r_nested = client.post(
+            "/api/group_help/submit_text",
+            json={
+                "share_text": nested_url,
+                "goods_name": "德佑湿厕纸8包",
+                "group_price": 24.9,
+            },
+        )
+        assert r_nested.status_code == 200, r_nested.text
+        assert r_nested.json()["data"]["group_order_id"] == gid_nested
+
+        # 4. 重定向到外部域名必须拦截且绝不请求外部域名
+        r_evil_hop = client.post(
+            "/api/group_help/submit_text",
+            json={
+                "share_text": "https://file-link.pinduoduo.com/HopEvil",
+                "goods_name": "测试拦截外链跳",
+                "group_price": 9.9,
+            },
+        )
+        assert r_evil_hop.status_code == 400
+        assert not any("evil.example.com" in u for u in fetched_urls)
+
+        # 5. 直贴普通商品链接（零外网请求）与短链跳转到普通商品页均返回 product_link_not_group 并打印脱敏日志
+        log_buf = io.StringIO()
+        log_handler = logging.StreamHandler(log_buf)
+        log_handler.setLevel(logging.WARNING)
+        group_help_api.logger.addHandler(log_handler)
+        try:
+            fetched_before_prod = len(fetched_urls)
+            r_prod_direct = client.post(
+                "/api/group_help/submit_text",
+                json={
+                    "share_text": "https://mobile.yangkeduo.com/goods.html?goods_id=123456789&refer_share_uin=SECRET_UIN",
+                    "goods_name": "旺仔牛奶18盒",
+                    "group_price": 29.0,
+                },
+            )
+            assert r_prod_direct.status_code == 400
+            assert r_prod_direct.json()["error_code"] == "product_link_not_group"
+            assert len(fetched_urls) == fetched_before_prod
+
+            r_prod_short = client.post(
+                "/api/group_help/submit_text",
+                json={
+                    "share_text": "https://file-link.pinduoduo.com/ProdShort",
+                    "goods_name": "旺仔牛奶18盒",
+                    "group_price": 29.0,
+                },
+            )
+            assert r_prod_short.status_code == 400
+            assert r_prod_short.json()["error_code"] == "product_link_not_group"
+
+            r_empty = client.post(
+                "/api/group_help/submit_text",
+                json={
+                    "share_text": "https://file-link.pinduoduo.com/EmptyShort",
+                    "goods_name": "旺仔牛奶18盒",
+                    "group_price": 29.0,
+                },
+            )
+            assert r_empty.status_code == 400
+            assert r_empty.json()["error_code"] == "unresolved_group_link"
+
+            r_plain = client.post(
+                "/api/group_help/submit_text",
+                json={
+                    "share_text": "我想拼旺仔牛奶125ml",
+                    "goods_name": "旺仔牛奶18盒",
+                    "group_price": 29.0,
+                },
+            )
+            assert r_plain.status_code == 400
+            assert r_plain.json()["error_code"] == "missing_token_or_link"
+        finally:
+            group_help_api.logger.removeHandler(log_handler)
+
+        log_text = log_buf.getvalue()
+        assert "【多人团发团拦截】" in log_text
+        assert "product_link_not_group" in log_text
+        assert "SECRET_UIN" not in log_text
+        assert "ProdShort" not in log_text
+        assert "/<short:" in log_text
+
+
 

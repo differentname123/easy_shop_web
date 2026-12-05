@@ -4079,8 +4079,8 @@ test('E2E audit fixes: safe return redirect, detail error layout, PDD sign-only 
 
   for (const htmlName of ['index.html', 'detail.html', 'favorites.html', 'submit_deal.html', 'group_help.html']) {
     const content = fs.readFileSync(path.join(root, 'static', htmlName), 'utf8');
-    assert.ok(content.includes('?v=ux-20261201-1'), `${htmlName} bumped asset version`);
-    assert.ok(!content.includes('?v=ux-20261130-3'), `${htmlName} has no stale asset version`);
+    assert.ok(content.includes('?v=ux-20261205-1'), `${htmlName} bumped asset version`);
+    assert.ok(!content.includes('?v=ux-20261201-1'), `${htmlName} has no stale asset version`);
   }
 });
 
@@ -4594,6 +4594,136 @@ test('group_help simplified buyer UX focuses detail on copying token and opening
   assert.ok(pubFocusTimer, 'goSearchFromPublishChoice schedules 50ms search input focus timer');
   pubFocusTimer.callback();
   assert.equal(pubFocusedSearch, true);
+});
+
+test('group_help progressive novice guidance stays clean by default and expands detailed examples on errors', async () => {
+  const groupHelpHtml = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const groupHelpCss = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+
+  // 1. HTML / CSS contracts
+  assert.ok(groupHelpHtml.includes('不会复制？看示例'));
+  assert.ok(groupHelpHtml.includes('gh-text-guide-panel'));
+  assert.ok(groupHelpHtml.includes('gh-inline-warn-box'));
+  assert.ok(groupHelpHtml.includes('switchTextModalToPoster'));
+  assert.ok(groupHelpHtml.includes('switchHelpModalToText'));
+  assert.ok(groupHelpHtml.includes('openTextGuideFromPublish'));
+  assert.ok(groupHelpCss.includes('max-height: 88vh'));
+  assert.ok(groupHelpCss.includes('.gh-text-guide-panel'));
+  assert.equal(groupHelpCss.includes('@media (min-width:'), false);
+
+  const h = harness({ url: 'https://shop.test/group_help' });
+  h.load('group_help');
+  h.mounted[0]();
+  await flush();
+  await h.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+
+  // 2. 默认打开贴口令弹窗：收起大段教学，零打扰熟手
+  h.page.openTextSubmitModal();
+  assert.equal(h.page.textSubmitModal.value.visible, true);
+  assert.equal(h.page.textSubmitModal.value.showGuide, false);
+  assert.equal(h.page.textSubmitModal.value.errorCode, '');
+  assert.equal(h.page.textSubmitModal.value.warningMsg, '');
+
+  // 3. 粘贴拼多多普通商品链接时，实时轻量提示但不强弹大图例；换贴合法口令后自动消除警告
+  h.page.textSubmitModal.value.share_text = 'https://mobile.yangkeduo.com/goods.html?goods_id=123456';
+  h.page.onTextShareInput();
+  assert.ok(h.page.textSubmitModal.value.warningMsg.includes('普通商品链接'));
+  assert.equal(h.page.textSubmitModal.value.showGuide, false);
+
+  h.page.textSubmitModal.value.share_text = 'H:/⇥GoodTok888⇤ 复制并打开拼多多APP，19.9元拼团购买旺仔牛奶18盒，仅剩1个名额';
+  h.page.onTextShareInput();
+  assert.equal(h.page.textSubmitModal.value.warningMsg, '');
+  assert.equal(h.page.textSubmitModal.value.goods_name, '旺仔牛奶18盒');
+  assert.equal(h.page.textSubmitModal.value.group_price, '19.9');
+
+  // 4. 仅字段校验缺漏（口令为空除外）不强弹复制教学面板
+  h.page.textSubmitModal.value.group_price = '';
+  await h.page.submitTextGroupForm();
+  assert.equal(h.page.textSubmitModal.value.errorCode, 'invalid_field');
+  assert.equal(h.page.textSubmitModal.value.showGuide, false);
+
+  // 5. 空口令直接提交 -> 自动展开引导
+  h.page.openTextSubmitModal();
+  await h.page.submitTextGroupForm();
+  assert.equal(h.page.textSubmitModal.value.errorCode, 'client_missing_share');
+  assert.equal(h.page.textSubmitModal.value.showGuide, true);
+  assert.ok(h.page.textGuideTitle.value.includes('缺少'));
+
+  // 6. 后端返回 product_link_not_group / unresolved_group_link 400 -> 自动展开防错引导面板及针对性标题
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = 'https://mobile.yangkeduo.com/goods.html?goods_id=999';
+  h.page.textSubmitModal.value.goods_name = '旺仔牛奶';
+  h.page.textSubmitModal.value.group_price = '29.0';
+  const reqIdx = h.requests.length;
+  const submitP = h.page.submitTextGroupForm();
+  await flush();
+  await h.finish(
+    reqIdx,
+    {
+      status: 'error',
+      error_code: 'product_link_not_group',
+      error_msg: '您粘贴的是拼多多普通商品链接（还没开团，别人点了拼不了）',
+    },
+    { status: 400 },
+  );
+  await submitP;
+  assert.equal(h.page.textSubmitModal.value.errorCode, 'product_link_not_group');
+  assert.equal(h.page.textSubmitModal.value.showGuide, true);
+  assert.ok(h.page.textGuideTitle.value.includes('普通商品链接'));
+
+  // 7. 一键补救路径：口令失败改传海报、发团抽屉直达示例、海报引导改贴口令
+  let picked = 0;
+  h.page.fileInputRef.value = { value: 'x', click: () => { picked += 1; } };
+  h.page.switchTextModalToPoster();
+  assert.equal(h.page.textSubmitModal.value.visible, false);
+  assert.equal(picked, 1);
+
+  h.page.openPublishChoiceModal();
+  h.page.openTextGuideFromPublish();
+  assert.equal(h.page.publishChoiceVisible.value, false);
+  assert.equal(h.page.textSubmitModal.value.visible, true);
+  assert.equal(h.page.textSubmitModal.value.showGuide, true);
+  h.page.closeTextSubmitModal();
+
+  h.page.openHelpGuide({ parse_error: '未在图片中识别到二维码' });
+  assert.equal(h.page.helpModal.value.visible, true);
+  h.page.switchHelpModalToText();
+  assert.equal(h.page.helpModal.value.visible, false);
+  assert.equal(h.page.textSubmitModal.value.visible, true);
+  assert.equal(h.page.textSubmitModal.value.showGuide, false);
+  h.page.closeTextSubmitModal();
+
+  // 8. 海报上传同步返回 400（例如非海报图）-> 自动弹出图文海报引导并附带具体失败原因
+  const origFileReader = h.context.FileReader;
+  const origImage = h.context.Image;
+  h.context.FileReader = class {
+    readAsDataURL() {
+      Promise.resolve().then(() => {
+        this.result = 'data:image/jpeg;base64,ZmFrZQ==';
+        if (this.onload) this.onload();
+      });
+    }
+  };
+  h.context.Image = class {
+    set src(_v) {
+      this.naturalWidth = 100;
+      this.naturalHeight = 100;
+      Promise.resolve().then(() => { if (this.onload) this.onload(); });
+    }
+  };
+  const uploadReqIdx = h.requests.length;
+  await h.page.onFileSelected({ target: { files: [{ size: 1200 }] } });
+  await flush();
+  await h.finish(
+    uploadReqIdx,
+    { status: 'error', error_code: 'qr_not_found', error_msg: '未在图片中识别到二维码' },
+    { status: 400 },
+  );
+  await flush();
+  assert.equal(h.page.helpModal.value.visible, true);
+  assert.equal(h.page.helpModal.value.failedItem.parse_error, '未在图片中识别到二维码');
+  h.context.FileReader = origFileReader;
+  h.context.Image = origImage;
 });
 
 

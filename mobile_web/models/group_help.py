@@ -52,7 +52,8 @@ GROUP_ID_PATH_PATTERN = r"^(?:\d{15,24}|tok_[A-Za-z0-9]{6,28})$"
 _NUMERIC_GROUP_ORDER_ID_RE = re.compile(r"^\d{15,24}$")
 _GROUP_ORDER_ID_RE = re.compile(GROUP_ID_PATH_PATTERN)
 _PDD_TOKEN_CODE_RE = re.compile(r"⇥\s*([A-Za-z0-9]{6,28})\s*⇤")
-_HTTP_URL_RE = re.compile(r"https?://[^\s\"'<>\\]+", flags=re.IGNORECASE)
+_HTTP_URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", flags=re.IGNORECASE)
+_PDD_PRODUCT_PATH_RE = re.compile(r"/(?:goods\d*|item|duo_coupon_landing|mall_page)\.html$", flags=re.IGNORECASE)
 _FORBIDDEN_SPAM_RE = re.compile(
     r"(?:加微信|微信号|微信联系|加\s*v\b|加\s*vx\b|\bvx\s*[:：]|wechat|qq群|加群|加\s*q\b|刷单|兼职|代拍|扫码领|t\.me/)",
     flags=re.IGNORECASE,
@@ -61,6 +62,14 @@ _ALLOWED_PDD_DOMAINS = (
     "pinduoduo.com",
     "yangkeduo.com",
 )
+
+
+class GroupHelpInputError(ValueError):
+    """发团输入校验或链接解析失败（ValueError 子类，携带细分 error_code 供前端展示精准引导）。"""
+
+    def __init__(self, message: str, error_code: str = "invalid_group_text"):
+        super().__init__(message)
+        self.error_code = error_code
 
 
 class GroupHelpAuthRequiredError(Exception):
@@ -160,7 +169,7 @@ def is_allowed_pdd_url(url: str) -> bool:
 
 
 def extract_pdd_urls(text: str) -> List[str]:
-    """提取文本中的拼多多官方链接；若发现任何非拼多多外站链接立即抛出 ValueError。"""
+    """提取文本中的拼多多官方链接；若发现任何非拼多多外站链接立即抛出 GroupHelpInputError。"""
     urls: List[str] = []
     seen = set()
     for match in _HTTP_URL_RE.findall(str(text or "")):
@@ -168,11 +177,31 @@ def extract_pdd_urls(text: str) -> List[str]:
         if not cleaned:
             continue
         if not is_allowed_pdd_url(cleaned):
-            raise ValueError("仅支持拼多多官方域名链接（pinduoduo.com / yangkeduo.com），已拦截站外链接")
+            raise GroupHelpInputError(
+                "仅支持拼多多官方域名链接（pinduoduo.com / yangkeduo.com），已拦截站外链接",
+                error_code="non_pdd_link",
+            )
         if cleaned not in seen:
             seen.add(cleaned)
             urls.append(cleaned)
     return urls
+
+
+def is_pdd_product_link_url(url: str) -> bool:
+    """判断 URL 是否为拼多多普通商品/店铺链接（未开团且不含 group_order_id）。"""
+    if not is_allowed_pdd_url(url):
+        return False
+    if _extract_numeric_group_id_query(url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+        qs = urllib.parse.parse_qs(parsed.query)
+    except ValueError:
+        return False
+    path_lower = (parsed.path or "").lower()
+    if _PDD_PRODUCT_PATH_RE.search(path_lower) or ("/goods" in path_lower and ".html" in path_lower):
+        return True
+    return "goods_id" in qs and "group_order_id" not in qs
 
 
 def extract_pdd_share_token(text: Any) -> str:
@@ -205,21 +234,79 @@ def extract_keywords_from_title(goods_name: str, limit: int = 4) -> List[str]:
 
 
 def _extract_numeric_group_id_query(url: str) -> Dict[str, str]:
-    """从拼多多跳转链接 query 中提取数字型 group_order_id 与分润参数。"""
+    """从拼多多跳转链接 query（含一层 URL 编码嵌套参数）中提取数字型 group_order_id 与分润参数。"""
+    def _extract_from_split(parsed_url: urllib.parse.SplitResult) -> Dict[str, str]:
+        qs = urllib.parse.parse_qs(parsed_url.query)
+        gid = (qs.get("group_order_id") or [""])[0].strip()
+        if not is_numeric_group_order_id(gid):
+            return {}
+        return {
+            "group_order_id": gid,
+            "refer_share_uin": (qs.get("refer_share_uin") or [""])[0].strip(),
+            "refer_share_channel": (qs.get("refer_share_channel") or [""])[0].strip(),
+            "refer_share_id": (qs.get("refer_share_id") or [""])[0].strip(),
+        }
+
+    raw_url = str(url or "").strip()
+    if not is_allowed_pdd_url(raw_url):
+        return {}
     try:
-        parsed = urllib.parse.urlsplit(str(url or "").strip())
-        qs = urllib.parse.parse_qs(parsed.query)
+        parsed = urllib.parse.urlsplit(raw_url)
     except ValueError:
         return {}
-    gid = (qs.get("group_order_id") or [""])[0].strip()
-    if not is_numeric_group_order_id(gid):
-        return {}
-    return {
-        "group_order_id": gid,
-        "refer_share_uin": (qs.get("refer_share_uin") or [""])[0].strip(),
-        "refer_share_channel": (qs.get("refer_share_channel") or [""])[0].strip(),
-        "refer_share_id": (qs.get("refer_share_id") or [""])[0].strip(),
-    }
+    direct = _extract_from_split(parsed)
+    if direct:
+        return direct
+
+    qs = urllib.parse.parse_qs(parsed.query)
+    prioritized_keys = ("url", "redirect_url", "target_url", "refer_page_url")
+    candidate_vals: List[str] = []
+    for k in prioritized_keys:
+        candidate_vals.extend(qs.get(k) or [])
+    for k, vals in qs.items():
+        if k not in prioritized_keys:
+            candidate_vals.extend(vals or [])
+    for raw_val in candidate_vals:
+        unquoted = urllib.parse.unquote(str(raw_val or "")).strip()
+        if "group_order_id=" not in unquoted:
+            continue
+        if unquoted.startswith(("http://", "https://")):
+            if not is_allowed_pdd_url(unquoted):
+                continue
+            try:
+                nested_parsed = urllib.parse.urlsplit(unquoted)
+            except ValueError:
+                continue
+        else:
+            query_part = unquoted.split("?", 1)[1] if "?" in unquoted else unquoted
+            nested_parsed = urllib.parse.SplitResult("", "", "", query_part, "")
+        nested_res = _extract_from_split(nested_parsed)
+        if nested_res:
+            return nested_res
+    return {}
+
+
+def summarize_group_share_for_log(raw_text: str) -> str:
+    """脱敏摘要拼团输入特征（仅记录域名、路径与参数键名，绝不泄露真实短链后缀或完整口令）。"""
+    text = str(raw_text or "").strip()
+    has_tok = bool(extract_pdd_share_token(text))
+    url_summaries: List[str] = []
+    for match in _HTTP_URL_RE.findall(text)[:3]:
+        cleaned = match.rstrip(".,;!?，。；！？)）】]\"'")
+        try:
+            sp = urllib.parse.urlsplit(cleaned)
+            host = (sp.hostname or "").lower()
+            path = sp.path or "/"
+            if "file-link.pinduoduo.com" in host and len(path) > 1:
+                path_summary = f"/<short:{len(path.lstrip('/'))}>"
+            else:
+                path_summary = path[:48]
+            qkeys = list(dict.fromkeys(urllib.parse.parse_qs(sp.query).keys()))[:6]
+            q_part = f"?keys={','.join(qkeys)}" if qkeys else ""
+            url_summaries.append(f"{host}{path_summary}{q_part}")
+        except ValueError:
+            url_summaries.append("<invalid_url>")
+    return f"urls={url_summaries} has_tok={has_tok} len={len(text)}"
 
 
 def validate_optional_share_text(raw_text: Any) -> Dict[str, str]:
@@ -300,7 +387,10 @@ def parse_pdd_group_share_fields(
     """无图拼团口令/链接唯一校验与结构化解析真源（供 C 端提交与外部导入脚本共用）。"""
     raw_share = str(share_text or "").strip()
     if not raw_share:
-        raise ValueError("请填写拼多多 ⇥...⇤ 口令或官方拼团链接")
+        raise GroupHelpInputError(
+            "请填写拼多多 ⇥...⇤ 口令或官方拼团链接",
+            error_code="missing_token_or_link",
+        )
     if len(raw_share) > 500:
         raise ValueError("口令或链接内容过长（最多 500 字符）")
 
@@ -328,7 +418,10 @@ def parse_pdd_group_share_fields(
     pdd_urls = extract_pdd_urls(raw_share)
     share_code = extract_pdd_share_token(raw_share)
     if not share_code and not pdd_urls:
-        raise ValueError("请粘贴包含 ⇥...⇤ 的拼多多口令，或拼多多官方拼团链接")
+        raise GroupHelpInputError(
+            "请粘贴从拼多多「邀请好友」复制的拼团口令（带 ⇥...⇤）或邀请链接",
+            error_code="missing_token_or_link",
+        )
 
     meaningful_chars = re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", cleaned_name)
     if len(meaningful_chars) < 3 or len(cleaned_name) > 120:
@@ -374,9 +467,10 @@ def parse_pdd_group_share_fields(
     if tot_val > 0 and rem_val > tot_val:
         rem_val = tot_val
 
+    resolvable_urls = [u for u in pdd_urls if not u.endswith(":/")]
     gid = ""
     redirect_url = ""
-    short_url = pdd_urls[0] if pdd_urls else ""
+    short_url = resolvable_urls[0] if resolvable_urls else (pdd_urls[0] if pdd_urls else "")
     refer_uin = ""
     refer_channel = ""
     refer_id = ""
@@ -400,13 +494,18 @@ def parse_pdd_group_share_fields(
             refer_share_id=refer_id,
         )
     elif pdd_urls and not share_code:
+        if all(is_pdd_product_link_url(u) for u in pdd_urls):
+            raise GroupHelpInputError(
+                "您粘贴的是拼多多普通商品链接（还没开团，别人点了拼不了）。请先在拼多多付款开团，再点「邀请好友」复制口令或链接",
+                error_code="product_link_not_group",
+            )
         entry_type = ENTRY_TYPE_LINK
         needs_url_resolve = True
         jumps = {}
     else:
         gid = f"tok_{share_code}"
         entry_type = ENTRY_TYPE_TOKEN
-        needs_url_resolve = bool(pdd_urls)
+        needs_url_resolve = bool(resolvable_urls)
         jumps = {}
 
     return {
@@ -463,19 +562,26 @@ def parse_group_redirect_url(url: str) -> Dict[str, str]:
     """从 307 重定向地址或直接长链中提取 group_order_id 及分享元数据。"""
     if not isinstance(url, str) or not url.strip():
         raise ValueError("重定向地址为空")
-    parsed = urllib.parse.urlparse(url.strip())
-    host = (parsed.hostname or "").lower()
-    if not any(host == d or host.endswith("." + d) for d in _ALLOWED_PDD_DOMAINS):
-        raise ValueError("非拼多多官方域名链接")
+    raw_url = url.strip()
+    if not is_allowed_pdd_url(raw_url):
+        raise GroupHelpInputError("非拼多多官方域名链接", error_code="non_pdd_link")
 
-    qs = urllib.parse.parse_qs(parsed.query)
-    group_order_id = (qs.get("group_order_id") or [""])[0].strip()
+    extracted = _extract_numeric_group_id_query(raw_url)
+    group_order_id = extracted.get("group_order_id", "")
     if not is_valid_group_order_id(group_order_id):
-        raise ValueError("未在链接中检测到有效的拼团单号(group_order_id)，请确认上传的是【拼团邀请二维码图片】而非普通商品图")
+        if is_pdd_product_link_url(raw_url):
+            raise GroupHelpInputError(
+                "您粘贴的是拼多多普通商品链接（还没开团，别人点了拼不了）。请先在拼多多付款开团，再点「邀请好友」复制口令或链接",
+                error_code="product_link_not_group",
+            )
+        raise GroupHelpInputError(
+            "未在链接中检测到有效的拼团单号(group_order_id)，请确认上传的是【拼团邀请二维码图片】而非普通商品图",
+            error_code="unresolved_group_link",
+        )
 
-    refer_share_channel = (qs.get("refer_share_channel") or [""])[0].strip()
-    refer_share_uin = (qs.get("refer_share_uin") or [""])[0].strip()
-    refer_share_id = (qs.get("refer_share_id") or [""])[0].strip()
+    refer_share_channel = extracted.get("refer_share_channel", "")
+    refer_share_uin = extracted.get("refer_share_uin", "")
+    refer_share_id = extracted.get("refer_share_id", "")
 
     jumps = build_group_jump_urls(
         group_order_id,
@@ -485,7 +591,7 @@ def parse_group_redirect_url(url: str) -> Dict[str, str]:
     )
     return {
         "group_order_id": group_order_id,
-        "redirect_url": url.strip(),
+        "redirect_url": raw_url,
         "refer_share_channel": refer_share_channel,
         "refer_share_uin": refer_share_uin,
         "refer_share_id": refer_share_id,

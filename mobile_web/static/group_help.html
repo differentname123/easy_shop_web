@@ -12,8 +12,8 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/group_help.css?v=ux-20261201-1">
-  <script src="/static/js/vue.global.prod.js?v=ux-20261201-1"></script>
+  <link rel="stylesheet" href="/static/css/group_help.css?v=ux-20261205-1">
+  <script src="/static/js/vue.global.prod.js?v=ux-20261205-1"></script>
 </head>
 <body>
 <div id="group-help-app" v-cloak>
@@ -503,7 +503,10 @@
                 <strong class="gh-po-title">贴口令 / 链接发团</strong>
                 <span class="gh-po-tag is-rec">推荐 · 最快</span>
               </div>
-              <div class="gh-po-desc">拼多多开团后点「邀请好友 → 复制口令或链接」，回来粘贴就能发到大厅</div>
+              <div class="gh-po-desc">先在拼多多付款开团 → 点「邀请好友」→ 复制口令或链接，回来粘贴即可</div>
+              <button type="button" class="gh-po-example-link" @click.stop="openTextGuideFromPublish">
+                不知道怎么复制？看示例 ›
+              </button>
             </div>
             <span class="gh-po-arrow">›</span>
           </div>
@@ -592,6 +595,11 @@
         </button>
         <button class="gh-btn-app-jump" style="padding:10px;font-size:13.5px" @click="reuploadFromHelp">
           去相册选海报上传
+        </button>
+      </div>
+      <div class="gh-help-alt-row">
+        <button type="button" class="gh-help-alt-link" @click="switchHelpModalToText">
+          没有完整海报？改用贴口令 / 链接发团 ›
         </button>
       </div>
     </div>
@@ -840,20 +848,29 @@
           <button type="button" class="gh-submit-search-cta" @click="goSearchBeforeSubmit">先去搜同款</button>
         </div>
         <div class="gh-form-field">
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
-            <label class="gh-form-label" style="margin-bottom:0">拼多多口令或链接 *</label>
-            <button type="button" class="gh-paste-quick-btn" @click="pasteClipboardIntoTextModal">
-              粘贴剪贴板
-            </button>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px">
+            <label class="gh-form-label" style="margin-bottom:0">拼多多拼团口令或邀请链接 *</label>
+            <div class="gh-label-actions">
+              <button type="button" class="gh-inline-guide-btn" @click="toggleTextGuide">
+                {{ textSubmitModal.showGuide ? '收起示例' : '不会复制？看示例' }}
+              </button>
+              <button type="button" class="gh-paste-quick-btn" @click="pasteClipboardIntoTextModal">
+                粘贴剪贴板
+              </button>
+            </div>
           </div>
           <textarea
             class="gh-form-textarea"
             maxlength="500"
-            placeholder="粘贴拼多多复制的口令或拼团链接，自动识别名称与价格"
+            placeholder="先开团点「邀请好友」复制，例：H:/⇥xxxx⇤ 复制并打开拼多多...（勿贴普通商品页链接）"
             v-model.trim="textSubmitModal.share_text"
             @input="onTextShareInput"
             @paste="onTextSharePaste"
           ></textarea>
+        </div>
+        <div class="gh-inline-warn-box" v-if="textSubmitModal.warningMsg && !textSubmitModal.errorMsg">
+          <span>⚠️ {{ textSubmitModal.warningMsg }}</span>
+          <button type="button" class="gh-inline-warn-btn" @click="openTextGuideInline">看示例</button>
         </div>
         <div class="gh-smart-filled-tip" v-if="textSubmitModal.autoFilledTip">
           {{ textSubmitModal.autoFilledTip }}
@@ -903,7 +920,52 @@
             v-model="textSubmitModal.total_people"
           />
         </div>
-        <div class="gh-auth-err" v-if="textSubmitModal.errorMsg">{{ textSubmitModal.errorMsg }}</div>
+        <div class="gh-auth-err" v-if="textSubmitModal.errorMsg && !textSubmitModal.showGuide">{{ textSubmitModal.errorMsg }}</div>
+
+        <!-- 渐进式防错引导面板：默认收起不打扰熟手；触发解析/格式错误或点击「看示例」时自动展开 -->
+        <div
+          class="gh-text-guide-panel"
+          :class="{ 'is-error': Boolean(textSubmitModal.errorMsg) }"
+          v-if="textSubmitModal.showGuide"
+        >
+          <div class="gh-tgp-head">
+            <span class="gh-tgp-title">{{ textGuideTitle }}</span>
+            <button type="button" class="gh-tgp-close" @click="toggleTextGuide">收起</button>
+          </div>
+          <div class="gh-tgp-err" v-if="textSubmitModal.errorMsg">
+            原因：{{ textSubmitModal.errorMsg }}
+          </div>
+          <div class="gh-tgp-steps">
+            <div>1. 先在拼多多付款开团（已开团可在「个人中心 → 待分享」找到）</div>
+            <div>2. 点页面上的<b>【邀请好友】</b>按钮</div>
+            <div>3. 选<b>【复制口令】</b>（推荐）或<b>【复制链接】</b>，回来直接粘贴</div>
+          </div>
+          <div class="gh-text-compare">
+            <div class="gh-text-sample is-good">
+              <div class="gh-text-sample-label">✅ 正确示例</div>
+              <div class="gh-text-sample-code">H:/⇥abc123⇤ 复制并打开拼多多APP，19.9元拼团购买xxx，仅剩1个名额</div>
+              <div class="gh-text-sample-sub">或邀请短链：https://file-link.pinduoduo.com/xxxxx</div>
+            </div>
+            <div class="gh-text-sample is-bad">
+              <div class="gh-text-sample-label">❌ 常见贴错（发不出去）</div>
+              <div class="gh-text-sample-sub">• 还没开团直接复制的商品页链接（含 goods.html）</div>
+              <div class="gh-text-sample-sub">• 只手打了商品名，没复制拼团口令或链接</div>
+            </div>
+          </div>
+          <div class="gh-guide-recovery-row">
+            <button type="button" class="gh-recovery-btn is-primary" @click="switchTextModalToPoster">
+              改传分享海报图
+            </button>
+            <button
+              v-if="textSubmitModal.share_text"
+              type="button"
+              class="gh-recovery-btn"
+              @click="clearTextShareInput"
+            >
+              清空重贴
+            </button>
+          </div>
+        </div>
       </div>
 
       <div class="gh-dialog-actions">
@@ -923,9 +985,9 @@
   </div>
 
 </div>
-<script src="/static/js/api.js?v=ux-20261201-1"></script>
-<script src="/static/js/session.js?v=ux-20261201-1"></script>
-<script src="/static/js/browser.js?v=ux-20261201-1"></script>
-<script src="/static/js/group_help.js?v=ux-20261201-1"></script>
+<script src="/static/js/api.js?v=ux-20261205-1"></script>
+<script src="/static/js/session.js?v=ux-20261205-1"></script>
+<script src="/static/js/browser.js?v=ux-20261205-1"></script>
+<script src="/static/js/group_help.js?v=ux-20261205-1"></script>
 </body>
 </html>
