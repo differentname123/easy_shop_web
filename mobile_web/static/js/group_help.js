@@ -462,6 +462,12 @@
         return `${prefix}差 ${item.remain_people} 人`;
       };
 
+      const isLocalUserGroup = item => {
+        if (!item || typeof item !== 'object') return false;
+        if (typeof item.is_local_user === 'boolean') return item.is_local_user;
+        return item.source === 'user_upload' || item.source === 'user_text';
+      };
+
       const myGroupStatusText = item => {
         if (!item) return '';
         if (item.remaining_seconds <= 0) {
@@ -1932,6 +1938,7 @@
         hasJoinedGroup,
         formatRemaining,
         statusBadgeText,
+        isLocalUserGroup,
         myGroupStatusText,
         myGroupStatusClass,
         fetchGroups,

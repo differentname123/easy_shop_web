@@ -646,6 +646,7 @@ def format_group_doc(doc: Dict[str, Any], now: Optional[float] = None) -> Dict[s
         "group_order_id": gid,
         "entry_type": entry_type,
         "source": source,
+        "is_local_user": is_local_group_source(source),
         "has_poster": has_poster,
         "goods_name": str(doc.get("goods_name") or "").strip() or fallback_name,
         "keywords": keywords,

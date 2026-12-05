@@ -255,7 +255,10 @@
         <div class="gh-card-body">
           <div>
             <div class="gh-status-row">
-              <span class="gh-remain-badge">{{ statusBadgeText(item) }}</span>
+              <div class="gh-status-left">
+                <span class="gh-remain-badge">{{ statusBadgeText(item) }}</span>
+                <span class="gh-mark-dot" v-if="isLocalUserGroup(item)" aria-hidden="true"></span>
+              </div>
               <span class="gh-sub-meta">剩{{ formatRemaining(item.remaining_seconds) }}</span>
             </div>
             <h3 class="gh-goods-title">{{ item.goods_name }}</h3>
@@ -334,6 +337,7 @@
                   ¥{{ selectedGroup.original_price }}
                 </span>
                 <span class="gh-remain-badge">{{ statusBadgeText(selectedGroup) }}</span>
+                <span class="gh-mark-dot" v-if="isLocalUserGroup(selectedGroup)" aria-hidden="true"></span>
               </div>
               <span class="gh-sub-meta">剩{{ formatRemaining(selectedGroup.remaining_seconds) }}</span>
             </div>

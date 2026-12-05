@@ -2773,4 +2773,26 @@ def test_submit_text_link_fixes_chinese_suffix_multihop_product_detection_and_lo
         assert "/<short:" in log_text
 
 
+def test_format_group_doc_marks_is_local_user_flag():
+    from models.group_help import format_group_doc
+
+    now_ts = 1770000000.0
+    base = {
+        "group_order_id": "3521243867391983831",
+        "goods_name": "测试拼团商品",
+        "remain_people": 1,
+        "created_at": now_ts - 60,
+        "expires_at": now_ts + 3600,
+    }
+
+    assert format_group_doc({**base, "source": "user_upload"}, now=now_ts)["is_local_user"] is True
+    assert format_group_doc({**base, "source": "user_text"}, now=now_ts)["is_local_user"] is True
+    assert format_group_doc({**base, "source": ""}, now=now_ts)["is_local_user"] is True
+    assert format_group_doc({**base, "source": None}, now=now_ts)["is_local_user"] is True
+    assert format_group_doc(dict(base), now=now_ts)["is_local_user"] is True
+    assert format_group_doc({**base, "source": "acdog"}, now=now_ts)["is_local_user"] is False
+    assert format_group_doc({**base, "source": "miaozhuli"}, now=now_ts)["is_local_user"] is False
+
+
+
 

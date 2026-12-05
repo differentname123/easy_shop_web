@@ -4726,6 +4726,31 @@ test('group_help progressive novice guidance stays clean by default and expands 
   h.context.Image = origImage;
 });
 
+test('group_help renders subtle local user badge only for real platform uploads without insider jargon', async () => {
+  const h = harness({ url: 'https://shop.test/group_help' });
+  h.load('group_help');
+  const boot = h.mounted[0]();
+  await flush();
+  await h.finish(0, { status: 'success', items: [] });
+  await boot;
+
+  assert.equal(h.page.isLocalUserGroup({ is_local_user: true, source: 'acdog' }), true);
+  assert.equal(h.page.isLocalUserGroup({ is_local_user: false, source: 'user_upload' }), false);
+  assert.equal(h.page.isLocalUserGroup({ source: 'user_upload' }), true);
+  assert.equal(h.page.isLocalUserGroup({ source: 'user_text' }), true);
+  assert.equal(h.page.isLocalUserGroup({ source: 'acdog' }), false);
+  assert.equal(h.page.isLocalUserGroup({ source: 'miaozhuli' }), false);
+  assert.equal(h.page.isLocalUserGroup({}), false);
+  assert.equal(h.page.isLocalUserGroup(null), false);
+
+  const root = path.join(__dirname, '..');
+  const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+  assert.equal((html.match(/gh-mark-dot/g) || []).length, 2);
+  assert.ok(!html.includes('本站团友') && !html.includes('采集') && !html.includes('真人') && !html.includes('外部源') && !html.includes('本地源'));
+  assert.ok(css.includes('.gh-status-left') && css.includes('.gh-mark-dot') && !css.includes('.gh-local-user-badge'));
+});
+
 
 
 
