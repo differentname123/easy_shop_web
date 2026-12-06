@@ -274,7 +274,7 @@ cd /root/easy_shop_web && git pull origin main && systemctl restart mobile_web.s
 | 配置项 | 路径或对应值 | 说明 |
 | :--- | :--- | :--- |
 | **系统服务名称** | `mongod.service` | 系统 Systemd 托管服务 |
-| **主配置文件** | `/etc/mongod.conf` | 绑定 `0.0.0.0`，已开启 `authorization: enabled` |
+| **主配置文件** | `/etc/mongod.conf` | 绑定 `0.0.0.0`，已开启 `authorization: enabled`，并限制 `storage.wiredTiger.engineConfig.cacheSizeGB: 0.25`（适配 2GB 内存主机，原文件备份于 `/etc/mongod.conf.bak`） |
 | **数据持久化路径** | `/var/lib/mongodb` | 数据库实际文件存放目录 |
 | **日志文件路径** | `/var/log/mongodb/mongod.log` | 运行及报错排查日志 |
 | **监听端口** | `27017` | 默认数据库端口（*提示：如本地需要直连同步，建议在腾讯云防火墙仅对常用 IP 放行，不要对 `0.0.0.0/0` 全开放*） |
@@ -330,7 +330,8 @@ mongorestore --uri="mongodb://localUser:localPassword123@localhost:27017/crawler
 
 若未来换到一台全新空白 Debian 服务器，按以下 6 步即可从零部署完整上线：
 1. 装系统软件：`apt-get update && apt-get install -y git curl gnupg ca-certificates python3 python3-venv nginx certbot python3-certbot-nginx`
-2. 装 MongoDB 8.0，建立 `localUser` 用户与开启 `authorization: enabled`。
+   *(若主机内存 ≤ 2GB，务必创建 2GB Swap 持久文件 `/swapfile` 并设 `vm.swappiness=20`，避免内存峰值触发整机假死。)*
+2. 装 MongoDB 8.0，建立 `localUser` 用户与开启 `authorization: enabled`；若内存 ≤ 2GB，在 `/etc/mongod.conf` 的 `storage:` 下限制 `wiredTiger.engineConfig.cacheSizeGB: 0.25`。
 3. 克隆仓库并建虚拟环境：
    `cd /root && git clone https://ghfast.top/https://github.com/differentname123/easy_shop_web.git && cd easy_shop_web/mobile_web && python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt -i https://mirrors.cloud.tencent.com/pypi/simple`
 4. 直接把你本地的 `mobile_web/config.local.json` 上传到 `/root/easy_shop_web/mobile_web/config.local.json`，运行 `--check`、`--check-mongo`、`--check-ai`。
@@ -367,6 +368,38 @@ mongorestore --uri="mongodb://localUser:localPassword123@localhost:27017/crawler
 ### 🚨 故障 6：后端启动报 `localhost:27017: Connection refused` 或 `Authentication failed`
 * **解决：** 执行 `systemctl status mongod` 检查服务存活，再用 `/root/easy_shop_web/mobile_web/.venv/bin/python /root/easy_shop_web/mobile_web/run.py --check-mongo` 自检确认密码与配置一致。
 
+### 🚨 故障 7：2GB 小机整机卡死失联、`frps` / `8001` 同时超时、SSH 登录被拒绝（`2026-12-06` 实证复盘）
+* **现象：** 机器与进程仍在运行，但 `frps` 日志停顿数分钟、`8001` 报 `upstream timed out`、`ai.easyeverything.cn` 报 `502`，同时 `sshd` 大量报错 `beginning MaxStartups throttling` 导致正常 SSH 连不进。
+* **根因：** 2GB 物理内存 + `0B Swap`，`mongod`（未限缓存时 ~637MB）+ `meilisearch`（~554MB）+ `mobile_web` 与同步进程常驻占满 1.5GiB 后余量仅 ~440MB；叠加业务高频全表扫描与公网扫描，引发内存页回收活锁导致整机冻结。
+* **已落地的持久化措施：**
+  1. 启用 2GB 持久化 Swap（`/swapfile` + `/etc/fstab` + `vm.swappiness=20`）；
+  2. `/etc/mongod.conf` 限制 `storage.wiredTiger.engineConfig.cacheSizeGB: 0.25`；
+  3. `/etc/frp/frps.toml` 顶部设置 `proxyBindAddr = "127.0.0.1"`，强制 `18088` 仅绑定回环地址，防止外网绕过 Nginx。
+* **强制重启后一键全量健康验收脚本**（只读排查 7 个 systemd 服务、Swap、MongoDB 缓存、18088 隔离与 `7700/8001/18088` 连通性）：
+  ```bash
+  bash - <<'EOF'
+  PASS=0; FAIL=0
+  ok()  { echo "  [PASS] $1"; PASS=$((PASS+1)); }
+  bad() { echo "  [FAIL] $1"; FAIL=$((FAIL+1)); }
+  for s in nginx frps mongod meilisearch mobile_web group_help_importer group_help_exporter; do
+    systemctl is-active --quiet "$s" && systemctl is-enabled --quiet "$s" \
+      && ok "$s (active + enabled)" \
+      || bad "$s (active=$(systemctl is-active "$s" 2>/dev/null), enabled=$(systemctl is-enabled "$s" 2>/dev/null))"
+  done
+  SWAP_MB=$(awk '/^SwapTotal:/ {printf "%d", $2/1024}' /proc/meminfo)
+  AVAIL_MB=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo)
+  [ "$SWAP_MB" -ge 1500 ] && grep -q '/swapfile' /etc/fstab && ok "Swap 持久化正常 (${SWAP_MB} MiB)" || bad "Swap 未就绪 (${SWAP_MB} MiB)"
+  [ "$AVAIL_MB" -ge 350 ] && ok "可用物理内存正常 (${AVAIL_MB} MiB)" || bad "可用物理内存偏低 (${AVAIL_MB} MiB)"
+  grep -q 'cacheSizeGB: 0.25' /etc/mongod.conf && ok "MongoDB cacheSizeGB=0.25 已配置" || bad "MongoDB 未配置 cacheSizeGB"
+  ss -tln | grep -q '127\.0\.0\.1:18088' && ! ss -tln | grep -qE '(\*|0\.0\.0\.0|\[::\]):18088' \
+    && ok "18088 仅监听 127.0.0.1" || bad "18088 监听异常"
+  curl -fsS --max-time 5 http://127.0.0.1:7700/health | grep -q 'available' && ok "Meilisearch (7700) 正常" || bad "Meilisearch 异常"
+  [ "$(curl -o /dev/null -s -w '%{http_code}' --max-time 5 http://127.0.0.1:8001/)" = "200" ] && ok "商城 (8001) HTTP 200" || bad "商城 (8001) 异常"
+  [ "$(curl -o /dev/null -s -w '%{http_code}' --max-time 5 http://127.0.0.1:18088/)" = "200" ] && ok "穿透隧道 (18088) HTTP 200" || bad "穿透隧道 (18088) 异常"
+  echo "总计: PASS=${PASS}, FAIL=${FAIL}"
+  EOF
+  ```
+
 ---
 
 ## 九、 独立扩展服务：Google 账号验证内网穿透服务 (`ai.easyeverything.cn`)
@@ -381,10 +414,10 @@ mongorestore --uri="mongodb://localUser:localPassword123@localhost:27017/crawler
 | 组件 | 路径 / 服务名 | 说明 |
 | :--- | :--- | :--- |
 | **FRP 服务端程序** | `/opt/frp/frps` | `fatedier/frp` v0.72.0 单文件二进制 |
-| **FRP 服务端配置** | `/etc/frp/frps.toml` | 监听 `7000`，开启 `transport.tls.force = true` 与强 `auth.token` 鉴权 |
+| **FRP 服务端配置** | `/etc/frp/frps.toml` | 监听 `7000`，开启 `transport.tls.force = true` 与强 `auth.token` 鉴权；文件顶部（所有 `[section]` 之前）已设置 `proxyBindAddr = "127.0.0.1"`，强制 `18088` 仅监听本机回环（备份 `/etc/frp/frps.toml.bak`） |
 | **FRP 守护服务** | `/etc/systemd/system/frps.service` | Systemd 开机自启（`systemctl status frps.service`） |
 | **独立 Nginx 配置** | `/etc/nginx/sites-available/ai.easyeverything.cn.conf` | 仅管 `ai.easyeverything.cn`（禁止放 `default_server` / `server_tokens`，限流区独立命名为 `gverify_*`，避免与 `shop.easyeverything.cn.conf` 冲突；商城 `deploy.sh` 不会修改本文件） |
-| **本地 Windows 端** | `ai_content_pipeline/google_login/web_server.py` | 本地直接运行 `python google_login/web_server.py` 即可同时拉起服务与 `google_login/tunnel/frpc.exe`（本地 `tunnel/` 目录已忽略出 Git） |
+| **本地 Windows 端** | `virtual_shop/tools/google_login/web_server.py` | 本地直接运行 `python tools/google_login/web_server.py` 即可同时拉起服务与 `tools/google_login/tunnel/frpc.exe`（本地 `tunnel/` 目录已忽略出 Git） |
 
 ### 3. 安全防护与 WebSocket 专用 Nginx 配置模板
 `/etc/nginx/sites-available/ai.easyeverything.cn.conf` 建议保持以下加固配置（含单 IP 限流、连接数限制、扫描器拦截、禁止 `/docs` / `/.env` 探测、`proxy_buffering off` 实时推流与 `360s` 超时覆盖 5 分钟会话）：
