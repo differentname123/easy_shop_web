@@ -48,6 +48,18 @@ TAKEDOWN_RATE_WINDOW_SECONDS = 600
 MAX_TAKEDOWNS_PER_WINDOW = 3
 PERMANENT_BAN_STRIKES = 2
 
+# 帮拼卡互助闭环常量
+HELP_CARD_REWARD_TIERS = (1, 2, 3)
+INITIAL_HELP_CARD_BALANCE = 4
+MAX_HELP_CARD_BALANCE = 50
+
+CLAIM_STATUS_PENDING = "pending"
+CLAIM_STATUS_CONFIRMED = "confirmed"
+CLAIM_STATUS_REJECTED = "rejected"
+
+HELPER_SOURCE_OWNER_CONFIRM = "owner_confirm"
+HELPER_SOURCE_SCRIPT_SYNC = "pdd_sync"
+
 GROUP_ID_PATH_PATTERN = r"^(?:\d{15,24}|tok_[A-Za-z0-9]{6,28})$"
 _NUMERIC_GROUP_ORDER_ID_RE = re.compile(r"^\d{15,24}$")
 _GROUP_ORDER_ID_RE = re.compile(GROUP_ID_PATH_PATTERN)
@@ -131,6 +143,50 @@ class GroupTextSubmitRequest(BaseModel):
     remain_people: int = Field(default=1, ge=1, le=20, description="还差几人成团（默认1，口令含有时自动识别）")
     publisher_nick: Optional[str] = Field(default="", max_length=40, description="发布者昵称（可选）")
     owner_token: Optional[str] = Field(default=None, max_length=64, description="前端生成的团长本地管理口令")
+
+
+def validate_pdd_nick(raw: Any) -> str:
+    """校验并清洗拼多多账号名称（用于团长核对是否实际参团）。"""
+    cleaned = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not cleaned or len(cleaned) > 32:
+        raise GroupHelpInputError(
+            "请填写 1~32 个字的拼多多账号名称，方便团长核对",
+            error_code="invalid_pdd_nick",
+        )
+    if _HTTP_URL_RE.search(cleaned) or contains_forbidden_group_spam(cleaned):
+        raise GroupHelpInputError(
+            "拼多多账号名称不能包含链接或违规引流信息",
+            error_code="invalid_pdd_nick",
+        )
+    return cleaned
+
+
+class GroupRewardSetRequest(BaseModel):
+    """团长为自己的拼团设置/追加帮拼卡档位请求（仅固定档位 1/2/3 张）。"""
+    reward_per_helper: int = Field(..., ge=1, le=3, description="每人帮拼可得张数: 1 | 2 | 3")
+    owner_token: Optional[str] = Field(default=None, max_length=64, description="发团团长管理口令")
+
+
+class GroupHelpClaimSubmitRequest(BaseModel):
+    """帮拼用户申请领取帮拼卡请求。"""
+    pdd_nick: Optional[str] = Field(default="", max_length=32, description="拼多多账号名称")
+    clicked_at: Optional[float] = Field(default=None, description="前端记录的点击去参团时间戳")
+
+
+class GroupHelpClaimResolveRequest(BaseModel):
+    """团长核对确认/驳回帮拼领卡申请请求。"""
+    decision: str = Field(..., pattern="^(confirm|reject)$", description="核对结果: confirm | reject")
+    owner_token: Optional[str] = Field(default=None, max_length=64, description="发团团长管理口令")
+
+
+class GroupHelpProfileUpdateRequest(BaseModel):
+    """更新用户拼多多账号名称请求。"""
+    pdd_nick: str = Field(..., min_length=1, max_length=32, description="拼多多账号名称")
+
+
+class GroupHelpMyCenterRequest(BaseModel):
+    """拉取【我的团】中心信息请求（附带本地持有的团长口令映射以同步待确认红点）。"""
+    owner_tokens: Dict[str, str] = Field(default_factory=dict, description="本地团单号到 owner_token 的映射")
 
 
 def is_valid_group_order_id(value: Any) -> bool:
@@ -642,18 +698,54 @@ def format_group_doc(doc: Dict[str, Any], now: Optional[float] = None) -> Dict[s
     parse_status = str(doc.get("parse_status") or PARSE_STATUS_PENDING)
     fallback_name = "商品信息识别未成功" if parse_status == PARSE_STATUS_FAILED else "正在识别商品名称..."
 
+    remain_people_val = int(doc.get("remain_people") if doc.get("remain_people") is not None else 1)
+    is_local = is_local_group_source(source)
+    reward_per_helper = max(0, int(doc.get("reward_per_helper") or 0))
+    escrow_cards = max(0, int(doc.get("escrow_cards") or 0))
+    has_custom_reward = bool(
+        is_local
+        and effective_status == GROUP_STATUS_ACTIVE
+        and remain_people_val > 0
+        and reward_per_helper > 0
+        and escrow_cards >= reward_per_helper
+    )
+    help_reward_cards = reward_per_helper if has_custom_reward else 0
+
+    raw_helpers = doc.get("confirmed_helpers") or []
+    confirmed_helpers: List[Dict[str, Any]] = []
+    if isinstance(raw_helpers, list):
+        for item in raw_helpers:
+            if isinstance(item, dict):
+                nick = str(item.get("pdd_nick") or "").strip()
+                if nick:
+                    confirmed_helpers.append(
+                        {
+                            "pdd_nick": nick,
+                            "source": str(item.get("source") or HELPER_SOURCE_OWNER_CONFIRM).strip(),
+                            "confirmed_at": int(item.get("confirmed_at") or 0),
+                        }
+                    )
+            elif isinstance(item, str) and item.strip():
+                confirmed_helpers.append(
+                    {
+                        "pdd_nick": item.strip(),
+                        "source": HELPER_SOURCE_SCRIPT_SYNC,
+                        "confirmed_at": 0,
+                    }
+                )
+
     return {
         "group_order_id": gid,
         "entry_type": entry_type,
         "source": source,
-        "is_local_user": is_local_group_source(source),
+        "is_local_user": is_local,
         "has_poster": has_poster,
         "goods_name": str(doc.get("goods_name") or "").strip() or fallback_name,
         "keywords": keywords,
         "group_price": doc.get("group_price"),
         "original_price": doc.get("original_price"),
         "total_people": int(doc.get("total_people") or 0),
-        "remain_people": int(doc.get("remain_people") if doc.get("remain_people") is not None else 1),
+        "remain_people": remain_people_val,
         "parse_status": parse_status,
         "parse_error": str(doc.get("parse_error") or ""),
         "group_status": effective_status,
@@ -663,6 +755,12 @@ def format_group_doc(doc: Dict[str, Any], now: Optional[float] = None) -> Dict[s
         "matched_group": doc.get("matched_group"),
         "click_count": int(doc.get("click_count") or 0),
         "feedback_count": int(doc.get("feedback_count") or 0),
+        "reward_per_helper": reward_per_helper,
+        "escrow_cards": escrow_cards,
+        "help_reward_cards": help_reward_cards,
+        "has_custom_reward": has_custom_reward,
+        "pending_claim_count": max(0, int(doc.get("pending_claim_count") or 0)),
+        "confirmed_helpers": confirmed_helpers,
         "created_at": int(created_at),
         "updated_at": int(doc.get("updated_at") or created_at),
         "expires_at": int(expires_at),

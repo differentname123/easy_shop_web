@@ -6068,6 +6068,353 @@ test('group_help token-first confirm card offers collapsed optional link boost w
   assert.equal(h.page.canOfferBoostLink.value, false);
 });
 
+test('group_help help-card closed loop: badges, claim-auth-nick flow, my-center tiers, red-dot owner confirm/reject, and first-publish free intro', async () => {
+  const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const js = fs.readFileSync(path.join(root, 'static', 'js', 'group_help.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+
+  // 1. HTML / CSS / JS 静态契约与红线检查：纯正参团主按钮文案 + 置顶待核对收件箱 + 去拼多多核对快捷入口
+  assert.ok(html.includes('gh-red-dot-badge') && html.includes('pendingOwnerClaimsCount'));
+  assert.ok(html.includes('gh-my-profile-card') && html.includes('gh-pending-inbox') && html.includes('gh-reward-bar'));
+  assert.ok(html.includes('openGroupInPddToVerify') && html.includes('去拼多多核对 ↗'));
+  assert.ok(html.includes('helpCardIntroModal.visible') && html.includes('claimModal.visible') && html.includes('nickModal.visible'));
+  assert.ok(html.includes('rewardConfirmModal.visible') && html.includes('resolveClaimModal.visible'));
+  assert.ok(html.includes('我已拼单 · 领 ') && html.includes('拼成得 '));
+  assert.equal(html.includes('复制拼团口令 · 得'), false);
+  assert.equal(html.includes('去拼多多参团 · 得'), false);
+  assert.ok(html.includes('/static/js/group_help.js?v=ux-20261205-1') && html.includes('/static/css/group_help.css?v=ux-20261205-1'));
+  assert.equal(css.includes('@media (min-width:'), false);
+  const forbidden = /返利|返现|打钱|提现红包|购物补贴|折合到手|自动存入钱包|随时提现|采集|本地源|本站团友|真人|下架权限|佣金|推手/;
+  assert.equal(forbidden.test(html), false);
+  assert.equal(forbidden.test(js), false);
+
+  // 2. 帮拼人完整流：未点击先领卡提示 -> 复制口令记录点击 -> 未登录弹领卡理由登录窗 -> 登录后自动拉起填昵称弹窗 -> 提交领卡成功
+  const h = harness({ url: 'https://shop.test/group_help' });
+  h.load('format', 'group_help');
+  h.mounted[0]();
+  await flush();
+
+  const localGroup = {
+    group_order_id: 'tok_HelpCard101',
+    entry_type: 'token',
+    source: 'user_text',
+    is_local_user: true,
+    goods_name: '清风抽纸24包',
+    group_price: 19.9,
+    remain_people: 2,
+    total_people: 3,
+    remaining_seconds: 80000,
+    group_status: 'active',
+    parse_status: 'parsed',
+    share_code: 'HelpCard101',
+    share_text: 'H:/⇥HelpCard101⇤ 19.9元拼团购买清风抽纸24包',
+    help_reward_cards: 2,
+    has_custom_reward: true,
+    reward_per_helper: 2,
+    escrow_cards: 4,
+    confirmed_helpers: [],
+  };
+
+  await h.finish(0, {
+    status: 'success',
+    data: {
+      items: [localGroup],
+      total: 1,
+      has_more: false,
+      pending_count: 0,
+      viewer_guard: { logged_in: false, help_card_balance: 0, help_card_frozen: 0, pdd_nick: '', pending_owner_claims_count: 0 },
+    },
+  });
+
+  h.page.openDetail(localGroup);
+  assert.equal(h.page.hasClickedGroup('tok_HelpCard101'), false);
+  h.page.requestClaimHelpCard(localGroup);
+  assert.ok(h.page.toastMsg.value.includes('去拼多多参团'));
+  assert.equal(h.page.authModal.value.visible, false);
+  assert.equal(h.page.claimModal.value.visible, false);
+
+  // 复制口令触发点击记录
+  const clickIdx = h.requests.length;
+  h.page.copyGroupToken(localGroup);
+  await flush();
+  assert.equal(h.page.hasClickedGroup('tok_HelpCard101'), true);
+  assert.equal(h.requests[clickIdx].url, '/api/group_help/click/tok_HelpCard101');
+  await h.finish(clickIdx, { status: 'success', data: { ...localGroup, click_count: 1 } });
+
+  // 未登录点「我已拼单 · 领 2 张卡」 -> 弹明确说明保存帮拼卡与团长核对理由的登录弹窗
+  h.page.requestClaimHelpCard(localGroup);
+  assert.equal(h.page.authModal.value.visible, true);
+  assert.equal(h.page.authModal.value.pendingAction, 'claim_card');
+  assert.equal(h.page.authModal.value.pendingReason, 'claim');
+  assert.ok(h.page.authModalDesc.value.includes('保存帮拼卡'));
+
+  // 完成内联登录 -> 自动接力打开 claimModal
+  h.page.authModal.value.phone = '13900139001';
+  h.page.authModal.value.password = 'secret123';
+  const authIdx = h.requests.length;
+  const authP = h.page.submitInlineAuth();
+  await flush();
+  await h.finish(authIdx, {
+    status: 'success',
+    user: { uid: 'u_hc_helper', phone: '139****9001', auth_token: 'tok_hc_helper', pdd_nick: '' },
+  });
+  await flush();
+  const guardListIdx = h.requests.findIndex((r, i) => i > authIdx && r.url === '/api/group_help/list?limit=1');
+  assert.ok(guardListIdx >= 0);
+  await h.finish(guardListIdx, {
+    status: 'success',
+    data: {
+      items: [],
+      viewer_guard: { logged_in: true, uid: 'u_hc_helper', help_card_balance: 3, help_card_frozen: 0, pdd_nick: '', pending_owner_claims_count: 0 },
+    },
+  });
+  await flush();
+  const centerIdx = h.requests.findIndex((r, i) => i > guardListIdx && r.url === '/api/group_help/my_center');
+  assert.ok(centerIdx >= 0);
+  await h.finish(centerIdx, {
+    status: 'success',
+    data: {
+      viewer_guard: { logged_in: true, uid: 'u_hc_helper', help_card_balance: 3, help_card_frozen: 0, pdd_nick: '', pending_owner_claims_count: 0 },
+      owner_groups: [],
+      pending_claims_by_group: {},
+      my_submitted_claims: [],
+    },
+  });
+  await authP;
+
+  assert.equal(h.page.authModal.value.visible, false);
+  assert.equal(h.page.claimModal.value.visible, true);
+  h.page.claimModal.value.pdd_nick = '小美拼单';
+  const claimIdx = h.requests.length;
+  const claimP = h.page.submitClaimHelpCard();
+  await flush();
+  assert.equal(h.requests[claimIdx].url, '/api/group_help/claims/tok_HelpCard101');
+  assert.equal(JSON.parse(h.requests[claimIdx].options.body).pdd_nick, '小美拼单');
+  await h.finish(claimIdx, {
+    status: 'success',
+    claim: { claim_id: 'ghc_fe_1', group_order_id: 'tok_HelpCard101', goods_name: '清风抽纸24包', helper_pdd_nick: '小美拼单', reward_cards: 2, status: 'pending' },
+    data: { ...localGroup, pending_claim_count: 1 },
+    viewer_guard: { logged_in: true, uid: 'u_hc_helper', help_card_balance: 3, help_card_frozen: 0, pdd_nick: '小美拼单', pending_owner_claims_count: 0 },
+  });
+  await claimP;
+
+  assert.equal(h.page.claimModal.value.visible, false);
+  assert.equal(h.page.hasClaimedGroup('tok_HelpCard101'), true);
+  assert.equal(h.page.viewerGuard.value.pdd_nick, '小美拼单');
+  assert.equal(h.page.mySubmittedClaims.value[0].claim_id, 'ghc_fe_1');
+  h.page.closeDetail();
+
+  // 3. 初次发团引导：提示 4 张免费卡 + 点「去我的团放卡」直切 mine
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = 'H:/⇥MyOwnGroup202⇤ 29.9元拼团购买洁柔卷纸，仅剩2个名额';
+  h.page.confirmTextShareStep();
+  const pubIdx = h.requests.length;
+  const pubP = h.page.submitTextGroupForm();
+  await flush();
+  const myOwnGroup = {
+    group_order_id: 'tok_MyOwnGroup202',
+    entry_type: 'token',
+    source: 'user_text',
+    is_local_user: true,
+    goods_name: '洁柔卷纸',
+    group_price: 29.9,
+    remain_people: 2,
+    total_people: 3,
+    remaining_seconds: 86400,
+    group_status: 'active',
+    parse_status: 'parsed',
+    share_code: 'MyOwnGroup202',
+    share_text: 'H:/⇥MyOwnGroup202⇤ 29.9元拼团购买洁柔卷纸',
+    reward_per_helper: 0,
+    escrow_cards: 0,
+    help_reward_cards: 0,
+    has_custom_reward: false,
+    confirmed_helpers: [],
+  };
+  await h.finish(pubIdx, {
+    status: 'success',
+    is_new: true,
+    owner_token: 'own_my202',
+    data: myOwnGroup,
+  });
+  await pubP;
+  assert.equal(h.page.helpCardIntroModal.value.visible, true);
+  assert.equal(h.page.selectedGroup.value.group_order_id, 'tok_MyOwnGroup202');
+
+  // 点「去我的团放卡」直切我的团并拉取 my_center
+  h.page.goToMineFromIntro();
+  await flush();
+  assert.equal(h.page.helpCardIntroModal.value.visible, false);
+  assert.equal(h.page.selectedGroup.value, null);
+  assert.equal(h.page.filterMode.value, 'mine');
+
+  const mineCenterIdx = h.requests.findLastIndex(r => r.url === '/api/group_help/my_center');
+  assert.ok(mineCenterIdx >= 0);
+  const pendingClaim = {
+    claim_id: 'ghc_owner_p1',
+    group_order_id: 'tok_MyOwnGroup202',
+    goods_name: '洁柔卷纸',
+    helper_pdd_nick: '热心邻居家宝妈',
+    reward_cards: 1,
+    status: 'pending',
+    created_at: 1770000100,
+  };
+  await h.finish(mineCenterIdx, {
+    status: 'success',
+    data: {
+      viewer_guard: { logged_in: true, uid: 'u_hc_helper', help_card_balance: 3, help_card_frozen: 0, pdd_nick: '小美拼单', pending_owner_claims_count: 1 },
+      owner_groups: [myOwnGroup],
+      pending_claims_by_group: { tok_MyOwnGroup202: [pendingClaim] },
+      my_submitted_claims: h.page.mySubmittedClaims.value,
+    },
+  });
+  assert.equal(h.page.pendingOwnerClaimsCount.value, 1);
+  assert.equal(h.page.pendingOwnerClaimsList.value.length, 1);
+  assert.equal(h.page.pendingOwnerClaimsList.value[0].claim_id, 'ghc_owner_p1');
+
+  // 团长在置顶收件箱或核对弹窗一键「去拼多多核对 ↗」：口令团复制本团口令而不计入买家 click_count；链接团直接跳转
+  const reqCountBeforeVerify = h.requests.length;
+  h.page.openGroupInPddToVerify(h.page.pendingOwnerClaimsList.value[0]);
+  await flush();
+  assert.equal(h.requests.length, reqCountBeforeVerify, 'owner verify shortcut must not log buyer /click');
+  assert.equal(h.copied.at(-1), 'H:/⇥MyOwnGroup202⇤ 29.9元拼团购买洁柔卷纸');
+  assert.equal(h.page.hasClickedGroup('tok_MyOwnGroup202'), false);
+
+  h.page.openGroupInPddToVerify({ group_order_id: '3521243867391990001', h5_join_url: 'https://mobile.yangkeduo.com/group7.html?group_order_id=3521243867391990001' });
+  assert.equal(h.context.location.href, 'pinduoduo://com.xunmeng.pinduoduo/group7.html?group_order_id=3521243867391990001');
+  const origUa = h.context.navigator.userAgent;
+  h.context.navigator.userAgent = 'Mozilla/5.0 MicroMessenger/8.0';
+  h.page.openGroupInPddToVerify({ group_order_id: '3521243867391990001', h5_join_url: 'https://mobile.yangkeduo.com/group7.html?group_order_id=3521243867391990001' });
+  assert.equal(h.context.location.href, 'https://mobile.yangkeduo.com/group7.html?group_order_id=3521243867391990001');
+  h.context.navigator.userAgent = origUa;
+
+  // 余额为 3、团差 2 人：每人1张需2张(可选)，每人2张需4张(置灰)，每人3张需6张(置灰)
+  assert.equal(h.page.needCardsForTier(myOwnGroup, 1), 2);
+  assert.equal(h.page.isRewardTierDisabled(myOwnGroup, 1), false);
+  assert.equal(h.page.isRewardTierDisabled(myOwnGroup, 2), true);
+  assert.equal(h.page.isRewardTierDisabled(myOwnGroup, 3), true);
+  assert.equal(h.page.canSuggestEarnMoreCards(myOwnGroup), false); // 下一档1张仅需2张 <= 余额3
+
+  // 点击置灰的「每人2张」按钮 -> 绝不静默失效，而是明确提示卡不够并引导去大厅赚卡！
+  h.page.requestSetGroupReward(myOwnGroup, 2);
+  assert.equal(h.page.rewardConfirmModal.value.visible, false);
+  assert.ok(h.page.toastMsg.value.includes('帮拼卡不够'));
+  assert.ok(h.page.toastMsg.value.includes('去大厅'));
+
+  // 改拼多多昵称
+  h.page.openNickModal();
+  assert.equal(h.page.nickModal.value.visible, true);
+  h.page.nickModal.value.pdd_nick = '改名大姐';
+  const nickIdx = h.requests.length;
+  const nickP = h.page.submitNickModal();
+  await flush();
+  await h.finish(nickIdx, {
+    status: 'success',
+    viewer_guard: { logged_in: true, uid: 'u_hc_helper', help_card_balance: 3, help_card_frozen: 0, pdd_nick: '改名大姐', pending_owner_claims_count: 1 },
+  });
+  await nickP;
+  assert.equal(h.page.nickModal.value.visible, false);
+  assert.equal(h.page.viewerGuard.value.pdd_nick, '改名大姐');
+
+  // 团长点击每人 1 张放卡置顶
+  h.page.requestSetGroupReward(myOwnGroup, 1);
+  assert.equal(h.page.rewardConfirmModal.value.visible, true);
+  assert.equal(h.page.rewardConfirmModal.value.needCards, 2);
+  const rewIdx = h.requests.length;
+  const rewP = h.page.confirmSetGroupReward();
+  await flush();
+  assert.equal(h.requests[rewIdx].url, '/api/group_help/reward/tok_MyOwnGroup202');
+  assert.deepEqual(JSON.parse(h.requests[rewIdx].options.body), { reward_per_helper: 1, owner_token: 'own_my202' });
+  const escrowedGroup = { ...myOwnGroup, reward_per_helper: 1, escrow_cards: 2, help_reward_cards: 1, has_custom_reward: true };
+  await h.finish(rewIdx, {
+    status: 'success',
+    data: escrowedGroup,
+    viewer_guard: { logged_in: true, uid: 'u_hc_helper', help_card_balance: 1, help_card_frozen: 2, pdd_nick: '改名大姐', pending_owner_claims_count: 1 },
+  });
+  await rewP;
+  assert.equal(h.page.rewardConfirmModal.value.visible, false);
+  assert.equal(h.page.viewerGuard.value.help_card_balance, 1);
+  assert.equal(h.page.viewerGuard.value.help_card_frozen, 2);
+  // 此时当前 1 张/人，追 2 张/人需补差 2*2 - 2 = 2 张 > 余额 1 -> 展示「去大厅帮有卡的团拼单赚卡」链接
+  assert.equal(h.page.canSuggestEarnMoreCards(escrowedGroup), true);
+
+  // 团长确认「确认已拼」-> 写入 confirmed_helpers、清除红点待确认项
+  h.page.requestResolveClaim(pendingClaim, 'confirm');
+  assert.equal(h.page.resolveClaimModal.value.visible, true);
+  assert.equal(h.page.resolveClaimModal.value.decision, 'confirm');
+  const resIdx = h.requests.length;
+  const resP = h.page.confirmResolveClaim();
+  await flush();
+  assert.equal(h.requests[resIdx].url, '/api/group_help/claims/ghc_owner_p1/resolve');
+  await h.finish(resIdx, {
+    status: 'success',
+    granted_cards: 1,
+    data: { ...escrowedGroup, remain_people: 1, escrow_cards: 1, confirmed_helpers: [{ pdd_nick: '热心邻居家宝妈', source: 'owner_confirm', confirmed_at: 1770000120 }] },
+    viewer_guard: { logged_in: true, uid: 'u_hc_helper', help_card_balance: 1, help_card_frozen: 1, pdd_nick: '改名大姐', pending_owner_claims_count: 0 },
+  });
+  await resP;
+  assert.equal(h.page.resolveClaimModal.value.visible, false);
+  assert.equal(h.page.pendingOwnerClaimsCount.value, 0);
+  assert.equal(h.page.pendingOwnerClaimsList.value.length, 0);
+  assert.equal(h.page.myGroups.value.find(g => g.group_order_id === 'tok_MyOwnGroup202').confirmed_helpers[0].pdd_nick, '热心邻居家宝妈');
+
+  // 团长驳回「没帮我拼」-> 同样清掉待确认红点、不发卡、不写入 confirmed_helpers
+  const rejectClaim = {
+    claim_id: 'ghc_owner_p2',
+    group_order_id: 'tok_MyOwnGroup202',
+    helper_pdd_nick: '没拼单路人',
+    reward_cards: 1,
+    status: 'pending',
+    created_at: 1770000130,
+  };
+  h.page.pendingClaimsByGroup.value = { tok_MyOwnGroup202: [rejectClaim] };
+  assert.equal(h.page.pendingOwnerClaimsList.value.length, 1);
+  h.page.requestResolveClaim(rejectClaim, 'reject');
+  assert.equal(h.page.resolveClaimModal.value.visible, true);
+  assert.equal(h.page.resolveClaimModal.value.decision, 'reject');
+  const rejIdx = h.requests.length;
+  const rejP = h.page.confirmResolveClaim();
+  await flush();
+  assert.equal(h.requests[rejIdx].url, '/api/group_help/claims/ghc_owner_p2/resolve');
+  assert.deepEqual(JSON.parse(h.requests[rejIdx].options.body), { decision: 'reject', owner_token: 'own_my202' });
+  await h.finish(rejIdx, {
+    status: 'success',
+    granted_cards: 0,
+    data: { ...escrowedGroup, remain_people: 1, escrow_cards: 1, confirmed_helpers: [{ pdd_nick: '热心邻居家宝妈', source: 'owner_confirm', confirmed_at: 1770000120 }] },
+    viewer_guard: { logged_in: true, uid: 'u_hc_helper', help_card_balance: 1, help_card_frozen: 1, pdd_nick: '改名大姐', pending_owner_claims_count: 0 },
+  });
+  await rejP;
+  assert.equal(h.page.resolveClaimModal.value.visible, false);
+  assert.equal(h.page.pendingOwnerClaimsList.value.length, 0);
+
+  // 二次发团不再重复弹出 helpCardIntroModal（一次性持久化）
+  assert.equal(h.context.localStorage.getItem('pdd_gh_card_intro_v1'), '1');
+  h.page.maybeShowHelpCardIntro();
+  assert.equal(h.page.helpCardIntroModal.value.visible, false);
+
+  // 团长在【我的团】点「已满」-> viewer_guard 立即刷新退回的帮拼卡，提示自动退卡
+  const tdIdx = h.requests.length;
+  const tdP = h.page.quickMyGroupTakedown({ ...escrowedGroup, remain_people: 1, escrow_cards: 1 });
+  await flush();
+  await h.finish(tdIdx, {
+    status: 'success',
+    data: { ...escrowedGroup, group_status: 'full', remain_people: 0, escrow_cards: 0, reward_per_helper: 0, has_custom_reward: false },
+    viewer_guard: { logged_in: true, uid: 'u_hc_helper', help_card_balance: 2, help_card_frozen: 0, pdd_nick: '改名大姐', pending_owner_claims_count: 0 },
+  });
+  await tdP;
+  assert.equal(h.page.viewerGuard.value.help_card_balance, 2);
+  assert.equal(h.page.viewerGuard.value.help_card_frozen, 0);
+  assert.ok(h.page.toastMsg.value.includes('自动退回'));
+
+  // 点击「去大厅赚卡」从我的团切回大厅并刷新
+  const hallBefore = h.requests.length;
+  h.page.goToHallForCards();
+  assert.equal(h.page.filterMode.value, 'active');
+  assert.ok(h.requests.slice(hallBefore).some(r => r.url.startsWith('/api/group_help/list')));
+  await h.finish(h.requests.length - 1, { status: 'success', data: { items: [], total: 0, has_more: false } });
+});
+
+
 
 
 

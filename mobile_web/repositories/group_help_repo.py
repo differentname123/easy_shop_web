@@ -2,10 +2,14 @@
 """拼多多多人团互助仓储层：独立操作 pdd_multi_groups 集合，与主站业务完全解耦。"""
 import re
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
 from pymongo import ASCENDING, DESCENDING, ReturnDocument
 from repositories.base_repo import BaseRepository
 from models.group_help import (
+    CLAIM_STATUS_CONFIRMED,
+    CLAIM_STATUS_PENDING,
+    CLAIM_STATUS_REJECTED,
     DEFAULT_GROUP_TTL_SECONDS,
     ENTRY_TYPE_POSTER,
     ENTRY_TYPE_TOKEN,
@@ -17,6 +21,7 @@ from models.group_help import (
     GROUP_STATUS_EXPIRED,
     GROUP_STATUS_FULL,
     GROUP_STATUS_PENDING_CONFIRM,
+    HELPER_SOURCE_OWNER_CONFIRM,
     LOCAL_GROUP_QUERY_SOURCES,
     LOCAL_GROUP_SOURCES,
     MAX_PARSE_ATTEMPTS,
@@ -66,6 +71,8 @@ class GroupHelpRepository(BaseRepository):
             ],
             name="idx_source_status_created",
         )
+        col.create_index([("owner_uid", ASCENDING), ("created_at", DESCENDING)], name="idx_owner_created")
+        col.create_index([("reward_per_helper", DESCENDING)], name="idx_reward_per_helper")
         return True
 
     def get_by_group_order_id(self, group_order_id: str) -> Optional[Dict[str, Any]]:
@@ -153,6 +160,10 @@ class GroupHelpRepository(BaseRepository):
             "group_status": GROUP_STATUS_ACTIVE,
             "click_count": 0,
             "feedback_count": 0,
+            "reward_per_helper": 0,
+            "escrow_cards": 0,
+            "pending_claim_count": 0,
+            "confirmed_helpers": [],
             "exported_targets": dict(data.get("exported_targets") or {}),
             "last_exported_at": data.get("last_exported_at"),
             "created_at": now,
@@ -414,13 +425,15 @@ class GroupHelpRepository(BaseRepository):
                             0,
                             1,
                         ]
-                    }
+                    },
+                    "_reward_rank": {"$ifNull": ["$reward_per_helper", 0]},
                 }
             },
             {
                 "$sort": {
                     "group_status": ASCENDING,
                     "_source_rank": ASCENDING,
+                    "_reward_rank": DESCENDING,
                     "click_count": ASCENDING,
                     "remain_people": ASCENDING,
                     "created_at": DESCENDING,
@@ -429,7 +442,7 @@ class GroupHelpRepository(BaseRepository):
             },
             {"$skip": safe_offset},
             {"$limit": safe_limit},
-            {"$project": {"_id": 0, "_source_rank": 0}},
+            {"$project": {"_id": 0, "_source_rank": 0, "_reward_rank": 0}},
         ]
         items = list(self.col.aggregate(pipeline))
 
@@ -758,6 +771,10 @@ class GroupHelpRepository(BaseRepository):
             "group_status": target_status,
             "click_count": 0,
             "feedback_count": 0,
+            "reward_per_helper": 0,
+            "escrow_cards": 0,
+            "pending_claim_count": 0,
+            "confirmed_helpers": [],
             "exported_targets": dict(data.get("exported_targets") or {}),
             "last_exported_at": data.get("last_exported_at"),
             "created_at": created_at,
@@ -956,6 +973,400 @@ class GroupHelpRepository(BaseRepository):
             {
                 "$set": update_set,
                 "$inc": {f"exported_targets.{target_name}.attempts": 1},
+            },
+            projection={"_id": 0},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    def list_by_owner(self, owner_uid: str, limit: int = 30) -> List[Dict[str, Any]]:
+        """获取指定登录团长发布的拼团列表（按最新优先）。"""
+        clean_uid = str(owner_uid or "").strip()
+        if not clean_uid:
+            return []
+        safe_limit = max(1, min(int(limit), 100))
+        cursor = (
+            self.col.find({"owner_uid": clean_uid}, {"_id": 0})
+            .sort([("created_at", DESCENDING)])
+            .limit(safe_limit)
+        )
+        return list(cursor)
+
+    def bind_owner_uid_if_missing(self, group_order_id: str, owner_uid: str) -> Optional[Dict[str, Any]]:
+        """在团原无 owner_uid 时补绑登录账号（凭 owner_token 认领）。"""
+        gid = str(group_order_id or "").strip()
+        clean_uid = str(owner_uid or "").strip()
+        if not gid or not clean_uid:
+            return None
+        return self.col.find_one_and_update(
+            {"group_order_id": gid, "$or": [{"owner_uid": ""}, {"owner_uid": None}]},
+            {"$set": {"owner_uid": clean_uid}},
+            projection={"_id": 0},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    def set_pending_claim_count(self, group_order_id: str, count: int) -> Optional[Dict[str, Any]]:
+        gid = str(group_order_id or "").strip()
+        if not gid:
+            return None
+        return self.col.find_one_and_update(
+            {"group_order_id": gid},
+            {"$set": {"pending_claim_count": max(0, int(count))}},
+            projection={"_id": 0},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    def set_reward_escrow(
+        self,
+        group_order_id: str,
+        *,
+        reward_per_helper: int,
+        add_escrow: int,
+        owner_uid: str = "",
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """更新团的每人帮拼卡档位并追加托管卡数。"""
+        gid = str(group_order_id or "").strip()
+        if not gid:
+            return None
+        current_ts = float(now if now is not None else time.time())
+        set_fields: Dict[str, Any] = {
+            "reward_per_helper": max(0, int(reward_per_helper)),
+            "updated_at": current_ts,
+        }
+        existing = self.get_by_group_order_id(gid)
+        if not existing:
+            return None
+        if owner_uid and not str(existing.get("owner_uid") or "").strip():
+            set_fields["owner_uid"] = str(owner_uid).strip()
+        update_doc: Dict[str, Any] = {"$set": set_fields}
+        if int(add_escrow) != 0:
+            update_doc["$inc"] = {"escrow_cards": int(add_escrow)}
+        return self.col.find_one_and_update(
+            {"group_order_id": gid},
+            update_doc,
+            projection={"_id": 0},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    def consume_group_escrow(
+        self,
+        group_order_id: str,
+        amount: int,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """原子扣减团内托管卡数；余量不足下一次档位时同步将 reward_per_helper 归 0。"""
+        gid = str(group_order_id or "").strip()
+        amt = int(amount or 0)
+        if not gid or amt <= 0:
+            return None
+        current_ts = float(now if now is not None else time.time())
+        updated = self.col.find_one_and_update(
+            {"group_order_id": gid, "escrow_cards": {"$gte": amt}},
+            {"$inc": {"escrow_cards": -amt}, "$set": {"updated_at": current_ts}},
+            projection={"_id": 0},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not updated:
+            return None
+        rem_escrow = max(0, int(updated.get("escrow_cards") or 0))
+        rph = max(0, int(updated.get("reward_per_helper") or 0))
+        rem_people = int(updated.get("remain_people") if updated.get("remain_people") is not None else 1)
+        if rph > 0 and (rem_escrow < rph or rem_people <= 0):
+            updated = (
+                self.col.find_one_and_update(
+                    {"group_order_id": gid},
+                    {"$set": {"reward_per_helper": 0, "updated_at": current_ts}},
+                    projection={"_id": 0},
+                    return_document=ReturnDocument.AFTER,
+                )
+                or updated
+            )
+        return updated
+
+    def release_remaining_escrow(
+        self,
+        group_order_id: str,
+        now: Optional[float] = None,
+    ) -> Tuple[int, str]:
+        """原子查并清零团内剩余未发出的托管卡，返回 (释放张数, 团长UID)。"""
+        gid = str(group_order_id or "").strip()
+        if not gid:
+            return 0, ""
+        existing = self.get_by_group_order_id(gid)
+        if not existing:
+            return 0, ""
+        current_ts = float(now if now is not None else time.time())
+        remaining = max(0, int(existing.get("escrow_cards") or 0))
+        owner_uid = str(existing.get("owner_uid") or "").strip()
+        if remaining <= 0:
+            if int(existing.get("reward_per_helper") or 0) > 0:
+                self.col.find_one_and_update(
+                    {"group_order_id": gid},
+                    {"$set": {"reward_per_helper": 0, "updated_at": current_ts}},
+                    projection={"_id": 0},
+                )
+            return 0, owner_uid
+        updated = self.col.find_one_and_update(
+            {"group_order_id": gid, "escrow_cards": remaining},
+            {"$set": {"escrow_cards": 0, "reward_per_helper": 0, "updated_at": current_ts}},
+            projection={"_id": 0},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not updated:
+            return 0, ""
+        return remaining, owner_uid
+
+    def list_outdated_with_escrow(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """查出已到期但仍有未退回托管卡的拼团列表。"""
+        current_ts = float(now if now is not None else time.time())
+        return list(
+            self.col.find(
+                {
+                    "expires_at": {"$lte": current_ts},
+                    "escrow_cards": {"$gt": 0},
+                },
+                {"_id": 0},
+            )
+        )
+
+    def record_confirmed_helper(
+        self,
+        group_order_id: str,
+        *,
+        pdd_nick: str,
+        helper_uid: str = "",
+        source: str = HELPER_SOURCE_OWNER_CONFIRM,
+        decrement_remain: bool = False,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """独立高内聚方法：向团的 confirmed_helpers 列表写入已拼人员名称，供团长确认与后台脚本共用。"""
+        gid = str(group_order_id or "").strip()
+        clean_nick = str(pdd_nick or "").strip()
+        if not gid or not clean_nick:
+            return None
+        existing = self.get_by_group_order_id(gid)
+        if not existing:
+            return None
+
+        current_ts = float(now if now is not None else time.time())
+        clean_uid = str(helper_uid or "").strip()
+        clean_source = str(source or HELPER_SOURCE_OWNER_CONFIRM).strip()
+
+        raw_list = existing.get("confirmed_helpers") or []
+        helpers: List[Dict[str, Any]] = []
+        already_exists = False
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            helpers.append(dict(item))
+            item_uid = str(item.get("uid") or "").strip()
+            item_nick = str(item.get("pdd_nick") or "").strip()
+            item_src = str(item.get("source") or "").strip()
+            if clean_uid and item_uid == clean_uid:
+                already_exists = True
+            elif not clean_uid and item_nick == clean_nick and item_src == clean_source:
+                already_exists = True
+
+        if not already_exists:
+            helpers.append(
+                {
+                    "pdd_nick": clean_nick,
+                    "uid": clean_uid,
+                    "source": clean_source,
+                    "confirmed_at": int(current_ts),
+                }
+            )
+
+        set_fields: Dict[str, Any] = {
+            "confirmed_helpers": helpers,
+            "updated_at": current_ts,
+        }
+        if decrement_remain and existing.get("group_status") == GROUP_STATUS_ACTIVE:
+            cur_rem = int(existing.get("remain_people") if existing.get("remain_people") is not None else 1)
+            if cur_rem > 0:
+                new_rem = max(0, cur_rem - 1)
+                set_fields["remain_people"] = new_rem
+                if new_rem == 0:
+                    set_fields["group_status"] = GROUP_STATUS_FULL
+                    set_fields["reward_per_helper"] = 0
+
+        return self.col.find_one_and_update(
+            {"group_order_id": gid},
+            {"$set": set_fields},
+            projection={"_id": 0},
+            return_document=ReturnDocument.AFTER,
+        )
+
+
+def format_claim_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """脱敏序列化帮拼领卡申请记录。"""
+    return {
+        "claim_id": str(doc.get("claim_id") or ""),
+        "group_order_id": str(doc.get("group_order_id") or ""),
+        "goods_name": str(doc.get("goods_name") or ""),
+        "group_price": doc.get("group_price"),
+        "helper_pdd_nick": str(doc.get("helper_pdd_nick") or ""),
+        "reward_cards": max(1, int(doc.get("reward_cards") or 1)),
+        "status": str(doc.get("status") or CLAIM_STATUS_PENDING),
+        "created_at": int(doc.get("created_at") or 0),
+        "resolved_at": int(doc.get("resolved_at") or 0),
+        "clicked_at": int(doc.get("clicked_at") or 0),
+    }
+
+
+class GroupHelpClaimRepository(BaseRepository):
+    """拼多多多人团帮拼领卡申请独立仓储（集合: pdd_group_claims）。"""
+
+    COLLECTION_NAME = "pdd_group_claims"
+
+    def _init_indexes(self) -> bool:
+        col = self._db.get_collection(self.COLLECTION_NAME)
+        col.create_index([("claim_id", ASCENDING)], unique=True, name="uk_claim_id")
+        col.create_index(
+            [("group_order_id", ASCENDING), ("helper_uid", ASCENDING)],
+            unique=True,
+            name="uk_group_helper",
+        )
+        col.create_index(
+            [("owner_uid", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)],
+            name="idx_owner_status_created",
+        )
+        col.create_index(
+            [("helper_uid", ASCENDING), ("created_at", DESCENDING)],
+            name="idx_helper_created",
+        )
+        col.create_index(
+            [("group_order_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)],
+            name="idx_group_status_created",
+        )
+        return True
+
+    def get_by_claim_id(self, claim_id: str) -> Optional[Dict[str, Any]]:
+        cid = str(claim_id or "").strip()
+        if not cid:
+            return None
+        return self.col.find_one({"claim_id": cid}, {"_id": 0})
+
+    def get_by_group_and_helper(self, group_order_id: str, helper_uid: str) -> Optional[Dict[str, Any]]:
+        gid = str(group_order_id or "").strip()
+        uid = str(helper_uid or "").strip()
+        if not gid or not uid:
+            return None
+        return self.col.find_one({"group_order_id": gid, "helper_uid": uid}, {"_id": 0})
+
+    def create_claim(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        gid = str(data.get("group_order_id") or "").strip()
+        uid = str(data.get("helper_uid") or "").strip()
+        if not gid or not uid:
+            raise ValueError("缺少拼团单号或用户信息")
+        if self.get_by_group_and_helper(gid, uid) is not None:
+            raise ValueError("您已提交过该拼团的帮拼申请，请等待团长核对确认")
+        now = float(data.get("created_at") or time.time())
+        doc = {
+            "claim_id": f"ghc_{uuid.uuid4().hex[:16]}",
+            "group_order_id": gid,
+            "goods_name": str(data.get("goods_name") or ""),
+            "group_price": data.get("group_price"),
+            "owner_uid": str(data.get("owner_uid") or "").strip(),
+            "helper_uid": uid,
+            "helper_pdd_nick": str(data.get("helper_pdd_nick") or "").strip(),
+            "helper_ip": str(data.get("helper_ip") or "").strip(),
+            "reward_cards": max(1, int(data.get("reward_cards") or 1)),
+            "status": CLAIM_STATUS_PENDING,
+            "clicked_at": float(data.get("clicked_at") or 0.0),
+            "created_at": now,
+            "resolved_at": 0.0,
+            "resolve_by_uid": "",
+            "resolve_source": "",
+        }
+        self.col.insert_one(dict(doc))
+        return doc
+
+    def list_pending_by_group_ids(
+        self,
+        group_order_ids: List[str],
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        clean_gids = [str(g).strip() for g in (group_order_ids or []) if str(g).strip()]
+        if not clean_gids:
+            return []
+        safe_limit = max(1, min(int(limit), 200))
+        cursor = (
+            self.col.find(
+                {"group_order_id": {"$in": clean_gids}, "status": CLAIM_STATUS_PENDING},
+                {"_id": 0},
+            )
+            .sort([("created_at", ASCENDING)])
+            .limit(safe_limit)
+        )
+        return list(cursor)
+
+    def count_pending_by_group_ids(self, group_order_ids: List[str]) -> int:
+        clean_gids = [str(g).strip() for g in (group_order_ids or []) if str(g).strip()]
+        if not clean_gids:
+            return 0
+        return int(
+            self.col.count_documents(
+                {"group_order_id": {"$in": clean_gids}, "status": CLAIM_STATUS_PENDING}
+            )
+        )
+
+    def count_pending_for_owner(self, owner_uid: str) -> int:
+        clean_uid = str(owner_uid or "").strip()
+        if not clean_uid:
+            return 0
+        return int(
+            self.col.count_documents(
+                {"owner_uid": clean_uid, "status": CLAIM_STATUS_PENDING}
+            )
+        )
+
+    def list_by_helper(self, helper_uid: str, limit: int = 30) -> List[Dict[str, Any]]:
+        clean_uid = str(helper_uid or "").strip()
+        if not clean_uid:
+            return []
+        safe_limit = max(1, min(int(limit), 100))
+        cursor = (
+            self.col.find({"helper_uid": clean_uid}, {"_id": 0})
+            .sort([("created_at", DESCENDING)])
+            .limit(safe_limit)
+        )
+        return list(cursor)
+
+    def bind_owner_uid_for_group(self, group_order_id: str, owner_uid: str) -> int:
+        gid = str(group_order_id or "").strip()
+        clean_uid = str(owner_uid or "").strip()
+        if not gid or not clean_uid:
+            return 0
+        res = self.col.update_many(
+            {"group_order_id": gid, "owner_uid": ""},
+            {"$set": {"owner_uid": clean_uid}},
+        )
+        return int(getattr(res, "modified_count", 0) or 0)
+
+    def transition_status(
+        self,
+        claim_id: str,
+        *,
+        from_status: str,
+        to_status: str,
+        resolve_by_uid: str = "",
+        resolve_source: str = HELPER_SOURCE_OWNER_CONFIRM,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        cid = str(claim_id or "").strip()
+        if not cid or to_status not in (CLAIM_STATUS_CONFIRMED, CLAIM_STATUS_REJECTED):
+            return None
+        current_ts = float(now if now is not None else time.time())
+        return self.col.find_one_and_update(
+            {"claim_id": cid, "status": str(from_status)},
+            {
+                "$set": {
+                    "status": to_status,
+                    "resolved_at": current_ts,
+                    "resolve_by_uid": str(resolve_by_uid or "").strip(),
+                    "resolve_source": str(resolve_source or HELPER_SOURCE_OWNER_CONFIRM).strip(),
+                }
             },
             projection={"_id": 0},
             return_document=ReturnDocument.AFTER,

@@ -11,7 +11,13 @@ from models.group_help import (
     GROUP_ID_PATH_PATTERN,
     GroupFeedbackRequest,
     GroupHelpAuthRequiredError,
+    GroupHelpClaimResolveRequest,
+    GroupHelpClaimSubmitRequest,
+    GroupHelpInputError,
+    GroupHelpMyCenterRequest,
     GroupHelpPermissionError,
+    GroupHelpProfileUpdateRequest,
+    GroupRewardSetRequest,
     GroupTextSubmitRequest,
     summarize_group_share_for_log,
 )
@@ -216,30 +222,189 @@ def list_groups(
 
 @router.get("/detail/{group_order_id}")
 def get_group_detail(
+    request: Request,
     group_order_id: str = Path(..., min_length=10, max_length=36, pattern=GROUP_ID_PATH_PATTERN),
 ):
-    """获取单个多人团完整详情。"""
+    """获取单个多人团完整详情（已登录时顺带返回个人帮拼领卡状态）。"""
+    uid, _ = extract_viewer_auth_soft(request)
     detail = group_help_service.get_group_detail(group_order_id)
     if not detail:
         return JSONResponse(
             status_code=404,
             content={"status": "error", "error_code": "not_found", "error_msg": "未找到该拼团记录"},
         )
-    return {"status": "success", "data": detail}
+    my_claim = group_help_service.get_my_claim_for_group(group_order_id, viewer_uid=uid)
+    return {"status": "success", "data": detail, "my_claim": my_claim}
 
 
 @router.post("/click/{group_order_id}")
 def record_group_click(
+    request: Request,
     group_order_id: str = Path(..., min_length=10, max_length=36, pattern=GROUP_ID_PATH_PATTERN),
 ):
-    """记录用户点击一键跳转去参团。"""
-    detail = group_help_service.record_jump_click(group_order_id)
+    """记录用户点击一键跳转去参团（已登录时同步登记点击时间戳供领卡核验）。"""
+    uid, _ = extract_viewer_auth_soft(request)
+    detail = group_help_service.record_jump_click(group_order_id, viewer_uid=uid)
     if not detail:
         return JSONResponse(
             status_code=404,
             content={"status": "error", "error_code": "not_found", "error_msg": "未找到该拼团记录"},
         )
     return {"status": "success", "data": detail}
+
+
+def _handle_group_help_error(exc: Exception, *, uid=None, token_expired: bool = False) -> JSONResponse:
+    if isinstance(exc, GroupHelpAuthRequiredError):
+        return JSONResponse(
+            status_code=401,
+            content={
+                "status": "error",
+                "error_code": exc.error_code,
+                "token_expired": token_expired,
+                "error_msg": str(exc),
+            },
+        )
+    if isinstance(exc, GroupHelpPermissionError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "status": "error",
+                "error_code": exc.error_code,
+                "error_msg": str(exc),
+                "viewer_guard": group_help_service.get_viewer_guard(
+                    viewer_uid=uid, token_expired=token_expired
+                ),
+            },
+        )
+    err_code = str(getattr(exc, "error_code", "") or "invalid_request")
+    return JSONResponse(
+        status_code=400,
+        content={"status": "error", "error_code": err_code, "error_msg": str(exc)},
+    )
+
+
+@router.post("/profile/pdd_nick")
+def update_pdd_nick(request: Request, payload: GroupHelpProfileUpdateRequest):
+    """更新当前登录用户的拼多多账号名称（用于帮拼核对）。"""
+    uid, token_expired = extract_viewer_auth_soft(request)
+    try:
+        guard = group_help_service.update_user_pdd_nick(uid, payload.pdd_nick)
+    except (GroupHelpAuthRequiredError, GroupHelpInputError, ValueError) as exc:
+        return _handle_group_help_error(exc, uid=uid, token_expired=token_expired)
+    return {"status": "success", "message": "拼多多账号名称已保存", "viewer_guard": guard}
+
+
+@router.post("/reward/{group_order_id}")
+def set_group_reward(
+    request: Request,
+    payload: GroupRewardSetRequest,
+    group_order_id: str = Path(..., min_length=10, max_length=36, pattern=GROUP_ID_PATH_PATTERN),
+):
+    """团长在【我的团】按固定档位（每人 1/2/3 张）设置或追加帮拼卡。"""
+    uid, token_expired = extract_viewer_auth_soft(request)
+    try:
+        res = group_help_service.set_group_reward(
+            group_order_id=group_order_id,
+            reward_per_helper=payload.reward_per_helper,
+            viewer_uid=uid,
+            owner_token=str(payload.owner_token or "").strip(),
+        )
+    except (GroupHelpAuthRequiredError, GroupHelpPermissionError, GroupHelpInputError, ValueError) as exc:
+        return _handle_group_help_error(exc, uid=uid, token_expired=token_expired)
+    if not res:
+        return JSONResponse(
+            status_code=404,
+            content={"status": "error", "error_code": "not_found", "error_msg": "未找到该拼团记录"},
+        )
+    return {
+        "status": "success",
+        "message": f"已设为每人得 {res['data']['reward_per_helper']} 张卡（已锁 {res['frozen_delta']} 张）",
+        "frozen_delta": res["frozen_delta"],
+        "viewer_guard": res["viewer_guard"],
+        "data": res["data"],
+    }
+
+
+@router.post("/claims/{group_order_id}")
+def submit_help_claim(
+    request: Request,
+    payload: GroupHelpClaimSubmitRequest,
+    group_order_id: str = Path(..., min_length=10, max_length=36, pattern=GROUP_ID_PATH_PATTERN),
+):
+    """帮拼用户点击「我已帮拼，领帮拼卡」登记帮拼信息与拼多多昵称，等待团长核对。"""
+    uid, token_expired = extract_viewer_auth_soft(request)
+    client_ip = _extract_client_ip(request)
+    try:
+        res = group_help_service.submit_help_claim(
+            group_order_id=group_order_id,
+            viewer_uid=uid,
+            pdd_nick=str(payload.pdd_nick or ""),
+            client_ip=client_ip,
+            clicked_at=payload.clicked_at,
+        )
+    except (GroupHelpAuthRequiredError, GroupHelpPermissionError, GroupHelpInputError, ValueError) as exc:
+        return _handle_group_help_error(exc, uid=uid, token_expired=token_expired)
+    if not res:
+        return JSONResponse(
+            status_code=404,
+            content={"status": "error", "error_code": "not_found", "error_msg": "未找到该拼团记录"},
+        )
+    return {
+        "status": "success",
+        "message": "已提交登记，等待团长核对发卡",
+        "claim": res["claim"],
+        "viewer_guard": res["viewer_guard"],
+        "data": res["data"],
+    }
+
+
+@router.post("/claims/{claim_id}/resolve")
+def resolve_help_claim(
+    request: Request,
+    payload: GroupHelpClaimResolveRequest,
+    claim_id: str = Path(..., min_length=8, max_length=32, pattern=r"^ghc_[A-Za-z0-9]+$"),
+):
+    """团长在【我的团】核对拼多多后确认发卡或驳回。"""
+    uid, token_expired = extract_viewer_auth_soft(request)
+    try:
+        res = group_help_service.resolve_help_claim(
+            claim_id=claim_id,
+            decision=payload.decision,
+            viewer_uid=uid,
+            owner_token=str(payload.owner_token or "").strip(),
+        )
+    except (GroupHelpAuthRequiredError, GroupHelpPermissionError, GroupHelpInputError, ValueError) as exc:
+        return _handle_group_help_error(exc, uid=uid, token_expired=token_expired)
+    if not res:
+        return JSONResponse(
+            status_code=404,
+            content={"status": "error", "error_code": "not_found", "error_msg": "未找到该帮拼登记记录"},
+        )
+    msg = (
+        f"已确认拼成，已向「{res['claim']['helper_pdd_nick']}」发卡"
+        if payload.decision == "confirm"
+        else "已标记未核对到，本次未发卡"
+    )
+    return {
+        "status": "success",
+        "message": msg,
+        "claim": res["claim"],
+        "granted_cards": res["granted_cards"],
+        "viewer_guard": res["viewer_guard"],
+        "data": res["data"],
+    }
+
+
+@router.post("/my_center")
+def get_my_help_center(request: Request, payload: GroupHelpMyCenterRequest):
+    """获取【我的团】中心数据：帮拼卡余额、昵称、待核对红点申请及个人帮拼记录。"""
+    uid, token_expired = extract_viewer_auth_soft(request)
+    data = group_help_service.get_my_help_center(
+        viewer_uid=uid,
+        owner_tokens=payload.owner_tokens,
+    )
+    data["viewer_guard"]["token_expired"] = bool(token_expired and not data["viewer_guard"].get("logged_in"))
+    return {"status": "success", "data": data}
 
 
 @router.post("/feedback/{group_order_id}")

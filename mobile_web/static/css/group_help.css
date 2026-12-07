@@ -2379,6 +2379,484 @@ body {
   opacity: 0.7;
 }
 
+/* ==================== 帮拼卡互助闭环专属样式 (移动端单栏简洁布局) ==================== */
+.gh-chip-mine {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.gh-red-dot-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 99px;
+  background: #ff2e24;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  box-shadow: 0 1px 4px rgba(255, 46, 36, 0.35);
+}
+
+.gh-reward-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #f5f7fa;
+  border: 1px solid #e4e7ed;
+  color: #606266;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.gh-reward-badge.is-custom {
+  background: linear-gradient(90deg, #fff3e6 0%, #ffe4c4 100%);
+  border-color: #ffa940;
+  color: #ad4e00;
+  font-weight: 800;
+}
+
+.gh-my-profile-card {
+  background: #fff;
+  border: 1px solid #ebeef5;
+  border-radius: 12px;
+  padding: 11px 12px;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.04);
+}
+
+.gh-mp-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.gh-mp-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.gh-mp-label {
+  font-size: 12px;
+  color: var(--gh-text-sub);
+  font-weight: 600;
+}
+
+.gh-mp-val {
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--gh-primary);
+}
+
+.gh-mp-frozen {
+  font-size: 11px;
+  color: var(--gh-text-muted);
+}
+
+.gh-mp-nick-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gh-mp-nick {
+  font-size: 12px;
+  color: var(--gh-text-main);
+}
+
+.gh-mp-edit-btn {
+  border: 1px solid #ffd8bf;
+  background: #fff7e6;
+  color: #d46b08;
+  border-radius: 99px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.gh-mp-tip {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed #ebeef5;
+  font-size: 11px;
+  color: var(--gh-text-muted);
+  line-height: 1.45;
+}
+
+.gh-mp-guest {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.gh-mp-guest-text {
+  font-size: 12px;
+  color: var(--gh-text-sub);
+  line-height: 1.45;
+}
+
+.gh-mp-login-btn {
+  border: none;
+  border-radius: 99px;
+  padding: 6px 12px;
+  background: var(--gh-primary);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.gh-pending-inbox {
+  background: #fff7f6;
+  border: 1.5px solid #ffccc7;
+  border-radius: 12px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gh-pi-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 800;
+  color: #cf1322;
+}
+
+.gh-pi-item {
+  background: #fff;
+  border: 1px solid #ffe4e1;
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.gh-pi-goods {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--gh-text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gh-pi-who {
+  font-size: 12px;
+  color: var(--gh-text-sub);
+}
+
+.gh-pi-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.gh-my-reward-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: #fff3e6;
+  border: 1px solid #ffa940;
+  color: #ad4e00;
+  white-space: nowrap;
+}
+
+.gh-my-pending-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 800;
+  background: #fff1f0;
+  border: 1px solid #ffa39e;
+  color: #cf1322;
+  white-space: nowrap;
+}
+
+.gh-my-card {
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gh-my-card-top {
+  display: flex;
+  gap: 12px;
+  min-width: 0;
+}
+
+.gh-my-card-extras {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid #f0f2f5;
+}
+
+.gh-reward-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.gh-rb-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--gh-text-sub);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.gh-rb-tiers {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.gh-rb-tier-btn {
+  border: 1px solid #ffd8bf;
+  background: #fff7e6;
+  color: #ad4e00;
+  border-radius: 7px;
+  padding: 4px 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.gh-rb-tier-btn.is-active {
+  background: #fff1f0;
+  border-color: var(--gh-primary);
+  color: var(--gh-primary);
+}
+
+.gh-rb-tier-btn.is-disabled {
+  background: #f2f3f5;
+  border-color: #e5e6eb;
+  color: #909399;
+  cursor: pointer;
+}
+
+.gh-rb-tier-main {
+  font-size: 11.5px;
+  font-weight: 800;
+}
+
+.gh-rb-tier-need {
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.gh-rb-earn-link {
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--gh-primary);
+  cursor: pointer;
+}
+
+.gh-claim-alert-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ff2e24;
+  box-shadow: 0 0 0 2px rgba(255, 46, 36, 0.25);
+  flex-shrink: 0;
+}
+
+.gh-oc-btn {
+  border-radius: 7px;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.gh-oc-btn.is-pdd {
+  border: 1px solid #adc6ff;
+  background: #f0f5ff;
+  color: #1d39c4;
+}
+
+.gh-oc-btn.is-confirm {
+  border: 1px solid #52c41a;
+  background: #f6ffed;
+  color: #237804;
+}
+
+.gh-oc-btn.is-reject {
+  border: 1px solid #d9d9d9;
+  background: #fff;
+  color: var(--gh-text-sub);
+}
+
+.gh-modal-pdd-link {
+  margin-top: 8px;
+  border: 1px solid #adc6ff;
+  background: #f0f5ff;
+  color: #1d39c4;
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.gh-confirmed-helpers-row {
+  font-size: 11.5px;
+  color: #237804;
+  background: #f6ffed;
+  border: 1px solid #d9f7be;
+  border-radius: 7px;
+  padding: 5px 8px;
+  line-height: 1.4;
+}
+
+.gh-my-claims-section {
+  margin-top: 4px;
+  background: #fff;
+  border: 1px solid #ebeef5;
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+
+.gh-mc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.gh-mc-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--gh-text-main);
+}
+
+.gh-mc-toggle-btn {
+  border: none;
+  background: transparent;
+  color: #1677ff;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.gh-mc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.gh-mc-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  background: #fafafa;
+  border-radius: 8px;
+}
+
+.gh-mc-left {
+  min-width: 0;
+  flex: 1;
+}
+
+.gh-mc-goods {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--gh-text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gh-mc-sub {
+  font-size: 11px;
+  color: var(--gh-text-muted);
+  margin-top: 2px;
+}
+
+.gh-mc-status {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 99px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.gh-mc-status.is-pending {
+  background: #fff7e6;
+  color: #d46b08;
+}
+
+.gh-mc-status.is-confirmed {
+  background: #f6ffed;
+  color: #237804;
+}
+
+.gh-mc-status.is-rejected {
+  background: #f5f5f5;
+  color: #8c8c8c;
+}
+
+.gh-claim-nick-warn {
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #fffbe6;
+  border: 1px solid #ffe58f;
+  color: #8c4a00;
+  font-size: 11.5px;
+  line-height: 1.48;
+}
+
+.gh-free-pill {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 99px;
+  background: #f6ffed;
+  border: 1px solid #b7eb8f;
+  color: #237804;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+
 
 
 
