@@ -2794,5 +2794,106 @@ def test_format_group_doc_marks_is_local_user_flag():
     assert format_group_doc({**base, "source": "miaozhuli"}, now=now_ts)["is_local_user"] is False
 
 
+def test_combined_token_plus_link_submit_and_cloud_pull_filter(tmp_path, monkeypatch):
+    """验证口令+邀请链接混合提交会升级为数字团单并保留口令，链接解析失败优雅降级，且云端拉取脚本不误杀此类团。"""
+    import config
+    import main as main_module
+    from dataclasses import replace
+
+    repo = GroupHelpRepository(db_instance=_MemoryDB())
+    good_short = "https://file-link.pinduoduo.com/hybridGood1"
+    bad_short = "https://file-link.pinduoduo.com/hybridDead1"
+    numeric_gid = "3529888777666555444"
+
+    class _FakeResp:
+        def __init__(self, status_code=307, location=""):
+            self.status_code = status_code
+            self.headers = {"Location": location} if location else {}
+
+    def _fake_http_get(url, allow_redirects=False, timeout=10, headers=None):
+        if url == good_short:
+            return _FakeResp(
+                307,
+                f"https://mobile.yangkeduo.com/group7.html?group_order_id={numeric_gid}&refer_share_id=hyb1",
+            )
+        return _FakeResp(404)
+
+    service = GroupHelpService(repo=repo, poster_dir=tmp_path, http_get=_fake_http_get)
+    monkeypatch.setattr(group_help_api, "group_help_service", service)
+    monkeypatch.setattr(
+        main_module,
+        "settings",
+        replace(config.settings, warmup_enabled=False, detail_prefetch_enabled=False),
+    )
+
+    app = create_app()
+    with TestClient(app) as client:
+        # 1. 口令 + 有效拼团短链：升级为 19 位数字 group_order_id 与 h5/app 直跳，同时保留 share_code 与 share_text
+        r_ok = client.post(
+            "/api/group_help/submit_text",
+            json={
+                "share_text": f"H:/⇥HybTokOk1⇤ 29.9元拼团购买洁柔抽纸24包\n{good_short}",
+                "goods_name": "洁柔抽纸24包",
+                "group_price": 29.9,
+                "remain_people": 1,
+            },
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        d_ok = r_ok.json()["data"]
+        assert d_ok["group_order_id"] == numeric_gid
+        assert d_ok["entry_type"] == "link"
+        assert d_ok["share_code"] == "HybTokOk1"
+        assert "⇥HybTokOk1⇤" in d_ok["share_text"]
+        assert f"group_order_id={numeric_gid}" in d_ok["h5_join_url"]
+        assert f"group_order_id={numeric_gid}" in d_ok["app_wake_url"]
+
+        # 2. 口令 + 失效短链：不报错阻断，优雅降级为纯口令团 tok_...
+        r_fallback = client.post(
+            "/api/group_help/submit_text",
+            json={
+                "share_text": f"H:/⇥HybTokFb2⇤ 19.9元拼团购买维达抽纸20包\n{bad_short}",
+                "goods_name": "维达抽纸20包",
+                "group_price": 19.9,
+                "remain_people": 1,
+            },
+        )
+        assert r_fallback.status_code == 200, r_fallback.text
+        d_fb = r_fallback.json()["data"]
+        assert d_fb["group_order_id"] == "tok_HybTokFb2"
+        assert d_fb["entry_type"] == "token"
+        assert d_fb["share_code"] == "HybTokFb2"
+
+    # 3. 验证 group_help_cloud_pull 不会因 entry_type="link" 误杀带 share_code 的混合团，同时仍过滤无口令的纯链接团
+    import time
+
+    pull_mod = _load_mobile_script("group_help_cloud_pull")
+    now_ts = time.time()
+    hybrid_item = {
+        **d_ok,
+        "remaining_seconds": 3600,
+    }
+    bare_link_item = {
+        "group_order_id": "3529888777666555999",
+        "entry_type": "link",
+        "source": "user_text",
+        "is_local_user": True,
+        "parse_status": "parsed",
+        "group_status": "active",
+        "user_takedown": False,
+        "remain_people": 1,
+        "remaining_seconds": 3600,
+        "share_code": "",
+        "share_text": "https://file-link.pinduoduo.com/onlyLink1",
+        "h5_join_url": "https://mobile.yangkeduo.com/group7.html?group_order_id=3529888777666555999",
+    }
+    assert pull_mod.skip_reason(hybrid_item, now_ts) == ""
+    assert pull_mod.is_actionable_token(hybrid_item, now_ts) is True
+    q_item = pull_mod.to_queue_item(hybrid_item)
+    assert q_item["share_code"] == "HybTokOk1"
+    assert q_item["product_link"] == good_short
+    assert pull_mod.skip_reason(bare_link_item, now_ts) == "not_token"
+
+
+
 
 

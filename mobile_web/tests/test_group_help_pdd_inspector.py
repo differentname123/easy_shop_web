@@ -49,12 +49,17 @@ class _FakePage:
         self,
         initial_url: str = "",
         route_handler: Optional[Callable[[str, "_FakePage", List[Callable[..., None]]], None]] = None,
+        html_content: str = "",
     ) -> None:
         self.url = initial_url
         self._route_handler = route_handler
+        self._html_content = html_content
         self._listeners: Dict[str, List[Callable[..., None]]] = {}
         self.goto_calls: List[str] = []
         self.screenshots: List[str] = []
+
+    def content(self) -> str:
+        return self._html_content
 
     def bring_to_front(self) -> None:
         pass
@@ -338,7 +343,10 @@ def test_fetch_cloud_active_tokens_filters_takedown_and_paginates(
         {"group_order_id": "tok_REAL0001", "entry_type": "token", "is_local_user": True, "source": "user_text", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "share_text": "7:/⇥REAL0001⇤ 苹果", "share_code": "REAL0001", "goods_name": "苹果"},
     ]
     page2_items = [
-        {"group_order_id": "3523000000000000001", "entry_type": "link", "is_local_user": True, "source": "user_upload", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "share_text": "https://file-link.pinduoduo.com/abc"},
+        {"group_order_id": "3523000000000000001", "entry_type": "link", "is_local_user": True, "source": "user_text", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "share_text": "https://file-link.pinduoduo.com/abc"},
+        {"group_order_id": "3523000000000000002", "entry_type": "poster", "is_local_user": True, "source": "user_upload", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "share_text": ""},
+        {"group_order_id": "tok_LEGACY00", "entry_type": "token", "is_local_user": True, "source": "", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "share_text": "3:/⇥LEGACY00⇤ 老记录"},
+        {"group_order_id": "bad_non_numeric_empty", "entry_type": "poster", "is_local_user": True, "source": "user_upload", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "share_text": ""},
         {"group_order_id": "tok_REAL0002", "entry_type": "token", "is_local_user": True, "source": "user_upload", "group_status": "active", "user_takedown": False, "remaining_seconds": 7200, "share_text": "2:/⇥REAL0002⇤ 橙汁", "share_code": "REAL0002", "goods_name": "橙汁"},
     ]
 
@@ -373,10 +381,20 @@ def test_fetch_cloud_active_tokens_filters_takedown_and_paginates(
     tasks, stats = mod.fetch_cloud_active_tokens(source="local", limit=0)
     assert created_sessions[-1].trust_env is False
     assert created_sessions[-1].offsets == [0, 50]
-    assert [t["group_order_id"] for t in tasks] == ["tok_REAL0001", "tok_REAL0002"]
-    assert stats["scanned"] == 52
-    assert stats["matched"] == 2
+    assert [t["group_order_id"] for t in tasks] == [
+        "tok_REAL0001",
+        "3523000000000000001",
+        "3523000000000000002",
+        "tok_LEGACY00",
+        "tok_REAL0002",
+    ]
+    assert [t["inspect_mode"] for t in tasks] == ["token", "direct_gid", "direct_gid", "token", "token"]
+    assert stats["scanned"] == 55
+    assert stats["matched"] == 5
+    assert stats["matched_token"] == 3
+    assert stats["matched_direct"] == 2
     assert stats["skipped_takedown_or_inactive"] == 2
+    assert stats["skipped_unsupported"] == 1
 
     tasks_all, _ = mod.fetch_cloud_active_tokens(source="all", limit=3)
     assert len(tasks_all) == 3
@@ -620,6 +638,13 @@ class _FakeMongoCol:
             return _FakeUpdateRes(0, 0)
         if "group_status" in flt and doc.get("group_status") != flt["group_status"]:
             return _FakeUpdateRes(0, 0)
+        if "remain_people" in flt:
+            cond = flt["remain_people"]
+            if isinstance(cond, dict) and "$ne" in cond:
+                if doc.get("remain_people") == cond["$ne"]:
+                    return _FakeUpdateRes(0, 0)
+            elif doc.get("remain_people") != cond:
+                return _FakeUpdateRes(0, 0)
         doc.update(upd.get("$set") or {})
         return _FakeUpdateRes(1, 1)
 
@@ -1084,3 +1109,190 @@ def test_cli_main_daemon_and_once_modes(
     rc3 = mod.main(["--dir", str(prof), "--data-dir", str(data_dir), "7:/⇥MANUAL1⇤"])
     assert rc3 == 0
     assert captured_calls[-1]["sync_takedown"] is False
+
+    # 4. 手工传数字团单号与拼团 URL
+    rc4 = mod.main([
+        "--dir", str(prof),
+        "--data-dir", str(data_dir),
+        "3523444480950352077",
+        "https://mobile.yangkeduo.com/group7.html?group_order_id=3523282958303310618",
+    ])
+    assert rc4 == 0
+    manual_tasks = captured_calls[-1]["tasks"]
+    assert [t["group_order_id"] for t in manual_tasks] == ["3523444480950352077", "3523282958303310618"]
+    assert all(t["inspect_mode"] == "direct_gid" for t in manual_tasks)
+
+
+def test_run_inspection_direct_numeric_gid_and_page_content_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prof = tmp_path / "prof_direct"
+    prof.mkdir()
+    (prof / "Local State").write_text("{}", encoding="utf-8")
+    data_dir = tmp_path / "data_direct"
+
+    gid_link = "3523444480950352077"
+    gid_poster = "3523282958303310618"
+
+    def _html_for(gid: str, name: str, group_status: int) -> str:
+        return (
+            "<html><script>window.rawData = "
+            + json.dumps({
+                "store": {
+                    "goodsInfo": {"goodsId": 1001, "goodsName": name, "activityPrice": "33.29"},
+                    "groupInfo": {
+                        "groupOrderId": gid,
+                        "customerNum": 3,
+                        "memberNumWithoutPromote": 3 if group_status == 1 else 2,
+                        "groupRemainCount": 0 if group_status == 1 else 1,
+                        "groupStatus": group_status,
+                        "expireTime": 2000000000,
+                    },
+                }
+            }, ensure_ascii=False)
+            + ";</script></html>"
+        )
+
+    def _route(url: str, pg: _FakePage, ls: List[Callable[..., None]]) -> None:
+        pg.url = url
+        if gid_link in url:
+            pg._html_content = _html_for(gid_link, "babycare护理垫", 1)
+            for cb in ls:
+                cb(_FakeResp(url, pg._html_content))
+        elif gid_poster in url:
+            # 模拟响应事件未捕获，验证 page.content() 兜底提取
+            pg._html_content = _html_for(gid_poster, "东方甄选纯牛奶", 0)
+
+    page = _FakePage(route_handler=_route)
+    ctx = _FakeContext(
+        initial_cookies=[{"name": "PDDAccessToken", "value": "tok_ok", "domain": ".yangkeduo.com"}],
+        page=page,
+    )
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx))
+
+    summary = mod.run_inspection(
+        [
+            {"group_order_id": gid_link, "entry_type": "link", "share_text": "https://file-link.pinduoduo.com/abc"},
+            {"group_order_id": gid_poster, "entry_type": "poster", "share_text": ""},
+        ],
+        profile_dir=prof,
+        data_dir=data_dir,
+        interval_sec=0.0,
+    )
+    assert summary["ok"] is True
+    assert summary["resolved"] == 2
+    assert summary["full"] == 1
+    assert summary["active"] == 1
+    assert page.goto_calls == [
+        f"https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id={gid_link}",
+        f"https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id={gid_poster}",
+    ]
+    assert (data_dir / "screenshots" / f"{gid_link}.png").is_file()
+    assert (data_dir / "screenshots" / f"{gid_poster}.png").is_file()
+    rec_poster = json.loads((data_dir / "records" / f"{gid_poster}.json").read_text(encoding="utf-8"))
+    assert rec_poster["entry_type"] == "poster"
+    assert rec_poster["inspect_mode"] == "direct_gid"
+    assert rec_poster["goods_name"] == "东方甄选纯牛奶"
+
+
+def test_numeric_gid_mismatch_fail_closed_and_remain_sync(tmp_path: Path) -> None:
+    # 1. 数字主键与页面/URL 团单号不一致必须 Fail-Closed 拒绝下架和更新人数
+    mismatch = {
+        "ok": True,
+        "group_order_id": "3523444480950352077",
+        "pdd_group_order_id": "3523999999999999999",
+        "url_group_order_id": "3523999999999999999",
+        "status": "full",
+        "raw_group_status": 1,
+        "pdd_raw": _make_pdd_raw(goods_name="串单商品", pdd_gid="3523999999999999999", group_status=1),
+    }
+    assert mod.is_verified_takedown_candidate(mismatch) == (False, "", "")
+    assert mod.is_verified_remain_update_candidate(mismatch) == (False, 0)
+
+    # 2. 仍在拼且 groupRemainCount 与云端不一致 -> 同步 remain_people；一致或缺失则跳过
+    rec_changed_path = tmp_path / "tok_REM1.json"
+    rec_changed = {
+        "ok": True,
+        "group_order_id": "tok_REM1",
+        "pdd_group_order_id": "3523499269039061034",
+        "status": "active",
+        "raw_group_status": 0,
+        "remain_people": 1,
+        "expire_time": 2000000000,
+        "cloud_meta": {"group_order_id": "tok_REM1", "remain_people": 2},
+        "pdd_raw": {
+            "goodsInfo": {"goodsId": 5608, "goodsName": "达意卫生纸"},
+            "groupInfo": {
+                "groupOrderId": "3523499269039061034",
+                "customerNum": 3,
+                "groupRemainCount": 1,
+                "groupStatus": 0,
+                "expireTime": 2000000000,
+            },
+        },
+        "record_file": str(rec_changed_path),
+    }
+    mod.atomic_write_json(rec_changed_path, rec_changed)
+
+    rec_same = {
+        "ok": True,
+        "group_order_id": "tok_SAME",
+        "pdd_group_order_id": "3523499269039061035",
+        "status": "active",
+        "raw_group_status": 0,
+        "remain_people": 2,
+        "expire_time": 2000000000,
+        "cloud_meta": {"group_order_id": "tok_SAME", "remain_people": 2},
+        "pdd_raw": {
+            "goodsInfo": {"goodsId": 5609, "goodsName": "相同人数"},
+            "groupInfo": {
+                "groupOrderId": "3523499269039061035",
+                "customerNum": 3,
+                "groupRemainCount": 2,
+                "groupStatus": 0,
+                "expireTime": 2000000000,
+            },
+        },
+    }
+    rec_no_count = {
+        "ok": True,
+        "group_order_id": "tok_NOREQ",
+        "pdd_group_order_id": "3523499269039061036",
+        "status": "active",
+        "raw_group_status": 0,
+        "remain_people": 1,
+        "expire_time": 2000000000,
+        "cloud_meta": {"group_order_id": "tok_NOREQ", "remain_people": 2},
+        "pdd_raw": {
+            "goodsInfo": {"goodsId": 5610, "goodsName": "缺groupRemainCount"},
+            "groupInfo": {"groupOrderId": "3523499269039061036", "customerNum": 3, "groupStatus": 0, "expireTime": 2000000000},
+        },
+    }
+
+    assert mod.is_verified_remain_update_candidate(rec_changed, now_ts=1796650000) == (True, 1)
+    assert mod.is_verified_remain_update_candidate(rec_same, now_ts=1796650000) == (False, 0)
+    assert mod.is_verified_remain_update_candidate(rec_no_count, now_ts=1796650000) == (False, 0)
+
+    col_dry = _FakeMongoCol({"tok_REM1": {"group_order_id": "tok_REM1", "group_status": "active", "remain_people": 2}})
+    rep_dry = mod.sync_cloud_takedowns(
+        [rec_changed, rec_same, rec_no_count],
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        dry_run=True,
+        client_factory=lambda _u: _FakeMongoClient(col_dry),
+    )
+    assert rep_dry["remain_candidates"] == 1
+    assert rep_dry["remain_would_update"] == 1
+    assert rep_dry["remain_updated"] == 0
+    assert col_dry.docs["tok_REM1"]["remain_people"] == 2
+
+    col_real = _FakeMongoCol({"tok_REM1": {"group_order_id": "tok_REM1", "group_status": "active", "remain_people": 2}})
+    rep_real = mod.sync_cloud_takedowns(
+        [rec_changed, rec_same, rec_no_count],
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        dry_run=False,
+        client_factory=lambda _u: _FakeMongoClient(col_real),
+    )
+    assert rep_real["remain_updated"] == 1
+    assert col_real.docs["tok_REM1"]["group_status"] == "active"
+    assert col_real.docs["tok_REM1"]["remain_people"] == 1
+    assert json.loads(rec_changed_path.read_text(encoding="utf-8"))["cloud_takedown"]["action"] == "remain_updated"

@@ -723,11 +723,18 @@
       let lastAutoFilled = emptyAutoFilled();
       const textSubmitModal = ref({
         visible: false,
+        step: 'input', // 'input' | 'confirm' | 'supplement'
+        editingFields: false,
+        supplementTip: '',
         share_text: '',
         goods_name: '',
         group_price: '',
         remain_people: 1,
         total_people: '',
+        boostExpanded: false,
+        extra_link: '',
+        extraLinkStatus: 'empty',
+        extraLinkHint: '',
         submitting: false,
         errorMsg: '',
         errorCode: '',
@@ -1502,6 +1509,104 @@
         return '';
       };
 
+      const hasPddShareToken = raw => /⇥\s*[A-Za-z0-9]{6,28}\s*⇤/.test(String(raw || ''));
+
+      const extractPddUrlsFromText = raw => {
+        const text = String(raw || '').trim();
+        if (!text) return [];
+        const matches = text.match(/https?:\/\/[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+/gi) || [];
+        return matches.map(m => m.replace(/[.,;!?，。；！？)）】\]"']+$/g, '')).filter(Boolean);
+      };
+
+      const compactPddInviteUrl = rawUrl => {
+        const clean = String(rawUrl || '').trim();
+        if (!clean || clean.length <= 220) return clean;
+        try {
+          const sp = new URL(clean);
+          let gid = String(sp.searchParams.get('group_order_id') || '').trim();
+          let referSource = sp.searchParams;
+          if (!/^\d{15,24}$/.test(gid)) {
+            for (const key of ['url', 'redirect_url', 'target_url', 'refer_page_url']) {
+              const rawNested = String(sp.searchParams.get(key) || '').trim();
+              if (!rawNested || !rawNested.includes('group_order_id=')) continue;
+              const decoded = decodeURIComponent(rawNested);
+              const qIdx = decoded.indexOf('?');
+              const qs = new URLSearchParams(qIdx >= 0 ? decoded.slice(qIdx + 1) : decoded);
+              const nestedGid = String(qs.get('group_order_id') || '').trim();
+              if (/^\d{15,24}$/.test(nestedGid)) {
+                gid = nestedGid;
+                referSource = qs;
+                break;
+              }
+            }
+          }
+          if (/^\d{15,24}$/.test(gid)) {
+            const out = new URLSearchParams();
+            out.set('group_order_id', gid);
+            ['refer_share_channel', 'refer_share_uin', 'refer_share_id'].forEach(k => {
+              const val = String(referSource.get(k) || '').trim();
+              if (val) out.set(k, val);
+            });
+            return `https://mobile.yangkeduo.com/group7.html?${out.toString()}`;
+          }
+        } catch (_) {}
+        return clean;
+      };
+
+      const extractBoostPddInviteUrl = raw => {
+        const text = String(raw || '').trim();
+        if (!text) return { status: 'empty', url: '', hint: '' };
+        const urls = extractPddUrlsFromText(text);
+        const pddUrl = urls.find(u => {
+          const m = u.match(/^https?:\/\/([A-Za-z0-9.-]+)(?::\d+)?(?:[/?#]|$)/i);
+          return Boolean(m && /(?:^|\.)(?:pinduoduo|yangkeduo)\.com$/i.test(String(m[1] || '')));
+        });
+        if (!pddUrl) {
+          return {
+            status: 'invalid',
+            url: '',
+            hint: '未识别到拼多多拼团链接，不影响发团（留空或直接点发布仍可用口令发）',
+          };
+        }
+        if (detectLikelyWrongPddShare(pddUrl)) {
+          return {
+            status: 'product_link',
+            url: '',
+            hint: '这条像是普通商品链接，不影响发团（留空或直接点发布仍可用口令发）',
+          };
+        }
+        return {
+          status: 'ok',
+          url: compactPddInviteUrl(pddUrl),
+          hint: '✓ 已识别拼团链接，发布后拼友可直接一键参团',
+        };
+      };
+
+      const hasPddInviteUrl = raw => extractBoostPddInviteUrl(raw).status === 'ok';
+
+      const buildSubmitShareText = (baseShare, extraLink) => {
+        const base = String(baseShare || '').trim();
+        if (!base || hasPddInviteUrl(base)) return base;
+        const parsed = extractBoostPddInviteUrl(extraLink);
+        if (parsed.status !== 'ok' || !parsed.url) return base;
+        const combined = `${base}\n${parsed.url}`;
+        return combined.length <= 500 ? combined : base;
+      };
+
+      const hasValidPddShareInput = raw => {
+        const text = String(raw || '').trim();
+        if (!text) return 'missing_token_or_link';
+        if (hasPddShareToken(text)) return 'ok';
+        const urlM = text.match(/https?:\/\/([A-Za-z0-9.-]+)(?::\d+)?(?:[/?#]|$)/i);
+        if (!urlM) return 'missing_token_or_link';
+        const host = String(urlM[1] || '').toLowerCase();
+        if (!/(?:^|\.)(?:pinduoduo|yangkeduo)\.com$/.test(host)) {
+          return 'non_pdd_link';
+        }
+        if (detectLikelyWrongPddShare(text)) return 'product_link_not_group';
+        return 'ok';
+      };
+
       const shouldAutoExpandTextGuide = (errorCode, errorMsg) => {
         const code = String(errorCode || '').trim();
         if ([
@@ -1530,11 +1635,18 @@
         lastAutoFilled = emptyAutoFilled();
         textSubmitModal.value = {
           visible: true,
+          step: 'input',
+          editingFields: false,
+          supplementTip: '',
           share_text: '',
           goods_name: '',
           group_price: '',
           remain_people: 1,
           total_people: '',
+          boostExpanded: false,
+          extra_link: '',
+          extraLinkStatus: 'empty',
+          extraLinkHint: '',
           submitting: false,
           errorMsg: '',
           errorCode: '',
@@ -1561,6 +1673,17 @@
         lastAutoFilled = emptyAutoFilled();
         const m = textSubmitModal.value;
         m.share_text = '';
+        m.step = 'input';
+        m.editingFields = false;
+        m.supplementTip = '';
+        m.goods_name = '';
+        m.group_price = '';
+        m.remain_people = 1;
+        m.total_people = '';
+        m.boostExpanded = false;
+        m.extra_link = '';
+        m.extraLinkStatus = 'empty';
+        m.extraLinkHint = '';
         m.errorMsg = '';
         m.errorCode = '';
         m.warningMsg = '';
@@ -1640,6 +1763,18 @@
         m.errorCode = '';
         const raw = String(m.share_text || '').trim();
         if (!raw) {
+          lastAutoFilled = emptyAutoFilled();
+          m.step = 'input';
+          m.editingFields = false;
+          m.supplementTip = '';
+          m.goods_name = '';
+          m.group_price = '';
+          m.remain_people = 1;
+          m.total_people = '';
+          m.boostExpanded = false;
+          m.extra_link = '';
+          m.extraLinkStatus = 'empty';
+          m.extraLinkHint = '';
           m.autoFilledTip = '';
           m.warningMsg = '';
           return;
@@ -1668,6 +1803,16 @@
           }
         });
 
+        const priceNum = Number(m.group_price);
+        const hasValidNameAndPrice =
+          Boolean(m.goods_name && String(m.goods_name).trim().length >= 2) &&
+          Number.isFinite(priceNum) &&
+          priceNum > 0;
+        if (m.step === 'confirm' && !hasValidNameAndPrice) {
+          m.step = 'input';
+          m.editingFields = false;
+        }
+
         if (filledCount > 0 || (m.goods_name && m.group_price)) {
           const priceDisplay = m.group_price ? `¥${m.group_price}` : '';
           const remainDisplay = m.remain_people ? `差${m.remain_people}人` : '';
@@ -1685,14 +1830,119 @@
         global.setTimeout(() => applyParsedTextToForm(), 50);
       };
 
+      const confirmTextShareStep = () => {
+        const f = textSubmitModal.value;
+        if (f.submitting) return false;
+        applyParsedTextToForm();
+        if (!f.share_text) {
+          f.errorCode = 'client_missing_share';
+          f.errorMsg = '请先粘贴从拼多多「邀请好友」复制的拼团口令或邀请链接';
+          f.showGuide = true;
+          return false;
+        }
+        const inputStatus = hasValidPddShareInput(f.share_text);
+        if (inputStatus === 'product_link_not_group') {
+          f.errorCode = 'product_link_not_group';
+          f.errorMsg = f.warningMsg || '您粘贴的是拼多多普通商品链接（还没开团，别人点了拼不了）';
+          f.showGuide = true;
+          return false;
+        }
+        if (inputStatus === 'non_pdd_link') {
+          f.errorCode = 'non_pdd_link';
+          f.errorMsg = '仅支持拼多多官方拼团口令或邀请链接';
+          f.showGuide = true;
+          return false;
+        }
+        if (inputStatus === 'missing_token_or_link') {
+          f.errorCode = 'missing_token_or_link';
+          f.errorMsg = '未检测到拼团口令或链接（不要只打商品名，请从拼多多点「邀请好友」复制）';
+          f.showGuide = true;
+          return false;
+        }
+
+        f.showGuide = false;
+        f.errorMsg = '';
+        f.errorCode = '';
+        const hasName = Boolean(f.goods_name && String(f.goods_name).trim().length >= 2);
+        const priceNum = Number(f.group_price);
+        const hasPrice = Number.isFinite(priceNum) && priceNum > 0 && priceNum <= 50000;
+        if (hasName && hasPrice) {
+          f.step = 'confirm';
+          f.editingFields = false;
+          f.supplementTip = '';
+        } else {
+          f.step = 'supplement';
+          f.editingFields = true;
+          f.supplementTip =
+            !hasName && !hasPrice
+              ? '链接里不含商品名和价格，顺手补填一下就能发布：'
+              : !hasName
+                ? '已识别价格，补填商品名称就能发布：'
+                : '已识别商品名称，补填拼团价就能发布：';
+        }
+        return true;
+      };
+
+      const toggleEditTextFields = () => {
+        const f = textSubmitModal.value;
+        f.editingFields = !f.editingFields;
+        f.errorMsg = '';
+        f.errorCode = '';
+      };
+
+      const canOfferBoostLink = computed(() => {
+        const f = textSubmitModal.value;
+        return (
+          f.step === 'confirm' &&
+          !f.editingFields &&
+          hasPddShareToken(f.share_text) &&
+          !hasPddInviteUrl(f.share_text)
+        );
+      });
+
+      const toggleBoostLinkPanel = () => {
+        textSubmitModal.value.boostExpanded = !textSubmitModal.value.boostExpanded;
+      };
+
+      const onExtraLinkInput = () => {
+        const f = textSubmitModal.value;
+        const res = extractBoostPddInviteUrl(f.extra_link);
+        f.extraLinkStatus = res.status;
+        f.extraLinkHint = res.hint;
+      };
+
+      const pasteClipboardIntoExtraLink = async () => {
+        try {
+          if (global.navigator && global.navigator.clipboard && typeof global.navigator.clipboard.readText === 'function') {
+            const clip = await global.navigator.clipboard.readText();
+            if (clip && clip.trim()) {
+              textSubmitModal.value.extra_link = clip.trim();
+              onExtraLinkInput();
+              if (textSubmitModal.value.extraLinkStatus === 'ok') {
+                showToast('已附带拼团链接，点发布即可！');
+              } else {
+                showToast('未识别到拼团链接，仍可直接发布口令');
+              }
+              return;
+            }
+          }
+        } catch (_) {}
+        showToast('请直接在输入框中长按粘贴拼团链接');
+      };
+
       const pasteClipboardIntoTextModal = async () => {
         try {
           if (global.navigator && global.navigator.clipboard && typeof global.navigator.clipboard.readText === 'function') {
             const clip = await global.navigator.clipboard.readText();
             if (clip && clip.trim()) {
               textSubmitModal.value.share_text = clip.trim();
-              applyParsedTextToForm();
-              showToast('已读取剪贴板口令并自动填充！');
+              if (confirmTextShareStep()) {
+                showToast(
+                  textSubmitModal.value.step === 'confirm'
+                    ? '已粘贴并自动识别！'
+                    : '已粘贴链接，请补充商品信息'
+                );
+              }
               return;
             }
           }
@@ -1710,18 +1960,24 @@
           return;
         }
         if (!f.goods_name || f.goods_name.length < 2) {
+          f.step = 'supplement';
+          f.editingFields = true;
           f.errorCode = 'invalid_field';
           f.errorMsg = '请填写商品名称（至少 2 个字）';
           return;
         }
         const priceNum = Number(f.group_price);
         if (!Number.isFinite(priceNum) || priceNum <= 0 || priceNum > 50000) {
+          f.step = 'supplement';
+          f.editingFields = true;
           f.errorCode = 'invalid_field';
           f.errorMsg = '请填写有效的拼团价（0 ~ 50000 元）';
           return;
         }
         const remainNum = Number(f.remain_people);
         if (!Number.isInteger(remainNum) || remainNum < 1 || remainNum > 20) {
+          f.step = 'supplement';
+          f.editingFields = true;
           f.errorCode = 'invalid_field';
           f.errorMsg = '还差人数请填写 1 ~ 20 之间的整数';
           return;
@@ -1733,7 +1989,7 @@
         f.errorCode = '';
         try {
           const res = await api.post('/api/group_help/submit_text', {
-            share_text: f.share_text,
+            share_text: buildSubmitShareText(f.share_text, f.extra_link),
             goods_name: f.goods_name,
             group_price: priceNum,
             remain_people: remainNum,
@@ -2636,6 +2892,12 @@
         goSearchFromPublishChoice,
         onTextShareInput,
         onTextSharePaste,
+        confirmTextShareStep,
+        toggleEditTextFields,
+        canOfferBoostLink,
+        toggleBoostLinkPanel,
+        onExtraLinkInput,
+        pasteClipboardIntoExtraLink,
         pasteClipboardIntoTextModal,
         submitTextGroupForm,
         copyShareText,

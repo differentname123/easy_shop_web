@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-拼多多多人团云端口令巡检与信息/截图采集单脚本 (`group_help_pdd_inspector.py`)。
+拼多多多人团云端巡检与信息/截图采集单脚本 (`group_help_pdd_inspector.py`)。
 ================================================================================
-- 单脚本一体化（默认每 10 分钟自动巡检维护云端多人团）：
+- 单脚本一体化（默认每 10 分钟自动巡检维护云端多人团，覆盖口令 / 链接 / 海报全部类型）：
   1. 默认直接运行：每隔 10 分钟（600 秒）从云端拉取「真实用户尚未下架且仍有效」的
-     拼多多多人团口令，复用已登录浏览器目录直跳拼多多落地页，按原数据库主键
-     `group_order_id` 保存截图 PNG 与完整 JSON，并仅对「100% 实锤已满/过期」的
-     记录同步下架云端 `pdd_multi_groups`（无把握绝不误杀；账号掉线/风控立即告警停机）。
+     拼多多多人团（口令、链接、海报），复用已登录浏览器目录直跳拼多多落地页，按原数据库主键
+     `group_order_id` 保存截图 PNG 与完整 JSON；对「100% 实锤已满/过期」的记录同步下架云端
+     `pdd_multi_groups`，并对实测仍在拼的记录精确同步剩余人数（无把握绝不误杀；账号掉线/风控立即告警停机）。
   2. 附带 `--once`（单轮退出）、`--dry-run`（演练不写库）、`--no-takedown`（仅采集不下架）、
      `--login`（打开浏览器扫码登录）与 `--check`（校验登录态）。
 - 产物目录（默认 `mobile_web/runtime/group_help_pdd/`）：
   - `screenshots/<group_order_id>.png` ：拼多多多人团页面截图（自动保留 7 天）
-  - `records/<group_order_id>.json`    ：单条口令完整采集 JSON（自动保留 7 天）
+  - `records/<group_order_id>.json`    ：单条拼团完整采集 JSON（自动保留 7 天）
   - `latest_summary.json`              ：最近一次巡检汇总索引
   - `inspector.log`                    ：有界轮转运行日志（2MB x 3）
 - 常用命令：
@@ -20,6 +20,7 @@
     python mobile_web/scripts/group_help_pdd_inspector.py --login
     python mobile_web/scripts/group_help_pdd_inspector.py --check
     python mobile_web/scripts/group_help_pdd_inspector.py "0:/⇥wtaEJ32yN6b6Z⇤ ..."
+    python mobile_web/scripts/group_help_pdd_inspector.py 3523444480950352077
 ================================================================================
 """
 from __future__ import annotations
@@ -73,6 +74,7 @@ except ImportError:
 PDD_LOGIN_URL = "https://mobile.yangkeduo.com/login.html"
 PDD_ORDERS_URL = "https://mobile.yangkeduo.com/orders.html"
 PDD_SEARCH_RESULT_URL = "https://mobile.yangkeduo.com/search_result.html"
+PDD_GROUP_CARD_URL = "https://mobile.yangkeduo.com/pincard_ask.html"
 DEFAULT_API_BASE = "https://www.shop.easyeverything.cn"
 
 MOBILE_WEB_DIR = Path(__file__).resolve().parents[1]
@@ -671,7 +673,7 @@ def check_pdd_login_status(
 
 
 # ==============================================================================
-# 三、云端真实用户未下架口令拉取（保留原数据库主键 group_order_id）
+# 三、云端真实用户未下架多人团拉取（口令 + 链接 + 海报，保留原数据库主键 group_order_id）
 # ==============================================================================
 def extract_share_code(text: str) -> str:
     matched = _TOKEN_CODE_RE.search(str(text or ""))
@@ -720,12 +722,12 @@ def fetch_cloud_active_tokens(
     api_base: str = DEFAULT_API_BASE,
     source: str = "local",
     limit: int = 0,
-    max_scan: int = 2000,
+    max_scan: int = 5000,
     timeout: int = 15,
     session: Optional[requests.Session] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """
-    从云端 `/api/group_help/list` 拉取未下架的活跃口令（默认全量拉取真实用户记录）。
+    从云端 `/api/group_help/list` 拉取未下架的活跃多人团（默认全量拉取真实用户记录：口令 + 链接 + 海报）。
     - 自动设置 `trust_env=False`，避免本机系统代理导致连接中断；
     - 严格保留原始数据库主键 `group_order_id` 便于后续写回映射。
     """
@@ -741,9 +743,11 @@ def fetch_cloud_active_tokens(
         "scanned": 0,
         "pages": 0,
         "matched": 0,
+        "matched_token": 0,
+        "matched_direct": 0,
         "skipped_takedown_or_inactive": 0,
         "skipped_non_local": 0,
-        "skipped_non_token": 0,
+        "skipped_unsupported": 0,
     }
     seen_ids: set[str] = set()
     tasks: List[Dict[str, Any]] = []
@@ -798,18 +802,10 @@ def fetch_cloud_active_tokens(
                     continue
 
                 if source == "local":
-                    if raw.get("is_local_user") is not True or str(raw.get("source") or "") not in LOCAL_GROUP_SOURCES:
+                    raw_source = str(raw.get("source") or "").strip()
+                    if raw.get("is_local_user") is not True or raw_source not in (*LOCAL_GROUP_SOURCES, ""):
                         stats["skipped_non_local"] += 1
                         continue
-
-                if str(raw.get("entry_type") or "") != "token":
-                    stats["skipped_non_token"] += 1
-                    continue
-
-                share_text = str(raw.get("share_text") or "").strip()
-                if not share_text:
-                    stats["skipped_non_token"] += 1
-                    continue
 
                 rem_sec = _to_float_or_none(raw.get("remaining_seconds"))
                 exp_ts = _to_float_or_none(raw.get("expires_at"))
@@ -824,22 +820,41 @@ def fetch_cloud_active_tokens(
                     stats["skipped_takedown_or_inactive"] += 1
                     continue
 
+                raw_gid = str(raw.get("group_order_id") or "").strip()
+                entry_type = str(raw.get("entry_type") or "").strip()
+                share_text = str(raw.get("share_text") or "").strip()
                 share_code = str(raw.get("share_code") or "").strip() or extract_share_code(share_text)
-                db_group_id = derive_db_group_id(
-                    share_code,
-                    share_text,
-                    str(raw.get("group_order_id") or ""),
-                )
+
+                if _GROUP_ID_RE.fullmatch(raw_gid):
+                    inspect_mode = "direct_gid"
+                    db_group_id = raw_gid
+                    eff_entry_type = entry_type or "link"
+                elif share_text:
+                    inspect_mode = "token"
+                    db_group_id = derive_db_group_id(share_code, share_text, raw_gid)
+                    eff_entry_type = entry_type or "token"
+                else:
+                    stats["skipped_unsupported"] += 1
+                    continue
+
                 if db_group_id in seen_ids:
                     continue
                 seen_ids.add(db_group_id)
 
+                if inspect_mode == "direct_gid":
+                    stats["matched_direct"] += 1
+                else:
+                    stats["matched_token"] += 1
+
                 tasks.append({
                     "group_order_id": db_group_id,
+                    "entry_type": eff_entry_type,
+                    "inspect_mode": inspect_mode,
                     "share_code": share_code,
                     "share_text": share_text,
                     "cloud_meta": {
                         "group_order_id": db_group_id,
+                        "entry_type": eff_entry_type,
                         "source": str(raw.get("source") or ""),
                         "is_local_user": bool(raw.get("is_local_user")),
                         "goods_name": str(raw.get("goods_name") or ""),
@@ -882,6 +897,31 @@ def build_token_search_url(token_text: str) -> str:
         quote_via=urllib.parse.quote,
     )
     return f"{PDD_SEARCH_RESULT_URL}?{qs}"
+
+
+def build_direct_group_url(group_order_id: str) -> str:
+    gid = str(group_order_id or "").strip()
+    if not _GROUP_ID_RE.fullmatch(gid):
+        raise ValueError(f"非法的拼多多数字团单号: {group_order_id!r}")
+    qs = urllib.parse.urlencode(
+        {"__rp_name": "brand_amazing_price_group", "group_order_id": gid}
+    )
+    return f"{PDD_GROUP_CARD_URL}?{qs}"
+
+
+def _resolve_task_target(task: Dict[str, Any]) -> Tuple[str, str, str]:
+    """解析单条巡检任务的访问模式、目标 URL 与数据库主键 `(inspect_mode, target_url, db_group_id)`。"""
+    if not isinstance(task, dict):
+        return "", "", ""
+    raw_gid = str(task.get("group_order_id") or "").strip()
+    share_text = str(task.get("share_text") or "").strip()
+    share_code = str(task.get("share_code") or "").strip() or extract_share_code(share_text)
+    if _GROUP_ID_RE.fullmatch(raw_gid):
+        return "direct_gid", build_direct_group_url(raw_gid), raw_gid
+    if share_text:
+        db_gid = derive_db_group_id(share_code, share_text, raw_gid)
+        return "token", build_token_search_url(share_text), db_gid
+    return "", "", raw_gid
 
 
 def extract_group_order_id_from_url(url: str) -> str:
@@ -1119,17 +1159,21 @@ def inspect_single_token_on_page(
     wait_jump_ms: int = 8_000,
     render_settle_ms: int = 1_200,
 ) -> Dict[str, Any]:
-    """巡检单条口令：直跳拼团页、提取结构化+原始数据、按原 DB 主键保存截图与 JSON。"""
+    """巡检单条多人团（口令搜索跳转或数字团单号直达）：提取结构化+原始数据、按原 DB 主键保存截图与 JSON。"""
     share_text = str(task.get("share_text") or "").strip()
     share_code = str(task.get("share_code") or "").strip() or extract_share_code(share_text)
-    db_group_id = derive_db_group_id(
-        share_code,
-        share_text,
-        str(task.get("group_order_id") or ""),
-    )
+    inspect_mode, target_url, db_group_id = _resolve_task_target(task)
+    if not db_group_id:
+        db_group_id = derive_db_group_id(
+            share_code,
+            share_text,
+            str(task.get("group_order_id") or ""),
+        )
+    eff_entry_type = str(
+        task.get("entry_type") or ("link" if inspect_mode == "direct_gid" else "token")
+    ).strip()
     stem = _safe_file_stem(db_group_id)
     cloud_meta = dict(task.get("cloud_meta") or {})
-    search_url = build_token_search_url(share_text)
     captured_raw: List[Dict[str, Any]] = []
 
     def _on_response(resp: Any) -> None:
@@ -1154,9 +1198,27 @@ def inspect_single_token_on_page(
             atomic_write_json(record_path, record)
         return record
 
+    if not target_url:
+        return _persist_record({
+            "ok": False,
+            "group_order_id": db_group_id,
+            "entry_type": eff_entry_type,
+            "inspect_mode": inspect_mode,
+            "share_code": share_code,
+            "share_text": share_text,
+            "status": "unresolved",
+            "error_code": "UNSUPPORTED_TASK",
+            "message": "缺少可用的拼团口令或拼多多数字团单号",
+            "cloud_meta": cloud_meta,
+            "final_url": "",
+            "screenshot_file": "",
+            "record_file": "",
+            "checked_at": _now_iso(),
+        })
+
     page.on("response", _on_response)
     try:
-        page.goto(search_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+        page.goto(target_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
 
         elapsed_ms = 0
         slice_ms = 300
@@ -1167,6 +1229,8 @@ def inspect_single_token_on_page(
                 return _persist_record({
                     "ok": False,
                     "group_order_id": db_group_id,
+                    "entry_type": eff_entry_type,
+                    "inspect_mode": inspect_mode,
                     "share_code": share_code,
                     "share_text": share_text,
                     "status": "offline",
@@ -1182,6 +1246,8 @@ def inspect_single_token_on_page(
                 return _persist_record({
                     "ok": False,
                     "group_order_id": db_group_id,
+                    "entry_type": eff_entry_type,
+                    "inspect_mode": inspect_mode,
                     "share_code": share_code,
                     "share_text": share_text,
                     "status": "risk_blocked",
@@ -1207,6 +1273,8 @@ def inspect_single_token_on_page(
             return _persist_record({
                 "ok": False,
                 "group_order_id": db_group_id,
+                "entry_type": eff_entry_type,
+                "inspect_mode": inspect_mode,
                 "share_code": share_code,
                 "share_text": share_text,
                 "status": "offline",
@@ -1222,6 +1290,8 @@ def inspect_single_token_on_page(
             return _persist_record({
                 "ok": False,
                 "group_order_id": db_group_id,
+                "entry_type": eff_entry_type,
+                "inspect_mode": inspect_mode,
                 "share_code": share_code,
                 "share_text": share_text,
                 "status": "risk_blocked",
@@ -1238,11 +1308,13 @@ def inspect_single_token_on_page(
             return _persist_record({
                 "ok": False,
                 "group_order_id": db_group_id,
+                "entry_type": eff_entry_type,
+                "inspect_mode": inspect_mode,
                 "share_code": share_code,
                 "share_text": share_text,
                 "status": "unresolved",
                 "error_code": "NOT_JUMPED_TO_GROUP",
-                "message": "口令未跳转到拼团页（可能口令无效、已失效或格式不支持）",
+                "message": "未跳转到拼多多拼团页（可能口令/团单号无效、已失效或格式不支持）",
                 "cloud_meta": cloud_meta,
                 "final_url": final_url,
                 "screenshot_file": "",
@@ -1251,6 +1323,11 @@ def inspect_single_token_on_page(
             })
 
         raw_obj = captured_raw[-1] if captured_raw else None
+        if raw_obj is None and callable(getattr(page, "content", None)):
+            try:
+                raw_obj = extract_raw_data_from_html(page.content())
+            except Exception:
+                raw_obj = None
         parsed = parse_pdd_group_payload(raw_obj, final_url=final_url)
         pdd_raw = extract_compact_pdd_raw(raw_obj)
         url_pcode = extract_pcode_from_url(final_url)
@@ -1268,6 +1345,8 @@ def inspect_single_token_on_page(
             "error_code": "",
             "message": "",
             "group_order_id": db_group_id,
+            "entry_type": eff_entry_type,
+            "inspect_mode": inspect_mode,
             "share_code": share_code,
             "share_text": share_text,
             "url_pcode": url_pcode,
@@ -1362,43 +1441,57 @@ def resolve_cloud_mongo_config(
     return uri, db_name
 
 
+def _has_verified_pdd_proof(record: Dict[str, Any]) -> bool:
+    """
+    Fail-Closed 核验单条巡检记录是否具有拼多多真实页面证据且无串单/串页风险：
+    1. 必须 ok=True、原数据库主键非空且真实跳入拼多多 15-24 位数字拼团单号；
+    2. 必须实时抓到有效 pdd_raw（goodsInfo + groupInfo）且商品名非空；
+    3. 页面 groupInfo.groupOrderId 与 URL group_order_id、数字主键团单号以及 URL pcode 必须一致。
+    """
+    if not isinstance(record, dict) or record.get("ok") is not True:
+        return False
+    gid = str(record.get("group_order_id") or "").strip()
+    pdd_gid = str(record.get("pdd_group_order_id") or "").strip()
+    if not gid or not _GROUP_ID_RE.fullmatch(pdd_gid):
+        return False
+
+    pdd_raw = record.get("pdd_raw")
+    if not isinstance(pdd_raw, dict):
+        return False
+    goods_info = pdd_raw.get("goodsInfo")
+    group_info = pdd_raw.get("groupInfo")
+    if not isinstance(goods_info, dict) or not isinstance(group_info, dict):
+        return False
+    if not str(goods_info.get("goodsName") or "").strip():
+        return False
+
+    raw_gid = str(group_info.get("groupOrderId") or "").strip()
+    url_gid = str(record.get("url_group_order_id") or "").strip()
+    if raw_gid and url_gid and raw_gid != url_gid:
+        return False
+    if _GROUP_ID_RE.fullmatch(gid):
+        if pdd_gid != gid:
+            return False
+        if raw_gid and raw_gid != gid:
+            return False
+        if url_gid and url_gid != gid:
+            return False
+
+    share_code = str(record.get("share_code") or "").strip()
+    url_pcode = str(record.get("url_pcode") or "").strip()
+    if share_code and url_pcode and share_code != url_pcode:
+        return False
+
+    return True
+
+
 def is_verified_takedown_candidate(
     record: Dict[str, Any],
     *,
     now_ts: Optional[float] = None,
 ) -> Tuple[bool, str, str]:
-    """
-    Fail-Closed 判定单条巡检结果是否允许自动下架云端记录（零误杀门禁）：
-    1. 必须 ok=True、原数据库主键非空且真实跳入拼多多 15-24 位数字拼团单号；
-    2. 必须实时抓到有效 pdd_raw（goodsInfo + groupInfo）且商品名非空；
-    3. 页面 groupInfo.groupOrderId 与 URL group_order_id、以及 URL pcode 与输入口令码必须一致（存在时）；
-    4. 仅当拼多多原始状态实锤为满员(groupStatus=1)或过期(groupStatus=2 或 超时>=60s)才放行下架。
-    """
-    if not isinstance(record, dict) or record.get("ok") is not True:
-        return False, "", ""
-    gid = str(record.get("group_order_id") or "").strip()
-    pdd_gid = str(record.get("pdd_group_order_id") or "").strip()
-    if not gid or not _GROUP_ID_RE.fullmatch(pdd_gid):
-        return False, "", ""
-
-    pdd_raw = record.get("pdd_raw")
-    if not isinstance(pdd_raw, dict):
-        return False, "", ""
-    goods_info = pdd_raw.get("goodsInfo")
-    group_info = pdd_raw.get("groupInfo")
-    if not isinstance(goods_info, dict) or not isinstance(group_info, dict):
-        return False, "", ""
-    if not str(goods_info.get("goodsName") or "").strip():
-        return False, "", ""
-
-    raw_gid = str(group_info.get("groupOrderId") or "").strip()
-    url_gid = str(record.get("url_group_order_id") or "").strip()
-    if raw_gid and url_gid and raw_gid != url_gid:
-        return False, "", ""
-
-    share_code = str(record.get("share_code") or "").strip()
-    url_pcode = str(record.get("url_pcode") or "").strip()
-    if share_code and url_pcode and share_code != url_pcode:
+    """Fail-Closed 判定单条巡检结果是否允许自动下架云端记录（仅实锤满员/过期放行）。"""
+    if not _has_verified_pdd_proof(record):
         return False, "", ""
 
     status = str(record.get("status") or "").strip()
@@ -1420,6 +1513,42 @@ def is_verified_takedown_candidate(
     return False, "", ""
 
 
+def is_verified_remain_update_candidate(
+    record: Dict[str, Any],
+    *,
+    now_ts: Optional[float] = None,
+) -> Tuple[bool, int]:
+    """Fail-Closed 判定仍在拼的记录是否需要精确同步剩余人数 `remain_people`。"""
+    if not _has_verified_pdd_proof(record):
+        return False, 0
+
+    status = str(record.get("status") or "").strip()
+    raw_status = _to_int_or_none(record.get("raw_group_status"))
+    if status != "active" or raw_status != 0:
+        return False, 0
+
+    expire_time = _to_int_or_none(record.get("expire_time"))
+    now_val = int(now_ts if now_ts is not None else time.time())
+    if expire_time is not None and expire_time <= now_val + _EXPIRE_CLOCK_SKEW_SEC:
+        return False, 0
+
+    group_info = record["pdd_raw"]["groupInfo"]
+    rem_from_raw = _to_int_or_none(group_info.get("groupRemainCount"))
+    rec_remain = _to_int_or_none(record.get("remain_people"))
+    if rem_from_raw is None or rec_remain is None or rem_from_raw != rec_remain:
+        return False, 0
+    if rem_from_raw < 1 or rem_from_raw > 20:
+        return False, 0
+
+    cloud_meta = record.get("cloud_meta")
+    if isinstance(cloud_meta, dict) and "remain_people" in cloud_meta:
+        cloud_rem = _to_int_or_none(cloud_meta.get("remain_people"))
+        if cloud_rem == rem_from_raw:
+            return False, 0
+
+    return True, rem_from_raw
+
+
 def sync_cloud_takedowns(
     records: Sequence[Dict[str, Any]],
     *,
@@ -1429,13 +1558,18 @@ def sync_cloud_takedowns(
     client_factory: Optional[Callable[[str], Any]] = None,
     log: Optional[logging.Logger] = None,
 ) -> Dict[str, Any]:
-    """将拼多多实测确认已满/过期的拼团记录原子同步下架到云端 `pdd_multi_groups`。"""
+    """将拼多多实测确认已满/过期的拼团记录安全下架，并对仍在拼的记录精确同步剩余人数到云端 `pdd_multi_groups`。"""
     emit_info = log.info if log is not None else print
     eligible: List[Tuple[Dict[str, Any], str, str]] = []
+    remain_eligible: List[Tuple[Dict[str, Any], int]] = []
     for rec in records:
         ok_cand, target_status, reason = is_verified_takedown_candidate(rec)
         if ok_cand:
             eligible.append((rec, target_status, reason))
+            continue
+        ok_rem, new_remain = is_verified_remain_update_candidate(rec)
+        if ok_rem:
+            remain_eligible.append((rec, new_remain))
 
     report: Dict[str, Any] = {
         "enabled": True,
@@ -1445,10 +1579,13 @@ def sync_cloud_takedowns(
         "would_update": 0,
         "already_offline": 0,
         "not_found": 0,
+        "remain_candidates": len(remain_eligible),
+        "remain_updated": 0,
+        "remain_would_update": 0,
         "details": [],
     }
-    if not eligible:
-        emit_info("云端下架检查: 本轮没有需要自动下架的已满/过期拼团")
+    if not eligible and not remain_eligible:
+        emit_info("云端同步检查: 本轮没有需要下架或更新剩余人数的拼团")
         return report
 
     uri, db_name = resolve_cloud_mongo_config(config_file=config_file, explicit_uri=cloud_mongo_uri)
@@ -1526,6 +1663,57 @@ def sync_cloud_takedowns(
                 "pdd_group_order_id": str(rec.get("pdd_group_order_id") or ""),
                 **takedown_info,
             })
+
+        for rec, new_remain in remain_eligible:
+            gid = str(rec["group_order_id"]).strip()
+            if dry_run:
+                doc = col.find_one(
+                    {"group_order_id": gid},
+                    {"_id": 0, "group_status": 1, "remain_people": 1},
+                )
+                if doc is None:
+                    rem_action = "not_found"
+                elif str(doc.get("group_status") or "") == "active" and _to_int_or_none(doc.get("remain_people")) != new_remain:
+                    rem_action = "would_update_remain"
+                    report["remain_would_update"] += 1
+                else:
+                    rem_action = "remain_unchanged"
+            else:
+                res = col.update_one(
+                    {
+                        "group_order_id": gid,
+                        "group_status": "active",
+                        "remain_people": {"$ne": new_remain},
+                    },
+                    {
+                        "$set": {
+                            "remain_people": new_remain,
+                            "updated_at": time.time(),
+                        }
+                    },
+                )
+                if int(getattr(res, "modified_count", 0) or 0) > 0:
+                    rem_action = "remain_updated"
+                    report["remain_updated"] += 1
+                else:
+                    rem_action = "remain_unchanged"
+
+            rem_info = {
+                "action": rem_action,
+                "target_remain_people": new_remain,
+                "dry_run": bool(dry_run),
+            }
+            if rem_action in ("remain_updated", "would_update_remain"):
+                rec["cloud_takedown"] = rem_info
+                record_file = str(rec.get("record_file") or "").strip()
+                if record_file and Path(record_file).is_file():
+                    atomic_write_json(record_file, rec)
+
+            report["details"].append({
+                "group_order_id": gid,
+                "pdd_group_order_id": str(rec.get("pdd_group_order_id") or ""),
+                **rem_info,
+            })
     finally:
         close_fn = getattr(client, "close", None)
         if callable(close_fn):
@@ -1534,15 +1722,24 @@ def sync_cloud_takedowns(
             except Exception:
                 pass
 
+    rem_suffix = ""
+    if report["remain_candidates"] > 0:
+        rem_suffix = (
+            f" | 剩余人数将更新 {report['remain_would_update']}"
+            if dry_run
+            else f" | 剩余人数已更新 {report['remain_updated']}"
+        )
     if dry_run:
         emit_info(
-            f"[演练 dry-run] 云端下架预览: 候选 {report['candidates']} / "
+            f"[演练 dry-run] 云端同步预览: 候选下架 {report['candidates']} / "
             f"将下架 {report['would_update']} / 已离线 {report['already_offline']} / 未找到 {report['not_found']}"
+            + rem_suffix
         )
     else:
         emit_info(
-            f"云端自动下架完成: 候选 {report['candidates']} / "
+            f"云端自动同步完成: 候选下架 {report['candidates']} / "
             f"已下架 {report['updated']} / 已离线 {report['already_offline']} / 未找到 {report['not_found']}"
+            + rem_suffix
         )
     return report
 
@@ -1620,12 +1817,12 @@ def run_inspection(
             "items": [],
         }
 
-    task_list = [dict(t) for t in tasks if str(t.get("share_text") or "").strip()]
+    task_list = [dict(t) for t in tasks if _resolve_task_target(t)[0]]
     if not task_list:
         return _finalize_summary({
             "ok": True,
             "error_code": "",
-            "message": "当前没有需要巡检的拼多多口令",
+            "message": "当前没有需要巡检的拼多多多人团",
             "profile_dir": str(target_profile),
             "data_dir": str(out_dir) if out_dir else "",
             "summary_file": "",
@@ -1778,6 +1975,7 @@ def run_inspection(
         "items": [
             {
                 "group_order_id": r.get("group_order_id", ""),
+                "entry_type": r.get("entry_type", ""),
                 "pdd_group_order_id": r.get("pdd_group_order_id", ""),
                 "share_code": r.get("share_code", ""),
                 "ok": bool(r.get("ok")),
@@ -1955,7 +2153,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "tokens",
         nargs="*",
-        help="可选：手动指定一条或多条口令单次只读测试；不传时默认进入云端定时维护模式",
+        help="可选：手动指定一条或多条口令/链接/19位团单号单次只读测试；不传时默认进入云端定时维护模式",
     )
     parser.add_argument(
         "--once",
@@ -2019,13 +2217,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--source",
         choices=("local", "all"),
         default=str(INSPECTOR_CONFIG["source"]),
-        help="云端口令来源：local=仅真实用户上传（默认），all=含外部采集源",
+        help="云端多人团来源：local=仅真实用户上传（默认，含口令/链接/海报），all=含外部采集源",
     )
     parser.add_argument(
         "--limit",
         type=int,
         default=int(INSPECTOR_CONFIG["limit"]),
-        help="每轮最多拉取并巡检多少条云端口令（默认 0=全部）",
+        help="每轮最多拉取并巡检多少条云端多人团（默认 0=全部）",
     )
     parser.add_argument(
         "--headed",
@@ -2131,18 +2329,38 @@ def main(argv: Optional[List[str]] = None) -> int:
                 clean_tok = str(raw_tok or "").strip()
                 if not clean_tok:
                     continue
-                code = extract_share_code(clean_tok)
-                db_id = derive_db_group_id(code, clean_tok)
+                if _GROUP_ID_RE.fullmatch(clean_tok):
+                    db_id = clean_tok
+                    code = ""
+                    entry_type = "link"
+                    inspect_mode = "direct_gid"
+                    share_text = ""
+                else:
+                    url_gid = extract_group_order_id_from_url(clean_tok)
+                    if url_gid:
+                        db_id = url_gid
+                        code = ""
+                        entry_type = "link"
+                        inspect_mode = "direct_gid"
+                        share_text = clean_tok
+                    else:
+                        code = extract_share_code(clean_tok)
+                        db_id = derive_db_group_id(code, clean_tok)
+                        entry_type = "token"
+                        inspect_mode = "token"
+                        share_text = clean_tok
                 if db_id in seen:
                     continue
                 seen.add(db_id)
                 tasks.append({
                     "group_order_id": db_id,
+                    "entry_type": entry_type,
+                    "inspect_mode": inspect_mode,
                     "share_code": code,
-                    "share_text": clean_tok,
-                    "cloud_meta": {"group_order_id": db_id, "source": "cli"},
+                    "share_text": share_text,
+                    "cloud_meta": {"group_order_id": db_id, "entry_type": entry_type, "source": "cli"},
                 })
-            log.info(f"启动手动口令巡检 | 数量={len(tasks)} | 目录={target_profile}")
+            log.info(f"启动手动拼团巡检 | 数量={len(tasks)} | 目录={target_profile}")
             summary = run_inspection(
                 tasks,
                 profile_dir=target_profile,
@@ -2178,7 +2396,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             log.info(
                 f"[第 {cycle_num} 轮] 云端拉取完成 | 扫描={pull_stats['scanned']} | "
-                f"命中真实用户未下架口令={len(cloud_tasks)} (source={args.source})"
+                f"命中真实用户未下架拼团={len(cloud_tasks)} "
+                f"(口令 {pull_stats.get('matched_token', 0)} / 链接海报 {pull_stats.get('matched_direct', 0)}, source={args.source})"
             )
             return run_inspection(
                 cloud_tasks,

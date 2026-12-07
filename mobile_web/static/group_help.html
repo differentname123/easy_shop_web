@@ -606,7 +606,7 @@
                 <strong class="gh-po-title">贴口令 / 链接发团</strong>
                 <span class="gh-po-tag is-rec">推荐 · 最快</span>
               </div>
-              <div class="gh-po-desc">先在拼多多付款开团 → 点「邀请好友」→ 复制口令或链接，回来粘贴即可</div>
+              <div class="gh-po-desc">先在拼多多付款开团 → 点「邀请好友 → 复制口令」，贴过来自动识别商品和价格</div>
               <button type="button" class="gh-po-example-link" @click.stop="openTextGuideFromPublish">
                 不知道怎么复制？看示例 ›
               </button>
@@ -993,88 +993,174 @@
     @click.self="closeTextSubmitModal"
   >
     <div class="gh-dialog">
-      <div class="gh-dialog-title">发口令 / 链接拼团</div>
+      <div class="gh-text-modal-head">
+        <div class="gh-dialog-title" style="margin-bottom:0">粘贴拼团口令</div>
+        <button type="button" class="gh-sheet-close" :disabled="textSubmitModal.submitting" @click="closeTextSubmitModal" aria-label="关闭">×</button>
+      </div>
       <div class="gh-dialog-body" style="margin-bottom:10px">
-        <div class="gh-submit-search-hint">
-          <span>发团前先搜别人已开的团，直接拼不用等！</span>
-          <button type="button" class="gh-submit-search-cta" @click="goSearchBeforeSubmit">先去搜同款</button>
-        </div>
-        <div class="gh-form-field">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px">
-            <label class="gh-form-label" style="margin-bottom:0">拼多多拼团口令或邀请链接 *</label>
-            <div class="gh-label-actions">
-              <button type="button" class="gh-inline-guide-btn" @click="toggleTextGuide">
-                {{ textSubmitModal.showGuide ? '收起示例' : '不会复制？看示例' }}
-              </button>
-              <button type="button" class="gh-paste-quick-btn" @click="pasteClipboardIntoTextModal">
-                粘贴剪贴板
-              </button>
-            </div>
-          </div>
+        <div class="gh-text-sub-guide">在拼多多开团 → 点「邀请好友 → 复制口令」，贴在这里</div>
+
+        <!-- 第 1 步：只聚焦这一个输入框 -->
+        <div class="gh-form-field" style="margin-bottom:8px">
           <textarea
             class="gh-form-textarea"
             maxlength="500"
-            placeholder="先开团点「邀请好友」复制，例：H:/⇥xxxx⇤ 复制并打开拼多多...（勿贴普通商品页链接）"
+            placeholder="长按粘贴拼团口令"
             v-model.trim="textSubmitModal.share_text"
             @input="onTextShareInput"
             @paste="onTextSharePaste"
           ></textarea>
+          <div class="gh-paste-toolbar">
+            <div class="gh-label-actions">
+              <button type="button" class="gh-inline-guide-btn" @click="toggleTextGuide">
+                {{ textSubmitModal.showGuide ? '收起示例' : '不会复制？看示例' }}
+              </button>
+              <button
+                v-if="textSubmitModal.share_text"
+                type="button"
+                class="gh-inline-guide-btn"
+                @click="clearTextShareInput"
+              >
+                清空
+              </button>
+            </div>
+            <button type="button" class="gh-paste-quick-btn" @click="pasteClipboardIntoTextModal">
+              一键粘贴
+            </button>
+          </div>
         </div>
+
         <div class="gh-inline-warn-box" v-if="textSubmitModal.warningMsg && !textSubmitModal.errorMsg">
           <span>⚠️ {{ textSubmitModal.warningMsg }}</span>
           <button type="button" class="gh-inline-warn-btn" @click="openTextGuideInline">看示例</button>
         </div>
-        <div class="gh-smart-filled-tip" v-if="textSubmitModal.autoFilledTip">
-          {{ textSubmitModal.autoFilledTip }}
-        </div>
-        <div class="gh-form-field">
-          <label class="gh-form-label">商品名称 *</label>
-          <input
-            type="text"
-            maxlength="120"
-            class="gh-auth-input"
-            placeholder="例如：维达超韧抽纸24包"
-            v-model.trim="textSubmitModal.goods_name"
-          />
-        </div>
-        <div class="gh-form-row-2">
-          <div class="gh-form-field">
-            <label class="gh-form-label">拼团价（元）*</label>
-            <input
-              type="number"
-              step="0.01"
-              min="0.01"
-              max="50000"
-              class="gh-auth-input"
-              placeholder="如 19.9"
-              v-model="textSubmitModal.group_price"
-            />
+
+        <!-- 第 2 步 A：完整口令点确定后自动展示识别结果卡，无需用户手填 -->
+        <div
+          class="gh-parsed-preview-card"
+          v-if="textSubmitModal.step === 'confirm' && !textSubmitModal.editingFields"
+        >
+          <div class="gh-ppc-head">
+            <span class="gh-ppc-badge">✓ 已自动识别拼团信息</span>
+            <button type="button" class="gh-ppc-edit-btn" @click="toggleEditTextFields">修改</button>
           </div>
-          <div class="gh-form-field">
-            <label class="gh-form-label">还差几人 *</label>
-            <input
-              type="number"
-              min="1"
-              max="20"
-              class="gh-auth-input"
-              v-model="textSubmitModal.remain_people"
-            />
+          <div class="gh-ppc-title">{{ textSubmitModal.goods_name }}</div>
+          <div class="gh-ppc-meta">
+            <span class="gh-ppc-price">¥{{ textSubmitModal.group_price }}</span>
+            <span class="gh-remain-badge">还差 {{ textSubmitModal.remain_people }} 人</span>
+            <span class="gh-sub-meta" v-if="Number(textSubmitModal.total_people) >= 2">{{ textSubmitModal.total_people }}人团</span>
           </div>
         </div>
-        <div class="gh-form-field" style="margin-bottom:4px">
-          <label class="gh-form-label">几人团（选填）</label>
-          <input
-            type="number"
-            min="0"
-            max="50"
-            class="gh-auth-input"
-            placeholder="如 2 或 3"
-            v-model="textSubmitModal.total_people"
-          />
+
+        <!-- 可选加速条：仅当口令尚不带邀请链接时温和提示，默认收起，绝不阻塞主发布按钮 -->
+        <div class="gh-boost-card" v-if="canOfferBoostLink">
+          <button
+            v-if="!textSubmitModal.boostExpanded"
+            type="button"
+            class="gh-boost-trigger"
+            @click="toggleBoostLinkPanel"
+          >
+            <span class="gh-boost-trigger-main">
+              <span class="gh-boost-trigger-text">⚡ 附带拼团链接，凑齐更快</span>
+              <span class="gh-boost-opt-tag">选填</span>
+            </span>
+            <span class="gh-boost-trigger-arrow">去添加 ›</span>
+          </button>
+          <div v-else class="gh-boost-panel">
+            <div class="gh-boost-head">
+              <span>⚡ 附带拼团链接 <em class="gh-boost-opt-inline">（选填，不填也能发）</em></span>
+              <button type="button" class="gh-ppc-edit-btn" @click="toggleBoostLinkPanel">收起</button>
+            </div>
+            <div class="gh-boost-input-row">
+              <input
+                type="text"
+                maxlength="400"
+                class="gh-auth-input gh-boost-input"
+                placeholder="如 https://file-link.pinduoduo.com/xxxxx"
+                v-model.trim="textSubmitModal.extra_link"
+                @input="onExtraLinkInput"
+              />
+              <button type="button" class="gh-paste-quick-btn" @click="pasteClipboardIntoExtraLink">粘贴</button>
+            </div>
+            <div class="gh-boost-guide">拼多多点「邀请好友 → 复制链接」贴这里，拼友点一下直达参团，凑人更快</div>
+            <div
+              v-if="textSubmitModal.extraLinkHint"
+              class="gh-boost-status"
+              :class="textSubmitModal.extraLinkStatus === 'ok' ? 'is-ok' : 'is-warn'"
+            >
+              {{ textSubmitModal.extraLinkHint }}
+            </div>
+          </div>
         </div>
+
+        <!-- 第 2 步 B：仅在链接缺少商品名/价格，或用户主动点「修改」时才展开补充区 -->
+        <div
+          class="gh-supplement-box"
+          v-if="textSubmitModal.step === 'supplement' || textSubmitModal.editingFields"
+        >
+          <div class="gh-supplement-head">
+            <span class="gh-supplement-tip">
+              {{ textSubmitModal.supplementTip || '核对或修改拼团信息：' }}
+            </span>
+            <button
+              v-if="textSubmitModal.step === 'confirm' && textSubmitModal.editingFields"
+              type="button"
+              class="gh-ppc-edit-btn"
+              @click="toggleEditTextFields"
+            >
+              完成
+            </button>
+          </div>
+          <div class="gh-form-field">
+            <label class="gh-form-label">商品名称 *</label>
+            <input
+              type="text"
+              maxlength="120"
+              class="gh-auth-input"
+              placeholder="例如：维达超韧抽纸24包"
+              v-model.trim="textSubmitModal.goods_name"
+            />
+          </div>
+          <div class="gh-form-row-3">
+            <div class="gh-form-field" style="margin-bottom:0">
+              <label class="gh-form-label">拼团价(元) *</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                max="50000"
+                class="gh-auth-input"
+                placeholder="如 19.9"
+                v-model="textSubmitModal.group_price"
+              />
+            </div>
+            <div class="gh-form-field" style="margin-bottom:0">
+              <label class="gh-form-label">还差几人 *</label>
+              <input
+                type="number"
+                min="1"
+                max="20"
+                class="gh-auth-input"
+                v-model="textSubmitModal.remain_people"
+              />
+            </div>
+            <div class="gh-form-field" style="margin-bottom:0">
+              <label class="gh-form-label">几人团(选填)</label>
+              <input
+                type="number"
+                min="0"
+                max="50"
+                class="gh-auth-input"
+                placeholder="如 2"
+                v-model="textSubmitModal.total_people"
+              />
+            </div>
+          </div>
+        </div>
+
         <div class="gh-auth-err" v-if="textSubmitModal.errorMsg && !textSubmitModal.showGuide">{{ textSubmitModal.errorMsg }}</div>
 
-        <!-- 渐进式防错引导面板：默认收起不打扰熟手；触发解析/格式错误或点击「看示例」时自动展开 -->
+        <!-- 渐进式防错引导面板：默认收起不打扰；贴错或点「不会复制？看示例」时展开 -->
         <div
           class="gh-text-guide-panel"
           :class="{ 'is-error': Boolean(textSubmitModal.errorMsg) }"
@@ -1125,12 +1211,27 @@
           取消
         </button>
         <button
+          v-if="textSubmitModal.step === 'input'"
+          class="gh-btn-app-jump"
+          style="padding:10px;font-size:13.5px"
+          @click="confirmTextShareStep"
+        >
+          确定
+        </button>
+        <button
+          v-else
           class="gh-btn-app-jump"
           style="padding:10px;font-size:13.5px"
           :disabled="textSubmitModal.submitting"
           @click="submitTextGroupForm"
         >
           {{ textSubmitModal.submitting ? '提交中...' : '发布到大厅' }}
+        </button>
+      </div>
+
+      <div class="gh-text-search-foot" v-if="textSubmitModal.step === 'input' && !textSubmitModal.showGuide">
+        <button type="button" class="gh-inline-guide-btn" @click="goSearchBeforeSubmit">
+          还没搜过？先去搜现成团 ›
         </button>
       </div>
     </div>

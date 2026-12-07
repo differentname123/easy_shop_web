@@ -129,6 +129,13 @@ def is_local_record(item: Dict[str, Any]) -> bool:
     return item.get("is_local_user") is True and str(item.get("source") or "") in LOCAL_SOURCES
 
 
+def _has_share_token(item: Dict[str, Any]) -> bool:
+    return bool(
+        str(item.get("share_code") or "").strip()
+        or extract_token(normalize_share_text(item.get("share_text")))
+    )
+
+
 def skip_reason(item: Dict[str, Any], now: float, min_remaining: int = 120) -> str:
     """返回该记录不可发布的原因；可发布时返回空字符串。
 
@@ -139,7 +146,8 @@ def skip_reason(item: Dict[str, Any], now: float, min_remaining: int = 120) -> s
         return "bad_item"
     if not is_local_record(item):
         return "external"
-    if str(item.get("entry_type") or "") != "token":
+    has_token = _has_share_token(item)
+    if str(item.get("entry_type") or "") != "token" and not has_token:
         return "not_token"
     if str(item.get("parse_status") or "") != "parsed":
         return "not_parsed"
@@ -158,8 +166,7 @@ def skip_reason(item: Dict[str, Any], now: float, min_remaining: int = 120) -> s
         return "full"
     if _remaining_seconds(item, now) <= min_remaining:
         return "near_expire"
-    share_code = str(item.get("share_code") or "").strip()
-    if not share_code and not extract_token(normalize_share_text(item.get("share_text"))):
+    if not has_token:
         return "no_code"
     return ""
 
@@ -239,7 +246,7 @@ def pull_cloud_groups(
             stats["scanned"] += 1
             if is_local_record(raw):
                 stats["local_user"] += 1
-                if str(raw.get("entry_type") or "") == "token":
+                if str(raw.get("entry_type") or "") == "token" or _has_share_token(raw):
                     stats["local_token"] += 1
 
             reason = skip_reason(raw, now, min_remaining=min_remaining)

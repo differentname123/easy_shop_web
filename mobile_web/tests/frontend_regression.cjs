@@ -5693,6 +5693,262 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
   assert.equal(h.page.similarDealsBanner.value.isRp, true);
 });
 
+test('group_help text submit uses progressive 2-step paste flow (single box first, auto-confirm or supplement on missing fields)', async () => {
+  const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+
+  // 1. HTML / CSS 契约：渐进两步结构与移动端样式完整、无桌面断点
+  assert.ok(html.includes('confirmTextShareStep') && html.includes('toggleEditTextFields'));
+  assert.ok(html.includes('gh-parsed-preview-card') && html.includes('gh-supplement-box') && html.includes('gh-form-row-3'));
+  assert.ok(css.includes('.gh-parsed-preview-card') && css.includes('.gh-supplement-box') && css.includes('.gh-form-row-3'));
+  assert.equal(css.includes('@media (min-width:'), false);
+
+  const h = harness({ url: 'https://shop.test/group_help' });
+  h.load('group_help');
+  h.mounted[0]();
+  await flush();
+  await h.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+
+  // 2. 初始打开：仅停留在单框粘贴步，不显示表单杂项
+  h.page.openTextSubmitModal();
+  assert.equal(h.page.textSubmitModal.value.step, 'input');
+  assert.equal(h.page.textSubmitModal.value.editingFields, false);
+  assert.equal(h.page.textSubmitModal.value.supplementTip, '');
+
+  // 3. 新手在第一步直接贴错（普通商品链 / 纯商品名 / 外站链接）立刻拦截并展开示例，不弹无意义的补充框也不发无效请求
+  const reqBeforeBad = h.requests.length;
+  h.page.textSubmitModal.value.share_text = 'https://mobile.yangkeduo.com/goods.html?goods_id=888999';
+  assert.equal(h.page.confirmTextShareStep(), false);
+  assert.equal(h.page.textSubmitModal.value.step, 'input');
+  assert.equal(h.page.textSubmitModal.value.errorCode, 'product_link_not_group');
+  assert.equal(h.page.textSubmitModal.value.showGuide, true);
+
+  h.page.textSubmitModal.value.share_text = '维达抽纸24包';
+  assert.equal(h.page.confirmTextShareStep(), false);
+  assert.equal(h.page.textSubmitModal.value.step, 'input');
+  assert.equal(h.page.textSubmitModal.value.errorCode, 'missing_token_or_link');
+  assert.equal(h.page.textSubmitModal.value.showGuide, true);
+
+  h.page.textSubmitModal.value.share_text = 'https://item.jd.com/12345.html';
+  assert.equal(h.page.confirmTextShareStep(), false);
+  assert.equal(h.page.textSubmitModal.value.step, 'input');
+  assert.equal(h.page.textSubmitModal.value.errorCode, 'non_pdd_link');
+  assert.equal(h.page.textSubmitModal.value.showGuide, true);
+  assert.equal(h.requests.length, reqBeforeBad);
+
+  // 4. 贴入完整拼团口令点「确定」：识别齐全 -> 直接进入只读确认卡，也可点「修改」再收起
+  h.page.textSubmitModal.value.share_text = 'H:/⇥StepTok123⇤ 24.9元拼团购买洁柔可湿水面巾20包，仅剩2个名额，3人团';
+  assert.equal(h.page.confirmTextShareStep(), true);
+  assert.equal(h.page.textSubmitModal.value.step, 'confirm');
+  assert.equal(h.page.textSubmitModal.value.editingFields, false);
+  assert.equal(h.page.textSubmitModal.value.showGuide, false);
+  assert.equal(h.page.textSubmitModal.value.goods_name, '洁柔可湿水面巾20包');
+  assert.equal(h.page.textSubmitModal.value.group_price, '24.9');
+  assert.equal(h.page.textSubmitModal.value.remain_people, 2);
+
+  h.page.toggleEditTextFields();
+  assert.equal(h.page.textSubmitModal.value.editingFields, true);
+  h.page.toggleEditTextFields();
+  assert.equal(h.page.textSubmitModal.value.editingFields, false);
+
+  // 清空重来：彻底退回干净初始单框态
+  h.page.clearTextShareInput();
+  assert.equal(h.page.textSubmitModal.value.step, 'input');
+  assert.equal(h.page.textSubmitModal.value.editingFields, false);
+  assert.equal(h.page.textSubmitModal.value.goods_name, '');
+  assert.equal(h.page.textSubmitModal.value.group_price, '');
+
+  // 5. 贴入纯邀请短链（不含商品名/价格）点「确定」：平滑进入补充模式（零报错红字）-> 补齐后直接提交成功
+  h.page.textSubmitModal.value.share_text = 'https://file-link.pinduoduo.com/invite9988';
+  assert.equal(h.page.confirmTextShareStep(), true);
+  assert.equal(h.page.textSubmitModal.value.step, 'supplement');
+  assert.equal(h.page.textSubmitModal.value.editingFields, true);
+  assert.equal(h.page.textSubmitModal.value.errorMsg, '');
+  assert.equal(h.page.textSubmitModal.value.showGuide, false);
+  assert.ok(h.page.textSubmitModal.value.supplementTip.includes('顺手补填'));
+
+  h.page.textSubmitModal.value.goods_name = '清风抽纸24包';
+  h.page.textSubmitModal.value.group_price = '21.9';
+  const reqSubmit5 = h.requests.length;
+  const subP5 = h.page.submitTextGroupForm();
+  await flush();
+  await h.finish(reqSubmit5, {
+    status: 'success',
+    owner_token: 'own_step5',
+    data: {
+      group_order_id: '3495229659187654321',
+      entry_type: 'link',
+      parse_status: 'parsed',
+      group_status: 'active',
+      goods_name: '清风抽纸24包',
+      group_price: 21.9,
+      remain_people: 1,
+      remaining_seconds: 86400,
+    },
+  });
+  await subP5;
+  assert.equal(h.page.textSubmitModal.value.visible, false);
+  assert.equal(h.page.selectedGroup.value.group_order_id, '3495229659187654321');
+  h.page.closeDetail();
+
+  // 6. 一键粘贴：自动解析并推进对应步骤（完整口令 -> confirm，纯短链 -> supplement）
+  let clipVal = 'H:/⇥ClipTok77⇤ 18.8元拼团购买心相印卷纸27卷，仅剩1个名额';
+  h.context.navigator.clipboard = { readText: async () => clipVal };
+  h.page.openTextSubmitModal();
+  await h.page.pasteClipboardIntoTextModal();
+  assert.equal(h.page.textSubmitModal.value.step, 'confirm');
+  assert.equal(h.page.textSubmitModal.value.goods_name, '心相印卷纸27卷');
+  assert.ok(h.page.toastMsg.value.includes('自动识别'));
+
+  clipVal = 'https://file-link.pinduoduo.com/clipBare123';
+  h.page.openTextSubmitModal();
+  await h.page.pasteClipboardIntoTextModal();
+  assert.equal(h.page.textSubmitModal.value.step, 'supplement');
+  assert.equal(h.page.textSubmitModal.value.editingFields, true);
+  assert.ok(h.page.toastMsg.value.includes('补充'));
+});
+
+test('group_help token-first confirm card offers collapsed optional link boost without blocking publish', async () => {
+  const groupHelpHtml = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const groupHelpJs = fs.readFileSync(path.join(root, 'static', 'js', 'group_help.js'), 'utf8');
+  const groupHelpCss = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+
+  assert.ok(groupHelpHtml.includes('gh-boost-card'));
+  assert.ok(groupHelpHtml.includes('gh-boost-trigger'));
+  assert.ok(groupHelpHtml.includes('gh-boost-panel'));
+  assert.ok(groupHelpHtml.includes('canOfferBoostLink'));
+  assert.ok(groupHelpCss.includes('.gh-boost-trigger') && groupHelpCss.includes('.gh-boost-panel'));
+  assert.equal(groupHelpCss.includes('@media (min-width:'), false);
+  const forbidden = /返利|返现|打钱|提现红包|购物补贴|折合到手|自动存入钱包|随时提现|采集|本地源|本站团友|真人|下架权限|佣金|推手/;
+  assert.equal(forbidden.test(groupHelpHtml), false);
+  assert.equal(forbidden.test(groupHelpJs), false);
+
+  const h = harness({ url: 'https://shop.test/group_help' });
+  h.load('group_help');
+  h.mounted[0]();
+  await flush();
+  await h.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+
+  // 1. 纯口令进入 confirm：默认展示选填加速条且处于收起态，不触碰时按原口令提交
+  const tokShare = 'H:/⇥BoostTok01⇤ 19.9元拼团购买维达超韧抽纸24包，仅剩1个名额';
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = tokShare;
+  assert.equal(h.page.confirmTextShareStep(), true);
+  assert.equal(h.page.textSubmitModal.value.step, 'confirm');
+  assert.equal(h.page.canOfferBoostLink.value, true);
+  assert.equal(h.page.textSubmitModal.value.boostExpanded, false);
+
+  const reqPlain = h.requests.length;
+  const pPlain = h.page.submitTextGroupForm();
+  await flush();
+  assert.equal(JSON.parse(h.requests[reqPlain].options.body).share_text, tokShare);
+  await h.finish(reqPlain, {
+    status: 'success',
+    owner_token: 'own_b1',
+    data: { group_order_id: 'tok_BoostTok01', entry_type: 'token', parse_status: 'parsed', group_status: 'active', goods_name: '维达超韧抽纸24包', group_price: 19.9, remain_people: 1, remaining_seconds: 86400 },
+  });
+  await pPlain;
+  h.page.closeDetail();
+
+  // 2. 展开附带链接面板并贴入混合文案短链 -> 提取干净短链合并提交
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = tokShare;
+  assert.equal(h.page.confirmTextShareStep(), true);
+  h.page.toggleBoostLinkPanel();
+  assert.equal(h.page.textSubmitModal.value.boostExpanded, true);
+  h.page.textSubmitModal.value.extra_link = '快来拼 https://file-link.pinduoduo.com/boost9988，差1人！';
+  h.page.onExtraLinkInput();
+  assert.equal(h.page.textSubmitModal.value.extraLinkStatus, 'ok');
+  assert.ok(h.page.textSubmitModal.value.extraLinkHint.includes('一键参团'));
+
+  const reqBoost = h.requests.length;
+  const pBoost = h.page.submitTextGroupForm();
+  await flush();
+  assert.equal(
+    JSON.parse(h.requests[reqBoost].options.body).share_text,
+    `${tokShare}\nhttps://file-link.pinduoduo.com/boost9988`,
+  );
+  await h.finish(reqBoost, {
+    status: 'success',
+    owner_token: 'own_b2',
+    data: { group_order_id: '3521243867391989988', entry_type: 'link', share_code: 'BoostTok01', h5_join_url: 'https://mobile.yangkeduo.com/group7.html?group_order_id=3521243867391989988', parse_status: 'parsed', group_status: 'active', goods_name: '维达超韧抽纸24包', group_price: 19.9, remain_people: 1, remaining_seconds: 86400 },
+  });
+  await pBoost;
+  h.page.closeDetail();
+
+  // 3. 超长带追踪参数的 group_order_id 长链自动精简，避免突破 500 字符上限
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = tokShare;
+  h.page.confirmTextShareStep();
+  const junkTail = '&extra=' + 'x'.repeat(280);
+  h.page.textSubmitModal.value.extra_link = `https://mobile.yangkeduo.com/group7.html?group_order_id=3521243867391987777&refer_share_channel=wx${junkTail}`;
+  h.page.onExtraLinkInput();
+  assert.equal(h.page.textSubmitModal.value.extraLinkStatus, 'ok');
+  const reqCompact = h.requests.length;
+  const pCompact = h.page.submitTextGroupForm();
+  await flush();
+  const compactPayload = JSON.parse(h.requests[reqCompact].options.body).share_text;
+  assert.ok(compactPayload.length <= 500);
+  assert.ok(compactPayload.includes('group_order_id=3521243867391987777'));
+  assert.ok(compactPayload.includes('refer_share_channel=wx'));
+  assert.equal(compactPayload.includes('xxxxxx'), false);
+  await h.finish(reqCompact, {
+    status: 'success',
+    owner_token: 'own_b3',
+    data: { group_order_id: '3521243867391987777', entry_type: 'link', share_code: 'BoostTok01', parse_status: 'parsed', group_status: 'active', goods_name: '维达超韧抽纸24包', group_price: 19.9, remain_people: 1, remaining_seconds: 86400 },
+  });
+  await pCompact;
+  h.page.closeDetail();
+
+  // 4. 选填区贴了普通商品链接或外站无效链接 -> 仅温和提示不影响发布，提交时自动忽略无效链接
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = tokShare;
+  h.page.confirmTextShareStep();
+  h.page.textSubmitModal.value.extra_link = 'https://mobile.yangkeduo.com/goods.html?goods_id=123456';
+  h.page.onExtraLinkInput();
+  assert.equal(h.page.textSubmitModal.value.extraLinkStatus, 'product_link');
+  assert.ok(h.page.textSubmitModal.value.extraLinkHint.includes('不影响发团'));
+
+  h.page.textSubmitModal.value.extra_link = 'https://item.jd.com/123456.html';
+  h.page.onExtraLinkInput();
+  assert.equal(h.page.textSubmitModal.value.extraLinkStatus, 'invalid');
+
+  const reqBadExtra = h.requests.length;
+  const pBadExtra = h.page.submitTextGroupForm();
+  await flush();
+  assert.equal(JSON.parse(h.requests[reqBadExtra].options.body).share_text, tokShare);
+  await h.finish(reqBadExtra, {
+    status: 'success',
+    owner_token: 'own_b4',
+    data: { group_order_id: 'tok_BoostTok01', entry_type: 'token', parse_status: 'parsed', group_status: 'active', goods_name: '维达超韧抽纸24包', group_price: 19.9, remain_people: 1, remaining_seconds: 86400 },
+  });
+  await pBadExtra;
+  h.page.closeDetail();
+
+  // 5. 剪贴板一键粘贴到可选链接框
+  h.context.navigator.clipboard = { readText: async () => 'https://file-link.pinduoduo.com/clipBoost55' };
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = tokShare;
+  h.page.confirmTextShareStep();
+  h.page.toggleBoostLinkPanel();
+  await h.page.pasteClipboardIntoExtraLink();
+  assert.equal(h.page.textSubmitModal.value.extraLinkStatus, 'ok');
+  assert.ok(h.page.toastMsg.value.includes('已附带拼团链接'));
+
+  // 6. 原文已同时含口令与邀请链接 -> 不再重复显示可选加速条；纯邀请链接仍兼容进入 supplement
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = `${tokShare} https://file-link.pinduoduo.com/alreadyHas1`;
+  h.page.confirmTextShareStep();
+  assert.equal(h.page.textSubmitModal.value.step, 'confirm');
+  assert.equal(h.page.canOfferBoostLink.value, false);
+
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = 'https://file-link.pinduoduo.com/bareCompat1';
+  h.page.confirmTextShareStep();
+  assert.equal(h.page.textSubmitModal.value.step, 'supplement');
+  assert.equal(h.page.canOfferBoostLink.value, false);
+});
+
 
 
 
