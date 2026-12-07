@@ -642,6 +642,7 @@
       const joinedGroupIds = ref({});
       const selectedGroup = ref(null);
       const copiedGroupId = ref('');
+      const showRawToken = ref(false);
       const fullPosterUrl = ref('');
       const toastMsg = browser.toastMessage;
       const fileInputRef = ref(null);
@@ -704,6 +705,9 @@
         };
       };
 
+      // 隐藏传海报发团入口（保留全部识图/上传/校验功能，改为 true 即可一键恢复）
+      const POSTER_UPLOAD_ENABLED = false;
+      const posterUploadEnabled = ref(POSTER_UPLOAD_ENABLED);
       // 发团方式选择抽屉 & 玩法说明 / 失败原因引导弹窗
       const publishChoiceVisible = ref(false);
       const helpModal = ref({
@@ -891,6 +895,7 @@
         if (selectedGroup.value) {
           selectedGroup.value = null;
           copiedGroupId.value = '';
+          showRawToken.value = false;
           syncGroupPageTitle(null);
         }
       };
@@ -1428,16 +1433,22 @@
         }
         if (!selectedGroup.value || selectedGroup.value.group_order_id !== item.group_order_id) {
           copiedGroupId.value = '';
+          showRawToken.value = false;
         }
         selectedGroup.value = { ...item };
         syncGroupPageTitle(selectedGroup.value);
         recDeals.matchForGroup(selectedGroup.value);
       };
 
+      const toggleRawToken = () => {
+        showRawToken.value = !showRawToken.value;
+      };
+
       const closeDetail = () => {
         if (!selectedGroup.value) return;
         selectedGroup.value = null;
         copiedGroupId.value = '';
+        showRawToken.value = false;
         syncGroupPageTitle(null);
         popModalHistorySilently();
       };
@@ -1749,6 +1760,14 @@
         focusHallSearch();
       };
 
+      const openPublishEntry = () => {
+        if (posterUploadEnabled.value) {
+          openPublishChoiceModal();
+        } else {
+          openTextSubmitModal();
+        }
+      };
+
       const openPublishChoiceModal = () => {
         publishChoiceVisible.value = true;
       };
@@ -1895,12 +1914,21 @@
           f.editingFields = true;
           f.supplementTip =
             !hasName && !hasPrice
-              ? '链接里不含商品名和价格，顺手补填一下就能发布：'
+              ? '链接不含商品名和价格，补填即可发布：'
               : !hasName
-                ? '已识别价格，补填商品名称就能发布：'
-                : '已识别商品名称，补填拼团价就能发布：';
+                ? '已识别价格，补填商品名称即可发布：'
+                : '已识别商品名，补填拼团价即可发布：';
         }
         return true;
+      };
+
+      const backToTextShareInput = () => {
+        const f = textSubmitModal.value;
+        if (f.submitting) return;
+        f.step = 'input';
+        f.editingFields = false;
+        f.errorMsg = '';
+        f.errorCode = '';
       };
 
       const toggleEditTextFields = () => {
@@ -1995,6 +2023,8 @@
             f.errorCode = String((json && json.error_code) || 'invalid_group_text');
             f.errorMsg = (json && (json.error_msg || json.detail)) || '发布失败，请检查口令或链接内容';
             if (shouldAutoExpandTextGuide(f.errorCode, f.errorMsg)) {
+              f.step = 'input';
+              f.editingFields = false;
               f.showGuide = true;
             }
           }
@@ -2193,7 +2223,26 @@
         }
         recordClick(item.group_order_id);
         copiedGroupId.value = String(item.group_order_id || '');
-        return copyShareText(tokenText, '口令已复制，打开拼多多 App 即可自动参团');
+        const revealIfCopyFailed = () => {
+          if (String(toastMsg.value || '').includes('复制失败')) {
+            showRawToken.value = true;
+          }
+        };
+        const res = copyShareText(tokenText, '口令已复制，打开拼多多 App 即可自动参团');
+        if (res && typeof res.then === 'function') {
+          return res.then(
+            val => {
+              revealIfCopyFailed();
+              return val;
+            },
+            err => {
+              showRawToken.value = true;
+              throw err;
+            }
+          );
+        }
+        revealIfCopyFailed();
+        return res;
       };
 
       const openPddHomeApp = item => {
@@ -2789,6 +2838,8 @@
         myGroups,
         selectedGroup,
         copiedGroupId,
+        showRawToken,
+        toggleRawToken,
         fullPosterUrl,
         toastMsg,
         fileInputRef,
@@ -2864,6 +2915,8 @@
         openTextGuideFromPublish,
         switchHelpModalToText,
         goSearchBeforeSubmit,
+        posterUploadEnabled,
+        openPublishEntry,
         publishChoiceVisible,
         openPublishChoiceModal,
         closePublishChoiceModal,
@@ -2874,6 +2927,7 @@
         onTextShareInput,
         onTextSharePaste,
         confirmTextShareStep,
+        backToTextShareInput,
         toggleEditTextFields,
         canOfferBoostLink,
         toggleBoostLinkPanel,

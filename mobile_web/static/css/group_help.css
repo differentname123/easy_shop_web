@@ -668,6 +668,17 @@ body {
   color: var(--gh-text-muted);
   text-align: center;
   line-height: 1.4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gh-raw-token-toggle {
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .gh-h5-fallback-row {
@@ -719,13 +730,16 @@ body {
   color: var(--gh-text-muted);
 }
 
-.gh-calibrate-link {
-  border: none;
-  background: transparent;
-  color: var(--gh-primary);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
+.gh-owner-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.gh-owner-takedown-btn {
+  padding: 7px 14px;
+  flex-shrink: 0;
 }
 
 .gh-feedback-grid {
@@ -872,18 +886,17 @@ body {
   line-height: 1.45;
 }
 
-/* 核心互助高亮引导卡（视觉突出「先搜别人的团，直接拼不用等」） */
+/* 顶部极简互助提示条：单行高密度，把首屏空间留给真实拼团卡片 */
 .gh-search-first-banner {
-  margin: 10px 12px 2px;
-  padding: 12px 12px;
-  background: linear-gradient(135deg, #fff5d6 0%, #ffe7ba 100%);
-  border: 1.5px solid #ff9c38;
-  border-radius: 12px;
-  box-shadow: 0 3px 10px rgba(255, 122, 0, 0.14);
+  margin: 8px 12px 2px;
+  padding: 8px 11px;
+  background: linear-gradient(90deg, #fff7e6 0%, #fff1d6 100%);
+  border: 1px solid #ffd591;
+  border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   cursor: pointer;
 }
 
@@ -891,56 +904,38 @@ body {
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.gh-sfb-title-row {
-  display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 6px;
 }
 
 .gh-sfb-badge {
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
-  border-radius: 5px;
+  padding: 2px 6px;
+  border-radius: 4px;
   background: var(--gh-primary);
   color: #fff;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 800;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .gh-sfb-title {
-  font-size: 14.5px;
-  font-weight: 800;
-  color: #6b2600;
-  line-height: 1.3;
-}
-
-.gh-sfb-sub {
   font-size: 12.5px;
-  font-weight: 600;
-  color: #8c3d00;
-  line-height: 1.4;
+  font-weight: 700;
+  color: #7a3200;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .gh-sfb-cta {
-  border: none;
-  border-radius: 99px;
-  padding: 8px 13px;
-  background: linear-gradient(90deg, #ff5722 0%, #e02e24 100%);
-  color: #fff;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 800;
+  color: var(--gh-primary);
   white-space: nowrap;
   flex-shrink: 0;
-  cursor: pointer;
-  box-shadow: 0 2px 8px rgba(224, 46, 36, 0.25);
 }
 
 /* 弹窗内正误海报可视化对比卡片 */
@@ -1626,17 +1621,6 @@ body {
   font-weight: 700;
   color: #8c3d00;
   line-height: 1.4;
-}
-
-.gh-form-row-3 {
-  display: grid;
-  grid-template-columns: 1.12fr 0.9fr 0.98fr;
-  gap: 7px;
-}
-
-.gh-text-search-foot {
-  margin-top: 9px;
-  text-align: center;
 }
 
 .gh-inline-guide-btn {
@@ -2348,12 +2332,11 @@ body {
   }
 
   .gh-sfb-title {
-    font-size: 13.5px;
+    font-size: 12px;
   }
 
   .gh-sfb-cta {
-    padding: 7px 11px;
-    font-size: 12.5px;
+    font-size: 11.5px;
   }
 
   .gh-eco-dialog {

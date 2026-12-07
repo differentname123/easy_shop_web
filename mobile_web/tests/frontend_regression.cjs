@@ -4442,26 +4442,35 @@ test('group_help simplified buyer UX focuses detail on copying token and opening
   assert.equal(groupHelpCss.includes('.gh-help-icon-btn'), false, 'removes cryptic ? icon button style');
   assert.ok(groupHelpHtml.includes('+ 发团凑人'));
   assert.ok(groupHelpHtml.includes('怎么用'));
+  assert.ok(groupHelpHtml.includes('openPublishEntry'));
   assert.ok(groupHelpHtml.includes('publishChoiceVisible'));
+  assert.ok(groupHelpHtml.includes('posterUploadEnabled'));
   assert.ok(groupHelpHtml.includes('贴口令 / 链接发团'));
   assert.ok(groupHelpHtml.includes('传分享海报图发团'));
   assert.ok(groupHelpHtml.includes('多人团怎么用？'));
   assert.ok(groupHelpHtml.includes('gh-search-first-banner'));
-  assert.ok(groupHelpHtml.includes('先搜更快'));
-  assert.ok(groupHelpHtml.includes('先搜别人的团，直接拼不用等！'));
+  assert.ok(groupHelpHtml.includes('互助更快'));
+  assert.ok(groupHelpHtml.includes('先拼别人现成团，你帮我我也帮你'));
   assert.ok(groupHelpHtml.includes('去搜同款'));
   assert.ok(groupHelpHtml.includes('focusHallSearch'));
   assert.ok(groupHelpHtml.includes('gh-token-box'));
   assert.ok(groupHelpHtml.includes('复制口令，打开拼多多'));
   assert.ok(groupHelpHtml.includes('复制拼团口令'));
-  assert.ok(groupHelpHtml.includes('先搜商品看看有没有现成团，拼别人更快'));
-  assert.ok(groupHelpHtml.includes('goSearchBeforeSubmit'));
+  assert.ok(groupHelpHtml.includes('复制链接喊人凑团'));
+  assert.ok(groupHelpHtml.includes('查看口令'));
+  assert.ok(groupHelpHtml.includes('搜商品，先拼别人现成团'));
+  assert.equal(groupHelpHtml.includes('实际还差2人?'), false);
+  assert.equal(groupHelpHtml.includes('gh-text-search-foot'), false);
+  assert.equal(groupHelpHtml.includes('goods.html'), false);
   assert.ok(groupHelpCss.includes('.gh-help-text-btn'));
   assert.ok(groupHelpCss.includes('.gh-publish-option'));
   assert.ok(groupHelpCss.includes('.gh-guide-steps'));
   assert.ok(groupHelpCss.includes('.gh-search-first-banner'));
   assert.ok(groupHelpCss.includes('.gh-submit-search-hint'));
   assert.ok(groupHelpCss.includes('.gh-submit-search-cta'));
+  assert.ok(groupHelpCss.includes('.gh-owner-bar'));
+  assert.equal(groupHelpCss.includes('.gh-calibrate-link'), false);
+  assert.equal(groupHelpCss.includes('.gh-text-search-foot'), false);
 
   // 2. 运行态：微信内复制口令更新 copiedGroupId，切换或关闭详情自动复位
   const tokenItemA = {
@@ -4496,6 +4505,9 @@ test('group_help simplified buyer UX focuses detail on copying token and opening
 
   hWx.page.openDetail(tokenItemA);
   assert.equal(hWx.page.copiedGroupId.value, '');
+  assert.equal(hWx.page.showRawToken.value, false, 'raw token box collapsed by default');
+  hWx.page.toggleRawToken();
+  assert.equal(hWx.page.showRawToken.value, true);
   await hWx.page.copyGroupToken(tokenItemA);
   assert.equal(hWx.copied.at(-1), tokenItemA.share_text);
   assert.equal(hWx.page.copiedGroupId.value, 'tok_SimpleA11');
@@ -4503,10 +4515,16 @@ test('group_help simplified buyer UX focuses detail on copying token and opening
 
   hWx.page.openDetail(tokenItemB);
   assert.equal(hWx.page.copiedGroupId.value, '', 'switching detail resets copiedGroupId');
+  assert.equal(hWx.page.showRawToken.value, false, 'switching detail resets showRawToken');
+  // 复制失败时自动展开原始口令框，避免用户手足无措
+  hWx.context.navigator.clipboard = { writeText: async () => { throw new Error('denied'); } };
+  hWx.context.document.execCommand = () => false;
   await hWx.page.copyGroupToken(tokenItemB);
+  assert.equal(hWx.page.showRawToken.value, true, 'reveals raw token box on copy failure');
   assert.equal(hWx.page.copiedGroupId.value, 'tok_SimpleB22');
   hWx.page.closeDetail();
   assert.equal(hWx.page.copiedGroupId.value, '', 'closing detail resets copiedGroupId');
+  assert.equal(hWx.page.showRawToken.value, false, 'closing detail resets showRawToken');
 
   // 3. 手机系统浏览器：openPddHomeApp 复制口令、记录返回恢复快照并在剪贴板完成后拉起拼多多 App
   const hMob = harness({ url: 'https://shop.test/group_help' });
@@ -4551,12 +4569,23 @@ test('group_help simplified buyer UX focuses detail on copying token and opening
   focusTimer.callback();
   assert.equal(focusedSearch, true);
 
-  // 5. 「+ 发团凑人」选择抽屉：打开/返回键关闭/贴口令/传海报直达/看示例/跳去搜索
+  // 5. 海报发团开关默认隐藏：点「+ 发团凑人」(openPublishEntry) 直达口令框；翻开开关即可一键恢复选择抽屉
   const hPub = harness({ url: 'https://shop.test/group_help' });
   hPub.load('group_help');
   hPub.mounted[0]();
   await flush();
   await hPub.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+
+  assert.equal(hPub.page.posterUploadEnabled.value, false);
+  hPub.page.openPublishEntry();
+  assert.equal(hPub.page.publishChoiceVisible.value, false);
+  assert.equal(hPub.page.textSubmitModal.value.visible, true);
+  hPub.page.closeTextSubmitModal();
+
+  hPub.page.posterUploadEnabled.value = true;
+  hPub.page.openPublishEntry();
+  assert.equal(hPub.page.publishChoiceVisible.value, true);
+  hPub.page.closePublishChoiceModal();
 
   let pickedFileClicks = 0;
   hPub.page.fileInputRef.value = { value: 'dummy', click: () => { pickedFileClicks += 1; } };
@@ -5770,11 +5799,13 @@ test('group_help text submit uses progressive 2-step paste flow (single box firs
   const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
 
   // 1. HTML / CSS / JS 契约：渐进两步结构与移动端样式完整、无桌面断点、无无效剪贴板读取按钮
-  assert.ok(html.includes('confirmTextShareStep') && html.includes('toggleEditTextFields'));
-  assert.ok(html.includes('gh-parsed-preview-card') && html.includes('gh-supplement-box') && html.includes('gh-form-row-3'));
+  assert.ok(html.includes('confirmTextShareStep') && html.includes('backToTextShareInput') && html.includes('toggleEditTextFields'));
+  assert.ok(html.includes('gh-parsed-preview-card') && html.includes('gh-supplement-box') && html.includes('gh-form-row-2'));
+  assert.equal(html.includes('gh-form-row-3'), false);
   assert.equal(html.includes('一键粘贴'), false);
   assert.equal(html.includes('pasteClipboardInto'), false);
-  assert.ok(css.includes('.gh-parsed-preview-card') && css.includes('.gh-supplement-box') && css.includes('.gh-form-row-3'));
+  assert.ok(css.includes('.gh-parsed-preview-card') && css.includes('.gh-supplement-box') && css.includes('.gh-form-row-2'));
+  assert.equal(css.includes('.gh-form-row-3'), false);
   assert.equal(css.includes('.gh-paste-quick-btn'), false);
   assert.equal(css.includes('@media (min-width:'), false);
   assert.equal(fs.readFileSync(path.join(root, 'static', 'js', 'group_help.js'), 'utf8').includes('clipboard.readText'), false);
@@ -5834,14 +5865,21 @@ test('group_help text submit uses progressive 2-step paste flow (single box firs
   assert.equal(h.page.textSubmitModal.value.goods_name, '');
   assert.equal(h.page.textSubmitModal.value.group_price, '');
 
-  // 5. 贴入纯邀请短链（不含商品名/价格）点「确定」：平滑进入补充模式（零报错红字）-> 补齐后直接提交成功
+  // 5. 贴入纯邀请短链（不含商品名/价格）点「确定」：平滑进入补充模式（零报错红字）-> 支持「重贴口令」返回 -> 补齐后直接提交成功
   h.page.textSubmitModal.value.share_text = 'https://file-link.pinduoduo.com/invite9988';
   assert.equal(h.page.confirmTextShareStep(), true);
   assert.equal(h.page.textSubmitModal.value.step, 'supplement');
   assert.equal(h.page.textSubmitModal.value.editingFields, true);
   assert.equal(h.page.textSubmitModal.value.errorMsg, '');
   assert.equal(h.page.textSubmitModal.value.showGuide, false);
-  assert.ok(h.page.textSubmitModal.value.supplementTip.includes('顺手补填'));
+  assert.ok(h.page.textSubmitModal.value.supplementTip.includes('补填'));
+
+  h.page.backToTextShareInput();
+  assert.equal(h.page.textSubmitModal.value.step, 'input');
+  assert.equal(h.page.textSubmitModal.value.editingFields, false);
+  assert.equal(h.page.textSubmitModal.value.share_text, 'https://file-link.pinduoduo.com/invite9988');
+  assert.equal(h.page.confirmTextShareStep(), true);
+  assert.equal(h.page.textSubmitModal.value.step, 'supplement');
 
   h.page.textSubmitModal.value.goods_name = '清风抽纸24包';
   h.page.textSubmitModal.value.group_price = '21.9';
@@ -5880,6 +5918,19 @@ test('group_help text submit uses progressive 2-step paste flow (single box firs
   assert.equal(h.page.textSubmitModal.value.group_price, '18.8');
   assert.equal(h.page.confirmTextShareStep(), true);
   assert.equal(h.page.textSubmitModal.value.step, 'confirm');
+
+  // 7. 从 confirm 提交时若后端判定口令/链接无效，自动退回单框输入态并展开示例引导
+  const reqErrConfirm = h.requests.length;
+  const errConfirmP = h.page.submitTextGroupForm();
+  await flush();
+  await h.finish(
+    reqErrConfirm,
+    { status: 'error', error_code: 'product_link_not_group', error_msg: '请贴开团后的邀请口令' },
+    { status: 400 }
+  );
+  await errConfirmP;
+  assert.equal(h.page.textSubmitModal.value.step, 'input');
+  assert.equal(h.page.textSubmitModal.value.showGuide, true);
 });
 
 test('group_help token-first confirm card offers collapsed optional link boost without blocking publish', async () => {
