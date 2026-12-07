@@ -195,7 +195,7 @@
     const similarList = ref([]);
     const similarGroupId = ref('');
     const similarQuery = ref('');
-    const similarSource = ref(''); // 'local' | 'pdd_exact_rp' | 'pdd_top_rp' | ''
+    const similarSource = ref(''); // 'local' | 'pdd_exact' | 'pdd_exact_rp' | 'pdd_top' | 'pdd_top_rp' | ''
     const similarBanner = computed(() => {
       if (similarSource.value === 'pdd_exact_rp') {
         return {
@@ -214,6 +214,12 @@
           subHighlight: '实际付款比标价更便宜',
           isRp: true,
         };
+      }
+      if (similarSource.value === 'pdd_exact') {
+        return { badge: '同款不用拼', title: '拼多多有同款，不用拼团', sub: '点开直接领券单买，不用等凑人', subHighlight: '', isRp: false };
+      }
+      if (similarSource.value === 'pdd_top') {
+        return { badge: '单买推荐', title: '拼多多相关单买，不用拼团', sub: '点开直接领券单买，不用等凑人', subHighlight: '', isRp: false };
       }
       return { badge: '同款不用拼', title: '站内有同款商品，不用拼团', sub: '以下为同款单买优惠，点开直接领券买，不用等凑人', subHighlight: '', isRp: false };
     });
@@ -420,11 +426,12 @@
     const pickFastestSuperRp = (probeList, gen) =>
       new Promise(resolve => {
         if (!probeList.length) {
-          resolve({ item: null, isSuperRp: false, cacheable: true });
+          resolve(null);
           return;
         }
         let settled = false;
         let remaining = probeList.length;
+        const normalResults = new Array(probeList.length).fill(null);
         let sawReachableNonRp = false;
 
         const finish = result => {
@@ -433,7 +440,7 @@
           resolve(result);
         };
 
-        probeList.forEach(candItem => {
+        probeList.forEach((candItem, idx) => {
           probePddConvert(candItem).then(probeStatus => {
             if (settled) return;
             if (gen !== similarGeneration) {
@@ -444,12 +451,15 @@
               finish({ item: candItem, isSuperRp: true, cacheable: true });
               return;
             }
-            if (probeStatus === 'normal' || probeStatus === 'rejected') {
+            if (probeStatus === 'normal') {
+              normalResults[idx] = candItem;
+              sawReachableNonRp = true;
+            } else if (probeStatus === 'rejected') {
               sawReachableNonRp = true;
             }
             remaining -= 1;
             if (remaining <= 0) {
-              finish({ item: null, isSuperRp: false, cacheable: sawReachableNonRp });
+              finish({ item: normalResults.find(Boolean) || probeList[0], isSuperRp: false, cacheable: sawReachableNonRp });
             }
           });
         });
@@ -551,20 +561,22 @@
           ...pddItems.filter(it => !exactSet.has(it)),
         ].slice(0, MAX_PDD_RP_PROBES);
         const raceRes = await pickFastestSuperRp(probeList, gen);
-        if (gen !== similarGeneration || !raceRes) return;
-        if (raceRes.item && raceRes.isSuperRp) {
-          const isExact = exactSet.has(raceRes.item);
-          const src = isExact ? 'pdd_exact_rp' : 'pdd_top_rp';
-          const displayItem = { ...raceRes.item, has_super_rp: true };
-          setSimilarCache(cacheKey, { query: pddQuery, items: [displayItem], source: src });
-          similarList.value = [displayItem];
-          similarQuery.value = pddQuery;
-          similarSource.value = src;
-          return;
-        }
+        if (gen !== similarGeneration || !raceRes || !raceRes.item) return;
+        const isExact = exactSet.has(raceRes.item);
+        const src = isExact
+          ? raceRes.isSuperRp
+            ? 'pdd_exact_rp'
+            : 'pdd_exact'
+          : raceRes.isSuperRp
+            ? 'pdd_top_rp'
+            : 'pdd_top';
+        const displayItem = raceRes.isSuperRp ? { ...raceRes.item, has_super_rp: true } : raceRes.item;
         if (raceRes.cacheable) {
-          setSimilarCache(cacheKey, { query: '', items: [], source: '' });
+          setSimilarCache(cacheKey, { query: pddQuery, items: [displayItem], source: src });
         }
+        similarList.value = [displayItem];
+        similarQuery.value = pddQuery;
+        similarSource.value = src;
         return;
       }
       if (pddOk) {
@@ -1919,45 +1931,6 @@
         f.extraLinkHint = res.hint;
       };
 
-      const pasteClipboardIntoExtraLink = async () => {
-        try {
-          if (global.navigator && global.navigator.clipboard && typeof global.navigator.clipboard.readText === 'function') {
-            const clip = await global.navigator.clipboard.readText();
-            if (clip && clip.trim()) {
-              textSubmitModal.value.extra_link = clip.trim();
-              onExtraLinkInput();
-              if (textSubmitModal.value.extraLinkStatus === 'ok') {
-                showToast('已附带拼团链接，点发布即可！');
-              } else {
-                showToast('未识别到拼团链接，仍可直接发布口令');
-              }
-              return;
-            }
-          }
-        } catch (_) {}
-        showToast('请直接在输入框中长按粘贴拼团链接');
-      };
-
-      const pasteClipboardIntoTextModal = async () => {
-        try {
-          if (global.navigator && global.navigator.clipboard && typeof global.navigator.clipboard.readText === 'function') {
-            const clip = await global.navigator.clipboard.readText();
-            if (clip && clip.trim()) {
-              textSubmitModal.value.share_text = clip.trim();
-              if (confirmTextShareStep()) {
-                showToast(
-                  textSubmitModal.value.step === 'confirm'
-                    ? '已粘贴并自动识别！'
-                    : '已粘贴链接，请补充商品信息'
-                );
-              }
-              return;
-            }
-          }
-        } catch (_) {}
-        showToast('请直接在输入框中长按粘贴口令文本');
-      };
-
       const submitTextGroupForm = async () => {
         const f = textSubmitModal.value;
         if (f.submitting) return;
@@ -2905,8 +2878,6 @@
         canOfferBoostLink,
         toggleBoostLinkPanel,
         onExtraLinkInput,
-        pasteClipboardIntoExtraLink,
-        pasteClipboardIntoTextModal,
         submitTextGroupForm,
         copyShareText,
         copyGroupToken,

@@ -5135,12 +5135,12 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
     js.includes('隐藏红包') &&
       js.includes('同款不用拼') &&
       js.includes('站内有同款商品，不用拼团') &&
+      js.includes('拼多多有同款，不用拼团') &&
       js.includes('拼多多同款，不用拼团') &&
       js.includes('拼多多单买，不用拼团') &&
-      js.includes('实际付款比标价更便宜'),
+      js.includes('实际付款比标价更便宜') &&
+      js.includes('拼多多相关单买，不用拼团'),
   );
-  assert.equal(js.includes('拼多多有同款，不用拼团'), false);
-  assert.equal(js.includes('拼多多相关单买，不用拼团'), false);
   assert.ok(
     css.includes('.gh-similar-box') &&
       css.includes('.gh-similar-sub-em') &&
@@ -5644,25 +5644,34 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
     'p1_PDD_TOP_4',
     'p1_PDD_TOP_5',
   ]);
-  // 模拟乱序完成：全非超红（#4/#5/#2/#3 常规推广、#1 下架）-> 严格宁缺毋滥不展示并缓存空结果
+  // 模拟乱序完成：#4 先回常规，#1 下架，#5、#2、#3 依次回常规 -> 跳过 #1 并按排序优先级取首个可转链的 #2，且诚实标为单买推荐并缓存
   await h.finish(convReqs8[3].idx, { status: 'success', link_type: '常规推广', final_link: 'https://p.pinduoduo.com/ok4' });
   await h.finish(convReqs8[0].idx, { status: 'error', error_code: 'PRODUCT_OFF_PROMOTION' }, { status: 400 });
   await h.finish(convReqs8[4].idx, { status: 'success', link_type: '常规推广', final_link: 'https://p.pinduoduo.com/ok5' });
   await h.finish(convReqs8[1].idx, { status: 'success', link_type: '常规推广', final_link: 'https://p.pinduoduo.com/ok2' });
   await h.finish(convReqs8[2].idx, { status: 'success', link_type: '常规推广', final_link: 'https://p.pinduoduo.com/ok3' });
   await pddTopP;
-  assert.equal(h.page.similarDeals.value.length, 0, 'omits recommendation when none of the 5 probes return super red packet');
+  assert.equal(h.page.similarDeals.value.length, 1);
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_PDD_TOP_2', 'skips off-promotion #1 and preserves top-ranked convertible #2 even under out-of-order responses');
+  assert.equal(Boolean(h.page.similarDeals.value[0].has_super_rp), false, 'never mentions hidden red packet when fallback item is normal link_type');
+  assert.equal(h.page.similarDealsBanner.value.badge, '单买推荐');
+  assert.equal(h.page.similarDealsBanner.value.title, '拼多多相关单买，不用拼团');
+  assert.equal(h.page.similarDealsBanner.value.subHighlight, '');
+  assert.equal(h.page.similarDealsBanner.value.isRp, false);
+  h.page.openRecommendedDeal(h.page.similarDeals.value[0]);
+  assert.equal(h.context.location.href, '/detail?item=p1_PDD_TOP_2');
+  h.context.location.href = 'https://shop.test/group_help';
 
-  const countBeforeCachedEmpty8 = h.requests.length;
+  const countBeforeCachedFallback8 = h.requests.length;
   await h.page.matchSimilarDealsForGroup({
     group_order_id: 'tok_PddTop08_Reopen',
     parse_status: 'parsed',
     goods_name: '小众手工编织收纳篮',
   });
-  assert.equal(h.requests.length, countBeforeCachedEmpty8, 'caches deterministic empty super-RP result to avoid repeat probes');
-  assert.equal(h.page.similarDeals.value.length, 0);
+  assert.equal(h.requests.length, countBeforeCachedFallback8, 'caches deterministic normal-promo fallback result to avoid repeat probes');
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_PDD_TOP_2');
 
-  // 8B. 探测途中切走看别的团：立即中止剩余探测并丢弃过期超红响应；探测全部 500 严格不展示也不缓存，下次重开可重试恢复
+  // 8B. 探测途中切走看别的团：立即中止剩余探测并丢弃过期超红响应；探测全部 500 仍安全退回首条不报错，但不写入缓存（恢复后可重试拿超红）
   const reqStart8b = h.requests.length;
   const pProbeSlow = h.page.matchSimilarDealsForGroup({
     group_order_id: 'tok_ProbeSlow8b',
@@ -5695,7 +5704,7 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
   await h.finish(slowConvertIdx, { status: 'success', link_type: '官方超级红包', final_link: 'https://p.pinduoduo.com/stale' });
   await pProbeSlow;
   assert.equal(h.page.similarDealsGroupId.value, 'tok_ProbeFast8b');
-  assert.equal(h.page.similarDeals.value.length, 0);
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_BOX_ERR500');
   assert.equal(h.page.toastMsg.value, toastBeforeErr);
 
   const retry8bStart = h.requests.length;
@@ -5705,7 +5714,7 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
     goods_name: '亚克力展示盒',
   });
   const retry8bGoodsIdx = findLastGoodsReqIdx(retry8bStart);
-  assert.ok(retry8bGoodsIdx >= retry8bStart, 'transient 500 convert probe error is not cached as empty');
+  assert.ok(retry8bGoodsIdx >= retry8bStart, 'transient 500 convert probe error is not cached');
   await h.finish(retry8bGoodsIdx, { status: 'success', data: [] });
   await flush();
   await h.finish(findLastPddSearchIdx(retry8bStart), {
@@ -5760,11 +5769,15 @@ test('group_help text submit uses progressive 2-step paste flow (single box firs
   const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
   const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
 
-  // 1. HTML / CSS 契约：渐进两步结构与移动端样式完整、无桌面断点
+  // 1. HTML / CSS / JS 契约：渐进两步结构与移动端样式完整、无桌面断点、无无效剪贴板读取按钮
   assert.ok(html.includes('confirmTextShareStep') && html.includes('toggleEditTextFields'));
   assert.ok(html.includes('gh-parsed-preview-card') && html.includes('gh-supplement-box') && html.includes('gh-form-row-3'));
+  assert.equal(html.includes('一键粘贴'), false);
+  assert.equal(html.includes('pasteClipboardInto'), false);
   assert.ok(css.includes('.gh-parsed-preview-card') && css.includes('.gh-supplement-box') && css.includes('.gh-form-row-3'));
+  assert.equal(css.includes('.gh-paste-quick-btn'), false);
   assert.equal(css.includes('@media (min-width:'), false);
+  assert.equal(fs.readFileSync(path.join(root, 'static', 'js', 'group_help.js'), 'utf8').includes('clipboard.readText'), false);
 
   const h = harness({ url: 'https://shop.test/group_help' });
   h.load('group_help');
@@ -5854,21 +5867,19 @@ test('group_help text submit uses progressive 2-step paste flow (single box firs
   assert.equal(h.page.selectedGroup.value.group_order_id, '3495229659187654321');
   h.page.closeDetail();
 
-  // 6. 一键粘贴：自动解析并推进对应步骤（完整口令 -> confirm，纯短链 -> supplement）
-  let clipVal = 'H:/⇥ClipTok77⇤ 18.8元拼团购买心相印卷纸27卷，仅剩1个名额';
-  h.context.navigator.clipboard = { readText: async () => clipVal };
+  // 6. 移除无效一键粘贴按钮后，手动长按粘贴（@paste）仍预解析字段，点「确定」推进到 confirm
+  assert.equal(h.page.pasteClipboardIntoTextModal, undefined);
   h.page.openTextSubmitModal();
-  await h.page.pasteClipboardIntoTextModal();
-  assert.equal(h.page.textSubmitModal.value.step, 'confirm');
+  h.page.textSubmitModal.value.share_text = 'H:/⇥ClipTok77⇤ 18.8元拼团购买心相印卷纸27卷，仅剩1个名额';
+  h.page.onTextSharePaste();
+  const pasteTimer = [...h.timers.values()].at(-1);
+  assert.ok(pasteTimer && typeof pasteTimer.callback === 'function');
+  pasteTimer.callback();
+  assert.equal(h.page.textSubmitModal.value.step, 'input');
   assert.equal(h.page.textSubmitModal.value.goods_name, '心相印卷纸27卷');
-  assert.ok(h.page.toastMsg.value.includes('自动识别'));
-
-  clipVal = 'https://file-link.pinduoduo.com/clipBare123';
-  h.page.openTextSubmitModal();
-  await h.page.pasteClipboardIntoTextModal();
-  assert.equal(h.page.textSubmitModal.value.step, 'supplement');
-  assert.equal(h.page.textSubmitModal.value.editingFields, true);
-  assert.ok(h.page.toastMsg.value.includes('补充'));
+  assert.equal(h.page.textSubmitModal.value.group_price, '18.8');
+  assert.equal(h.page.confirmTextShareStep(), true);
+  assert.equal(h.page.textSubmitModal.value.step, 'confirm');
 });
 
 test('group_help token-first confirm card offers collapsed optional link boost without blocking publish', async () => {
@@ -5988,15 +5999,9 @@ test('group_help token-first confirm card offers collapsed optional link boost w
   await pBadExtra;
   h.page.closeDetail();
 
-  // 5. 剪贴板一键粘贴到可选链接框
-  h.context.navigator.clipboard = { readText: async () => 'https://file-link.pinduoduo.com/clipBoost55' };
-  h.page.openTextSubmitModal();
-  h.page.textSubmitModal.value.share_text = tokShare;
-  h.page.confirmTextShareStep();
-  h.page.toggleBoostLinkPanel();
-  await h.page.pasteClipboardIntoExtraLink();
-  assert.equal(h.page.textSubmitModal.value.extraLinkStatus, 'ok');
-  assert.ok(h.page.toastMsg.value.includes('已附带拼团链接'));
+  // 5. 已移除无效的剪贴板读取按钮（仅保留输入框直接粘贴）
+  assert.equal(h.page.pasteClipboardIntoExtraLink, undefined);
+  assert.equal(groupHelpHtml.includes('pasteClipboardIntoExtraLink'), false);
 
   // 6. 原文已同时含口令与邀请链接 -> 不再重复显示可选加速条；纯邀请链接仍兼容进入 supplement
   h.page.openTextSubmitModal();

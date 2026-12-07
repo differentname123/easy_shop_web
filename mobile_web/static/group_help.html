@@ -1005,27 +1005,22 @@
           <textarea
             class="gh-form-textarea"
             maxlength="500"
-            placeholder="长按粘贴拼团口令"
+            placeholder="点这里长按粘贴拼团口令"
             v-model.trim="textSubmitModal.share_text"
             @input="onTextShareInput"
             @paste="onTextSharePaste"
           ></textarea>
           <div class="gh-paste-toolbar">
-            <div class="gh-label-actions">
-              <button type="button" class="gh-inline-guide-btn" @click="toggleTextGuide">
-                {{ textSubmitModal.showGuide ? '收起示例' : '不会复制？看示例' }}
-              </button>
-              <button
-                v-if="textSubmitModal.share_text"
-                type="button"
-                class="gh-inline-guide-btn"
-                @click="clearTextShareInput"
-              >
-                清空
-              </button>
-            </div>
-            <button type="button" class="gh-paste-quick-btn" @click="pasteClipboardIntoTextModal">
-              一键粘贴
+            <button type="button" class="gh-inline-guide-btn" @click="toggleTextGuide">
+              {{ textSubmitModal.showGuide ? '收起示例' : '不会复制？看示例' }}
+            </button>
+            <button
+              v-if="textSubmitModal.share_text"
+              type="button"
+              class="gh-inline-guide-btn"
+              @click="clearTextShareInput"
+            >
+              清空
             </button>
           </div>
         </div>
@@ -1071,17 +1066,14 @@
               <span>⚡ 附带拼团链接 <em class="gh-boost-opt-inline">（选填，不填也能发）</em></span>
               <button type="button" class="gh-ppc-edit-btn" @click="toggleBoostLinkPanel">收起</button>
             </div>
-            <div class="gh-boost-input-row">
-              <input
-                type="text"
-                maxlength="400"
-                class="gh-auth-input gh-boost-input"
-                placeholder="如 https://file-link.pinduoduo.com/xxxxx"
-                v-model.trim="textSubmitModal.extra_link"
-                @input="onExtraLinkInput"
-              />
-              <button type="button" class="gh-paste-quick-btn" @click="pasteClipboardIntoExtraLink">粘贴</button>
-            </div>
+            <input
+              type="text"
+              maxlength="400"
+              class="gh-auth-input gh-boost-input"
+              placeholder="长按粘贴链接，如 https://file-link.pinduoduo.com/xxx"
+              v-model.trim="textSubmitModal.extra_link"
+              @input="onExtraLinkInput"
+            />
             <div class="gh-boost-guide">拼多多点「邀请好友 → 复制链接」贴这里，拼友点一下直达参团，凑人更快</div>
             <div
               v-if="textSubmitModal.extraLinkHint"

@@ -1407,26 +1407,7 @@ body {
   color: #8c8c8c;
 }
 
-/* 表单辅助：一键粘贴与智能识别提示 */
-.gh-paste-quick-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 10px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 700;
-  color: #1677ff;
-  background: #e6f4ff;
-  border: 1px solid #91caff;
-  cursor: pointer;
-  transition: background 0.15s ease;
-}
-
-.gh-paste-quick-btn:hover {
-  background: #bae0ff;
-}
-
+/* 表单辅助：智能识别提示 */
 .gh-smart-filled-tip {
   display: flex;
   align-items: center;
@@ -1597,15 +1578,7 @@ body {
   color: #8c8c8c;
 }
 
-.gh-boost-input-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
 .gh-boost-input {
-  flex: 1;
-  min-width: 0;
   padding: 8px 10px;
   font-size: 12.5px;
 }
@@ -1664,13 +1637,6 @@ body {
 .gh-text-search-foot {
   margin-top: 9px;
   text-align: center;
-}
-
-.gh-label-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
 }
 
 .gh-inline-guide-btn {
