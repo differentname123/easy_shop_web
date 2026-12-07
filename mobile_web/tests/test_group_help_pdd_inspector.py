@@ -1,0 +1,1086 @@
+# -*- coding: utf-8 -*-
+"""拼多多多人团云端口令巡检与信息/截图采集单脚本 (`scripts.group_help_pdd_inspector`) 离线单元测试。"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import logging
+from pathlib import Path
+import sys
+import threading
+from typing import Any, Callable, Dict, List, Optional, Sequence
+import urllib.parse
+
+import pytest
+
+_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "group_help_pdd_inspector.py"
+_SPEC = importlib.util.spec_from_file_location("group_help_pdd_inspector", _SCRIPT_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+mod = importlib.util.module_from_spec(_SPEC)
+sys.modules["group_help_pdd_inspector"] = mod
+_SPEC.loader.exec_module(mod)
+
+
+@pytest.fixture(autouse=True)
+def _close_inspector_logger_handlers():
+    yield
+    log = logging.getLogger("group_help_pdd_inspector")
+    for h in list(log.handlers):
+        log.removeHandler(h)
+        try:
+            h.close()
+        except Exception:
+            pass
+
+
+class _FakeResp:
+    def __init__(self, url: str, body: str, content_type: str = "text/html; charset=utf-8") -> None:
+        self.url = url
+        self._body = body
+        self.headers = {"content-type": content_type}
+
+    def text(self) -> str:
+        return self._body
+
+
+class _FakePage:
+    def __init__(
+        self,
+        initial_url: str = "",
+        route_handler: Optional[Callable[[str, "_FakePage", List[Callable[..., None]]], None]] = None,
+    ) -> None:
+        self.url = initial_url
+        self._route_handler = route_handler
+        self._listeners: Dict[str, List[Callable[..., None]]] = {}
+        self.goto_calls: List[str] = []
+        self.screenshots: List[str] = []
+
+    def bring_to_front(self) -> None:
+        pass
+
+    def on(self, event: str, cb: Callable[..., None]) -> None:
+        self._listeners.setdefault(event, []).append(cb)
+
+    def remove_listener(self, event: str, cb: Callable[..., None]) -> None:
+        items = self._listeners.get(event) or []
+        if cb in items:
+            items.remove(cb)
+
+    def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 25000) -> None:
+        self.goto_calls.append(url)
+        self.url = url
+        if callable(self._route_handler):
+            self._route_handler(url, self, list(self._listeners.get("response", [])))
+
+    def wait_for_timeout(self, _ms: int) -> None:
+        pass
+
+    def screenshot(self, path: str) -> None:
+        self.screenshots.append(path)
+        Path(path).write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
+
+
+class _FakeContext:
+    def __init__(
+        self,
+        *,
+        initial_cookies: Optional[List[Dict[str, str]]] = None,
+        page: Optional[_FakePage] = None,
+        on_poll: Optional[Callable[[int, "_FakeContext", _FakePage], str]] = None,
+    ) -> None:
+        self._cookies: List[Dict[str, str]] = list(initial_cookies or [])
+        self._page = page or _FakePage()
+        self.pages: List[_FakePage] = [self._page]
+        self._on_poll = on_poll
+        self._poll_count = 0
+        self._listeners: Dict[str, List[Callable[..., None]]] = {}
+        self.closed = False
+        self.close_calls = 0
+
+    def set_default_timeout(self, _ms: int) -> None:
+        pass
+
+    def set_default_navigation_timeout(self, _ms: int) -> None:
+        pass
+
+    def on(self, event: str, cb: Callable[..., None]) -> None:
+        self._listeners.setdefault(event, []).append(cb)
+
+    def new_page(self) -> _FakePage:
+        p = _FakePage()
+        self.pages.append(p)
+        return p
+
+    def cookies(self) -> List[Dict[str, str]]:
+        if self.closed:
+            raise RuntimeError("Target page, context or browser has been closed")
+        return list(self._cookies)
+
+    def wait_for_event(self, event: str, timeout: int = 600) -> None:
+        if event != "close":
+            raise TimeoutError("timeout")
+        self._poll_count += 1
+        if callable(self._on_poll):
+            action = self._on_poll(self._poll_count, self, self._page)
+            if action == "close":
+                self.closed = True
+                for cb in self._listeners.get("close", []):
+                    cb()
+                return
+            if action == "interrupt":
+                raise KeyboardInterrupt()
+        raise TimeoutError("wait_for_event timeout")
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self.closed = True
+
+
+class _FakePlaywrightCM:
+    def __init__(self, ctx: _FakeContext) -> None:
+        self._ctx = ctx
+        self.launch_calls: List[Dict[str, Any]] = []
+
+        class _Chromium:
+            def __init__(self, outer: "_FakePlaywrightCM") -> None:
+                self._outer = outer
+
+            def launch_persistent_context(self, **kwargs: Any) -> _FakeContext:
+                self._outer.launch_calls.append(kwargs)
+                return self._outer._ctx
+
+        self.chromium = _Chromium(self)
+
+    def __enter__(self) -> "_FakePlaywrightCM":
+        return self
+
+    def __exit__(self, _et: Any, _ev: Any, _tb: Any) -> None:
+        pass
+
+
+def test_resolve_profile_dir_and_cache_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    explicit_dir = tmp_path / "explicit_profile"
+    env_dir = tmp_path / "env_profile"
+    cfg_dir = tmp_path / "cfg_profile"
+
+    monkeypatch.setenv(mod.ENV_PROFILE_DIR, str(env_dir))
+    monkeypatch.setitem(mod.INSPECTOR_CONFIG, "profile_dir", str(cfg_dir))
+
+    assert mod.resolve_profile_dir(explicit_dir) == explicit_dir.resolve()
+    assert mod.resolve_profile_dir("") == env_dir.resolve()
+
+    monkeypatch.delenv(mod.ENV_PROFILE_DIR, raising=False)
+    assert mod.resolve_profile_dir(None) == cfg_dir.resolve()
+
+    monkeypatch.setitem(mod.INSPECTOR_CONFIG, "profile_dir", "")
+    assert mod.resolve_profile_dir(None) == mod.DEFAULT_PROFILE_DIR.resolve()
+
+    prof = tmp_path / "cache_prof"
+    (prof / "Cache").mkdir(parents=True)
+    (prof / "Cache" / "c0").write_bytes(b"1")
+    (prof / "Default" / "Code Cache").mkdir(parents=True)
+    (prof / "Default" / "Code Cache" / "w0").write_bytes(b"2")
+    cookies_file = prof / "Default" / "Network" / "Cookies"
+    cookies_file.parent.mkdir(parents=True)
+    cookies_file.write_bytes(b"sqlite-cookies")
+    ls_file = prof / "Default" / "Local Storage" / "leveldb" / "0001.log"
+    ls_file.parent.mkdir(parents=True)
+    ls_file.write_bytes(b"local-storage")
+
+    assert mod.clean_browser_cache(prof) == 2
+    assert not (prof / "Cache").exists()
+    assert not (prof / "Default" / "Code Cache").exists()
+    assert cookies_file.read_bytes() == b"sqlite-cookies"
+    assert ls_file.read_bytes() == b"local-storage"
+
+
+def test_login_state_and_check_status_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. 空/不存在目录必须直接拦截且不创建目录
+    missing = tmp_path / "missing_prof"
+    res_missing = mod.check_pdd_login_status(missing)
+    assert res_missing["online"] is False
+    assert res_missing["error_code"] == "PROFILE_EMPTY"
+    assert not missing.exists()
+
+    # 2. 在线校验
+    prof = tmp_path / "pdd_prof"
+    prof.mkdir()
+    (prof / "Local State").write_text("{}", encoding="utf-8")
+    ctx_ok = _FakeContext(
+        initial_cookies=[
+            {"name": "PDDAccessToken", "value": "tok_ok", "domain": ".yangkeduo.com"},
+            {"name": "pdd_user_id", "value": "4365968471", "domain": ".yangkeduo.com"},
+        ],
+        page=_FakePage(mod.PDD_ORDERS_URL),
+    )
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx_ok))
+    res_ok = mod.check_pdd_login_status(prof)
+    assert res_ok["online"] is True
+    assert res_ok["user_id"] == "4365968471"
+    assert ctx_ok.close_calls == 1
+
+    # 3. 跳回登录页必须判离线
+    def _to_login(_u: str, pg: _FakePage, _ls: List[Callable[..., None]]) -> None:
+        pg.url = "https://mobile.yangkeduo.com/login.html?from=orders"
+
+    ctx_off = _FakeContext(
+        initial_cookies=[{"name": "PDDAccessToken", "value": "stale", "domain": ".yangkeduo.com"}],
+        page=_FakePage(route_handler=_to_login),
+    )
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx_off))
+    res_off = mod.check_pdd_login_status(prof)
+    assert res_off["online"] is False
+    assert res_off["error_code"] == "ACCOUNT_OFFLINE"
+
+    # 4. 交互式登录流（--login）
+    def _on_poll(step: int, ctx: _FakeContext, pg: _FakePage) -> str:
+        if step == 2:
+            ctx._cookies.extend([
+                {"name": "PDDAccessToken", "value": "fresh_tok", "domain": ".yangkeduo.com"},
+                {"name": "pdd_user_id", "value": "889900", "domain": ".yangkeduo.com"},
+            ])
+            pg.url = mod.PDD_ORDERS_URL
+            return "continue"
+        return "close" if step >= 3 else "continue"
+
+    ctx_login = _FakeContext(on_poll=_on_poll)
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx_login))
+    res_login = mod.open_pdd_login_browser(tmp_path / "fresh_login", poll_interval_ms=20)
+    assert res_login["logged_in"] is True
+    assert res_login["user_id"] == "889900"
+    assert ctx_login.close_calls == 1
+
+
+def test_acquire_profile_lock_exclusion(tmp_path: Path) -> None:
+    prof_a = tmp_path / "prof_a"
+    prof_b = tmp_path / "prof_b"
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _holder() -> None:
+        with mod.acquire_profile_lock(prof_a, timeout_sec=2.0):
+            entered.set()
+            release.wait(timeout=3.0)
+
+    t = threading.Thread(target=_holder, daemon=True)
+    t.start()
+    assert entered.wait(timeout=2.0)
+
+    try:
+        with mod.acquire_profile_lock(prof_b, timeout_sec=0.5):
+            pass
+        with pytest.raises(mod.ProfileLockTimeoutError):
+            with mod.acquire_profile_lock(prof_a, timeout_sec=0.25):
+                pass
+    finally:
+        release.set()
+        t.join(timeout=2.0)
+
+
+def test_extract_raw_data_and_parse_payload() -> None:
+    html = (
+        "<html><script>"
+        "window.rawData = {\"store\": {\"goodsInfo\": {\"goodsName\": \"测试; {花括号} </script>苹果\", "
+        "\"goodsId\": 825159, \"activityPrice\": \"6.33\", \"originPrice\": null, \"priceReduce\": 2857}, "
+        "\"groupInfo\": {\"groupOrderId\": \"3523566126253924009\", \"customerNum\": 4, "
+        "\"memberNumWithoutPromote\": 3, \"groupRemainCount\": 1, \"groupStatus\": 0, \"expireTime\": 2000000000}}};"
+        "window._after = 1;</script></html>"
+    )
+    raw = mod.extract_raw_data_from_html(html)
+    assert isinstance(raw, dict)
+    final_url = "https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id=3523566126253924009"
+    parsed = mod.parse_pdd_group_payload(raw, final_url=final_url, now_ts=1796650000)
+    assert parsed["pdd_group_order_id"] == "3523566126253924009"
+    assert parsed["status"] == "active"
+    assert parsed["remain_people"] == 1
+    assert parsed["group_price"] == 6.33
+    assert parsed["origin_price"] is None
+    assert parsed["price_reduce"] == 28.57
+
+    # 少拉1人卡：memberNumWithoutPromote=2 < customerNum=3，但 groupStatus=1 -> full 且 remain_people=0
+    full_raw = {
+        "store": {
+            "goodsInfo": {"goodsId": 9825, "goodsName": "满小饱米线", "activityPrice": "30.9", "originPrice": "49.9"},
+            "groupInfo": {"groupOrderId": "3523132728821663904", "customerNum": 3, "memberNumWithoutPromote": 2, "groupStatus": 1, "expireTime": 2000000000},
+        }
+    }
+    p_full = mod.parse_pdd_group_payload(full_raw, final_url=final_url, now_ts=1796650000)
+    assert p_full["status"] == "full"
+    assert p_full["remain_people"] == 0
+
+    # 过期时间已过 -> expired
+    exp_raw = {
+        "store": {
+            "goodsInfo": {"goodsId": 1, "goodsName": "过期团"},
+            "groupInfo": {"customerNum": 3, "memberNumWithoutPromote": 1, "groupStatus": 0, "expireTime": 1796600000},
+        }
+    }
+    p_exp = mod.parse_pdd_group_payload(exp_raw, final_url=final_url, now_ts=1796650000)
+    assert p_exp["status"] == "expired"
+    assert p_exp["remain_people"] == 0
+
+
+def test_fetch_cloud_active_tokens_filters_takedown_and_paginates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created_sessions: List[Any] = []
+    page1_items = [
+        {"group_order_id": f"ext_{i}", "entry_type": "token", "is_local_user": False, "source": "acdog", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "share_text": f"1:/⇥EXT{i:06d}⇤"}
+        for i in range(47)
+    ] + [
+        {"group_order_id": "tok_TAKEDOWN1", "entry_type": "token", "is_local_user": True, "source": "user_text", "group_status": "active", "user_takedown": True, "remaining_seconds": 3600, "share_text": "1:/⇥TAKEDOWN1⇤"},
+        {"group_order_id": "tok_EXPIRED1", "entry_type": "token", "is_local_user": True, "source": "user_text", "group_status": "active", "user_takedown": False, "remaining_seconds": 0, "share_text": "1:/⇥EXPIRED1⇤"},
+        {"group_order_id": "tok_REAL0001", "entry_type": "token", "is_local_user": True, "source": "user_text", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "share_text": "7:/⇥REAL0001⇤ 苹果", "share_code": "REAL0001", "goods_name": "苹果"},
+    ]
+    page2_items = [
+        {"group_order_id": "3523000000000000001", "entry_type": "link", "is_local_user": True, "source": "user_upload", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "share_text": "https://file-link.pinduoduo.com/abc"},
+        {"group_order_id": "tok_REAL0002", "entry_type": "token", "is_local_user": True, "source": "user_upload", "group_status": "active", "user_takedown": False, "remaining_seconds": 7200, "share_text": "2:/⇥REAL0002⇤ 橙汁", "share_code": "REAL0002", "goods_name": "橙汁"},
+    ]
+
+    class _HttpResp:
+        status_code = 200
+
+        def __init__(self, payload: Dict[str, Any]) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> Dict[str, Any]:
+            return self._payload
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.trust_env = True
+            self.offsets: List[int] = []
+            created_sessions.append(self)
+
+        def get(self, _url: str, params: Dict[str, Any], headers: Dict[str, str], timeout: int) -> _HttpResp:
+            off = int(params["offset"])
+            self.offsets.append(off)
+            return _HttpResp({"status": "success", "data": {"items": page1_items if off == 0 else page2_items}})
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(mod.requests, "Session", _FakeSession)
+
+    tasks, stats = mod.fetch_cloud_active_tokens(source="local", limit=0)
+    assert created_sessions[-1].trust_env is False
+    assert created_sessions[-1].offsets == [0, 50]
+    assert [t["group_order_id"] for t in tasks] == ["tok_REAL0001", "tok_REAL0002"]
+    assert stats["scanned"] == 52
+    assert stats["matched"] == 2
+    assert stats["skipped_takedown_or_inactive"] == 2
+
+    tasks_all, _ = mod.fetch_cloud_active_tokens(source="all", limit=3)
+    assert len(tasks_all) == 3
+
+
+def test_run_inspection_saves_by_db_group_order_id_and_handles_unresolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prof = tmp_path / "prof_ok"
+    prof.mkdir()
+    (prof / "Local State").write_text("{}", encoding="utf-8")
+    data_dir = tmp_path / "group_help_pdd"
+
+    good_html = (
+        "<html><script>window.rawData = "
+        + json.dumps({
+            "store": {
+                "goodsInfo": {
+                    "goodsId": 825159,
+                    "goodsName": "红富士冰糖心苹果",
+                    "activityPrice": "6.33",
+                    "originPrice": "34.9",
+                },
+                "groupInfo": {
+                    "groupOrderId": "3523566126253924009",
+                    "customerNum": 4,
+                    "memberNumWithoutPromote": 3,
+                    "groupRemainCount": 1,
+                    "groupStatus": 0,
+                    "expireTime": 2000000000,
+                },
+            }
+        }, ensure_ascii=False)
+        + ";</script></html>"
+    )
+
+    def _route(url: str, page: _FakePage, listeners: List[Callable[..., None]]) -> None:
+        if "GOOD111" in url:
+            dest = "https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id=3523566126253924009"
+            page.url = dest
+            for cb in listeners:
+                cb(_FakeResp(dest, good_html))
+        else:
+            page.url = url
+
+    fake_page = _FakePage(route_handler=_route)
+    fake_ctx = _FakeContext(
+        initial_cookies=[{"name": "PDDAccessToken", "value": "tok_ok", "domain": ".yangkeduo.com"}],
+        page=fake_page,
+    )
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(fake_ctx))
+
+    summary = mod.run_inspection(
+        [
+            {
+                "group_order_id": "tok_GOOD111",
+                "share_code": "GOOD111",
+                "share_text": "7:/⇥GOOD111⇤ 苹果",
+                "cloud_meta": {"group_order_id": "tok_GOOD111", "source": "user_text"},
+            },
+            {
+                "group_order_id": "tok_BAD222",
+                "share_code": "BAD222",
+                "share_text": "1:/⇥BAD222⇤ 无效",
+                "cloud_meta": {"group_order_id": "tok_BAD222", "source": "user_text"},
+            },
+        ],
+        profile_dir=prof,
+        data_dir=data_dir,
+        interval_sec=0.0,
+    )
+
+    assert summary["ok"] is True
+    assert summary["resolved"] == 1
+    assert summary["active"] == 1
+    assert summary["unresolved"] == 1
+    assert fake_ctx.close_calls == 1
+    assert fake_page._listeners.get("response") == []
+
+    # 校验以原数据库主键 group_order_id 命名的截图与完整 JSON
+    shot_path = data_dir / "screenshots" / "tok_GOOD111.png"
+    rec_good_path = data_dir / "records" / "tok_GOOD111.json"
+    rec_bad_path = data_dir / "records" / "tok_BAD222.json"
+    summary_path = data_dir / "latest_summary.json"
+
+    assert shot_path.is_file()
+    assert rec_good_path.is_file()
+    assert rec_bad_path.is_file()
+    assert summary_path.is_file()
+
+    rec_good = json.loads(rec_good_path.read_text(encoding="utf-8"))
+    assert rec_good["group_order_id"] == "tok_GOOD111"
+    assert rec_good["pdd_group_order_id"] == "3523566126253924009"
+    assert rec_good["cloud_meta"]["source"] == "user_text"
+    assert rec_good["pdd_raw"]["goodsInfo"]["goodsId"] == 825159
+    assert rec_good["screenshot_file"] == str(shot_path)
+
+    rec_bad = json.loads(rec_bad_path.read_text(encoding="utf-8"))
+    assert rec_bad["ok"] is False
+    assert rec_bad["error_code"] == "NOT_JUMPED_TO_GROUP"
+
+    disk_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert disk_summary["summary_file"] == str(summary_path)
+
+
+def test_run_inspection_aborts_on_offline_and_empty_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    res_empty = mod.run_inspection(
+        [{"group_order_id": "tok_A", "share_text": "1:/⇥AAA⇤"}],
+        profile_dir=tmp_path / "missing",
+        data_dir=tmp_path / "out_empty",
+    )
+    assert res_empty["ok"] is False
+    assert res_empty["error_code"] == "PROFILE_EMPTY"
+
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    (prof / "Local State").write_text("{}", encoding="utf-8")
+
+    # 无登录 Cookie 直接拦截
+    ctx_no_ck = _FakeContext(initial_cookies=[], page=_FakePage())
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx_no_ck))
+    res_no_ck = mod.run_inspection(
+        [{"group_order_id": "tok_A", "share_text": "1:/⇥AAA⇤"}],
+        profile_dir=prof,
+        data_dir=tmp_path / "out_nock",
+    )
+    assert res_no_ck["error_code"] == "ACCOUNT_OFFLINE"
+    assert ctx_no_ck.close_calls == 1
+
+    # 巡检中途跳回登录页立即中止第 2 条
+    def _redirect_login(_u: str, pg: _FakePage, _ls: List[Callable[..., None]]) -> None:
+        pg.url = "https://mobile.yangkeduo.com/login.html"
+
+    page_mid = _FakePage(route_handler=_redirect_login)
+    ctx_mid = _FakeContext(
+        initial_cookies=[{"name": "PDDAccessToken", "value": "stale", "domain": ".yangkeduo.com"}],
+        page=page_mid,
+    )
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx_mid))
+    res_mid = mod.run_inspection(
+        [
+            {"group_order_id": "tok_1", "share_text": "1:/⇥AAA111⇤"},
+            {"group_order_id": "tok_2", "share_text": "2:/⇥BBB222⇤"},
+        ],
+        profile_dir=prof,
+        data_dir=tmp_path / "out_mid",
+        interval_sec=0.0,
+    )
+    assert res_mid["ok"] is False
+    assert res_mid["offline"] is True
+    assert res_mid["error_code"] == "ACCOUNT_OFFLINE"
+    assert len(page_mid.goto_calls) == 1
+
+
+def test_cli_main_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prof = tmp_path / "cli_prof"
+    prof.mkdir()
+    (prof / "Local State").write_text("{}", encoding="utf-8")
+    data_dir = tmp_path / "cli_data"
+
+    # 1. --check --json
+    ctx_chk = _FakeContext(
+        initial_cookies=[{"name": "PDDAccessToken", "value": "ok_tok", "domain": ".yangkeduo.com"}],
+        page=_FakePage(mod.PDD_ORDERS_URL),
+    )
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx_chk))
+    rc_chk = mod.main(["--dir", str(prof), "--data-dir", str(data_dir), "--check", "--json"])
+    assert rc_chk == 0
+    assert json.loads(capsys.readouterr().out)["online"] is True
+
+    # 2. 默认云端巡检入口（无手工口令参数时自动拉云端）
+    monkeypatch.setattr(
+        mod,
+        "fetch_cloud_active_tokens",
+        lambda **_kw: (
+            [{
+                "group_order_id": "tok_CLOUD99",
+                "share_code": "CLOUD99",
+                "share_text": "7:/⇥CLOUD99⇤ 测试商品",
+                "cloud_meta": {"group_order_id": "tok_CLOUD99", "source": "user_text"},
+            }],
+            {"scanned": 10, "pages": 1, "matched": 1},
+        ),
+    )
+
+    def _route(_u: str, pg: _FakePage, ls: List[Callable[..., None]]) -> None:
+        dest = "https://mobile.yangkeduo.com/pincard_ask.html?group_order_id=3523186908735172460"
+        pg.url = dest
+        html = '<html><script>window.rawData={"store":{"goodsInfo":{"goodsId":77,"goodsName":"云端测试商品","activityPrice":"12.5"},"groupInfo":{"groupOrderId":"3523186908735172460","customerNum":3,"memberNumWithoutPromote":2,"groupRemainCount":1,"groupStatus":0,"expireTime":2000000000}}};</script></html>'
+        for cb in ls:
+            cb(_FakeResp(dest, html))
+
+    ctx_run = _FakeContext(
+        initial_cookies=[{"name": "PDDAccessToken", "value": "ok_tok", "domain": ".yangkeduo.com"}],
+        page=_FakePage(route_handler=_route),
+    )
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx_run))
+
+    before_root_handlers = list(logging.getLogger().handlers)
+    rc_run = mod.main([
+        "--dir", str(prof),
+        "--data-dir", str(data_dir),
+        "--once",
+        "--no-takedown",
+        "--interval", "0",
+        "--json",
+    ])
+    assert rc_run == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["resolved"] == 1
+    assert out["items"][0]["group_order_id"] == "tok_CLOUD99"
+    assert (data_dir / "inspector.log").is_file()
+    assert logging.getLogger().handlers == before_root_handlers
+    assert logging.getLogger("group_help_pdd_inspector").propagate is False
+
+
+class _FakeUpdateRes:
+    def __init__(self, matched_count: int, modified_count: int) -> None:
+        self.matched_count = matched_count
+        self.modified_count = modified_count
+
+
+class _FakeMongoCol:
+    def __init__(self, initial_docs: Dict[str, Dict[str, Any]]) -> None:
+        self.docs = {k: dict(v) for k, v in initial_docs.items()}
+        self.update_calls: List[Dict[str, Any]] = []
+
+    def find_one(self, flt: Dict[str, Any], _proj: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        doc = self.docs.get(str(flt.get("group_order_id") or ""))
+        return dict(doc) if doc is not None else None
+
+    def update_one(self, flt: Dict[str, Any], upd: Dict[str, Any]) -> _FakeUpdateRes:
+        self.update_calls.append({"filter": dict(flt), "update": dict(upd)})
+        gid = str(flt.get("group_order_id") or "")
+        doc = self.docs.get(gid)
+        if doc is None:
+            return _FakeUpdateRes(0, 0)
+        if "group_status" in flt and doc.get("group_status") != flt["group_status"]:
+            return _FakeUpdateRes(0, 0)
+        doc.update(upd.get("$set") or {})
+        return _FakeUpdateRes(1, 1)
+
+
+class _FakeMongoClient:
+    def __init__(self, col: _FakeMongoCol, db_name: str = "crawler_data") -> None:
+        self._col = col
+        self._db_name = db_name
+        self.close_calls = 0
+
+    def __getitem__(self, name: str) -> Dict[str, _FakeMongoCol]:
+        assert name == self._db_name
+        return {mod.CLOUD_GROUP_COLLECTION: self._col}
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+def _make_pdd_raw(
+    *,
+    goods_name: str = "测试商品",
+    pdd_gid: str = "3523566126253924009",
+    group_status: int = 1,
+) -> Dict[str, Any]:
+    return {
+        "goodsInfo": {"goodsId": 1001, "goodsName": goods_name},
+        "groupInfo": {"groupOrderId": pdd_gid, "customerNum": 3, "groupStatus": group_status},
+    }
+
+
+def test_is_verified_takedown_candidate_fail_closed() -> None:
+    assert mod.is_verified_takedown_candidate({
+        "ok": True,
+        "group_order_id": "tok_1",
+        "pdd_group_order_id": "3523566126253924009",
+        "status": "full",
+        "raw_group_status": 1,
+        "pdd_raw": _make_pdd_raw(group_status=1),
+    }) == (True, "full", "pdd_verified_full")
+
+    assert mod.is_verified_takedown_candidate({
+        "ok": True,
+        "group_order_id": "tok_2",
+        "pdd_group_order_id": "3523566126253924009",
+        "status": "expired",
+        "raw_group_status": 2,
+        "pdd_raw": _make_pdd_raw(group_status=2),
+    }) == (True, "expired", "pdd_verified_expired")
+
+    assert mod.is_verified_takedown_candidate({
+        "ok": True,
+        "group_order_id": "tok_3",
+        "pdd_group_order_id": "3523566126253924009",
+        "status": "expired",
+        "raw_group_status": 0,
+        "expire_time": 1796600000,
+        "pdd_raw": _make_pdd_raw(group_status=0),
+    }, now_ts=1796650000) == (True, "expired", "pdd_verified_expired")
+
+    for bad in (
+        {"ok": True, "group_order_id": "tok_a", "pdd_group_order_id": "3523566126253924009", "status": "active", "raw_group_status": 0, "pdd_raw": _make_pdd_raw(group_status=0)},
+        {"ok": False, "group_order_id": "tok_b", "pdd_group_order_id": "3523566126253924009", "status": "full", "raw_group_status": 1, "pdd_raw": _make_pdd_raw(group_status=1)},
+        {"ok": True, "group_order_id": "tok_c", "pdd_group_order_id": "", "status": "full", "raw_group_status": 1, "pdd_raw": _make_pdd_raw(group_status=1)},
+        {"ok": True, "group_order_id": "tok_d", "pdd_group_order_id": "3523566126253924009", "status": "unknown", "raw_group_status": None, "pdd_raw": _make_pdd_raw(group_status=1)},
+    ):
+        assert mod.is_verified_takedown_candidate(bad) == (False, "", "")
+
+
+def test_resolve_cloud_mongo_config_and_mask_uri(tmp_path: Path) -> None:
+    assert mod.mask_mongo_uri("mongodb://admin:SecretPass@10.0.0.1:27017/crawler_data") == "mongodb://admin:***@10.0.0.1:27017/crawler_data"
+
+    cfg1 = tmp_path / "c1.json"
+    cfg1.write_text(json.dumps({
+        "cloud_mongo_uri": "mongodb://u1:p1@127.0.0.1:27017/crawler_data?authSource=admin",
+        "cloud_mongo_db_name": "crawler_data",
+    }), encoding="utf-8")
+    uri1, db1 = mod.resolve_cloud_mongo_config(config_file=cfg1)
+    assert uri1.startswith("mongodb://u1:p1@127.0.0.1:27017/")
+    assert db1 == "crawler_data"
+
+    cfg2 = tmp_path / "c2.json"
+    cfg2.write_text(json.dumps({
+        "remote_mongo_host": "10.0.0.2",
+        "cloud_mongo_port": 27018,
+        "cloud_mongo_user": "syncer",
+        "cloud_mongo_password": "p@ss",
+        "cloud_mongo_db_name": "my_db",
+    }), encoding="utf-8")
+    uri2, db2 = mod.resolve_cloud_mongo_config(config_file=cfg2)
+    assert "p%40ss@10.0.0.2:27018/my_db" in uri2
+    assert db2 == "my_db"
+
+
+def test_sync_cloud_takedowns_dry_run_and_apply(tmp_path: Path) -> None:
+    rec_full_path = tmp_path / "tok_FULL1.json"
+    records = [
+        {
+            "ok": True,
+            "group_order_id": "tok_FULL1",
+            "pdd_group_order_id": "3523566126253924001",
+            "status": "full",
+            "raw_group_status": 1,
+            "pdd_raw": _make_pdd_raw(pdd_gid="3523566126253924001", group_status=1),
+            "record_file": str(rec_full_path),
+        },
+        {
+            "ok": True,
+            "group_order_id": "tok_OLD2",
+            "pdd_group_order_id": "3523566126253924002",
+            "status": "full",
+            "raw_group_status": 1,
+            "pdd_raw": _make_pdd_raw(pdd_gid="3523566126253924002", group_status=1),
+        },
+        {
+            "ok": True,
+            "group_order_id": "tok_MISS3",
+            "pdd_group_order_id": "3523566126253924003",
+            "status": "expired",
+            "raw_group_status": 2,
+            "pdd_raw": _make_pdd_raw(pdd_gid="3523566126253924003", group_status=2),
+        },
+        {
+            "ok": True,
+            "group_order_id": "tok_ACTIVE4",
+            "pdd_group_order_id": "3523566126253924004",
+            "status": "active",
+            "raw_group_status": 0,
+            "pdd_raw": _make_pdd_raw(pdd_gid="3523566126253924004", group_status=0),
+        },
+    ]
+    mod.atomic_write_json(rec_full_path, records[0])
+
+    # 1. dry-run 不写入数据库
+    col_dry = _FakeMongoCol({
+        "tok_FULL1": {"group_order_id": "tok_FULL1", "group_status": "active", "remain_people": 1},
+        "tok_OLD2": {"group_order_id": "tok_OLD2", "group_status": "full", "remain_people": 0},
+    })
+    cli_dry = _FakeMongoClient(col_dry)
+    rep_dry = mod.sync_cloud_takedowns(
+        records,
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        dry_run=True,
+        client_factory=lambda _u: cli_dry,
+    )
+    assert rep_dry["candidates"] == 3
+    assert rep_dry["would_update"] == 1
+    assert rep_dry["already_offline"] == 1
+    assert rep_dry["not_found"] == 1
+    assert rep_dry["updated"] == 0
+    assert col_dry.update_calls == []
+    assert cli_dry.close_calls == 1
+
+    # 2. 实际写入：仅将 active 状态的 tok_FULL1 置为 full，不触碰 user_takedown
+    col_real = _FakeMongoCol({
+        "tok_FULL1": {"group_order_id": "tok_FULL1", "group_status": "active", "remain_people": 1, "user_takedown": False},
+        "tok_OLD2": {"group_order_id": "tok_OLD2", "group_status": "full", "remain_people": 0},
+    })
+    cli_real = _FakeMongoClient(col_real)
+    rep_real = mod.sync_cloud_takedowns(
+        records,
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        dry_run=False,
+        client_factory=lambda _u: cli_real,
+    )
+    assert rep_real["updated"] == 1
+    assert rep_real["already_offline"] == 1
+    assert rep_real["not_found"] == 1
+    assert col_real.docs["tok_FULL1"]["group_status"] == "full"
+    assert col_real.docs["tok_FULL1"]["remain_people"] == 0
+    assert col_real.docs["tok_FULL1"]["offline_reason"] == "pdd_verified_full"
+    assert col_real.docs["tok_FULL1"]["user_takedown"] is False
+    assert all("user_takedown" not in c["update"]["$set"] for c in col_real.update_calls)
+    assert cli_real.close_calls == 1
+
+    saved_rec = json.loads(rec_full_path.read_text(encoding="utf-8"))
+    assert saved_rec["cloud_takedown"]["action"] == "updated"
+
+
+def test_run_inspection_with_sync_takedown_integration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prof = tmp_path / "prof_td"
+    prof.mkdir()
+    (prof / "Local State").write_text("{}", encoding="utf-8")
+    data_dir = tmp_path / "data_td"
+
+    def _route(url: str, pg: _FakePage, ls: List[Callable[..., None]]) -> None:
+        if "FULL1" in url:
+            dest = "https://mobile.yangkeduo.com/pincard_ask.html?group_order_id=3523566126253924001"
+            pg.url = dest
+            html = '<html><script>window.rawData={"store":{"goodsInfo":{"goodsId":1,"goodsName":"已满商品","activityPrice":"6.33"},"groupInfo":{"groupOrderId":"3523566126253924001","customerNum":3,"memberNumWithoutPromote":3,"groupStatus":1,"expireTime":2000000000}}};</script></html>'
+            for cb in ls:
+                cb(_FakeResp(dest, html))
+        elif "ACT2" in url:
+            dest = "https://mobile.yangkeduo.com/pincard_ask.html?group_order_id=3523566126253924002"
+            pg.url = dest
+            html = '<html><script>window.rawData={"store":{"goodsInfo":{"goodsId":2,"goodsName":"仍可拼商品","activityPrice":"9.9"},"groupInfo":{"groupOrderId":"3523566126253924002","customerNum":3,"memberNumWithoutPromote":2,"groupRemainCount":1,"groupStatus":0,"expireTime":2000000000}}};</script></html>'
+            for cb in ls:
+                cb(_FakeResp(dest, html))
+        else:
+            pg.url = url
+
+    ctx = _FakeContext(
+        initial_cookies=[{"name": "PDDAccessToken", "value": "ok", "domain": ".yangkeduo.com"}],
+        page=_FakePage(route_handler=_route),
+    )
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx))
+
+    col = _FakeMongoCol({
+        "tok_FULL1": {"group_order_id": "tok_FULL1", "group_status": "active", "remain_people": 1},
+        "tok_ACT2": {"group_order_id": "tok_ACT2", "group_status": "active", "remain_people": 1},
+        "tok_BAD3": {"group_order_id": "tok_BAD3", "group_status": "active", "remain_people": 1},
+    })
+    cli = _FakeMongoClient(col)
+
+    summary = mod.run_inspection(
+        [
+            {"group_order_id": "tok_FULL1", "share_code": "FULL1", "share_text": "1:/⇥FULL1⇤ 已满"},
+            {"group_order_id": "tok_ACT2", "share_code": "ACT2", "share_text": "2:/⇥ACT2⇤ 活跃"},
+            {"group_order_id": "tok_BAD3", "share_code": "BAD3", "share_text": "3:/⇥BAD3⇤ 无效"},
+        ],
+        profile_dir=prof,
+        data_dir=data_dir,
+        save_screenshot=False,
+        interval_sec=0.0,
+        sync_takedown=True,
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        mongo_client_factory=lambda _u: cli,
+    )
+    assert summary["cloud_takedown"]["updated"] == 1
+    assert col.docs["tok_FULL1"]["group_status"] == "full"
+    assert col.docs["tok_ACT2"]["group_status"] == "active"
+    assert col.docs["tok_BAD3"]["group_status"] == "active"
+    assert summary["items"][0]["cloud_takedown_action"] == "updated"
+    assert summary["items"][1]["cloud_takedown_action"] == ""
+    assert cli.close_calls == 1
+
+
+def test_is_verified_takedown_candidate_strict_proof() -> None:
+    base = {
+        "ok": True,
+        "group_order_id": "tok_ABC123456",
+        "share_code": "ABC123456",
+        "url_pcode": "ABC123456",
+        "pdd_group_order_id": "3523566126253924009",
+        "url_group_order_id": "3523566126253924009",
+        "status": "full",
+        "raw_group_status": 1,
+        "pdd_raw": _make_pdd_raw(goods_name="维达抽纸", pdd_gid="3523566126253924009", group_status=1),
+    }
+    assert mod.is_verified_takedown_candidate(base)[0] is True
+
+    # 1. 缺少 pdd_raw 或缺少 goodsName 必须拒绝下架
+    no_raw = dict(base)
+    no_raw.pop("pdd_raw")
+    assert mod.is_verified_takedown_candidate(no_raw) == (False, "", "")
+
+    empty_name = dict(base, pdd_raw=_make_pdd_raw(goods_name="   "))
+    assert mod.is_verified_takedown_candidate(empty_name) == (False, "", "")
+
+    # 2. URL _ex_pcode 与口令码不一致（怀疑串页）必须拒绝
+    pcode_mismatch = dict(base, url_pcode="OTHER9999")
+    assert mod.is_verified_takedown_candidate(pcode_mismatch) == (False, "", "")
+
+    # 3. groupInfo.groupOrderId 与 URL group_order_id 不一致必须拒绝
+    gid_mismatch = dict(base, url_group_order_id="3523999999999999999")
+    assert mod.is_verified_takedown_candidate(gid_mismatch) == (False, "", "")
+
+    # 4. 过期时间边界留 60s 时钟漂移余量：差 10s 不下架，超过 120s 才下架
+    exp_border = dict(
+        base,
+        status="expired",
+        raw_group_status=0,
+        expire_time=1796650000 - 10,
+        pdd_raw=_make_pdd_raw(goods_name="过期边", group_status=0),
+    )
+    assert mod.is_verified_takedown_candidate(exp_border, now_ts=1796650000) == (False, "", "")
+    exp_ok = dict(exp_border, expire_time=1796650000 - 120)
+    assert mod.is_verified_takedown_candidate(exp_ok, now_ts=1796650000) == (True, "expired", "pdd_verified_expired")
+
+
+def test_risk_blocked_url_detection_and_immediate_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert mod.is_risk_or_block_url("https://mobile.yangkeduo.com/verify.html?from=search") is True
+    assert mod.is_risk_or_block_url("https://mobile.yangkeduo.com/security_verify/captcha") is True
+    assert mod.is_risk_or_block_url("https://mobile.yangkeduo.com/pincard_ask.html?refer=verify_flag&group_order_id=123") is False
+    assert mod.is_risk_or_block_url("https://mobile.yangkeduo.com/search_result.html?search_key=captcha") is False
+
+    prof = tmp_path / "prof_risk"
+    prof.mkdir()
+    (prof / "Local State").write_text("{}", encoding="utf-8")
+    data_dir = tmp_path / "data_risk"
+
+    def _to_risk(_u: str, pg: _FakePage, _ls: List[Callable[..., None]]) -> None:
+        pg.url = "https://mobile.yangkeduo.com/verify.html?scene=antispam"
+
+    page = _FakePage(route_handler=_to_risk)
+    ctx = _FakeContext(
+        initial_cookies=[{"name": "PDDAccessToken", "value": "ok", "domain": ".yangkeduo.com"}],
+        page=page,
+    )
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx))
+
+    takedown_called = False
+
+    def _never_called(*_a: Any, **_kw: Any) -> Dict[str, Any]:
+        nonlocal takedown_called
+        takedown_called = True
+        return {}
+
+    monkeypatch.setattr(mod, "sync_cloud_takedowns", _never_called)
+
+    summary = mod.run_inspection(
+        [
+            {"group_order_id": "tok_1", "share_code": "TOK1", "share_text": "1:/⇥TOK1⇤"},
+            {"group_order_id": "tok_2", "share_code": "TOK2", "share_text": "2:/⇥TOK2⇤"},
+        ],
+        profile_dir=prof,
+        data_dir=data_dir,
+        save_screenshot=False,
+        interval_sec=0.0,
+        sync_takedown=True,
+    )
+    assert summary["ok"] is False
+    assert summary["risk_blocked"] is True
+    assert summary["error_code"] == "RISK_BLOCKED"
+    assert len(page.goto_calls) == 1
+    assert takedown_called is False
+
+
+def test_run_daemon_loop_normal_offline_risk_and_error_stops(tmp_path: Path) -> None:
+    # 1. 正常跑完 2 轮退出 0
+    evt_ok = threading.Event()
+    calls_ok: List[int] = []
+    rc_ok = mod.run_daemon_loop(
+        run_once_fn=lambda c: calls_ok.append(c) or {"ok": True, "error_code": ""},
+        cycle_seconds=1,
+        max_cycles=2,
+        stop_event=evt_ok,
+        data_dir=tmp_path / "d_ok",
+        retention_days=0,
+    )
+    assert rc_ok == 0
+    assert calls_ok == [1, 2]
+
+    # 2. 掉线立即停机退出 2，并写 daemon_stopped_reason
+    d_off = tmp_path / "d_off"
+    calls_off: List[int] = []
+    rc_off = mod.run_daemon_loop(
+        run_once_fn=lambda c: calls_off.append(c) or {"ok": False, "error_code": "ACCOUNT_OFFLINE", "message": "已掉线"},
+        cycle_seconds=600,
+        max_cycles=5,
+        data_dir=d_off,
+    )
+    assert rc_off == 2
+    assert calls_off == [1]
+    assert "ACCOUNT_OFFLINE" in json.loads((d_off / "latest_summary.json").read_text(encoding="utf-8"))["daemon_stopped_reason"]
+
+    # 3. 风控立即停机退出 3
+    d_risk = tmp_path / "d_risk"
+    rc_risk = mod.run_daemon_loop(
+        run_once_fn=lambda _c: {"ok": False, "error_code": "RISK_BLOCKED", "message": "触发验证"},
+        cycle_seconds=600,
+        max_cycles=5,
+        data_dir=d_risk,
+    )
+    assert rc_risk == 3
+    assert "RISK_BLOCKED" in json.loads((d_risk / "latest_summary.json").read_text(encoding="utf-8"))["daemon_stopped_reason"]
+
+    # 4. 单轮偶发异常第 2 轮自动恢复；连续 3 轮异常退出 1
+    attempts = {"n": 0}
+
+    def _flaky(_c: int) -> Dict[str, Any]:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("transient glitch")
+        return {"ok": True, "error_code": ""}
+
+    assert mod.run_daemon_loop(run_once_fn=_flaky, cycle_seconds=1, max_cycles=2, max_consecutive_errors=3) == 0
+    assert attempts["n"] == 2
+
+    always_bad_calls: List[int] = []
+
+    def _always_bad(c: int) -> Dict[str, Any]:
+        always_bad_calls.append(c)
+        raise RuntimeError("boom")
+
+    assert mod.run_daemon_loop(run_once_fn=_always_bad, cycle_seconds=1, max_cycles=10, max_consecutive_errors=3) == 1
+    assert always_bad_calls == [1, 2, 3]
+
+
+def test_prune_old_artifacts(tmp_path: Path) -> None:
+    import os
+
+    rec_dir = tmp_path / "records"
+    shot_dir = tmp_path / "screenshots"
+    rec_dir.mkdir()
+    shot_dir.mkdir()
+
+    old_rec = rec_dir / "old.json"
+    new_rec = rec_dir / "new.json"
+    old_shot = shot_dir / "old.png"
+    new_shot = shot_dir / "new.png"
+    for f in (old_rec, new_rec, old_shot, new_shot):
+        f.write_text("x", encoding="utf-8")
+
+    now_ts = 1_800_000_000.0
+    old_ts = now_ts - 9 * 86400
+    new_ts = now_ts - 2 * 86400
+    os.utime(old_rec, (old_ts, old_ts))
+    os.utime(old_shot, (old_ts, old_ts))
+    os.utime(new_rec, (new_ts, new_ts))
+    os.utime(new_shot, (new_ts, new_ts))
+
+    removed = mod.prune_old_artifacts(tmp_path, retention_days=7, now_ts=now_ts)
+    assert removed == 2
+    assert not old_rec.exists()
+    assert not old_shot.exists()
+    assert new_rec.exists()
+    assert new_shot.exists()
+
+
+def test_cli_main_daemon_and_once_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prof = tmp_path / "cli_prof2"
+    prof.mkdir()
+    (prof / "Local State").write_text("{}", encoding="utf-8")
+    data_dir = tmp_path / "cli_data2"
+
+    captured_calls: List[Dict[str, Any]] = []
+
+    monkeypatch.setattr(
+        mod,
+        "fetch_cloud_active_tokens",
+        lambda **_kw: (
+            [{"group_order_id": "tok_X1", "share_code": "X1", "share_text": "7:/⇥X1⇤"}],
+            {"scanned": 1, "pages": 1, "matched": 1},
+        ),
+    )
+
+    def _fake_run_inspection(tasks: Sequence[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+        captured_calls.append({"tasks": list(tasks), **kwargs})
+        return {"ok": True, "error_code": "", "resolved": len(tasks), "items": []}
+
+    monkeypatch.setattr(mod, "run_inspection", _fake_run_inspection)
+
+    # 1. --once --dry-run -> 启用 sync_takedown + dry_run_takedown=True
+    rc1 = mod.main(["--dir", str(prof), "--data-dir", str(data_dir), "--once", "--dry-run", "--json"])
+    assert rc1 == 0
+    capsys.readouterr()
+    assert captured_calls[-1]["sync_takedown"] is True
+    assert captured_calls[-1]["dry_run_takedown"] is True
+
+    # 2. 定时守护入口（--every 10 --max-cycles 1 --no-takedown）
+    rc2 = mod.main(["--dir", str(prof), "--data-dir", str(data_dir), "--every", "10", "--max-cycles", "1", "--no-takedown"])
+    assert rc2 == 0
+    assert captured_calls[-1]["sync_takedown"] is False
+
+    # 3. 手工传口令默认单次只读（sync_takedown=False）
+    rc3 = mod.main(["--dir", str(prof), "--data-dir", str(data_dir), "7:/⇥MANUAL1⇤"])
+    assert rc3 == 0
+    assert captured_calls[-1]["sync_takedown"] is False

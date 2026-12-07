@@ -1,0 +1,2247 @@
+# -*- coding: utf-8 -*-
+"""
+拼多多多人团云端口令巡检与信息/截图采集单脚本 (`group_help_pdd_inspector.py`)。
+================================================================================
+- 单脚本一体化（默认每 10 分钟自动巡检维护云端多人团）：
+  1. 默认直接运行：每隔 10 分钟（600 秒）从云端拉取「真实用户尚未下架且仍有效」的
+     拼多多多人团口令，复用已登录浏览器目录直跳拼多多落地页，按原数据库主键
+     `group_order_id` 保存截图 PNG 与完整 JSON，并仅对「100% 实锤已满/过期」的
+     记录同步下架云端 `pdd_multi_groups`（无把握绝不误杀；账号掉线/风控立即告警停机）。
+  2. 附带 `--once`（单轮退出）、`--dry-run`（演练不写库）、`--no-takedown`（仅采集不下架）、
+     `--login`（打开浏览器扫码登录）与 `--check`（校验登录态）。
+- 产物目录（默认 `mobile_web/runtime/group_help_pdd/`）：
+  - `screenshots/<group_order_id>.png` ：拼多多多人团页面截图（自动保留 7 天）
+  - `records/<group_order_id>.json`    ：单条口令完整采集 JSON（自动保留 7 天）
+  - `latest_summary.json`              ：最近一次巡检汇总索引
+  - `inspector.log`                    ：有界轮转运行日志（2MB x 3）
+- 常用命令：
+    python mobile_web/scripts/group_help_pdd_inspector.py
+    python mobile_web/scripts/group_help_pdd_inspector.py --once --dry-run
+    python mobile_web/scripts/group_help_pdd_inspector.py --login
+    python mobile_web/scripts/group_help_pdd_inspector.py --check
+    python mobile_web/scripts/group_help_pdd_inspector.py "0:/⇥wtaEJ32yN6b6Z⇤ ..."
+================================================================================
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import signal
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, Generator, List, Optional, Sequence, Tuple
+import urllib.parse
+
+import requests
+
+if os.name == "nt":
+    import msvcrt
+    import winreg
+else:
+    import fcntl
+
+    winreg = None  # type: ignore[assignment]
+
+_PLAYWRIGHT_ENGINE = ""
+try:
+    from patchright.sync_api import sync_playwright  # type: ignore[import-not-found]
+
+    _PLAYWRIGHT_ENGINE = "patchright"
+except ImportError:
+    try:
+        from playwright.sync_api import sync_playwright
+
+        _PLAYWRIGHT_ENGINE = "playwright"
+    except ImportError:
+        sync_playwright = None
+
+# ==============================================================================
+# 常量与运维直改配置区
+# ==============================================================================
+PDD_LOGIN_URL = "https://mobile.yangkeduo.com/login.html"
+PDD_ORDERS_URL = "https://mobile.yangkeduo.com/orders.html"
+PDD_SEARCH_RESULT_URL = "https://mobile.yangkeduo.com/search_result.html"
+DEFAULT_API_BASE = "https://www.shop.easyeverything.cn"
+
+MOBILE_WEB_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_PROFILE_DIR = MOBILE_WEB_DIR / "runtime" / "pdd_browser_profile"
+DEFAULT_DATA_DIR = MOBILE_WEB_DIR / "runtime" / "group_help_pdd"
+DEFAULT_CONFIG_FILE = MOBILE_WEB_DIR / "config.local.json"
+CLOUD_GROUP_COLLECTION = "pdd_multi_groups"
+ENV_PROFILE_DIR = "PDD_BROWSER_PROFILE_DIR"
+LOCAL_GROUP_SOURCES = ("user_text", "user_upload")
+
+DEFAULT_WINDOW_WIDTH = 480
+DEFAULT_WINDOW_HEIGHT = 920
+DEFAULT_HEADLESS_VIEWPORT = {"width": 430, "height": 844}
+DEFAULT_DESKTOP_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/134.0.0.0 Safari/537.36"
+)
+
+INSPECTOR_CONFIG: Dict[str, Any] = {
+    "profile_dir": str(DEFAULT_PROFILE_DIR),
+    "data_dir": str(DEFAULT_DATA_DIR),
+    "api_base": DEFAULT_API_BASE,
+    "source": "local",        # "local" = 仅真实用户上传 | "all" = 全部来源
+    "limit": 0,               # 0 = 全量拉取全部未下架真实用户口令
+    "cycle_seconds": 600,     # 定时守护周期：默认每 10 分钟（600 秒）运行一轮
+    "retention_days": 7,      # 本地 screenshots/ 与 records/ 自动保留天数（0 表示不清理）
+    "max_consecutive_errors": 3,  # 连续意外异常达 N 轮自动停机
+    "interval_sec": 2.5,
+    "channel": "chrome",
+    "save_screenshot": True,
+    "sync_takedown": True,    # 云端定时/单轮维护默认开启严格 Fail-Closed 下架；手工传口令默认只读
+    "window_width": DEFAULT_WINDOW_WIDTH,
+    "window_height": DEFAULT_WINDOW_HEIGHT,
+}
+
+_DISPOSABLE_CACHE_DIRS = (
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "ShaderCache",
+    "GrShaderCache",
+    "Service Worker",
+    "CacheStorage",
+)
+_ALLOWED_PDD_DOMAINS = ("yangkeduo.com", "pinduoduo.com")
+_RISK_URL_KEYWORDS = (
+    "verify",
+    "captcha",
+    "baxia",
+    "punish",
+    "antispam",
+    "risk",
+    "blocked",
+    "security_verify",
+)
+_EXPIRE_CLOCK_SKEW_SEC = 60
+_TOKEN_CODE_RE = re.compile(r"⇥\s*([A-Za-z0-9]{6,28})\s*⇤")
+_GROUP_ID_RE = re.compile(r"^\d{15,24}$")
+_RAW_DATA_ASSIGN_RE = re.compile(r"window\.rawData\s*=\s*")
+
+_PROFILE_LOCKS_GUARD = threading.Lock()
+_PROFILE_THREAD_LOCKS: Dict[str, threading.Lock] = {}
+_RESOLVED_CHROME_UA: Optional[str] = None
+
+
+class ProfileLockTimeoutError(TimeoutError):
+    """等待同一浏览器目录独占锁超时。"""
+
+    def __init__(self, profile_dir: str, timeout_sec: float) -> None:
+        self.profile_dir = str(profile_dir)
+        self.timeout_sec = float(timeout_sec)
+        super().__init__(
+            f"已有另一个任务正在使用浏览器目录（等待锁超时 >{self.timeout_sec:.1f}s）: {self.profile_dir}"
+        )
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def setup_logger(
+    log_path: Optional[Path] = None,
+    *,
+    stream: Any = None,
+) -> logging.Logger:
+    """配置有界轮转且精简的独立 logger，不污染 root logger。"""
+    log = logging.getLogger("group_help_pdd_inspector")
+    log.setLevel(logging.INFO)
+    log.propagate = False
+
+    for old in list(log.handlers):
+        log.removeHandler(old)
+        try:
+            old.close()
+        except Exception:
+            pass
+
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    sh = logging.StreamHandler(stream if stream is not None else sys.stdout)
+    sh.setFormatter(fmt)
+    log.addHandler(sh)
+
+    if log_path is not None and os.environ.get("WEB_LOG_DIR", "").strip() != "-":
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(
+            str(log_path),
+            maxBytes=2 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        fh.setFormatter(fmt)
+        log.addHandler(fh)
+
+    return log
+
+
+# ==============================================================================
+# 一、浏览器目录解析、独占锁、缓存清理与持久化上下文启动
+# ==============================================================================
+def resolve_profile_dir(explicit_dir: Optional[str | Path] = None) -> Path:
+    """优先级：显式参数 > 环境变量 PDD_BROWSER_PROFILE_DIR > INSPECTOR_CONFIG > 默认目录。"""
+    candidates = (
+        explicit_dir,
+        os.environ.get(ENV_PROFILE_DIR, ""),
+        INSPECTOR_CONFIG.get("profile_dir", ""),
+        DEFAULT_PROFILE_DIR,
+    )
+    for item in candidates:
+        raw = str(item or "").strip()
+        if raw:
+            return Path(raw).expanduser().resolve()
+    return DEFAULT_PROFILE_DIR.resolve()
+
+
+def _profile_lock_target(profile_dir: Path | str) -> Tuple[threading.Lock, Path]:
+    norm = os.path.normcase(os.path.abspath(str(profile_dir)))
+    digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
+    with _PROFILE_LOCKS_GUARD:
+        tlock = _PROFILE_THREAD_LOCKS.get(digest)
+        if tlock is None:
+            tlock = threading.Lock()
+            _PROFILE_THREAD_LOCKS[digest] = tlock
+    return tlock, Path(tempfile.gettempdir()) / f"xianyu_profile_{digest}.lock"
+
+
+@contextmanager
+def acquire_profile_lock(
+    profile_dir: Path | str,
+    timeout_sec: float = 15.0,
+) -> Generator[None, None, None]:
+    """按浏览器目录隔离的「跨线程 + 跨进程」独占锁，防止双开 Chrome 损坏 Cookie 库。"""
+    timeout = max(0.2, float(timeout_sec or 15.0))
+    deadline = time.monotonic() + timeout
+    thread_lock, lock_path = _profile_lock_target(profile_dir)
+
+    remaining = max(0.05, deadline - time.monotonic())
+    if not thread_lock.acquire(timeout=remaining):
+        raise ProfileLockTimeoutError(str(profile_dir), timeout)
+
+    lock_file = None
+    file_locked = False
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+        lock_file = os.fdopen(fd, "r+b")
+        if os.fstat(lock_file.fileno()).st_size == 0:
+            lock_file.write(b"0")
+            lock_file.flush()
+
+        while True:
+            try:
+                lock_file.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise ProfileLockTimeoutError(str(profile_dir), timeout)
+                time.sleep(0.1)
+
+        yield
+    finally:
+        if file_locked and lock_file is not None:
+            try:
+                lock_file.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        if lock_file is not None:
+            try:
+                lock_file.close()
+            except Exception:
+                pass
+        thread_lock.release()
+
+
+def clean_browser_cache(profile_dir: Path | str) -> int:
+    """清理冗余缓存目录，严格保留 Cookies 与 Local Storage 等登录凭证。"""
+    root = Path(profile_dir)
+    if not root.is_dir():
+        return 0
+    deleted = 0
+    for base in (root, root / "Default"):
+        for folder in _DISPOSABLE_CACHE_DIRS:
+            target = base / folder
+            if not target.exists():
+                continue
+            try:
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    target.unlink()
+                deleted += 1
+            except OSError:
+                pass
+    return deleted
+
+
+def _resolve_desktop_user_agent() -> str:
+    global _RESOLVED_CHROME_UA
+    if _RESOLVED_CHROME_UA:
+        return _RESOLVED_CHROME_UA
+    major = ""
+    if os.name == "nt" and winreg is not None:
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for subkey in (
+                r"Software\Google\Chrome\BLBeacon",
+                r"SOFTWARE\Wow6432Node\Google\Chrome\BLBeacon",
+            ):
+                try:
+                    with winreg.OpenKey(hive, subkey) as key:
+                        ver, _ = winreg.QueryValueEx(key, "version")
+                        match = re.match(r"(\d+)\.", str(ver or ""))
+                        if match:
+                            major = match.group(1)
+                            break
+                except OSError:
+                    continue
+            if major:
+                break
+    _RESOLVED_CHROME_UA = (
+        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        f"AppleWebKit/537.36 (KHTML, like Gecko) "
+        f"Chrome/{major}.0.0.0 Safari/537.36"
+        if major
+        else DEFAULT_DESKTOP_USER_AGENT
+    )
+    return _RESOLVED_CHROME_UA
+
+
+def launch_pdd_context(
+    playwright_obj: Any,
+    profile_dir: Path | str,
+    *,
+    headless: bool = False,
+    channel: str = "chrome",
+    window_width: int = DEFAULT_WINDOW_WIDTH,
+    window_height: int = DEFAULT_WINDOW_HEIGHT,
+) -> Any:
+    """启动挂载指定持久化目录的 Chrome/Chromium 上下文。"""
+    os.makedirs(str(profile_dir), exist_ok=True)
+    args = ["--disable-blink-features=AutomationControlled"]
+    kwargs: Dict[str, Any] = {
+        "user_data_dir": str(profile_dir),
+        "headless": bool(headless),
+        "args": args,
+        "ignore_default_args": ["--enable-automation"],
+    }
+    clean_channel = str(channel or "").strip()
+    if clean_channel and clean_channel.lower() != "chromium":
+        kwargs["channel"] = clean_channel
+
+    if headless:
+        args.extend([
+            "--headless=new",
+            "--disable-dev-shm-usage",
+            "--js-flags=--max-old-space-size=512",
+        ])
+        kwargs["viewport"] = dict(DEFAULT_HEADLESS_VIEWPORT)
+        kwargs["user_agent"] = _resolve_desktop_user_agent()
+    else:
+        args.append(f"--window-size={max(320, int(window_width))},{max(480, int(window_height))}")
+        kwargs["no_viewport"] = True
+
+    return playwright_obj.chromium.launch_persistent_context(**kwargs)
+
+
+# ==============================================================================
+# 二、登录态检测与交互式登录（--check / --login）
+# ==============================================================================
+def _is_pdd_host(host: str) -> bool:
+    clean = str(host or "").strip().lower().lstrip(".")
+    return bool(clean) and any(
+        clean == dom or clean.endswith(f".{dom}") for dom in _ALLOWED_PDD_DOMAINS
+    )
+
+
+def is_login_url(url: str) -> bool:
+    low = str(url or "").lower()
+    return "/login.html" in low or "/login?" in low
+
+
+def read_pdd_cookies(context: Any) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for ck in context.cookies() or []:
+        if not isinstance(ck, dict):
+            continue
+        domain = str(ck.get("domain") or "").strip().lower().lstrip(".")
+        if domain and not _is_pdd_host(domain):
+            continue
+        name = str(ck.get("name") or "").strip()
+        value = str(ck.get("value") or "")
+        if name and value:
+            out[name] = value
+    return out
+
+
+def extract_pdd_user_id(cookies: Dict[str, str]) -> str:
+    uid = str(cookies.get("pdd_user_id") or "").strip()
+    if uid in ("0", "None", "null"):
+        uid = ""
+    if not uid and cookies.get("PDDAccessToken"):
+        uid = "pdd_" + hashlib.sha1(cookies["PDDAccessToken"].encode("utf-8")).hexdigest()[:8]
+    return uid
+
+
+def inspect_login_state(context: Any, page: Any = None) -> Dict[str, Any]:
+    cookies = read_pdd_cookies(context)
+    page_url = str(getattr(page, "url", "") or "") if page is not None else ""
+    has_token = bool(cookies.get("PDDAccessToken"))
+    on_login_page = is_login_url(page_url)
+    return {
+        "has_token": has_token,
+        "on_login_page": on_login_page,
+        "logged_in": has_token and not on_login_page,
+        "user_id": extract_pdd_user_id(cookies) if has_token else "",
+        "page_url": page_url,
+    }
+
+
+def wait_and_verify_orders_page(
+    context: Any,
+    page: Any,
+    *,
+    checks: int = 10,
+    interval_ms: int = 220,
+) -> Dict[str, Any]:
+    for _ in range(max(1, int(checks))):
+        cur_url = str(getattr(page, "url", "") or "")
+        if is_login_url(cur_url):
+            return inspect_login_state(context, page)
+        page.wait_for_timeout(interval_ms)
+    return inspect_login_state(context, page)
+
+
+def _active_page(context: Any) -> Any:
+    pages = list(getattr(context, "pages", None) or [])
+    return pages[-1] if pages else None
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or type(exc).__name__ == "TimeoutError"
+
+
+def open_pdd_login_browser(
+    profile_dir: Path | str,
+    *,
+    start_url: str = "",
+    channel: str = "chrome",
+    window_width: int = DEFAULT_WINDOW_WIDTH,
+    window_height: int = DEFAULT_WINDOW_HEIGHT,
+    clean_cache: bool = False,
+    poll_interval_ms: int = 600,
+    timeout_sec: float = 0.0,
+    lock_timeout_sec: float = 15.0,
+    log: Optional[logging.Logger] = None,
+) -> Dict[str, Any]:
+    """打开有头浏览器加载指定目录，人工扫码登录并关闭窗口后自动持久化会话。"""
+    if sync_playwright is None:
+        raise RuntimeError("未安装 patchright 或 playwright，无法启动拼多多登录浏览器")
+
+    emit = log.info if log is not None else print
+    target_dir = Path(profile_dir).expanduser().resolve()
+    last_state: Dict[str, Any] = {
+        "has_token": False,
+        "on_login_page": False,
+        "logged_in": False,
+        "user_id": "",
+        "page_url": "",
+    }
+    interrupted = False
+
+    with acquire_profile_lock(target_dir, timeout_sec=lock_timeout_sec):
+        if clean_cache:
+            clean_browser_cache(target_dir)
+
+        with sync_playwright() as p:
+            context = None
+            closed_flag = {"closed": False}
+            try:
+                context = launch_pdd_context(
+                    p,
+                    target_dir,
+                    headless=False,
+                    channel=channel,
+                    window_width=window_width,
+                    window_height=window_height,
+                )
+                context.set_default_timeout(30_000)
+                context.set_default_navigation_timeout(30_000)
+
+                def _on_close(*_args: Any, **_kwargs: Any) -> None:
+                    closed_flag["closed"] = True
+
+                if hasattr(context, "on"):
+                    try:
+                        context.on("close", _on_close)
+                    except Exception:
+                        pass
+
+                page = context.pages[0] if context.pages else context.new_page()
+                try:
+                    page.bring_to_front()
+                except Exception:
+                    pass
+
+                explicit_url = str(start_url or "").strip()
+                if explicit_url:
+                    target_url = explicit_url
+                else:
+                    target_url = PDD_ORDERS_URL if read_pdd_cookies(context).get("PDDAccessToken") else PDD_LOGIN_URL
+
+                emit(f"打开持久化目录: {target_dir} -> {target_url}")
+                page.goto(target_url, wait_until="domcontentloaded", timeout=30_000)
+                try:
+                    page.wait_for_timeout(800)
+                except Exception:
+                    pass
+
+                try:
+                    last_state = inspect_login_state(context, _active_page(context) or page)
+                except Exception:
+                    pass
+
+                if last_state["logged_in"]:
+                    emit(f"检测到已有有效登录态 (账号: {last_state['user_id']})，关闭窗口即可保留会话退出")
+                else:
+                    emit("请在弹出窗口中登录拼多多，完成后直接关闭浏览器窗口即可保存目录")
+
+                deadline = (time.monotonic() + float(timeout_sec)) if float(timeout_sec or 0.0) > 0 else None
+                while not closed_flag["closed"]:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        emit("已达等待超时上限，正在保存会话并关闭浏览器")
+                        break
+
+                    wait_ms = max(150, int(poll_interval_ms))
+                    if deadline is not None:
+                        wait_ms = min(wait_ms, max(50, int((deadline - time.monotonic()) * 1000)))
+
+                    try:
+                        context.wait_for_event("close", timeout=wait_ms)
+                        closed_flag["closed"] = True
+                        break
+                    except Exception as exc:
+                        if not _is_timeout_error(exc):
+                            closed_flag["closed"] = True
+                            break
+
+                    if closed_flag["closed"]:
+                        break
+
+                    cur_page = _active_page(context)
+                    if cur_page is None:
+                        closed_flag["closed"] = True
+                        break
+
+                    try:
+                        cur_state = inspect_login_state(context, cur_page)
+                    except Exception:
+                        closed_flag["closed"] = True
+                        break
+
+                    if cur_state["logged_in"] and not last_state["logged_in"]:
+                        emit(f"已检测到登录成功 (账号: {cur_state['user_id']})，关闭浏览器窗口即可保存")
+                    elif not cur_state["logged_in"] and last_state["logged_in"]:
+                        emit("登录态已退出或跳回登录页，请重新登录")
+                    last_state = cur_state
+
+            except KeyboardInterrupt:
+                interrupted = True
+                emit("收到中断信号，正在关闭浏览器并保存会话...")
+            finally:
+                if context is not None:
+                    if not closed_flag["closed"]:
+                        try:
+                            cur_page = _active_page(context)
+                            if cur_page is not None:
+                                last_state = inspect_login_state(context, cur_page)
+                        except Exception:
+                            pass
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+
+    logged_in = bool(last_state.get("logged_in"))
+    uid = str(last_state.get("user_id") or "")
+    summary_msg = (
+        f"拼多多会话已保存至 {target_dir}" + (f" (账号: {uid})" if uid else "")
+        if logged_in
+        else f"浏览器已关闭，当前目录暂未检测到有效登录凭证 ({target_dir})"
+    )
+    emit(summary_msg)
+    return {
+        "ok": True,
+        "profile_dir": str(target_dir),
+        "logged_in": logged_in,
+        "user_id": uid,
+        "page_url": str(last_state.get("page_url") or ""),
+        "engine": _PLAYWRIGHT_ENGINE,
+        "interrupted": interrupted,
+        "message": summary_msg,
+    }
+
+
+def check_pdd_login_status(
+    profile_dir: Path | str,
+    *,
+    headless: bool = True,
+    channel: str = "chrome",
+    timeout_ms: int = 20_000,
+    lock_timeout_sec: float = 15.0,
+) -> Dict[str, Any]:
+    """非交互式校验指定浏览器目录是否仍保持有效的拼多多登录状态（Fail-Closed）。"""
+    target_dir = Path(profile_dir).expanduser().resolve()
+    if sync_playwright is None:
+        return {
+            "ok": False,
+            "online": False,
+            "profile_dir": str(target_dir),
+            "user_id": "",
+            "page_url": "",
+            "error_code": "PLAYWRIGHT_MISSING",
+            "engine": _PLAYWRIGHT_ENGINE,
+            "message": "未安装 patchright 或 playwright，无法检测拼多多登录状态",
+        }
+
+    if not target_dir.is_dir() or not any(target_dir.iterdir()):
+        return {
+            "ok": False,
+            "online": False,
+            "profile_dir": str(target_dir),
+            "user_id": "",
+            "page_url": "",
+            "error_code": "PROFILE_EMPTY",
+            "engine": _PLAYWRIGHT_ENGINE,
+            "message": "指定目录不存在或为空，尚未保存拼多多登录态",
+        }
+
+    with acquire_profile_lock(target_dir, timeout_sec=lock_timeout_sec):
+        with sync_playwright() as p:
+            context = None
+            try:
+                context = launch_pdd_context(p, target_dir, headless=headless, channel=channel)
+                context.set_default_timeout(timeout_ms)
+                context.set_default_navigation_timeout(timeout_ms)
+                page = context.pages[0] if context.pages else context.new_page()
+                page.goto(PDD_ORDERS_URL, wait_until="domcontentloaded", timeout=timeout_ms)
+                state = wait_and_verify_orders_page(context, page)
+            finally:
+                if context is not None:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+
+    online = bool(state.get("logged_in"))
+    uid = str(state.get("user_id") or "")
+    return {
+        "ok": online,
+        "online": online,
+        "profile_dir": str(target_dir),
+        "user_id": uid,
+        "page_url": str(state.get("page_url") or ""),
+        "error_code": "" if online else "ACCOUNT_OFFLINE",
+        "engine": _PLAYWRIGHT_ENGINE,
+        "message": f"拼多多登录态有效 (账号: {uid})" if online else "拼多多未登录或登录态已过期，请加 --login 重新扫码",
+    }
+
+
+# ==============================================================================
+# 三、云端真实用户未下架口令拉取（保留原数据库主键 group_order_id）
+# ==============================================================================
+def extract_share_code(text: str) -> str:
+    matched = _TOKEN_CODE_RE.search(str(text or ""))
+    return matched.group(1).strip() if matched else ""
+
+
+def derive_db_group_id(
+    share_code: str,
+    share_text: str,
+    cloud_group_order_id: str = "",
+) -> str:
+    """优先使用云端数据库主键 `group_order_id`（如 `tok_...`），缺失时按同规则推导。"""
+    explicit = str(cloud_group_order_id or "").strip()
+    if explicit:
+        return explicit
+    code = str(share_code or "").strip() or extract_share_code(share_text)
+    if code:
+        return f"tok_{code}"
+    digest = hashlib.sha1(str(share_text or "").encode("utf-8")).hexdigest()[:12]
+    return f"tok_{digest}"
+
+
+def _to_float_or_none(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    text = str(val).strip()
+    if not text or text.lower() in ("none", "null"):
+        return None
+    try:
+        return round(float(text), 2)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_int_or_none(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_cloud_active_tokens(
+    *,
+    api_base: str = DEFAULT_API_BASE,
+    source: str = "local",
+    limit: int = 0,
+    max_scan: int = 2000,
+    timeout: int = 15,
+    session: Optional[requests.Session] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """
+    从云端 `/api/group_help/list` 拉取未下架的活跃口令（默认全量拉取真实用户记录）。
+    - 自动设置 `trust_env=False`，避免本机系统代理导致连接中断；
+    - 严格保留原始数据库主键 `group_order_id` 便于后续写回映射。
+    """
+    own_session = session is None
+    sess = session or requests.Session()
+    if own_session:
+        sess.trust_env = False
+
+    target_limit = max(0, int(limit or 0))
+    page_size = 50
+    offset = 0
+    stats = {
+        "scanned": 0,
+        "pages": 0,
+        "matched": 0,
+        "skipped_takedown_or_inactive": 0,
+        "skipped_non_local": 0,
+        "skipped_non_token": 0,
+    }
+    seen_ids: set[str] = set()
+    tasks: List[Dict[str, Any]] = []
+    endpoint = api_base.rstrip("/") + "/api/group_help/list"
+    now_ts = time.time()
+
+    try:
+        while stats["scanned"] < max_scan:
+            if target_limit > 0 and len(tasks) >= target_limit:
+                break
+
+            payload: Optional[Dict[str, Any]] = None
+            last_err: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    resp = sess.get(
+                        endpoint,
+                        params={
+                            "filter_mode": "active",
+                            "offset": offset,
+                            "limit": page_size,
+                        },
+                        headers={"User-Agent": "Mozilla/5.0 (group-help-pdd-inspector/1.0)"},
+                        timeout=timeout,
+                    )
+                    if resp.status_code == 429:
+                        time.sleep(1.5 + attempt * 1.5)
+                        last_err = RuntimeError("云端接口 HTTP 429 限流")
+                        continue
+                    resp.raise_for_status()
+                    data = resp.json()
+                    if not isinstance(data, dict):
+                        raise RuntimeError("云端接口返回格式不是 JSON 对象")
+                    payload = data
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    if attempt < 2:
+                        time.sleep(1.0 + attempt * 1.5)
+
+            if payload is None:
+                raise RuntimeError(f"拉取云端多人团列表失败: {last_err}")
+
+            page_items = (payload.get("data") or {}).get("items") or []
+            stats["pages"] += 1
+            if not isinstance(page_items, list) or not page_items:
+                break
+
+            for raw in page_items:
+                stats["scanned"] += 1
+                if not isinstance(raw, dict):
+                    continue
+
+                if source == "local":
+                    if raw.get("is_local_user") is not True or str(raw.get("source") or "") not in LOCAL_GROUP_SOURCES:
+                        stats["skipped_non_local"] += 1
+                        continue
+
+                if str(raw.get("entry_type") or "") != "token":
+                    stats["skipped_non_token"] += 1
+                    continue
+
+                share_text = str(raw.get("share_text") or "").strip()
+                if not share_text:
+                    stats["skipped_non_token"] += 1
+                    continue
+
+                rem_sec = _to_float_or_none(raw.get("remaining_seconds"))
+                exp_ts = _to_float_or_none(raw.get("expires_at"))
+                still_valid_time = (rem_sec is not None and rem_sec > 0) or (
+                    rem_sec is None and (exp_ts is None or exp_ts > now_ts)
+                )
+                if (
+                    str(raw.get("group_status") or "") != "active"
+                    or raw.get("user_takedown") is True
+                    or not still_valid_time
+                ):
+                    stats["skipped_takedown_or_inactive"] += 1
+                    continue
+
+                share_code = str(raw.get("share_code") or "").strip() or extract_share_code(share_text)
+                db_group_id = derive_db_group_id(
+                    share_code,
+                    share_text,
+                    str(raw.get("group_order_id") or ""),
+                )
+                if db_group_id in seen_ids:
+                    continue
+                seen_ids.add(db_group_id)
+
+                tasks.append({
+                    "group_order_id": db_group_id,
+                    "share_code": share_code,
+                    "share_text": share_text,
+                    "cloud_meta": {
+                        "group_order_id": db_group_id,
+                        "source": str(raw.get("source") or ""),
+                        "is_local_user": bool(raw.get("is_local_user")),
+                        "goods_name": str(raw.get("goods_name") or ""),
+                        "group_price": raw.get("group_price"),
+                        "total_people": raw.get("total_people"),
+                        "remain_people": raw.get("remain_people"),
+                        "group_status": str(raw.get("group_status") or ""),
+                        "user_takedown": bool(raw.get("user_takedown")),
+                        "created_at": raw.get("created_at"),
+                        "expires_at": raw.get("expires_at"),
+                        "remaining_seconds": raw.get("remaining_seconds"),
+                    },
+                })
+                stats["matched"] += 1
+                if target_limit > 0 and len(tasks) >= target_limit:
+                    break
+
+            if len(page_items) < page_size:
+                break
+            offset += len(page_items)
+    finally:
+        if own_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+    return tasks, stats
+
+
+# ==============================================================================
+# 四、拼多多跳转解析、SSR JSON 提取与截图保存
+# ==============================================================================
+def build_token_search_url(token_text: str) -> str:
+    clean = str(token_text or "").strip()
+    if not clean:
+        raise ValueError("拼团口令内容不能为空")
+    qs = urllib.parse.urlencode(
+        {"search_key": clean, "search_type": "goods", "source": "index"},
+        quote_via=urllib.parse.quote,
+    )
+    return f"{PDD_SEARCH_RESULT_URL}?{qs}"
+
+
+def extract_group_order_id_from_url(url: str) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return ""
+    gid = (urllib.parse.parse_qs(parsed.query).get("group_order_id") or [""])[0].strip()
+    return gid if _GROUP_ID_RE.fullmatch(gid) else ""
+
+
+def extract_pcode_from_url(url: str) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return ""
+    qs = urllib.parse.parse_qs(parsed.query)
+    for key in ("_ex_pcode", "_x_pcode"):
+        val = (qs.get(key) or [""])[0].strip()
+        if val:
+            return val
+    return ""
+
+
+def is_risk_or_block_url(url: str) -> bool:
+    """仅检查 host + path，防止普通 query 参数误触发风控判定。"""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    target = f"{parsed.hostname or ''}{parsed.path or ''}".lower()
+    if not target:
+        return False
+    return any(kw in target for kw in _RISK_URL_KEYWORDS)
+
+
+def is_group_page_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    if not _is_pdd_host(parsed.hostname or ""):
+        return False
+    path = (parsed.path or "").lower()
+    if "pincard_ask.html" in path or "group7.html" in path:
+        return True
+    return bool(extract_group_order_id_from_url(url))
+
+
+def build_canonical_join_url(final_url: str, pdd_group_order_id: str) -> str:
+    gid = str(pdd_group_order_id or "").strip()
+    if not _GROUP_ID_RE.fullmatch(gid):
+        return ""
+    path = "/pincard_ask.html"
+    rp_name = ""
+    try:
+        parsed = urllib.parse.urlsplit(str(final_url or "").strip())
+        if parsed.path and ("pincard_ask.html" in parsed.path.lower() or "group7.html" in parsed.path.lower()):
+            path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        rp_name = (qs.get("__rp_name") or [""])[0].strip()
+    except ValueError:
+        pass
+    params: Dict[str, str] = {}
+    if rp_name:
+        params["__rp_name"] = rp_name
+    params["group_order_id"] = gid
+    return f"https://mobile.yangkeduo.com{path}?{urllib.parse.urlencode(params)}"
+
+
+def extract_raw_data_from_html(html_text: str) -> Optional[Dict[str, Any]]:
+    raw = str(html_text or "")
+    if not raw:
+        return None
+    decoder = json.JSONDecoder()
+    for match in _RAW_DATA_ASSIGN_RE.finditer(raw):
+        idx = match.end()
+        length = len(raw)
+        while idx < length and raw[idx].isspace():
+            idx += 1
+        if idx >= length or raw[idx] != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(raw, idx)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def _get_store_dict(raw_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not isinstance(raw_data, dict):
+        return {}
+    candidate = raw_data.get("store")
+    if isinstance(candidate, dict):
+        return candidate
+    if "goodsInfo" in raw_data or "groupInfo" in raw_data:
+        return raw_data
+    return {}
+
+
+def extract_compact_pdd_raw(raw_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """保留拼多多落地页核心原始字典（goodsInfo + groupInfo），剔除无关首页推荐流噪音。"""
+    store = _get_store_dict(raw_data)
+    out: Dict[str, Any] = {}
+    if isinstance(store.get("goodsInfo"), dict):
+        out["goodsInfo"] = store["goodsInfo"]
+    if isinstance(store.get("groupInfo"), dict):
+        out["groupInfo"] = store["groupInfo"]
+    return out
+
+
+def parse_pdd_group_payload(
+    raw_data: Optional[Dict[str, Any]],
+    *,
+    final_url: str,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """归一化拼多多页面 SSR 数据；`pdd_group_order_id` 为官方 19 位团单号。"""
+    store = _get_store_dict(raw_data)
+    goods_info = store.get("goodsInfo") if isinstance(store.get("goodsInfo"), dict) else {}
+    group_info = store.get("groupInfo") if isinstance(store.get("groupInfo"), dict) else {}
+
+    pdd_group_order_id = str(group_info.get("groupOrderId") or "").strip() or extract_group_order_id_from_url(final_url)
+    goods_id = str(goods_info.get("goodsId") or "").strip()
+    goods_name = str(goods_info.get("goodsName") or "").strip()
+    brand_name = str(goods_info.get("brandName") or "").strip()
+    hd_thumb_url = str(goods_info.get("hdThumbUrl") or "").strip()
+
+    group_price = _to_float_or_none(goods_info.get("activityPrice"))
+    if group_price is None:
+        origin_act_fen = _to_int_or_none(goods_info.get("originActivityPrice"))
+        if origin_act_fen is not None and origin_act_fen > 0:
+            group_price = round(origin_act_fen / 100.0, 2)
+
+    origin_price = _to_float_or_none(goods_info.get("originPrice"))
+    price_reduce_fen = _to_int_or_none(goods_info.get("priceReduce"))
+    price_reduce = round(price_reduce_fen / 100.0, 2) if price_reduce_fen is not None and price_reduce_fen > 0 else None
+
+    sales_tip = str(goods_info.get("salesTip") or "").strip()
+    tags: List[str] = []
+    for item in goods_info.get("tagInfoList") or []:
+        if isinstance(item, dict):
+            txt = str(item.get("text") or "").strip()
+            if txt and txt not in tags:
+                tags.append(txt)
+
+    total_people = _to_int_or_none(group_info.get("customerNum"))
+    if total_people is not None and total_people <= 0:
+        total_people = None
+
+    joined_people = _to_int_or_none(group_info.get("memberNumWithoutPromote"))
+    if joined_people is not None and joined_people < 0:
+        joined_people = None
+
+    expire_time = _to_int_or_none(group_info.get("expireTime"))
+    if expire_time is not None and expire_time <= 0:
+        expire_time = None
+
+    raw_group_status = _to_int_or_none(group_info.get("groupStatus"))
+    now_val = int(now_ts if now_ts is not None else time.time())
+    remain_people: Optional[int] = None
+
+    if raw_group_status == 1:
+        status = "full"
+        remain_people = 0
+    elif raw_group_status == 2:
+        status = "expired"
+        remain_people = 0
+    elif raw_group_status == 0:
+        if expire_time is not None and expire_time <= now_val:
+            status = "expired"
+            remain_people = 0
+        else:
+            status = "active"
+            rem_count = _to_int_or_none(group_info.get("groupRemainCount"))
+            if rem_count is not None and rem_count >= 0:
+                remain_people = rem_count
+            elif total_people is not None and joined_people is not None:
+                remain_people = max(0, total_people - joined_people)
+    else:
+        status = "unknown"
+
+    return {
+        "pdd_group_order_id": pdd_group_order_id,
+        "h5_join_url": build_canonical_join_url(final_url, pdd_group_order_id),
+        "status": status,
+        "goods_id": goods_id,
+        "goods_name": goods_name,
+        "brand_name": brand_name,
+        "hd_thumb_url": hd_thumb_url,
+        "group_price": group_price,
+        "origin_price": origin_price,
+        "price_reduce": price_reduce,
+        "sales_tip": sales_tip,
+        "tags": tags,
+        "total_people": total_people,
+        "joined_people": joined_people,
+        "remain_people": remain_people,
+        "raw_group_status": raw_group_status,
+        "expire_time": expire_time,
+    }
+
+
+def atomic_write_json(path: Path | str, data: Any) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _safe_file_stem(group_order_id: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(group_order_id or "").strip())
+    return clean or f"tok_{hashlib.sha1(str(group_order_id).encode('utf-8')).hexdigest()[:10]}"
+
+
+def inspect_single_token_on_page(
+    page: Any,
+    task: Dict[str, Any],
+    *,
+    screenshots_dir: Optional[Path] = None,
+    records_dir: Optional[Path] = None,
+    nav_timeout_ms: int = 25_000,
+    wait_jump_ms: int = 8_000,
+    render_settle_ms: int = 1_200,
+) -> Dict[str, Any]:
+    """巡检单条口令：直跳拼团页、提取结构化+原始数据、按原 DB 主键保存截图与 JSON。"""
+    share_text = str(task.get("share_text") or "").strip()
+    share_code = str(task.get("share_code") or "").strip() or extract_share_code(share_text)
+    db_group_id = derive_db_group_id(
+        share_code,
+        share_text,
+        str(task.get("group_order_id") or ""),
+    )
+    stem = _safe_file_stem(db_group_id)
+    cloud_meta = dict(task.get("cloud_meta") or {})
+    search_url = build_token_search_url(share_text)
+    captured_raw: List[Dict[str, Any]] = []
+
+    def _on_response(resp: Any) -> None:
+        try:
+            url = str(getattr(resp, "url", "") or "")
+            if not ("pincard_ask.html" in url or "group7.html" in url or "group_order_id=" in url):
+                return
+            headers = getattr(resp, "headers", None) or {}
+            ct = str(headers.get("content-type") or "").lower()
+            if ct and "html" not in ct:
+                return
+            parsed_raw = extract_raw_data_from_html(resp.text())
+            if parsed_raw is not None:
+                captured_raw.append(parsed_raw)
+        except Exception:
+            pass
+
+    def _persist_record(record: Dict[str, Any]) -> Dict[str, Any]:
+        if records_dir is not None:
+            record_path = records_dir / f"{stem}.json"
+            record["record_file"] = str(record_path)
+            atomic_write_json(record_path, record)
+        return record
+
+    page.on("response", _on_response)
+    try:
+        page.goto(search_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+
+        elapsed_ms = 0
+        slice_ms = 300
+        max_wait_ms = max(1000, int(wait_jump_ms))
+        while elapsed_ms <= max_wait_ms:
+            cur_url = str(getattr(page, "url", "") or "")
+            if is_login_url(cur_url):
+                return _persist_record({
+                    "ok": False,
+                    "group_order_id": db_group_id,
+                    "share_code": share_code,
+                    "share_text": share_text,
+                    "status": "offline",
+                    "error_code": "ACCOUNT_OFFLINE",
+                    "message": "拼多多登录态已失效，跳转到了登录页",
+                    "cloud_meta": cloud_meta,
+                    "final_url": cur_url,
+                    "screenshot_file": "",
+                    "record_file": "",
+                    "checked_at": _now_iso(),
+                })
+            if is_risk_or_block_url(cur_url):
+                return _persist_record({
+                    "ok": False,
+                    "group_order_id": db_group_id,
+                    "share_code": share_code,
+                    "share_text": share_text,
+                    "status": "risk_blocked",
+                    "error_code": "RISK_BLOCKED",
+                    "message": "检测到拼多多安全验证或风控拦截页，已立即中止保护账号",
+                    "cloud_meta": cloud_meta,
+                    "final_url": cur_url,
+                    "screenshot_file": "",
+                    "record_file": "",
+                    "checked_at": _now_iso(),
+                })
+            if is_group_page_url(cur_url):
+                if render_settle_ms > 0:
+                    page.wait_for_timeout(render_settle_ms)
+                break
+            if "search_result.html" in cur_url.lower() and elapsed_ms >= 4_500:
+                break
+            page.wait_for_timeout(slice_ms)
+            elapsed_ms += slice_ms
+
+        final_url = str(getattr(page, "url", "") or "")
+        if is_login_url(final_url):
+            return _persist_record({
+                "ok": False,
+                "group_order_id": db_group_id,
+                "share_code": share_code,
+                "share_text": share_text,
+                "status": "offline",
+                "error_code": "ACCOUNT_OFFLINE",
+                "message": "拼多多登录态已失效，跳转到了登录页",
+                "cloud_meta": cloud_meta,
+                "final_url": final_url,
+                "screenshot_file": "",
+                "record_file": "",
+                "checked_at": _now_iso(),
+            })
+        if is_risk_or_block_url(final_url):
+            return _persist_record({
+                "ok": False,
+                "group_order_id": db_group_id,
+                "share_code": share_code,
+                "share_text": share_text,
+                "status": "risk_blocked",
+                "error_code": "RISK_BLOCKED",
+                "message": "检测到拼多多安全验证或风控拦截页，已立即中止保护账号",
+                "cloud_meta": cloud_meta,
+                "final_url": final_url,
+                "screenshot_file": "",
+                "record_file": "",
+                "checked_at": _now_iso(),
+            })
+
+        if not is_group_page_url(final_url):
+            return _persist_record({
+                "ok": False,
+                "group_order_id": db_group_id,
+                "share_code": share_code,
+                "share_text": share_text,
+                "status": "unresolved",
+                "error_code": "NOT_JUMPED_TO_GROUP",
+                "message": "口令未跳转到拼团页（可能口令无效、已失效或格式不支持）",
+                "cloud_meta": cloud_meta,
+                "final_url": final_url,
+                "screenshot_file": "",
+                "record_file": "",
+                "checked_at": _now_iso(),
+            })
+
+        raw_obj = captured_raw[-1] if captured_raw else None
+        parsed = parse_pdd_group_payload(raw_obj, final_url=final_url)
+        pdd_raw = extract_compact_pdd_raw(raw_obj)
+        url_pcode = extract_pcode_from_url(final_url)
+        url_group_order_id = extract_group_order_id_from_url(final_url)
+
+        shot_file_str = ""
+        if screenshots_dir is not None:
+            screenshots_dir.mkdir(parents=True, exist_ok=True)
+            shot_path = screenshots_dir / f"{stem}.png"
+            page.screenshot(path=str(shot_path))
+            shot_file_str = str(shot_path)
+
+        return _persist_record({
+            "ok": True,
+            "error_code": "",
+            "message": "",
+            "group_order_id": db_group_id,
+            "share_code": share_code,
+            "share_text": share_text,
+            "url_pcode": url_pcode,
+            "url_group_order_id": url_group_order_id,
+            "cloud_meta": cloud_meta,
+            **parsed,
+            "pdd_raw": pdd_raw,
+            "final_url": final_url,
+            "screenshot_file": shot_file_str,
+            "record_file": "",
+            "checked_at": _now_iso(),
+        })
+    finally:
+        remove_fn = getattr(page, "remove_listener", None)
+        if callable(remove_fn):
+            try:
+                remove_fn("response", _on_response)
+            except Exception:
+                pass
+
+
+# ==============================================================================
+# 四.5、云端 MongoDB 自动下架同步（Fail-Closed，仅由 --sync-takedown 显式开启）
+# ==============================================================================
+def _import_pymongo_client() -> Any:
+    """安全导入 MongoClient；仅当系统 OpenSSL/pyOpenSSL 损坏报非 ImportError 时屏蔽之。"""
+    try:
+        import OpenSSL.SSL  # noqa: F401
+    except ImportError:
+        pass
+    except Exception:
+        for mod_name in list(sys.modules):
+            if mod_name == "OpenSSL" or mod_name.startswith("OpenSSL."):
+                sys.modules.pop(mod_name, None)
+        sys.modules["OpenSSL"] = None  # type: ignore[assignment]
+    from pymongo import MongoClient
+
+    return MongoClient
+
+
+def mask_mongo_uri(uri: str) -> str:
+    raw = str(uri or "").strip()
+    if not raw:
+        return ""
+    return re.sub(r"(mongodb(?:\+srv)?://[^:/@]+:)([^@]+)(@)", r"\1***\3", raw)
+
+
+def resolve_cloud_mongo_config(
+    config_file: Optional[Path | str] = None,
+    explicit_uri: str = "",
+) -> Tuple[str, str]:
+    """解析云端 MongoDB URI 与库名（配置优先级与 product_cloud_sync 一致）。"""
+    env_cfg = os.environ.get("WEB_CONFIG_FILE", "").strip()
+    cfg_path = Path(config_file or env_cfg or DEFAULT_CONFIG_FILE).expanduser().resolve()
+    values: Dict[str, Any] = {}
+    if cfg_path.is_file():
+        loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        if isinstance(loaded, dict):
+            values = loaded
+
+    default_db = str(
+        values.get("cloud_mongo_db_name")
+        or values.get("local_mongo_db_name")
+        or "crawler_data"
+    ).strip()
+    uri = str(explicit_uri or values.get("cloud_mongo_uri") or "").strip()
+
+    if not uri:
+        remote_host = str(values.get("remote_mongo_host") or "").strip()
+        if not remote_host:
+            raise ValueError(
+                f"未找到云端数据库配置：请在 {cfg_path} 中配置 cloud_mongo_uri，或通过 --cloud-mongo-uri 传入"
+            )
+        port = int(values.get("cloud_mongo_port") or values.get("local_mongo_port") or 27017)
+        user = str(values.get("cloud_mongo_user") or values.get("local_mongo_user") or "").strip()
+        password = str(values.get("cloud_mongo_password") or values.get("local_mongo_password") or "")
+        auth_source = str(values.get("mongo_auth_source") or "admin").strip()
+        if user and password:
+            uri = (
+                f"mongodb://{urllib.parse.quote_plus(user)}:{urllib.parse.quote_plus(password)}"
+                f"@{remote_host}:{port}/{default_db}?authSource={urllib.parse.quote_plus(auth_source)}"
+            )
+        else:
+            uri = f"mongodb://{remote_host}:{port}/{default_db}"
+
+    parsed = urllib.parse.urlsplit(uri)
+    if parsed.scheme not in ("mongodb", "mongodb+srv") or not parsed.hostname:
+        raise ValueError(f"非法的云端 MongoDB URI 格式: {mask_mongo_uri(uri)}")
+
+    path_db = (parsed.path or "").strip("/")
+    db_name = path_db if path_db and path_db != "admin" else default_db
+    return uri, db_name
+
+
+def is_verified_takedown_candidate(
+    record: Dict[str, Any],
+    *,
+    now_ts: Optional[float] = None,
+) -> Tuple[bool, str, str]:
+    """
+    Fail-Closed 判定单条巡检结果是否允许自动下架云端记录（零误杀门禁）：
+    1. 必须 ok=True、原数据库主键非空且真实跳入拼多多 15-24 位数字拼团单号；
+    2. 必须实时抓到有效 pdd_raw（goodsInfo + groupInfo）且商品名非空；
+    3. 页面 groupInfo.groupOrderId 与 URL group_order_id、以及 URL pcode 与输入口令码必须一致（存在时）；
+    4. 仅当拼多多原始状态实锤为满员(groupStatus=1)或过期(groupStatus=2 或 超时>=60s)才放行下架。
+    """
+    if not isinstance(record, dict) or record.get("ok") is not True:
+        return False, "", ""
+    gid = str(record.get("group_order_id") or "").strip()
+    pdd_gid = str(record.get("pdd_group_order_id") or "").strip()
+    if not gid or not _GROUP_ID_RE.fullmatch(pdd_gid):
+        return False, "", ""
+
+    pdd_raw = record.get("pdd_raw")
+    if not isinstance(pdd_raw, dict):
+        return False, "", ""
+    goods_info = pdd_raw.get("goodsInfo")
+    group_info = pdd_raw.get("groupInfo")
+    if not isinstance(goods_info, dict) or not isinstance(group_info, dict):
+        return False, "", ""
+    if not str(goods_info.get("goodsName") or "").strip():
+        return False, "", ""
+
+    raw_gid = str(group_info.get("groupOrderId") or "").strip()
+    url_gid = str(record.get("url_group_order_id") or "").strip()
+    if raw_gid and url_gid and raw_gid != url_gid:
+        return False, "", ""
+
+    share_code = str(record.get("share_code") or "").strip()
+    url_pcode = str(record.get("url_pcode") or "").strip()
+    if share_code and url_pcode and share_code != url_pcode:
+        return False, "", ""
+
+    status = str(record.get("status") or "").strip()
+    raw_status = _to_int_or_none(record.get("raw_group_status"))
+    expire_time = _to_int_or_none(record.get("expire_time"))
+    now_val = int(now_ts if now_ts is not None else time.time())
+
+    if status == "full" and raw_status == 1:
+        return True, "full", "pdd_verified_full"
+    if status == "expired" and (
+        raw_status == 2
+        or (
+            raw_status == 0
+            and expire_time is not None
+            and expire_time <= now_val - _EXPIRE_CLOCK_SKEW_SEC
+        )
+    ):
+        return True, "expired", "pdd_verified_expired"
+    return False, "", ""
+
+
+def sync_cloud_takedowns(
+    records: Sequence[Dict[str, Any]],
+    *,
+    config_file: Optional[Path | str] = None,
+    cloud_mongo_uri: str = "",
+    dry_run: bool = False,
+    client_factory: Optional[Callable[[str], Any]] = None,
+    log: Optional[logging.Logger] = None,
+) -> Dict[str, Any]:
+    """将拼多多实测确认已满/过期的拼团记录原子同步下架到云端 `pdd_multi_groups`。"""
+    emit_info = log.info if log is not None else print
+    eligible: List[Tuple[Dict[str, Any], str, str]] = []
+    for rec in records:
+        ok_cand, target_status, reason = is_verified_takedown_candidate(rec)
+        if ok_cand:
+            eligible.append((rec, target_status, reason))
+
+    report: Dict[str, Any] = {
+        "enabled": True,
+        "dry_run": bool(dry_run),
+        "candidates": len(eligible),
+        "updated": 0,
+        "would_update": 0,
+        "already_offline": 0,
+        "not_found": 0,
+        "details": [],
+    }
+    if not eligible:
+        emit_info("云端下架检查: 本轮没有需要自动下架的已满/过期拼团")
+        return report
+
+    uri, db_name = resolve_cloud_mongo_config(config_file=config_file, explicit_uri=cloud_mongo_uri)
+    if client_factory is not None:
+        client = client_factory(uri)
+    else:
+        MongoClient = _import_pymongo_client()
+        client = MongoClient(
+            uri,
+            serverSelectionTimeoutMS=8000,
+            connectTimeoutMS=8000,
+            socketTimeoutMS=15000,
+        )
+
+    try:
+        col = client[db_name][CLOUD_GROUP_COLLECTION]
+        for rec, target_status, reason in eligible:
+            gid = str(rec["group_order_id"]).strip()
+            if dry_run:
+                doc = col.find_one(
+                    {"group_order_id": gid},
+                    {"_id": 0, "group_status": 1, "remain_people": 1},
+                )
+                if doc is None:
+                    action = "not_found"
+                    report["not_found"] += 1
+                elif str(doc.get("group_status") or "") == "active":
+                    action = "would_update"
+                    report["would_update"] += 1
+                else:
+                    action = "already_offline"
+                    report["already_offline"] += 1
+            else:
+                now_ts = time.time()
+                res = col.update_one(
+                    {"group_order_id": gid, "group_status": "active"},
+                    {
+                        "$set": {
+                            "group_status": target_status,
+                            "remain_people": 0,
+                            "matched_group_order_id": "",
+                            "offline_reason": reason,
+                            "updated_at": now_ts,
+                        }
+                    },
+                )
+                if int(getattr(res, "modified_count", 0) or 0) > 0:
+                    action = "updated"
+                    report["updated"] += 1
+                elif int(getattr(res, "matched_count", 0) or 0) == 0:
+                    exists_doc = col.find_one({"group_order_id": gid}, {"_id": 0, "group_status": 1})
+                    if exists_doc is None:
+                        action = "not_found"
+                        report["not_found"] += 1
+                    else:
+                        action = "already_offline"
+                        report["already_offline"] += 1
+                else:
+                    action = "already_offline"
+                    report["already_offline"] += 1
+
+            takedown_info = {
+                "action": action,
+                "target_status": target_status,
+                "offline_reason": reason,
+                "dry_run": bool(dry_run),
+            }
+            rec["cloud_takedown"] = takedown_info
+            record_file = str(rec.get("record_file") or "").strip()
+            if record_file and Path(record_file).is_file():
+                atomic_write_json(record_file, rec)
+
+            report["details"].append({
+                "group_order_id": gid,
+                "pdd_group_order_id": str(rec.get("pdd_group_order_id") or ""),
+                **takedown_info,
+            })
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+    if dry_run:
+        emit_info(
+            f"[演练 dry-run] 云端下架预览: 候选 {report['candidates']} / "
+            f"将下架 {report['would_update']} / 已离线 {report['already_offline']} / 未找到 {report['not_found']}"
+        )
+    else:
+        emit_info(
+            f"云端自动下架完成: 候选 {report['candidates']} / "
+            f"已下架 {report['updated']} / 已离线 {report['already_offline']} / 未找到 {report['not_found']}"
+        )
+    return report
+
+
+def run_inspection(
+    tasks: Sequence[Dict[str, Any]],
+    *,
+    profile_dir: Path | str = DEFAULT_PROFILE_DIR,
+    data_dir: Optional[Path | str] = DEFAULT_DATA_DIR,
+    headless: bool = True,
+    channel: str = "chrome",
+    save_screenshot: bool = True,
+    interval_sec: float = 2.5,
+    lock_timeout_sec: float = 15.0,
+    pull_stats: Optional[Dict[str, int]] = None,
+    sync_takedown: bool = False,
+    dry_run_takedown: bool = False,
+    config_file: Optional[Path | str] = None,
+    cloud_mongo_uri: str = "",
+    mongo_client_factory: Optional[Callable[[str], Any]] = None,
+    log: Optional[logging.Logger] = None,
+) -> Dict[str, Any]:
+    """复用已登录浏览器目录批量巡检口令，保存截图、单条 JSON 与批量汇总索引。"""
+    t0 = time.monotonic()
+    emit_info = log.info if log is not None else print
+    emit_warn = log.warning if log is not None else print
+
+    target_profile = Path(profile_dir).expanduser().resolve()
+    out_dir = Path(data_dir).expanduser().resolve() if data_dir is not None else None
+    summary_path = (out_dir / "latest_summary.json") if out_dir is not None else None
+
+    def _finalize_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
+        if summary_path is not None:
+            payload["summary_file"] = str(summary_path)
+            atomic_write_json(summary_path, payload)
+        return payload
+
+    if sync_playwright is None:
+        return {
+            "ok": False,
+            "error_code": "PLAYWRIGHT_MISSING",
+            "message": "未安装 patchright 或 playwright，无法启动浏览器",
+            "profile_dir": str(target_profile),
+            "data_dir": str(out_dir) if out_dir else "",
+            "summary_file": "",
+            "pull_stats": dict(pull_stats or {}),
+            "total": len(tasks),
+            "resolved": 0,
+            "active": 0,
+            "full": 0,
+            "expired": 0,
+            "unresolved": 0,
+            "offline": False,
+            "generated_at": _now_iso(),
+            "items": [],
+        }
+
+    if not target_profile.is_dir() or not any(target_profile.iterdir()):
+        return {
+            "ok": False,
+            "error_code": "PROFILE_EMPTY",
+            "message": "拼多多浏览器目录不存在或为空，请先加 --login 完成扫码登录",
+            "profile_dir": str(target_profile),
+            "data_dir": str(out_dir) if out_dir else "",
+            "summary_file": "",
+            "pull_stats": dict(pull_stats or {}),
+            "total": len(tasks),
+            "resolved": 0,
+            "active": 0,
+            "full": 0,
+            "expired": 0,
+            "unresolved": 0,
+            "offline": True,
+            "generated_at": _now_iso(),
+            "items": [],
+        }
+
+    task_list = [dict(t) for t in tasks if str(t.get("share_text") or "").strip()]
+    if not task_list:
+        return _finalize_summary({
+            "ok": True,
+            "error_code": "",
+            "message": "当前没有需要巡检的拼多多口令",
+            "profile_dir": str(target_profile),
+            "data_dir": str(out_dir) if out_dir else "",
+            "summary_file": "",
+            "pull_stats": dict(pull_stats or {}),
+            "total": 0,
+            "resolved": 0,
+            "active": 0,
+            "full": 0,
+            "expired": 0,
+            "unresolved": 0,
+            "offline": False,
+            "generated_at": _now_iso(),
+            "items": [],
+        })
+
+    screenshots_dir = (out_dir / "screenshots") if (out_dir is not None and save_screenshot) else None
+    records_dir = (out_dir / "records") if out_dir is not None else None
+    results: List[Dict[str, Any]] = []
+    aborted_offline = False
+    aborted_risk = False
+
+    with acquire_profile_lock(target_profile, timeout_sec=lock_timeout_sec):
+        with sync_playwright() as p:
+            context = None
+            try:
+                context = launch_pdd_context(
+                    p,
+                    target_profile,
+                    headless=headless,
+                    channel=channel,
+                )
+                context.set_default_timeout(25_000)
+                context.set_default_navigation_timeout(25_000)
+
+                if not read_pdd_cookies(context).get("PDDAccessToken"):
+                    emit_warn("浏览器目录缺少拼多多登录凭证 (PDDAccessToken)，请加 --login 重新登录")
+                    return {
+                        "ok": False,
+                        "error_code": "ACCOUNT_OFFLINE",
+                        "message": "浏览器目录中未检测到拼多多登录凭证，请加 --login 登录",
+                        "profile_dir": str(target_profile),
+                        "data_dir": str(out_dir) if out_dir else "",
+                        "summary_file": "",
+                        "pull_stats": dict(pull_stats or {}),
+                        "total": len(task_list),
+                        "resolved": 0,
+                        "active": 0,
+                        "full": 0,
+                        "expired": 0,
+                        "unresolved": 0,
+                        "offline": True,
+                        "generated_at": _now_iso(),
+                        "items": [],
+                    }
+
+                page = context.pages[0] if context.pages else context.new_page()
+                total = len(task_list)
+                for idx, task in enumerate(task_list, start=1):
+                    item_res = inspect_single_token_on_page(
+                        page,
+                        task,
+                        screenshots_dir=screenshots_dir,
+                        records_dir=records_dir,
+                    )
+                    results.append(item_res)
+
+                    gid_label = item_res.get("group_order_id") or item_res.get("share_code") or f"item_{idx}"
+                    if item_res.get("error_code") == "ACCOUNT_OFFLINE":
+                        aborted_offline = True
+                        emit_warn(f"[{idx}/{total}] {gid_label} | 账号掉线，已中止后续巡检")
+                        break
+                    if item_res.get("error_code") == "RISK_BLOCKED":
+                        aborted_risk = True
+                        emit_warn(f"[{idx}/{total}] {gid_label} | 触发拼多多风控/安全验证，已立即中止本轮巡检")
+                        break
+
+                    if item_res.get("ok"):
+                        st = item_res.get("status") or "unknown"
+                        rem = item_res.get("remain_people")
+                        rem_str = f"还差{rem}人" if rem is not None else "-"
+                        price = item_res.get("group_price")
+                        price_str = f"¥{price}" if price is not None else "-"
+                        title = str(item_res.get("goods_name") or "")[:26]
+                        saved_tag = "截图+JSON已存" if item_res.get("screenshot_file") else "JSON已存"
+                        emit_info(f"[{idx}/{total}] {gid_label} | {st}({rem_str}) | {price_str} | {title} | {saved_tag}")
+                    else:
+                        emit_warn(f"[{idx}/{total}] {gid_label} | 未跳入拼团页: {item_res.get('message')}")
+
+                    if idx < total and interval_sec > 0:
+                        time.sleep(float(interval_sec) + random.uniform(0.0, 0.8))
+            finally:
+                if context is not None:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+
+    resolved_count = sum(1 for r in results if r.get("ok"))
+    active_count = sum(1 for r in results if r.get("status") == "active")
+    full_count = sum(1 for r in results if r.get("status") == "full")
+    expired_count = sum(1 for r in results if r.get("status") == "expired")
+    unresolved_count = sum(
+        1 for r in results if not r.get("ok") and r.get("status") not in ("offline", "risk_blocked")
+    )
+
+    takedown_report: Optional[Dict[str, Any]] = None
+    if sync_takedown and not aborted_offline and not aborted_risk:
+        takedown_report = sync_cloud_takedowns(
+            results,
+            config_file=config_file,
+            cloud_mongo_uri=cloud_mongo_uri,
+            dry_run=dry_run_takedown,
+            client_factory=mongo_client_factory,
+            log=log,
+        )
+
+    elapsed = round(time.monotonic() - t0, 2)
+
+    if aborted_offline:
+        err_code = "ACCOUNT_OFFLINE"
+        msg = "拼多多登录态已失效，请加 --login 重新扫码"
+    elif aborted_risk:
+        err_code = "RISK_BLOCKED"
+        msg = "触发拼多多安全验证/风控拦截，已立即中止本轮巡检"
+    else:
+        err_code = ""
+        msg = (
+            f"完成 {resolved_count}/{len(task_list)} | 可拼 {active_count} / 已满 {full_count} / "
+            f"过期 {expired_count} / 未跳入 {unresolved_count} | 耗时 {elapsed}s"
+        )
+    summary = _finalize_summary({
+        "ok": (not aborted_offline) and (not aborted_risk),
+        "error_code": err_code,
+        "message": msg,
+        "profile_dir": str(target_profile),
+        "data_dir": str(out_dir) if out_dir else "",
+        "summary_file": "",
+        "pull_stats": dict(pull_stats or {}),
+        "cloud_takedown": takedown_report,
+        "total": len(task_list),
+        "resolved": resolved_count,
+        "active": active_count,
+        "full": full_count,
+        "expired": expired_count,
+        "unresolved": unresolved_count,
+        "offline": aborted_offline,
+        "risk_blocked": aborted_risk,
+        "elapsed_sec": elapsed,
+        "generated_at": _now_iso(),
+        "items": [
+            {
+                "group_order_id": r.get("group_order_id", ""),
+                "pdd_group_order_id": r.get("pdd_group_order_id", ""),
+                "share_code": r.get("share_code", ""),
+                "ok": bool(r.get("ok")),
+                "status": r.get("status", ""),
+                "goods_name": r.get("goods_name", ""),
+                "group_price": r.get("group_price"),
+                "remain_people": r.get("remain_people"),
+                "h5_join_url": r.get("h5_join_url", ""),
+                "screenshot_file": r.get("screenshot_file", ""),
+                "record_file": r.get("record_file", ""),
+                "cloud_takedown_action": (r.get("cloud_takedown") or {}).get("action", ""),
+                "error_code": r.get("error_code", ""),
+            }
+            for r in results
+        ],
+    })
+    emit_info(f"{msg} | 汇总: {summary.get('summary_file') or '-'}")
+    return summary
+
+
+# ==============================================================================
+# 四.6、本地产物有界清理与 10 分钟定时守护循环
+# ==============================================================================
+def prune_old_artifacts(
+    data_dir: Path | str,
+    *,
+    retention_days: int = 7,
+    now_ts: Optional[float] = None,
+) -> int:
+    """清理超过 retention_days 天的历史截图与单条 JSON 记录，防止磁盘无限增长。"""
+    days = int(retention_days or 0)
+    if days <= 0:
+        return 0
+    root = Path(data_dir)
+    cutoff = float(now_ts if now_ts is not None else time.time()) - days * 86400.0
+    removed = 0
+    for sub, pattern in (("records", "*.json"), ("screenshots", "*.png")):
+        folder = root / sub
+        if not folder.is_dir():
+            continue
+        for item in folder.glob(pattern):
+            try:
+                if item.is_file() and item.stat().st_mtime < cutoff:
+                    item.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _install_shutdown_signals(stop_event: threading.Event, log: logging.Logger) -> None:
+    def _handler(signum: int, _frame: Any) -> None:
+        if not stop_event.is_set():
+            log.info(f"收到退出信号 ({signum})，正在安全结束定时任务...")
+            stop_event.set()
+
+    signal.signal(signal.SIGINT, _handler)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handler)
+
+
+def _record_daemon_stop_reason(
+    data_dir: Optional[Path],
+    summary: Dict[str, Any],
+    reason: str,
+) -> None:
+    if data_dir is None:
+        return
+    summary_path = data_dir / "latest_summary.json"
+    payload = dict(summary) if isinstance(summary, dict) else {}
+    payload["daemon_stopped_reason"] = reason
+    payload["summary_file"] = str(summary_path)
+    atomic_write_json(summary_path, payload)
+
+
+def run_daemon_loop(
+    *,
+    run_once_fn: Callable[[int], Dict[str, Any]],
+    cycle_seconds: int = 600,
+    max_cycles: int = 0,
+    max_consecutive_errors: int = 3,
+    stop_event: Optional[threading.Event] = None,
+    data_dir: Optional[Path] = None,
+    retention_days: int = 7,
+    log: Optional[logging.Logger] = None,
+) -> int:
+    """简洁可靠的定时守护循环：安全优先，账号掉线或风控立即停机告警。"""
+    emit_info = log.info if log is not None else print
+    emit_warn = log.warning if log is not None else print
+    emit_err = log.error if log is not None else print
+
+    evt = stop_event or threading.Event()
+    interval = max(1, int(cycle_seconds or 600))
+    err_limit = max(1, int(max_consecutive_errors or 3))
+    consecutive_errors = 0
+    cycle = 0
+
+    while not evt.is_set():
+        cycle += 1
+        try:
+            summary = run_once_fn(cycle)
+        except Exception as exc:
+            consecutive_errors += 1
+            emit_warn(f"[第 {cycle} 轮异常 ({consecutive_errors}/{err_limit})] 本轮已跳过，不写入云端: {exc}")
+            if consecutive_errors >= err_limit:
+                emit_err(
+                    "\n" + "=" * 68 + "\n"
+                    f"【定时任务已自动停止】连续 {consecutive_errors} 轮运行异常，请检查网络、云端接口或数据库配置。\n"
+                    + "=" * 68
+                )
+                return 1
+        else:
+            consecutive_errors = 0
+            err_code = str(summary.get("error_code") or "").strip()
+            if err_code in ("PROFILE_EMPTY", "ACCOUNT_OFFLINE"):
+                reason = f"{err_code}: {summary.get('message') or '拼多多账号未登录或已掉线'}"
+                _record_daemon_stop_reason(data_dir, summary, reason)
+                emit_err(
+                    "\n" + "!" * 68 + "\n"
+                    "【账号异常停机告警】检测到拼多多账号未登录或已掉线，定时任务已立即停止！\n"
+                    f"原因: {summary.get('message')}\n"
+                    "恢复方法: 请先运行 `python mobile_web/scripts/group_help_pdd_inspector.py --login` 重新扫码登录。\n"
+                    + "!" * 68
+                )
+                return 2
+            if err_code == "RISK_BLOCKED":
+                reason = f"{err_code}: {summary.get('message') or '触发拼多多安全验证/风控拦截'}"
+                _record_daemon_stop_reason(data_dir, summary, reason)
+                emit_err(
+                    "\n" + "!" * 68 + "\n"
+                    "【风控拦截停机告警】检测到拼多多安全验证/风控页，定时任务已立即停止以保护账号！\n"
+                    f"原因: {summary.get('message')}\n"
+                    "建议: 请暂停自动巡检，必要时用 `--login` 手动打开浏览器查看账号状态。\n"
+                    + "!" * 68
+                )
+                return 3
+            if err_code == "PLAYWRIGHT_MISSING":
+                emit_err(f"环境缺少 Playwright/Patchright，无法继续: {summary.get('message')}")
+                return 1
+
+            if data_dir is not None and retention_days > 0:
+                pruned = prune_old_artifacts(data_dir, retention_days=retention_days)
+                if pruned > 0:
+                    emit_info(f"自动清理超过 {retention_days} 天的历史产物 {pruned} 个")
+
+        if max_cycles > 0 and cycle >= max_cycles:
+            break
+
+        emit_info(f"第 {cycle} 轮结束，{interval} 秒后进入下一轮（按 Ctrl+C 安全退出）")
+        if evt.wait(timeout=interval):
+            break
+
+    return 0
+
+
+# ==============================================================================
+# 五、统一命令行入口
+# ==============================================================================
+def _configure_console_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    _configure_console_utf8()
+
+    parser = argparse.ArgumentParser(
+        description="拼多多多人团云端定时巡检与安全下架维护脚本（默认每 10 分钟运行一轮）"
+    )
+    parser.add_argument(
+        "tokens",
+        nargs="*",
+        help="可选：手动指定一条或多条口令单次只读测试；不传时默认进入云端定时维护模式",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="仅执行一轮巡检后立即退出（不传时默认每 10 分钟循环运行）",
+    )
+    parser.add_argument(
+        "--every",
+        type=int,
+        default=int(INSPECTOR_CONFIG["cycle_seconds"]),
+        help=f"定时巡检周期秒数（默认 {INSPECTOR_CONFIG['cycle_seconds']} 秒 = 10 分钟）",
+    )
+    parser.add_argument(
+        "--max-cycles",
+        type=int,
+        default=0,
+        help="可选限制最多运行多少轮后退出（默认 0=持续运行）",
+    )
+    parser.add_argument(
+        "--login",
+        action="store_true",
+        help="打开可视化浏览器窗口登录拼多多并保存目录（关闭窗口即落盘）",
+    )
+    parser.add_argument(
+        "--url",
+        type=str,
+        default="",
+        help="配合 --login 使用：可选指定打开的初始网址",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="仅检测浏览器目录拼多多登录状态（在线退出码 0，未登录/失效退出码 2）",
+    )
+    parser.add_argument(
+        "-d",
+        "--dir",
+        "--user-data-dir",
+        "--profile-dir",
+        dest="profile_dir",
+        type=str,
+        default="",
+        help=f"已登录的拼多多浏览器目录（默认 {DEFAULT_PROFILE_DIR}）",
+    )
+    parser.add_argument(
+        "-o",
+        "--data-dir",
+        "--output-dir",
+        dest="data_dir",
+        type=str,
+        default=str(INSPECTOR_CONFIG["data_dir"]),
+        help=f"截图、JSON 数据与日志存放目录（默认 {DEFAULT_DATA_DIR}）",
+    )
+    parser.add_argument(
+        "--api-base",
+        type=str,
+        default=str(INSPECTOR_CONFIG["api_base"]),
+        help=f"云端服务地址（默认 {DEFAULT_API_BASE}）",
+    )
+    parser.add_argument(
+        "--source",
+        choices=("local", "all"),
+        default=str(INSPECTOR_CONFIG["source"]),
+        help="云端口令来源：local=仅真实用户上传（默认），all=含外部采集源",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=int(INSPECTOR_CONFIG["limit"]),
+        help="每轮最多拉取并巡检多少条云端口令（默认 0=全部）",
+    )
+    parser.add_argument(
+        "--headed",
+        action="store_true",
+        help="巡检或检测时显示浏览器窗口（默认无头静默运行）",
+    )
+    parser.add_argument(
+        "--no-screenshot",
+        action="store_true",
+        help="跳过保存截图 PNG，仅保存 JSON 数据",
+    )
+    parser.add_argument(
+        "--sync-takedown",
+        action="store_true",
+        help="显式开启云端自动下架（云端维护模式默认已开启，手动传口令时需加此参数才写云端库）",
+    )
+    parser.add_argument(
+        "--no-takedown",
+        action="store_true",
+        help="禁用云端自动下架，仅本地保存截图与 JSON 数据",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="演练模式：只读对比云端将被下架的记录，不实际写入修改",
+    )
+    parser.add_argument(
+        "--config-file",
+        type=str,
+        default="",
+        help=f"可选指定包含云端 MongoDB 配置的 JSON 文件（默认 {DEFAULT_CONFIG_FILE}）",
+    )
+    parser.add_argument(
+        "--cloud-mongo-uri",
+        type=str,
+        default="",
+        help="可选直接覆盖云端 MongoDB URI（优先级高于 --config-file）",
+    )
+    parser.add_argument(
+        "--clean-cache",
+        action="store_true",
+        help="配合 --login 使用：启动前清理冗余缓存（严格保留登录凭证）",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=float(INSPECTOR_CONFIG["interval_sec"]),
+        help="单轮内相邻口令之间的等待秒数（默认 2.5）",
+    )
+    parser.add_argument(
+        "--channel",
+        type=str,
+        default=str(INSPECTOR_CONFIG["channel"]),
+        help="浏览器内核渠道：chrome（默认）或 chromium",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="在标准输出打印结构化 JSON 摘要",
+    )
+    args = parser.parse_args(argv)
+
+    target_profile = resolve_profile_dir(args.profile_dir)
+    data_dir = Path(args.data_dir).expanduser().resolve()
+    log = setup_logger(
+        None if (args.check or args.login) else (data_dir / "inspector.log"),
+        stream=sys.stderr if args.json else sys.stdout,
+    )
+
+    try:
+        if args.check:
+            res = check_pdd_login_status(
+                target_profile,
+                headless=not bool(args.headed),
+                channel=args.channel,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                log.info(f"登录态检测: {'在线' if res['online'] else '离线'} | {res['message']} | 目录={res['profile_dir']}")
+            return 0 if res["online"] else 2
+
+        if args.login:
+            res = open_pdd_login_browser(
+                target_profile,
+                start_url=args.url,
+                channel=args.channel,
+                window_width=int(INSPECTOR_CONFIG["window_width"]),
+                window_height=int(INSPECTOR_CONFIG["window_height"]),
+                clean_cache=bool(args.clean_cache),
+                log=log,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+
+        save_shot = bool(INSPECTOR_CONFIG["save_screenshot"] and not args.no_screenshot)
+
+        if args.tokens:
+            tasks: List[Dict[str, Any]] = []
+            seen: set[str] = set()
+            for raw_tok in args.tokens:
+                clean_tok = str(raw_tok or "").strip()
+                if not clean_tok:
+                    continue
+                code = extract_share_code(clean_tok)
+                db_id = derive_db_group_id(code, clean_tok)
+                if db_id in seen:
+                    continue
+                seen.add(db_id)
+                tasks.append({
+                    "group_order_id": db_id,
+                    "share_code": code,
+                    "share_text": clean_tok,
+                    "cloud_meta": {"group_order_id": db_id, "source": "cli"},
+                })
+            log.info(f"启动手动口令巡检 | 数量={len(tasks)} | 目录={target_profile}")
+            summary = run_inspection(
+                tasks,
+                profile_dir=target_profile,
+                data_dir=data_dir,
+                headless=not bool(args.headed),
+                channel=args.channel,
+                save_screenshot=save_shot,
+                interval_sec=float(args.interval),
+                sync_takedown=bool(args.sync_takedown and not args.no_takedown),
+                dry_run_takedown=bool(args.dry_run),
+                config_file=args.config_file or None,
+                cloud_mongo_uri=args.cloud_mongo_uri,
+                log=log,
+            )
+            if args.json:
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+            err_code = str(summary.get("error_code") or "")
+            if err_code in ("PROFILE_EMPTY", "ACCOUNT_OFFLINE"):
+                return 2
+            if err_code == "RISK_BLOCKED":
+                return 3
+            return 0 if summary.get("ok") else 1
+
+        eff_sync_takedown = (not bool(args.no_takedown)) and (
+            bool(INSPECTOR_CONFIG.get("sync_takedown")) or bool(args.sync_takedown) or bool(args.dry_run)
+        )
+
+        def _run_cloud_round(cycle_num: int = 1) -> Dict[str, Any]:
+            cloud_tasks, pull_stats = fetch_cloud_active_tokens(
+                api_base=args.api_base,
+                source=args.source,
+                limit=args.limit,
+            )
+            log.info(
+                f"[第 {cycle_num} 轮] 云端拉取完成 | 扫描={pull_stats['scanned']} | "
+                f"命中真实用户未下架口令={len(cloud_tasks)} (source={args.source})"
+            )
+            return run_inspection(
+                cloud_tasks,
+                profile_dir=target_profile,
+                data_dir=data_dir,
+                headless=not bool(args.headed),
+                channel=args.channel,
+                save_screenshot=save_shot,
+                interval_sec=float(args.interval),
+                pull_stats=pull_stats,
+                sync_takedown=eff_sync_takedown,
+                dry_run_takedown=bool(args.dry_run),
+                config_file=args.config_file or None,
+                cloud_mongo_uri=args.cloud_mongo_uri,
+                log=log,
+            )
+
+        if args.once:
+            summary = _run_cloud_round(1)
+            if args.json:
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+            err_code = str(summary.get("error_code") or "")
+            if err_code in ("PROFILE_EMPTY", "ACCOUNT_OFFLINE"):
+                return 2
+            if err_code == "RISK_BLOCKED":
+                return 3
+            return 0 if summary.get("ok") else 1
+
+        cycle_sec = max(10, int(args.every))
+        mode_tag = (
+            "演练(dry-run)"
+            if args.dry_run
+            else ("仅采集不下架" if not eff_sync_takedown else "自动核验并安全下架")
+        )
+        log.info(
+            f"启动拼多多多人团定时维护守护 | 周期=每 {cycle_sec} 秒一轮 | "
+            f"模式={mode_tag} | 目录={target_profile} | 数据={data_dir}"
+        )
+        stop_event = threading.Event()
+        _install_shutdown_signals(stop_event, log)
+        return run_daemon_loop(
+            run_once_fn=_run_cloud_round,
+            cycle_seconds=cycle_sec,
+            max_cycles=max(0, int(args.max_cycles)),
+            max_consecutive_errors=int(INSPECTOR_CONFIG["max_consecutive_errors"]),
+            stop_event=stop_event,
+            data_dir=data_dir,
+            retention_days=int(INSPECTOR_CONFIG["retention_days"]),
+            log=log,
+        )
+    except Exception as exc:
+        err = {
+            "ok": False,
+            "profile_dir": str(target_profile),
+            "error_code": type(exc).__name__,
+            "message": str(exc),
+        }
+        if args.json:
+            print(json.dumps(err, ensure_ascii=False, indent=2))
+        else:
+            log.error(f"执行失败: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
