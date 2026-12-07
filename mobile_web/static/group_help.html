@@ -296,6 +296,56 @@
         </button>
       </div>
     </div>
+
+    <!-- 搜索时在拼团结果下方展示首页推荐单买商品（明确标注非拼团，提升站内好价曝光） -->
+    <section v-if="activeKeyword && recommendedDeals.length > 0" class="gh-rec-section">
+      <div class="gh-rec-header">
+        <div class="gh-rec-title-wrap">
+          <div class="gh-rec-title-row">
+            <span class="gh-rec-badge">站内推荐</span>
+            <h2 class="gh-rec-title">相关单买优惠推荐</h2>
+          </div>
+          <div class="gh-rec-sub">以下为首页推荐商品（非拼团，点开直接领券单买，不用等凑人）</div>
+        </div>
+        <a class="gh-rec-more-link" :href="buildHomeSearchUrl(activeKeyword)">去首页看更多 ›</a>
+      </div>
+
+      <div class="gh-rec-grid">
+        <div
+          v-for="deal in recommendedDeals"
+          :key="goodsKey(deal)"
+          class="gh-rec-card"
+          @click="openRecommendedDeal(deal)"
+        >
+          <div class="gh-rec-thumb-wrap">
+            <img
+              v-if="deal.image_url"
+              :src="deal.image_url"
+              :alt="deal.name"
+              class="gh-rec-thumb"
+              referrerpolicy="no-referrer"
+              loading="lazy"
+            />
+            <span class="gh-rec-plat-badge" :class="deal.platform">{{ deal.platform_name || deal.platform }}</span>
+          </div>
+          <div class="gh-rec-body">
+            <div class="gh-rec-name">{{ deal.name }}</div>
+            <div v-if="deal.deal_highlight" class="gh-rec-deal-tag">
+              <span class="gh-rec-deal-pill">{{ deal.highlight_badge || '省钱' }}</span>
+              <span class="gh-rec-deal-text">{{ deal.deal_highlight }}</span>
+            </div>
+            <div v-else-if="deal.has_coupon && Number(deal.coupon_amount) > 0" class="gh-rec-coupon-tag">
+              券减¥{{ formatMoney(deal.coupon_amount) }}
+            </div>
+            <div class="gh-rec-price-row">
+              <span class="gh-rec-price-label">{{ deal.price_label || (deal.has_coupon && Number(deal.coupon_amount) > 0 ? '券后' : '特惠') }}</span>
+              <span class="gh-rec-price-val">¥{{ formatMoney(deal.price) }}</span>
+              <span v-if="Number(deal.compare_price) > Number(deal.price)" class="gh-rec-compare">¥{{ formatMoney(deal.compare_price) }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </template>
 
   <!-- ==================== 弹窗 1：拼团详情抽屉（极致聚焦：看清商品 + 一键复制口令打开拼多多） ==================== -->
@@ -403,6 +453,55 @@
               {{ canWakeNativeApp ? '自动复制口令并跳转，如未打开请切去拼多多 App' : '复制后打开「拼多多」App，会自动弹出参团' }}
             </div>
           </template>
+        </div>
+
+        <!-- 拼团详情统一提示：若站内好价库搜到同款单买优惠，顺便提示不用拼团 -->
+        <div
+          class="gh-similar-box"
+          v-if="selectedGroup && selectedGroup.group_order_id === similarDealsGroupId && similarDeals.length > 0"
+        >
+          <div class="gh-similar-head">
+            <div class="gh-similar-title-row">
+              <span class="gh-similar-badge" :class="{ 'is-rp': similarDealsBanner.isRp }">{{ similarDealsBanner.badge }}</span>
+              <span class="gh-similar-title">{{ similarDealsBanner.title }}</span>
+            </div>
+            <a class="gh-similar-more" :href="buildHomeSearchUrl(similarDealsQuery)">搜更多 ›</a>
+          </div>
+          <div class="gh-similar-sub">
+            <span>{{ similarDealsBanner.sub }}</span><strong v-if="similarDealsBanner.subHighlight" class="gh-similar-sub-em">{{ similarDealsBanner.subHighlight }}</strong>
+          </div>
+          <div class="gh-similar-list">
+            <div
+              v-for="deal in similarDeals"
+              :key="goodsKey(deal)"
+              class="gh-similar-item"
+              @click="openRecommendedDeal(deal)"
+            >
+              <div class="gh-similar-thumb-wrap">
+                <img
+                  v-if="deal.image_url"
+                  :src="deal.image_url"
+                  :alt="deal.name"
+                  class="gh-similar-thumb"
+                  referrerpolicy="no-referrer"
+                  loading="lazy"
+                />
+                <span class="gh-rec-plat-badge" :class="deal.platform">{{ deal.platform_name || deal.platform }}</span>
+              </div>
+              <div class="gh-similar-body">
+                <div class="gh-similar-name">{{ deal.name }}</div>
+                <div class="gh-similar-meta">
+                  <span class="gh-similar-price-label">{{ deal.price_label || (deal.has_coupon && Number(deal.coupon_amount) > 0 ? '券后' : '特惠') }}</span>
+                  <span class="gh-similar-price">¥{{ formatMoney(deal.price) }}</span>
+                  <span v-if="Number(deal.compare_price) > Number(deal.price)" class="gh-rec-compare">¥{{ formatMoney(deal.compare_price) }}</span>
+                  <span v-if="deal.has_super_rp" class="gh-similar-tag is-rp">领隐藏红包 · 实付更低</span>
+                  <span v-else-if="deal.deal_highlight" class="gh-similar-tag">{{ deal.deal_highlight }}</span>
+                  <span v-else-if="deal.has_coupon && Number(deal.coupon_amount) > 0" class="gh-similar-tag">券减¥{{ formatMoney(deal.coupon_amount) }}</span>
+                </div>
+              </div>
+              <span class="gh-similar-go">去看看 ›</span>
+            </div>
+          </div>
         </div>
 
         <!-- 轻量底部状态区域 -->
@@ -720,6 +819,55 @@
           </button>
         </div>
       </template>
+
+      <!-- 发团/识图完成后：若站内好价库搜到同款单买优惠，顺便提示不用拼团 -->
+      <div
+        class="gh-similar-box"
+        v-if="uploadResultModal.ownGroup && uploadResultModal.ownGroup.group_order_id === similarDealsGroupId && similarDeals.length > 0"
+      >
+        <div class="gh-similar-head">
+          <div class="gh-similar-title-row">
+            <span class="gh-similar-badge" :class="{ 'is-rp': similarDealsBanner.isRp }">{{ similarDealsBanner.badge }}</span>
+            <span class="gh-similar-title">{{ similarDealsBanner.title }}</span>
+          </div>
+          <a class="gh-similar-more" :href="buildHomeSearchUrl(similarDealsQuery)">搜更多 ›</a>
+        </div>
+        <div class="gh-similar-sub">
+          <span>{{ similarDealsBanner.sub }}</span><strong v-if="similarDealsBanner.subHighlight" class="gh-similar-sub-em">{{ similarDealsBanner.subHighlight }}</strong>
+        </div>
+        <div class="gh-similar-list">
+          <div
+            v-for="deal in similarDeals"
+            :key="goodsKey(deal)"
+            class="gh-similar-item"
+            @click="openRecommendedDeal(deal)"
+          >
+            <div class="gh-similar-thumb-wrap">
+              <img
+                v-if="deal.image_url"
+                :src="deal.image_url"
+                :alt="deal.name"
+                class="gh-similar-thumb"
+                referrerpolicy="no-referrer"
+                loading="lazy"
+              />
+              <span class="gh-rec-plat-badge" :class="deal.platform">{{ deal.platform_name || deal.platform }}</span>
+            </div>
+            <div class="gh-similar-body">
+              <div class="gh-similar-name">{{ deal.name }}</div>
+              <div class="gh-similar-meta">
+                <span class="gh-similar-price-label">{{ deal.price_label || (deal.has_coupon && Number(deal.coupon_amount) > 0 ? '券后' : '特惠') }}</span>
+                <span class="gh-similar-price">¥{{ formatMoney(deal.price) }}</span>
+                <span v-if="Number(deal.compare_price) > Number(deal.price)" class="gh-rec-compare">¥{{ formatMoney(deal.compare_price) }}</span>
+                <span v-if="deal.has_super_rp" class="gh-similar-tag is-rp">领隐藏红包 · 实付更低</span>
+                <span v-else-if="deal.deal_highlight" class="gh-similar-tag">{{ deal.deal_highlight }}</span>
+                <span v-else-if="deal.has_coupon && Number(deal.coupon_amount) > 0" class="gh-similar-tag">券减¥{{ formatMoney(deal.coupon_amount) }}</span>
+              </div>
+            </div>
+            <span class="gh-similar-go">去看看 ›</span>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -988,9 +1136,68 @@
     </div>
   </div>
 
+  <!-- ==================== 弹窗 7：二次成功发团（间隔>=1小时）真诚分享引导弹窗 ==================== -->
+  <div
+    class="gh-modal-mask"
+    style="align-items:center;padding:20px;z-index:290"
+    v-if="ecoShareModal.visible"
+    @click.self="closeEcoShareModal"
+  >
+    <div class="gh-dialog gh-eco-dialog">
+      <div class="gh-eco-top-row">
+        <span class="gh-eco-success-pill">✓ 你的拼团已成功发到大厅</span>
+        <button type="button" class="gh-sheet-close" @click="closeEcoShareModal" aria-label="关闭">×</button>
+      </div>
+
+      <div
+        class="gh-eco-published-strip"
+        v-if="ecoShareModal.publishedGroup && ecoShareModal.publishedGroup.goods_name"
+      >
+        已上架：{{ ecoShareModal.publishedGroup.goods_name }}
+      </div>
+
+      <div class="gh-eco-title">老朋友，能顺手帮个小忙吗？</div>
+
+      <div class="gh-eco-letter">
+        <p>
+          公众号<b>「好价商品」</b>和拼团大厅都是个人免费维护，自己贴服务器费，撑下去挺不容易。
+        </p>
+        <p>
+          人越多，大家发团越快凑齐！觉得好用，帮转给爱拼团的朋友或群里，万分感谢。
+        </p>
+      </div>
+
+      <div class="gh-eco-actions">
+        <button
+          type="button"
+          class="gh-btn-app-jump gh-eco-share-btn"
+          :class="{ 'is-copied': ecoShareModal.copied }"
+          @click="copyEcoShareInvite"
+        >
+          {{ ecoShareModal.copied ? '✓ 已复制，快去微信粘贴给朋友' : '帮一把 · 复制分享给朋友' }}
+        </button>
+        <button
+          type="button"
+          class="gh-eco-secondary-btn"
+          @click="ecoShareModal.publishedGroup ? viewGroupFromEcoShareModal() : closeEcoShareModal()"
+        >
+          {{ ecoShareModal.publishedGroup ? '查看我刚发的团' : '我知道了' }}
+        </button>
+      </div>
+
+      <div class="gh-eco-wx-tip" v-if="isWeChatEnv">
+        也可点右上角「···」直接转发给朋友或群聊
+      </div>
+      <div class="gh-eco-wx-tip" v-else>
+        微信搜公众号「好价商品」，下次拼团不迷路
+      </div>
+    </div>
+  </div>
+
 </div>
 <script src="/static/js/api.js?v=ux-20261205-1"></script>
 <script src="/static/js/session.js?v=ux-20261205-1"></script>
+<script src="/static/js/format.js?v=ux-20261205-1"></script>
 <script src="/static/js/browser.js?v=ux-20261205-1"></script>
 <script src="/static/js/group_help.js?v=ux-20261205-1"></script>
 </body>

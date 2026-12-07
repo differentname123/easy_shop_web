@@ -4751,6 +4751,949 @@ test('group_help renders subtle local user badge only for real platform uploads 
   assert.ok(css.includes('.gh-status-left') && css.includes('.gh-mark-dot') && !css.includes('.gh-local-user-badge'));
 });
 
+test('group_help triggers sincere ecosystem share modal only on subsequent successful publish >= 1 hour after first publish', async () => {
+  const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const js = fs.readFileSync(path.join(root, 'static', 'js', 'group_help.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+
+  // 1. HTML / CSS 结构与敏感词红线
+  assert.ok(html.includes('ecoShareModal.visible'));
+  assert.ok(html.includes('好价商品') && html.includes('老朋友，能顺手帮个小忙吗'));
+  assert.ok(html.includes('微信搜公众号「好价商品」'));
+  assert.ok(html.includes('copyEcoShareInvite') && html.includes('viewGroupFromEcoShareModal'));
+  assert.ok(html.includes('isWeChatEnv'));
+  assert.ok(css.includes('.gh-eco-dialog') && css.includes('.gh-eco-letter') && css.includes('.gh-eco-share-btn.is-copied'));
+  assert.equal(css.includes('@media (min-width:'), false);
+  const forbidden = /返利|返现|打钱|提现红包|购物补贴|折合到手|自动存入钱包|随时提现|采集|本地源|本站团友|真人|下架权限/;
+  assert.equal(forbidden.test(html), false);
+  assert.equal(forbidden.test(js), false);
+
+  const installClock = (h, initialNowSec) => {
+    let nowMs = initialNowSec * 1000;
+    const RealDate = Date;
+    class FakeDate extends RealDate {
+      constructor(...args) {
+        super(...(args.length ? args : [nowMs]));
+      }
+      static now() { return nowMs; }
+    }
+    h.context.Date = FakeDate;
+    return { advanceSec: sec => { nowMs += sec * 1000; } };
+  };
+
+  // 2. 口令发团全生命周期：首次不弹 -> 30分钟后不弹且保留首次时间戳 -> >=1小时后弹出 -> 复制文案/查看详情 -> 后续不重复打扰
+  const t0 = 1770000000;
+  const h = harness({ url: 'https://shop.test/group_help' });
+  h.context.navigator.userAgent = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) MicroMessenger/8.0.50';
+  h.context.history.back = () => h.fire('popstate', {});
+  const clock = installClock(h, t0);
+  h.load('group_help');
+  h.mounted[0]();
+  await flush();
+  await h.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  assert.equal(h.page.isWeChatEnv.value, true);
+
+  const submitText = async (gid, name, price) => {
+    h.page.openTextSubmitModal();
+    h.page.textSubmitModal.value.share_text = `H:/⇥${gid.replace('tok_', '')}⇤ ${price}元拼团购买${name}`;
+    h.page.textSubmitModal.value.goods_name = name;
+    h.page.textSubmitModal.value.group_price = String(price);
+    const reqIdx = h.requests.length;
+    const p = h.page.submitTextGroupForm();
+    await flush();
+    await h.finish(reqIdx, {
+      status: 'success',
+      is_new: true,
+      owner_token: `own_${gid}`,
+      data: {
+        group_order_id: gid,
+        entry_type: 'token',
+        parse_status: 'parsed',
+        group_status: 'active',
+        goods_name: name,
+        group_price: price,
+        remain_people: 1,
+        remaining_seconds: 86400,
+        created_at: Math.floor(h.context.Date.now() / 1000),
+      },
+    });
+    await p;
+    const lastUrl = h.requests.at(-1)?.url || '';
+    if (lastUrl.startsWith('/api/group_help/list')) {
+      await h.finish(h.requests.length - 1, { status: 'success', data: { items: [], total: 0, has_more: false } });
+    }
+  };
+
+  // 第 1 次发团 (t = t0)
+  await submitText('tok_EcoFirst01', '维达抽纸24包', 19.9);
+  assert.equal(h.page.ecoShareModal.value.visible, false);
+  assert.equal(h.page.selectedGroup.value.group_order_id, 'tok_EcoFirst01');
+  h.page.closeDetail();
+  assert.deepEqual(JSON.parse(h.context.localStorage.getItem('pdd_gh_eco_share_v1')), {
+    firstAt: t0,
+    firstGid: 'tok_EcoFirst01',
+    shown: false,
+  });
+
+  // 第 2 次发团 (t = t0 + 30分钟)：不满 1 小时，不弹窗且保留首次时间 t0
+  clock.advanceSec(1800);
+  await submitText('tok_EcoShort02', '清风抽纸30包', 25.9);
+  assert.equal(h.page.ecoShareModal.value.visible, false);
+  assert.equal(h.page.selectedGroup.value.group_order_id, 'tok_EcoShort02');
+  h.page.closeDetail();
+  assert.deepEqual(JSON.parse(h.context.localStorage.getItem('pdd_gh_eco_share_v1')), {
+    firstAt: t0,
+    firstGid: 'tok_EcoFirst01',
+    shown: false,
+  });
+
+  // 第 3 次发团 (t = t0 + 65分钟)：满足 >= 1 小时，成功上架后弹出真诚分享弹窗（不提前打开详情叠加）
+  clock.advanceSec(2100);
+  await submitText('tok_EcoAppeal03', '蒙牛纯牛奶16盒', 32.9);
+  assert.equal(h.page.ecoShareModal.value.visible, true);
+  assert.equal(h.page.ecoShareModal.value.publishedGroup.group_order_id, 'tok_EcoAppeal03');
+  assert.equal(h.page.selectedGroup.value, null);
+  assert.equal(JSON.parse(h.context.localStorage.getItem('pdd_gh_eco_share_v1')).shown, true);
+
+  // 点击分享按钮 -> 复制自然分享文本、切换已复制态
+  h.session.saveUser({ uid: 'u1', phone: '13800001111', auth_token: 'tok-u1', invite_code: 'INV99' });
+  await h.page.copyEcoShareInvite();
+  assert.equal(h.page.ecoShareModal.value.copied, true);
+  assert.ok(h.copied.at(-1).includes('https://shop.test/group_help?invite_code=INV99'));
+  assert.ok(h.copied.at(-1).includes('公众号「好价商品」'));
+  assert.ok(h.page.toastMsg.value.includes('感谢'));
+
+  // 点击「查看我刚发的团」-> 关闭生态引导窗并展示详情
+  h.page.viewGroupFromEcoShareModal();
+  assert.equal(h.page.ecoShareModal.value.visible, false);
+  assert.equal(h.page.selectedGroup.value.group_order_id, 'tok_EcoAppeal03');
+  h.page.closeDetail();
+
+  // 第 4 次发团 (t = t0 + 120分钟)：已引导过不再重复弹出
+  clock.advanceSec(3300);
+  await submitText('tok_EcoFourth04', '蓝月亮洗衣液', 39.9);
+  assert.equal(h.page.ecoShareModal.value.visible, false);
+  assert.equal(h.page.selectedGroup.value.group_order_id, 'tok_EcoFourth04');
+
+  // popstate 可关闭手动打开的 ecoShareModal
+  h.page.openEcoShareModal({ group_order_id: 'tok_EcoFourth04', goods_name: '蓝月亮洗衣液' });
+  assert.equal(h.page.ecoShareModal.value.visible, true);
+  h.fire('popstate', {});
+  assert.equal(h.page.ecoShareModal.value.visible, false);
+
+  // 3. 海报识图轮询 (refreshMyGroups) + 老用户历史回溯（删记录仍保留）
+  const hLegacy = harness({
+    url: 'https://shop.test/group_help',
+    saved: {
+      pdd_gh_my_groups_v1: JSON.stringify([
+        {
+          group_order_id: '3495229659187000111',
+          parse_status: 'parsed',
+          group_status: 'expired',
+          goods_name: '历史老用户第一团',
+          created_at: t0 - 7200,
+          expires_at: t0 - 100,
+          remaining_seconds: 0,
+        },
+        {
+          local_id: 'loc_pending_poster',
+          group_order_id: '3495229659187000222',
+          parse_status: 'pending',
+          group_status: 'active',
+          goods_name: '正在识别商品名称...',
+          created_at: t0,
+        },
+      ]),
+    },
+  });
+  hLegacy.context.navigator.userAgent = 'Mozilla/5.0 (Linux; Android 14) Chrome/120.0.0.0 Mobile Safari/537.36';
+  installClock(hLegacy, t0);
+  hLegacy.load('group_help');
+  assert.equal(hLegacy.page.isWeChatEnv.value, false);
+  hLegacy.mounted[0]();
+  await flush();
+  await hLegacy.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+
+  hLegacy.page.removeMyGroup(hLegacy.page.myGroups.value[0]);
+  assert.deepEqual(JSON.parse(hLegacy.context.localStorage.getItem('pdd_gh_eco_share_v1')), {
+    firstAt: t0 - 7200,
+    firstGid: '3495229659187000111',
+    shown: false,
+  });
+
+  const d1 = hLegacy.requests.findIndex(r => r.url === '/api/group_help/detail/3495229659187000111');
+  const d2 = hLegacy.requests.findIndex(r => r.url === '/api/group_help/detail/3495229659187000222');
+  if (d1 >= 0) {
+    await hLegacy.finish(d1, { status: 'success', data: { group_order_id: '3495229659187000111', parse_status: 'parsed', group_status: 'expired', remaining_seconds: 0 } });
+  }
+  await hLegacy.finish(d2, {
+    status: 'success',
+    data: {
+      group_order_id: '3495229659187000222',
+      parse_status: 'parsed',
+      group_status: 'active',
+      goods_name: '海报识图新商品',
+      group_price: 29.9,
+      remain_people: 1,
+      remaining_seconds: 72000,
+      created_at: t0,
+    },
+  });
+  assert.equal(hLegacy.page.ecoShareModal.value.visible, true);
+  assert.equal(hLegacy.page.uploadResultModal.value.visible, false);
+
+  // 4. 同款待确认 (pending_confirm) 提交时不弹，点「仍发我的团」确认上架后弹出
+  const hMatch = harness({
+    url: 'https://shop.test/group_help',
+    saved: {
+      pdd_gh_eco_share_v1: JSON.stringify({ firstAt: t0 - 4000, firstGid: 'tok_OldFirst1', shown: false }),
+    },
+  });
+  installClock(hMatch, t0);
+  hMatch.load('group_help');
+  hMatch.mounted[0]();
+  await flush();
+  await hMatch.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+
+  hMatch.page.openTextSubmitModal();
+  hMatch.page.textSubmitModal.value.share_text = 'H:/⇥MatchOwn99⇤ 19.9元拼团购买维达抽纸';
+  hMatch.page.textSubmitModal.value.goods_name = '维达抽纸';
+  hMatch.page.textSubmitModal.value.group_price = '19.9';
+  const matchIdx = hMatch.requests.length;
+  const matchP = hMatch.page.submitTextGroupForm();
+  await flush();
+  await hMatch.finish(matchIdx, {
+    status: 'success',
+    owner_token: 'own_match_99',
+    data: {
+      group_order_id: 'tok_MatchOwn99',
+      parse_status: 'parsed',
+      group_status: 'pending_confirm',
+      goods_name: '维达抽纸',
+      group_price: 19.9,
+      remain_people: 1,
+      remaining_seconds: 86400,
+      matched_group: { group_order_id: 'tok_Other1', goods_name: '维达抽纸', group_price: 19.9, remain_people: 1, remaining_seconds: 80000 },
+    },
+  });
+  await matchP;
+  assert.equal(hMatch.page.uploadResultModal.value.visible, true);
+  assert.equal(hMatch.page.uploadResultModal.value.mode, 'matched');
+  assert.equal(hMatch.page.ecoShareModal.value.visible, false);
+
+  const confIdx = hMatch.requests.length;
+  const confP = hMatch.page.choosePublishOwnGroup();
+  await flush();
+  await hMatch.finish(confIdx, {
+    status: 'success',
+    data: {
+      group_order_id: 'tok_MatchOwn99',
+      parse_status: 'parsed',
+      group_status: 'active',
+      goods_name: '维达抽纸',
+      group_price: 19.9,
+      remain_people: 1,
+      remaining_seconds: 86400,
+      created_at: t0,
+    },
+  });
+  await confP;
+  assert.equal(hMatch.page.uploadResultModal.value.visible, false);
+  assert.equal(hMatch.page.ecoShareModal.value.visible, true);
+  assert.equal(hMatch.page.ecoShareModal.value.publishedGroup.group_order_id, 'tok_MatchOwn99');
+});
+
+test('group_help search loads clearly-labeled curated home deals below results with fault isolation and zero noise on tokens', async () => {
+  const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+
+  // 1. HTML / CSS 契约：引入共享 format.js、清晰标注「站内推荐」与「非拼团」、零敏感词与无桌面断点
+  assert.ok(html.includes('/static/js/format.js?v=ux-20261205-1'));
+  assert.ok(html.includes('站内推荐') && html.includes('相关单买优惠推荐') && html.includes('非拼团'));
+  assert.ok(html.includes('openRecommendedDeal') && html.includes('buildHomeSearchUrl'));
+  assert.ok(css.includes('.gh-rec-section') && css.includes('.gh-rec-grid') && css.includes('.gh-rec-card'));
+  assert.equal(css.includes('@media (min-width:'), false);
+
+  const h = harness({ url: 'https://shop.test/group_help' });
+  h.load('format', 'group_help');
+  h.mounted[0]();
+  await flush();
+  await h.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  // 首屏空搜索不触发 /api/goods/list
+  assert.equal(h.requests.filter(r => r.url.startsWith('/api/goods/list')).length, 0);
+  assert.equal(h.page.recommendedDeals.value.length, 0);
+
+  // 2. 搜索商品词：先加载拼团列表，再触发站内好价库搜索并展示推荐卡片
+  h.page.keyword.value = '维达抽纸';
+  h.page.onSearch();
+  assert.equal(h.requests.length, 2);
+  assert.ok(h.requests[1].url.startsWith('/api/group_help/list'));
+  await h.finish(1, { status: 'success', data: { items: [], total: 0, has_more: false } });
+
+  const goodsReqIdx = h.requests.findIndex(r => r.url.startsWith('/api/goods/list'));
+  assert.ok(goodsReqIdx >= 2, 'triggers /api/goods/list after group_help search settles');
+  const goodsParams = new URL(h.requests[goodsReqIdx].url, 'https://shop.test').searchParams;
+  assert.equal(goodsParams.get('platform'), 'all');
+  assert.equal(goodsParams.get('keyword'), '维达抽纸');
+  assert.equal(goodsParams.get('sort_by'), 'cost_performance');
+  assert.equal(goodsParams.get('page'), '1');
+  assert.equal(goodsParams.get('page_size'), '6');
+
+  const dealSample = {
+    item_code: 'p1_REC_VIDA_1',
+    platform: 'pdd',
+    platform_name: '拼多多',
+    name: '维达超韧抽纸3层130抽24包整箱装',
+    price: 26.9,
+    compare_price: 39.9,
+    has_coupon: true,
+    coupon_amount: 10,
+    deal_highlight: '折合1.12元/包',
+    image_url: '/test-product.svg',
+  };
+  await h.finish(goodsReqIdx, {
+    status: 'success',
+    data: [dealSample, { platform: 'pdd', name: '缺少item_code的非法项' }],
+  });
+  assert.equal(h.page.recommendedDeals.value.length, 1);
+  assert.equal(h.page.recommendedDeals.value[0].item_code, 'p1_REC_VIDA_1');
+  assert.equal(h.page.buildHomeSearchUrl('维达抽纸'), '/?tab=home&keyword=%E7%BB%B4%E8%BE%BE%E6%8A%BD%E7%BA%B8');
+
+  // 3. 点击推荐单买商品：写入摘要缓存并跳转 /detail?item=...
+  h.page.openRecommendedDeal(dealSample);
+  const summaryRaw = h.context.sessionStorage.getItem(h.summaryKey({ item_code: 'p1_REC_VIDA_1' }));
+  assert.equal(JSON.parse(summaryRaw).name, '维达超韧抽纸3层130抽24包整箱装');
+  assert.equal(h.context.location.href, '/detail?item=p1_REC_VIDA_1');
+
+  // 4. 切换仅差1人（同关键词）复用已缓存推荐，不重复请求；搜索拼团口令/链接/团单号不查好价库
+  const countBeforeFilter = h.requests.length;
+  h.page.switchFilter('almost');
+  await h.finish(h.requests.length - 1, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  assert.equal(h.requests.length, countBeforeFilter + 1, 'switching filter with same keyword reuses cached recommendations');
+
+  for (const groupToken of ['⇥TokAbc888⇤', '3495229659187101111', 'https://file-link.pinduoduo.com/xyz']) {
+    h.page.keyword.value = groupToken;
+    h.page.onSearch();
+    await h.finish(h.requests.length - 1, { status: 'success', data: { items: [], total: 0, has_more: false } });
+    assert.equal(h.page.recommendedDeals.value.length, 0);
+  }
+  assert.equal(h.requests.filter(r => r.url.startsWith('/api/goods/list')).length, 1, 'never queries goods library for group tokens or URLs');
+
+  // 5. 清空搜索立即清空推荐且丢弃过期慢响应；/api/goods/list 异常静默降级不弹报错 Toast
+  h.page.keyword.value = '蓝牙耳机';
+  h.page.onSearch();
+  await h.finish(h.requests.length - 1, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  const staleIdx = h.requests.length - 1;
+  assert.ok(h.requests[staleIdx].url.startsWith('/api/goods/list'));
+
+  h.page.clearSearch();
+  assert.equal(h.page.recommendedDeals.value.length, 0);
+  await h.finish(staleIdx, { status: 'success', data: [{ item_code: 'p1_STALE', name: '过期响应' }] });
+  assert.equal(h.page.recommendedDeals.value.length, 0, 'ignores stale goods response after clearSearch');
+  await h.finish(h.requests.length - 1, { status: 'success', data: { items: [], total: 0, has_more: false } });
+
+  const toastBeforeErr = h.page.toastMsg.value;
+  h.page.keyword.value = '洗衣液';
+  h.page.onSearch();
+  await h.finish(h.requests.length - 1, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  await h.finish(h.requests.length - 1, { status: 'error', error_msg: 'server busy' }, { status: 500 });
+  assert.equal(h.page.recommendedDeals.value.length, 0);
+  assert.equal(h.page.toastMsg.value, toastBeforeErr, 'goods recommendation error degrades silently without toast noise');
+});
+
+test('group_help unifies deal-library same-product lookup across hall openDetail, deep links, and group publish with bounded caching', async () => {
+  const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const js = fs.readFileSync(path.join(root, 'static', 'js', 'group_help.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+
+  // 1. HTML / CSS 契约：详情抽屉与上传结果弹窗均挂载 .gh-similar-box、动态绑定诚实提示文案、无禁词与桌面断点
+  assert.equal((html.match(/class="gh-similar-box"/g) || []).length, 2);
+  assert.ok(
+    html.includes('similarDealsBanner.badge') &&
+      html.includes('similarDealsBanner.title') &&
+      html.includes('similarDealsBanner.sub') &&
+      html.includes('gh-similar-sub-em'),
+  );
+  assert.ok(html.includes('deal.has_super_rp') && html.includes('gh-similar-tag is-rp') && html.includes('领隐藏红包 · 实付更低'));
+  assert.ok(
+    js.includes('隐藏红包') &&
+      js.includes('同款不用拼') &&
+      js.includes('站内有同款商品，不用拼团') &&
+      js.includes('拼多多有同款，不用拼团') &&
+      js.includes('拼多多同款，不用拼团') &&
+      js.includes('拼多多单买，不用拼团') &&
+      js.includes('实际付款比标价更便宜') &&
+      js.includes('拼多多相关单买，不用拼团'),
+  );
+  assert.ok(
+    css.includes('.gh-similar-box') &&
+      css.includes('.gh-similar-sub-em') &&
+      css.includes('.gh-similar-tag.is-rp') &&
+      css.includes('.gh-similar-badge.is-rp'),
+  );
+  assert.equal(css.includes('@media (min-width:'), false);
+  const forbidden = /返利|返现|打钱|提现红包|购物补贴|折合到手|自动存入钱包|随时提现|采集|本地源|本站团友|真人|下架权限|佣金|推手/;
+  assert.equal(forbidden.test(html), false);
+  assert.equal(forbidden.test(js), false);
+
+  const h = harness({ url: 'https://shop.test/group_help' });
+  h.load('format', 'group_help');
+  h.mounted[0]();
+  await flush();
+  await h.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+
+  const findLastGoodsReqIdx = (startIdx = 0) => {
+    for (let i = h.requests.length - 1; i >= startIdx; i -= 1) {
+      if (h.requests[i].url.startsWith('/api/goods/list')) return i;
+    }
+    return -1;
+  };
+  const findLastListReqIdx = (startIdx = 0) => {
+    for (let i = h.requests.length - 1; i >= startIdx; i -= 1) {
+      if (h.requests[i].url.startsWith('/api/group_help/list')) return i;
+    }
+    return -1;
+  };
+
+  // 1B. 点开任意大厅拼团卡片（别人发的团，甚至省略 parse_status）也统一查询好价库并展示同款单买
+  const hallStart = h.requests.length;
+  h.page.openDetail({
+    group_order_id: '3495229659187555111',
+    source: 'acdog',
+    goods_name: '蓝月亮深层洁净洗衣液3kg整箱',
+    group_price: 29.9,
+    remain_people: 1,
+    remaining_seconds: 50000,
+  });
+  const hallGoodsIdx = findLastGoodsReqIdx(hallStart);
+  assert.ok(hallGoodsIdx >= hallStart, 'openDetail on any hall card queries /api/goods/list');
+  assert.equal(new URL(h.requests[hallGoodsIdx].url, 'https://shop.test').searchParams.get('keyword'), '蓝月亮深层洁净洗衣液3kg');
+  await h.finish(hallGoodsIdx, {
+    status: 'success',
+    data: [
+      { item_code: 'p1_HALL_LMY', platform: 'jd', platform_name: '京东', name: '蓝月亮深层洁净洗衣液3kg单买装', price: 31.9 },
+      { item_code: 'p1_HALL_NOISE', platform: 'pdd', name: '立白洗衣粉' },
+    ],
+  });
+  await flush();
+  assert.equal(h.page.similarDealsGroupId.value, '3495229659187555111');
+  assert.equal(h.page.similarDeals.value.length, 1);
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_HALL_LMY');
+  h.page.closeDetail();
+
+  // 1C. 有界缓存命中：重开同团或打开另一条同款商品团，零重复请求即刻展示
+  const countBeforeCache = h.requests.length;
+  h.page.openDetail({
+    group_order_id: '3495229659187555111',
+    goods_name: '蓝月亮深层洁净洗衣液3kg整箱',
+  });
+  assert.equal(h.requests.filter((r, i) => i >= countBeforeCache && r.url.startsWith('/api/goods/list')).length, 0);
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_HALL_LMY');
+  h.page.closeDetail();
+
+  h.page.openDetail({
+    group_order_id: '3495229659187555222',
+    goods_name: '【拼多多】蓝月亮深层洁净洗衣液3kg家庭装',
+  });
+  assert.equal(h.requests.filter((r, i) => i >= countBeforeCache && r.url.startsWith('/api/goods/list')).length, 0);
+  assert.equal(h.page.similarDealsGroupId.value, '3495229659187555222');
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_HALL_LMY');
+  h.page.closeDetail();
+
+  // 2. 口令发团：自动用清洗后的商品名检索好价库，严格过滤跨品类/不同品牌噪音，点击直达详情
+  const reqStart2 = h.requests.length;
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = 'H:/⇥TxtSim01⇤ 19.9元拼团购买维达超韧抽纸3层130抽24包';
+  h.page.textSubmitModal.value.goods_name = '【百亿补贴】维达超韧抽纸3层130抽24包';
+  h.page.textSubmitModal.value.group_price = '19.9';
+  const submitP = h.page.submitTextGroupForm();
+  await flush();
+  await h.finish(reqStart2, {
+    status: 'success',
+    owner_token: 'own_sim_01',
+    data: {
+      group_order_id: 'tok_TxtSim01',
+      entry_type: 'token',
+      parse_status: 'parsed',
+      group_status: 'active',
+      goods_name: '【百亿补贴】维达超韧抽纸3层130抽24包',
+      group_price: 19.9,
+      remain_people: 1,
+      remaining_seconds: 86400,
+    },
+  });
+  await submitP;
+  assert.equal(h.page.selectedGroup.value.group_order_id, 'tok_TxtSim01');
+
+  const listIdx2 = findLastListReqIdx(reqStart2);
+  if (listIdx2 >= 0) {
+    await h.finish(listIdx2, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  }
+  const goodsIdx2 = findLastGoodsReqIdx(reqStart2);
+  assert.ok(goodsIdx2 > reqStart2, 'openDetail after submit triggers /api/goods/list lookup');
+  const q2 = new URL(h.requests[goodsIdx2].url, 'https://shop.test').searchParams.get('keyword');
+  assert.equal(q2, '维达超韧抽纸');
+
+  const vidaMatch = {
+    item_code: 'p1_SIM_VIDA_1',
+    platform: 'pdd',
+    platform_name: '拼多多',
+    name: '维达超韧抽纸3层130抽24包整箱装',
+    price: 25.9,
+    compare_price: 38.9,
+    has_coupon: true,
+    coupon_amount: 8,
+    deal_highlight: '拍1箱单买好价',
+    image_url: '/test-product.svg',
+  };
+  await h.finish(goodsIdx2, {
+    status: 'success',
+    data: [
+      vidaMatch,
+      { item_code: 'p1_NOISE_1', platform: 'jd', name: '苹果快充数据线2米' },
+      { item_code: 'p1_NOISE_2', platform: 'pdd', name: '清风抽纸24包整箱' },
+    ],
+  });
+  assert.equal(h.page.similarDealsGroupId.value, 'tok_TxtSim01');
+  assert.equal(h.page.similarDeals.value.length, 1);
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_SIM_VIDA_1');
+
+  h.page.openRecommendedDeal(h.page.similarDeals.value[0]);
+  assert.equal(
+    JSON.parse(h.context.sessionStorage.getItem(h.summaryKey({ item_code: 'p1_SIM_VIDA_1' }))).name,
+    '维达超韧抽纸3层130抽24包整箱装',
+  );
+  assert.equal(h.context.location.href, '/detail?item=p1_SIM_VIDA_1');
+  h.context.location.href = 'https://shop.test/group_help';
+  h.page.closeDetail();
+
+  // 3. 精简兜底重试：首词 "维达抽纸24包" 无同款命中时，自动去规格退回 "维达抽纸"（最多 2 次）
+  const reqStart3 = h.requests.length;
+  const fallbackP = h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_Fallback02',
+    parse_status: 'parsed',
+    group_status: 'active',
+    goods_name: '维达抽纸24包',
+  });
+  await flush();
+  const firstCandIdx = findLastGoodsReqIdx(reqStart3);
+  assert.equal(new URL(h.requests[firstCandIdx].url, 'https://shop.test').searchParams.get('keyword'), '维达抽纸24包');
+  await h.finish(firstCandIdx, { status: 'success', data: [{ item_code: 'p1_WRONG', name: '洁柔抽纸18包' }] });
+  await flush();
+
+  const secondCandIdx = findLastGoodsReqIdx(firstCandIdx + 1);
+  assert.ok(secondCandIdx > firstCandIdx, 'retries once with stripped-spec query when first candidate finds no match');
+  assert.equal(new URL(h.requests[secondCandIdx].url, 'https://shop.test').searchParams.get('keyword'), '维达抽纸');
+  await h.finish(secondCandIdx, {
+    status: 'success',
+    data: [{ item_code: 'p1_VIDA_FALLBACK', platform: 'taobao', name: '维达抽纸18包整箱', price: 21.9 }],
+  });
+  await fallbackP;
+  assert.equal(h.page.similarDeals.value.length, 1);
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_VIDA_FALLBACK');
+
+  // 4. 海报异步识图 (refreshMyGroups pending -> parsed)：优先使用 AI 提取的 keywords，弹窗与详情无重复请求
+  h.page.myGroups.value = [
+    {
+      local_id: 'loc_poster_sim',
+      group_order_id: '3495229659187900123',
+      parse_status: 'pending',
+      group_status: 'active',
+      goods_name: '正在识别商品名称...',
+    },
+  ];
+  const reqStart4 = h.requests.length;
+  const pollP = h.page.refreshMyGroups(false, true);
+  await flush();
+  const detailReqIdx = h.requests.findIndex((r, idx) => idx >= reqStart4 && r.url === '/api/group_help/detail/3495229659187900123');
+  await h.finish(detailReqIdx, {
+    status: 'success',
+    data: {
+      group_order_id: '3495229659187900123',
+      parse_status: 'parsed',
+      group_status: 'active',
+      goods_name: '维达超韧抽纸整箱实惠装24包',
+      keywords: ['维达', '抽纸', '24包'],
+      group_price: 22.9,
+      remain_people: 1,
+      remaining_seconds: 80000,
+    },
+  });
+  await pollP;
+  assert.equal(h.page.uploadResultModal.value.visible, true);
+  assert.equal(h.page.uploadResultModal.value.mode, 'published');
+  const posterGoodsIdx = findLastGoodsReqIdx(reqStart4);
+  assert.equal(new URL(h.requests[posterGoodsIdx].url, 'https://shop.test').searchParams.get('keyword'), '维达 抽纸');
+  await h.finish(posterGoodsIdx, {
+    status: 'success',
+    data: [{ item_code: 'p1_POSTER_MATCH', platform: 'pdd', name: '维达抽纸整箱', price: 24.5 }],
+  });
+  await flush();
+  assert.equal(h.page.similarDealsGroupId.value, '3495229659187900123');
+  assert.equal(h.page.similarDeals.value.length, 1);
+
+  const countBeforeView = h.requests.length;
+  h.page.viewPublishedOwnGroup();
+  assert.equal(h.page.uploadResultModal.value.visible, false);
+  assert.equal(h.page.selectedGroup.value.group_order_id, '3495229659187900123');
+  assert.equal(h.requests.filter((r, i) => i >= countBeforeView && r.url.startsWith('/api/goods/list')).length, 0);
+  h.page.closeDetail();
+
+  // 5. 同款待确认 (pending_confirm -> confirm_publish) 依赖有界缓存只查一次
+  const reqStart5 = h.requests.length;
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = 'H:/⇥DupSim05⇤ 15.9元拼团购买洁柔抽纸';
+  h.page.textSubmitModal.value.goods_name = '洁柔抽纸';
+  h.page.textSubmitModal.value.group_price = '15.9';
+  const dupSubmitP = h.page.submitTextGroupForm();
+  await flush();
+  await h.finish(reqStart5, {
+    status: 'success',
+    owner_token: 'own_dup_sim_05',
+    data: {
+      group_order_id: 'tok_DupSim05',
+      parse_status: 'parsed',
+      group_status: 'pending_confirm',
+      goods_name: '洁柔抽纸',
+      group_price: 15.9,
+      remain_people: 1,
+      remaining_seconds: 86400,
+      matched_group: { group_order_id: 'tok_Exist05', goods_name: '洁柔抽纸', group_price: 15.9, remain_people: 1, remaining_seconds: 70000 },
+    },
+  });
+  await dupSubmitP;
+  const dupGoodsIdx = findLastGoodsReqIdx(reqStart5);
+  assert.ok(dupGoodsIdx > reqStart5);
+  await h.finish(dupGoodsIdx, {
+    status: 'success',
+    data: [{ item_code: 'p1_JIEROU', platform: 'pdd', name: '洁柔抽纸整箱', price: 18.9 }],
+  });
+  await flush();
+  assert.equal(h.page.similarDeals.value.length, 1);
+
+  const countBeforeConfirm = h.requests.length;
+  const confP = h.page.choosePublishOwnGroup();
+  await flush();
+  const confPostIdx = h.requests.findIndex((r, i) => i >= countBeforeConfirm && r.url.includes('tok_DupSim05'));
+  await h.finish(confPostIdx, {
+    status: 'success',
+    data: {
+      group_order_id: 'tok_DupSim05',
+      parse_status: 'parsed',
+      group_status: 'active',
+      goods_name: '洁柔抽纸',
+      group_price: 15.9,
+      remain_people: 1,
+      remaining_seconds: 86400,
+    },
+  });
+  await confP;
+  assert.equal(
+    h.requests.filter((r, i) => i >= countBeforeConfirm && r.url.startsWith('/api/goods/list')).length,
+    0,
+    'uses bounded cache when same group confirms publish and opens detail',
+  );
+  h.page.closeDetail();
+
+  // 5B. 深链 ?gid=... (含历史栈状态恢复) 直接进入拼团详情同样自动查询同款单买
+  const hDeep = harness({ url: 'https://shop.test/group_help?gid=3495229659187888999' });
+  hDeep.context.history.state = { ghModal: true, gid: '3495229659187888999' };
+  hDeep.load('format', 'group_help');
+  hDeep.mounted[0]();
+  await flush();
+  await hDeep.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  const deepDetailIdx = hDeep.requests.findIndex(r => r.url === '/api/group_help/detail/3495229659187888999');
+  await hDeep.finish(deepDetailIdx, {
+    status: 'success',
+    data: {
+      group_order_id: '3495229659187888999',
+      parse_status: 'parsed',
+      group_status: 'active',
+      goods_name: '三只松鼠每日坚果750g',
+      group_price: 49.9,
+      remain_people: 1,
+      remaining_seconds: 60000,
+    },
+  });
+  await flush();
+  const deepGoodsIdx = hDeep.requests.findIndex(r => r.url.startsWith('/api/goods/list'));
+  assert.ok(deepGoodsIdx >= 0, 'deep-linked group detail automatically triggers /api/goods/list');
+  await hDeep.finish(deepGoodsIdx, {
+    status: 'success',
+    data: [{ item_code: 'p1_NUTS', platform: 'tb', name: '三只松鼠每日坚果750g礼盒装', price: 52.0 }],
+  });
+  await flush();
+  assert.equal(hDeep.page.selectedGroup.value.group_order_id, '3495229659187888999');
+  assert.equal(hDeep.page.similarDeals.value.length, 1);
+  assert.equal(hDeep.page.similarDeals.value[0].item_code, 'p1_NUTS');
+
+  // 6. 占位商品名或未解析团不触发请求；过期响应丢弃 + 500 异常静默降级且不写入缓存
+  const goodsCountBeforeInvalid = h.requests.filter(r => r.url.startsWith('/api/goods/list')).length;
+  await h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_Placeholder06',
+    parse_status: 'parsed',
+    goods_name: '正在识别商品名称...',
+  });
+  await h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_Pending06',
+    parse_status: 'pending',
+    goods_name: '维达抽纸',
+  });
+  assert.equal(h.requests.filter(r => r.url.startsWith('/api/goods/list')).length, goodsCountBeforeInvalid);
+
+  const staleReqStart = h.requests.length;
+  const pSlowA = h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_SlowA',
+    parse_status: 'parsed',
+    goods_name: '欧莱雅玻尿酸洗发水',
+  });
+  const slowAIdx = findLastGoodsReqIdx(staleReqStart);
+  const pFastB = h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_FastB',
+    parse_status: 'parsed',
+    goods_name: '立白天然洗衣皂',
+  });
+  const fastBIdx = findLastGoodsReqIdx(slowAIdx + 1);
+  const toastBeforeErr = h.page.toastMsg.value;
+  await h.finish(fastBIdx, { status: 'error', error_msg: 'boom' }, { status: 500 });
+  await pFastB;
+  await h.finish(slowAIdx, {
+    status: 'success',
+    data: [{ item_code: 'p1_STALE_OLAY', name: '欧莱雅玻尿酸洗发水', price: 39.9 }],
+  });
+  await pSlowA;
+  assert.equal(h.page.similarDealsGroupId.value, 'tok_FastB');
+  assert.equal(h.page.similarDeals.value.length, 0, 'discards stale response from previous group');
+  assert.equal(h.page.toastMsg.value, toastBeforeErr, 'never shows toast on deal-library error');
+  assert.equal(
+    h.requests.filter((r, i) => i >= fastBIdx && r.url.startsWith('/api/home/search')).length,
+    0,
+    'never cascades to PDD official search when /api/goods/list returned HTTP 500',
+  );
+
+  // 500 失败不缓存：再次点开相同商品名会重新查询并在恢复时正常展示
+  const retryStart = h.requests.length;
+  const retryP = h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_FastB_Retry',
+    parse_status: 'parsed',
+    goods_name: '立白天然洗衣皂',
+  });
+  const retryIdx = findLastGoodsReqIdx(retryStart);
+  assert.ok(retryIdx >= retryStart, 'transient 500 error is not cached');
+  await h.finish(retryIdx, {
+    status: 'success',
+    data: [{ item_code: 'p1_LIBAI_OK', name: '立白天然洗衣皂10块装', price: 19.9 }],
+  });
+  await retryP;
+  assert.equal(h.page.similarDeals.value.length, 1);
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_LIBAI_OK');
+  assert.equal(h.page.similarDealsBanner.value.badge, '同款不用拼');
+  assert.equal(h.page.similarDealsBanner.value.title, '站内有同款商品，不用拼团');
+
+  const findLastPddSearchIdx = (startIdx = 0) => {
+    for (let i = h.requests.length - 1; i >= startIdx; i -= 1) {
+      if (h.requests[i].url.startsWith('/api/home/search')) return i;
+    }
+    return -1;
+  };
+  const findConvertReqs = (startIdx = 0) =>
+    h.requests
+      .map((r, idx) => ({ r, idx }))
+      .filter(({ r, idx }) => idx >= startIdx && r.url === '/api/promote/convert');
+  const findLastConvertIdx = (startIdx = 0) => (findConvertReqs(startIdx).at(-1) || { idx: -1 }).idx;
+
+  // 7. 爆料库未匹配时回退拼多多官方全网搜索，5 条以内并发竞速：谁先命中「官方超级红包」即刻采用（不等慢请求）
+  const reqStart7 = h.requests.length;
+  const pddExactP = h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_PddExact07',
+    parse_status: 'parsed',
+    goods_name: '德佑湿厕纸80抽',
+  });
+  const localExact1 = findLastGoodsReqIdx(reqStart7);
+  await h.finish(localExact1, { status: 'success', data: [] });
+  await flush();
+  const localExact2 = findLastGoodsReqIdx(localExact1 + 1);
+  assert.ok(localExact2 > localExact1);
+  await h.finish(localExact2, { status: 'success', data: [] });
+  await flush();
+
+  const pddSearchIdx7 = findLastPddSearchIdx(reqStart7);
+  assert.ok(pddSearchIdx7 > localExact2, 'falls back to single /api/home/search call when local deal library has 0 matches');
+  const pddParams7 = new URL(h.requests[pddSearchIdx7].url, 'https://shop.test').searchParams;
+  assert.equal(pddParams7.get('platform'), 'pdd');
+  assert.equal(pddParams7.get('keyword'), '德佑湿厕纸80抽');
+  assert.equal(pddParams7.get('page'), '1');
+  assert.equal(pddParams7.get('page_size'), '10');
+  await h.finish(pddSearchIdx7, {
+    status: 'success',
+    data: [
+      { item_code: 'p1_PDD_EXACT_1', platform: 'pdd', platform_name: '拼多多', name: '德佑湿厕纸80抽官方单包', price: 9.9 },
+      { item_code: 'p1_PDD_EXACT_2', platform: 'pdd', platform_name: '拼多多', name: '德佑湿厕纸80抽5包家庭装', price: 29.9 },
+      { item_code: 'p1_PDD_NOISE', platform: 'pdd', platform_name: '拼多多', name: '普通卫生湿巾便携装', price: 6.9 },
+    ],
+  });
+  await flush();
+
+  // 3 条候选同时并发转链（精确同款在前）
+  const convReqs7 = findConvertReqs(reqStart7);
+  assert.equal(convReqs7.length, 3, 'dispatches all up-to-5 candidates concurrently');
+  assert.deepEqual(convReqs7.map(x => JSON.parse(x.r.options.body).item_code), [
+    'p1_PDD_EXACT_1',
+    'p1_PDD_EXACT_2',
+    'p1_PDD_NOISE',
+  ]);
+  assert.equal(convReqs7[0].r.options.headers.Authorization, undefined, 'uses public stationmaster channel without uid/token');
+
+  // 第 2 条最先返回「官方超级红包」-> 无需等 #1 和 #3，立刻结算并选中 #2，同时标出隐藏红包引导文案
+  await h.finish(convReqs7[1].idx, { status: 'success', link_type: '官方超级红包', final_link: 'https://p.pinduoduo.com/rp2' });
+  await pddExactP;
+  assert.equal(h.page.similarDeals.value.length, 1);
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_PDD_EXACT_2');
+  assert.equal(h.page.similarDeals.value[0].has_super_rp, true);
+  assert.equal(h.page.similarDealsBanner.value.badge, '隐藏红包');
+  assert.equal(h.page.similarDealsBanner.value.title, '拼多多同款，不用拼团');
+  assert.equal(h.page.similarDealsBanner.value.subHighlight, '实际付款比标价更便宜');
+  assert.equal(h.page.similarDealsBanner.value.isRp, true);
+
+  // 更慢的 #1 稍后才返回「官方超级红包」也不得覆盖已抢先胜出的 #2
+  await h.finish(convReqs7[0].idx, { status: 'success', link_type: '官方超级红包', final_link: 'https://p.pinduoduo.com/rp1_late' });
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_PDD_EXACT_2');
+
+  // 缓存命中：同款团再打开不再重复打本地、拼多多搜索与转链探测接口，保留隐藏红包提示
+  const countBeforePddCache = h.requests.length;
+  h.page.openDetail({ group_order_id: 'tok_PddExact07_B', goods_name: '【拼多多】德佑湿厕纸80抽' });
+  assert.equal(h.requests.length, countBeforePddCache);
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_PDD_EXACT_2');
+  assert.equal(h.page.similarDeals.value[0].has_super_rp, true);
+  assert.equal(h.page.similarDealsBanner.value.badge, '隐藏红包');
+  assert.equal(h.page.similarDealsBanner.value.subHighlight, '实际付款比标价更便宜');
+  h.page.closeDetail();
+
+  // 8. 并发上限严格为 5 条 + 乱序返回全非超红时仍跳过下架品并按原序择优回退
+  const reqStart8 = h.requests.length;
+  const pddTopP = h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_PddTop08',
+    parse_status: 'parsed',
+    goods_name: '小众手工编织收纳篮',
+  });
+  const localTopIdx = findLastGoodsReqIdx(reqStart8);
+  await h.finish(localTopIdx, { status: 'success', data: [] });
+  await flush();
+  const pddSearchIdx8 = findLastPddSearchIdx(reqStart8);
+  await h.finish(pddSearchIdx8, {
+    status: 'success',
+    data: [1, 2, 3, 4, 5, 6, 7].map(n => ({
+      item_code: `p1_PDD_TOP_${n}`,
+      platform: 'pdd',
+      platform_name: '拼多多',
+      name: `北欧风桌面储物筐${n}号`,
+      price: 10 + n,
+    })),
+  });
+  await flush();
+
+  const convReqs8 = findConvertReqs(reqStart8);
+  assert.equal(convReqs8.length, 5, 'caps concurrent PDD convert probes at 5');
+  assert.deepEqual(convReqs8.map(x => JSON.parse(x.r.options.body).item_code), [
+    'p1_PDD_TOP_1',
+    'p1_PDD_TOP_2',
+    'p1_PDD_TOP_3',
+    'p1_PDD_TOP_4',
+    'p1_PDD_TOP_5',
+  ]);
+  // 模拟乱序完成：#4 先回常规，#1 下架，#5、#2、#3 依次回常规 -> 跳过 #1 并按排序优先级取首个可转链的 #2
+  await h.finish(convReqs8[3].idx, { status: 'success', link_type: '常规推广', final_link: 'https://p.pinduoduo.com/ok4' });
+  await h.finish(convReqs8[0].idx, { status: 'error', error_code: 'PRODUCT_OFF_PROMOTION' }, { status: 400 });
+  await h.finish(convReqs8[4].idx, { status: 'success', link_type: '常规推广', final_link: 'https://p.pinduoduo.com/ok5' });
+  await h.finish(convReqs8[1].idx, { status: 'success', link_type: '常规推广', final_link: 'https://p.pinduoduo.com/ok2' });
+  await h.finish(convReqs8[2].idx, { status: 'success', link_type: '常规推广', final_link: 'https://p.pinduoduo.com/ok3' });
+  await pddTopP;
+  assert.equal(h.page.similarDeals.value.length, 1);
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_PDD_TOP_2', 'skips off-promotion #1 and preserves top-ranked convertible #2 even under out-of-order responses');
+  assert.equal(Boolean(h.page.similarDeals.value[0].has_super_rp), false, 'never mentions hidden red packet when fallback item is normal link_type');
+  assert.equal(h.page.similarDealsBanner.value.badge, '单买推荐');
+  assert.equal(h.page.similarDealsBanner.value.title, '拼多多相关单买，不用拼团');
+  assert.equal(h.page.similarDealsBanner.value.subHighlight, '');
+  assert.equal(h.page.similarDealsBanner.value.isRp, false);
+  h.page.openRecommendedDeal(h.page.similarDeals.value[0]);
+  assert.equal(h.context.location.href, '/detail?item=p1_PDD_TOP_2');
+  h.context.location.href = 'https://shop.test/group_help';
+
+  // 8B. 探测途中切走看别的团：立即中止剩余探测并丢弃过期超红响应；探测全部 500 仍安全退回首条不报错
+  const reqStart8b = h.requests.length;
+  const pProbeSlow = h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_ProbeSlow8b',
+    parse_status: 'parsed',
+    goods_name: '实木桌面书架',
+  });
+  await h.finish(findLastGoodsReqIdx(reqStart8b), { status: 'success', data: [] });
+  await flush();
+  await h.finish(findLastPddSearchIdx(reqStart8b), {
+    status: 'success',
+    data: [{ item_code: 'p1_BOOK_OLD', platform: 'pdd', name: '实木桌面书架多层', price: 39.0 }],
+  });
+  await flush();
+  const slowConvertIdx = findLastConvertIdx(reqStart8b);
+
+  const pProbeFast = h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_ProbeFast8b',
+    parse_status: 'parsed',
+    goods_name: '亚克力展示盒',
+  });
+  await h.finish(findLastGoodsReqIdx(slowConvertIdx + 1), { status: 'success', data: [] });
+  await flush();
+  await h.finish(findLastPddSearchIdx(slowConvertIdx + 1), {
+    status: 'success',
+    data: [{ item_code: 'p1_BOX_ERR500', platform: 'pdd', name: '亚克力手办防尘盒', price: 18.0 }],
+  });
+  await flush();
+  await h.finish(findLastConvertIdx(slowConvertIdx + 1), { status: 'error', error_msg: 'convert busy' }, { status: 500 });
+  await pProbeFast;
+  await h.finish(slowConvertIdx, { status: 'success', link_type: '官方超级红包', final_link: 'https://p.pinduoduo.com/stale' });
+  await pProbeSlow;
+  assert.equal(h.page.similarDealsGroupId.value, 'tok_ProbeFast8b');
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_BOX_ERR500');
+  assert.equal(h.page.toastMsg.value, toastBeforeErr);
+
+  // 9. 拼多多搜索兜底返回 500：静默降级且不缓存，下次重开可重试恢复
+  const reqStart9 = h.requests.length;
+  const pddErrP = h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_PddErr09',
+    parse_status: 'parsed',
+    goods_name: '复古台灯卧室',
+  });
+  await h.finish(findLastGoodsReqIdx(reqStart9), { status: 'success', data: [] });
+  await flush();
+  await h.finish(findLastPddSearchIdx(reqStart9), { status: 'error', error_msg: 'pdd busy' }, { status: 500 });
+  await pddErrP;
+  assert.equal(h.page.similarDeals.value.length, 0);
+  assert.equal(h.page.toastMsg.value, toastBeforeErr);
+
+  const reqRetry9 = h.requests.length;
+  const pddRetryP = h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_PddErr09_Retry',
+    parse_status: 'parsed',
+    goods_name: '复古台灯卧室',
+  });
+  await h.finish(findLastGoodsReqIdx(reqRetry9), { status: 'success', data: [] });
+  await flush();
+  await h.finish(findLastPddSearchIdx(reqRetry9), {
+    status: 'success',
+    data: [{ item_code: 'p1_LAMP_OK', platform: 'pdd', name: '暖光氛围小夜灯', price: 28.0 }],
+  });
+  await flush();
+  await h.finish(findLastConvertIdx(reqRetry9), { status: 'success', link_type: '官方超级红包', final_link: 'https://p.pinduoduo.com/lamp' });
+  await pddRetryP;
+  assert.equal(h.page.similarDeals.value.length, 1);
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_LAMP_OK');
+  assert.equal(h.page.similarDeals.value[0].has_super_rp, true);
+  assert.equal(h.page.similarDealsBanner.value.badge, '隐藏红包');
+  assert.equal(h.page.similarDealsBanner.value.title, '拼多多单买，不用拼团');
+  assert.equal(h.page.similarDealsBanner.value.subHighlight, '实际付款比标价更便宜');
+  assert.equal(h.page.similarDealsBanner.value.isRp, true);
+});
+
+
 
 
 
