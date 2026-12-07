@@ -49,27 +49,35 @@ def _now() -> float:
 def _request_json(api_base: str, path: str, params: Dict[str, Any], timeout: int = 20) -> Dict[str, Any]:
     url = api_base.rstrip("/") + path
     last_err = ""
-    for attempt in range(3):
+    sess = requests.Session()
+    sess.trust_env = False
+    try:
+        for attempt in range(3):
+            try:
+                resp = sess.get(
+                    url,
+                    params=params,
+                    timeout=timeout,
+                    headers={"User-Agent": "Mozilla/5.0 (group-help-wechat-publisher/1.0)"},
+                )
+                if resp.status_code == 429:
+                    time.sleep(2 + attempt * 2)
+                    last_err = "HTTP 429 限流"
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                if not isinstance(data, dict):
+                    raise CloudPullError("接口返回不是 JSON 对象")
+                return data
+            except Exception as exc:  # noqa: BLE001 - 需要把网络异常统一转成可读错误
+                last_err = str(exc)
+                if attempt < 2:
+                    time.sleep(1.5 + attempt * 2)
+    finally:
         try:
-            resp = requests.get(
-                url,
-                params=params,
-                timeout=timeout,
-                headers={"User-Agent": "Mozilla/5.0 (group-help-wechat-publisher/1.0)"},
-            )
-            if resp.status_code == 429:
-                time.sleep(2 + attempt * 2)
-                last_err = "HTTP 429 限流"
-                continue
-            resp.raise_for_status()
-            data = resp.json()
-            if not isinstance(data, dict):
-                raise CloudPullError("接口返回不是 JSON 对象")
-            return data
-        except Exception as exc:  # noqa: BLE001 - 需要把网络异常统一转成可读错误
-            last_err = str(exc)
-            if attempt < 2:
-                time.sleep(1.5 + attempt * 2)
+            sess.close()
+        except Exception:
+            pass
     raise CloudPullError(f"拉取云端列表失败：{last_err}")
 
 

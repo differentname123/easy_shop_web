@@ -21,12 +21,20 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import random
 import re
 import sys
 import time
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 # 必须在任何 UIA/COM 调用之前把进程设为 Per-Monitor DPI 感知。
 # 否则 UIA 返回的是“虚拟化逻辑坐标”（125% 缩放下会缩小 0.8 倍），
@@ -43,7 +51,7 @@ if sys.platform == "win32":
         pass
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Generator, Iterable, List, Optional, Sequence, Set, Tuple
 
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
@@ -104,19 +112,99 @@ class ItemResult:
     attempts: int = 1
 
 
-_LOG_PATH: Optional[Path] = None
+_FILE_LOGGER: Optional[logging.Logger] = None
+
+
+def _configure_console_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _setup_file_logger(log_path: Optional[Path] = None) -> Optional[logging.Logger]:
+    """配置有界轮转日志文件（2MB x 3），不污染 root logger。"""
+    global _FILE_LOGGER
+    log = logging.getLogger("group_help_wechat_publisher")
+    log.setLevel(logging.INFO)
+    log.propagate = False
+
+    for old in list(log.handlers):
+        log.removeHandler(old)
+        try:
+            old.close()
+        except Exception:
+            pass
+
+    if log_path is None:
+        _FILE_LOGGER = None
+        return None
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = RotatingFileHandler(
+        str(log_path),
+        maxBytes=2 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    fh.setFormatter(logging.Formatter("%(message)s"))
+    log.addHandler(fh)
+    _FILE_LOGGER = log
+    return log
 
 
 def _log(msg: str) -> None:
-    stamp = time.strftime("%H:%M:%S")
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{stamp}] {msg}"
     print(line, flush=True)
-    if _LOG_PATH is not None:
+    if _FILE_LOGGER is not None:
         try:
-            with _LOG_PATH.open("a", encoding="utf-8") as fp:
-                fp.write(line + "\n")
+            _FILE_LOGGER.info(line)
         except Exception:
             pass
+
+
+@contextmanager
+def acquire_publisher_lock(runtime_dir: Path) -> Generator[bool, None, None]:
+    """微信发布单实例非阻塞文件锁，防止双开同时抢占微信窗口与剪贴板。"""
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = runtime_dir / "publisher.lock"
+    lock_file = None
+    locked = False
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+        lock_file = os.fdopen(fd, "r+b")
+        if os.fstat(lock_file.fileno()).st_size == 0:
+            lock_file.write(b"0")
+            lock_file.flush()
+        try:
+            lock_file.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            locked = False
+        yield locked
+    finally:
+        if locked and lock_file is not None:
+            try:
+                lock_file.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        if lock_file is not None:
+            try:
+                lock_file.close()
+            except Exception:
+                pass
 
 
 def _sleep(seconds: float) -> None:
@@ -1090,6 +1178,30 @@ class Publisher:
         return stats
 
 
+def filter_actionable_items(
+    items: Sequence[Dict[str, Any]],
+    state: StateStore,
+    *,
+    force: bool = False,
+    retry_failed: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str]]]:
+    """在拉起微信窗口前纯内存筛选真正待发的记录，避免无新单时也抢占桌面窗口。"""
+    actionable: List[Dict[str, Any]] = []
+    skipped: List[Tuple[str, str]] = []
+    for item in items:
+        key = state.key(item)
+        old_status = state.status(key)
+        if not force:
+            if old_status in SUCCESS_STATUSES:
+                skipped.append((key, old_status))
+                continue
+            if old_status and not retry_failed:
+                skipped.append((key, old_status))
+                continue
+        actionable.append(item)
+    return actionable, skipped
+
+
 def _default_queue(runtime_dir: Path) -> Path:
     return runtime_dir / "queue.json"
 
@@ -1118,124 +1230,153 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Iterable[str]] = None) -> int:
+    _configure_console_utf8()
     parser = _build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     runtime_dir: Path = args.runtime_dir
     runtime_dir.mkdir(parents=True, exist_ok=True)
-    global _LOG_PATH
-    _LOG_PATH = runtime_dir / "publisher.log"
+    _setup_file_logger(None if args.status else (runtime_dir / "publisher.log"))
     state_path = args.state or (runtime_dir / "state.json")
     state = StateStore(state_path)
 
-    if args.status:
-        counts = state.summary()
-        print(f"状态文件：{state_path}")
-        if counts:
-            for key, value in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
-                print(f"  {key}: {value}")
-        else:
-            print("  （还没有处理记录）")
-        return 0
+    try:
+        if args.status:
+            counts = state.summary()
+            print(f"状态文件：{state_path}")
+            if counts:
+                for key, value in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+                    print(f"  {key}: {value}")
+            else:
+                print("  （还没有处理记录）")
+            return 0
 
-    queue_path = args.input or _default_queue(runtime_dir)
+        queue_path = args.input or _default_queue(runtime_dir)
 
-    if args.input is None and not args.no_pull:
-        exclude = load_done_keys(state_path)
-        try:
-            # 拉取阶段扫全量，不受 --limit 影响；--limit 只限制本次发布条数。
-            # 否则 --limit 5 会连带只接受 5 条，看起来像“云端只有 5 个”。
-            items, pull_stats = pull_cloud_groups(
-                api_base=args.api_base,
-                limit=0,
-                exclude_keys=exclude,
-            )
-        except CloudPullError as exc:
-            print(f"[ERROR] {exc}", file=sys.stderr)
-            return 2
-        write_queue(queue_path, items, pull_stats, args.api_base)
-        for line in describe_funnel(pull_stats, state.summary(), len(items)):
-            _log(line)
-        if not items:
-            _log("当前没有新的可发布真人口令。")
-        if items:
-            _log(f"待发布 {len(items)} 条（其余为空表示当前云端没有新的真人口令）：")
+        if args.input is None and not args.no_pull:
+            exclude = load_done_keys(state_path)
+            try:
+                # 拉取阶段扫全量，不受 --limit 影响；--limit 只限制本次发布条数。
+                # 否则 --limit 5 会连带只接受 5 条，看起来像“云端只有 5 个”。
+                items, pull_stats = pull_cloud_groups(
+                    api_base=args.api_base,
+                    limit=0,
+                    exclude_keys=exclude,
+                )
+            except CloudPullError as exc:
+                print(f"[ERROR] {exc}", file=sys.stderr)
+                return 2
+            write_queue(queue_path, items, pull_stats, args.api_base)
+            for line in describe_funnel(pull_stats, state.summary(), len(items)):
+                _log(line)
+            if items:
+                _log(f"待发布 {len(items)} 条（其余为空表示当前云端没有新的真人口令）：")
+                for idx, item in enumerate(items, 1):
+                    key = state.key(item)
+                    old = state.status(key) or "new"
+                    _log(
+                        f"    {idx}. {key}  ¥{item.get('group_price')}  "
+                        f"{str(item.get('goods_name') or '')[:22]}  上次状态:{old}"
+                    )
+            else:
+                _log("当前没有新的可发布真人口令；新增的团会在下次 --pull-cloud 时自动出现。")
+
+        items = load_items(queue_path)
+        link_map = load_link_map(args.link_map)
+        if args.limit and args.limit > 0:
+            items = items[: args.limit]
+
+        if args.dry_run:
+            print(f"队列：{queue_path}  共 {len(items)} 条（状态文件：{state_path}）")
             for idx, item in enumerate(items, 1):
                 key = state.key(item)
-                old = state.status(key) or "new"
-                _log(
-                    f"    {idx}. {key}  ¥{item.get('group_price')}  "
-                    f"{str(item.get('goods_name') or '')[:22]}  上次状态:{old}"
+                print(
+                    f"{idx:>3}. [{state.status(key) or 'new'}] {item.get('share_code', '')}  "
+                    f"¥{item.get('group_price')}  {str(item.get('goods_name') or '')[:36]}"
                 )
-        else:
-            _log("当前没有新的可发布真人口令；新增的团会在下次 --pull-cloud 时自动出现。")
+            return 0
 
-    items = load_items(queue_path)
-    link_map = load_link_map(args.link_map)
-    if args.limit and args.limit > 0:
-        items = items[: args.limit]
+        if not items:
+            _log("没有需要发布的口令。可先用 --pull-cloud 拉取云端数据。")
+            return 0
 
-    if args.dry_run:
-        print(f"队列：{queue_path}  共 {len(items)} 条（状态文件：{state_path}）")
-        for idx, item in enumerate(items, 1):
-            key = state.key(item)
-            print(
-                f"{idx:>3}. [{state.status(key) or 'new'}] {item.get('share_code', '')}  "
-                f"¥{item.get('group_price')}  {str(item.get('goods_name') or '')[:36]}"
+        actionable_items, skipped_rows = filter_actionable_items(
+            items,
+            state,
+            force=args.force,
+            retry_failed=args.retry_failed,
+        )
+        if not actionable_items:
+            _log(
+                f"本轮没有待发布的新口令（跳过 {len(skipped_rows)} 条已处理/待补链记录），不打扰微信窗口。"
             )
+            return 0
+
+        if sys.platform != "win32":
+            print("[ERROR] 该发布脚本只能在 Windows（本机微信小程序）上运行。", file=sys.stderr)
+            return 2
+
+        with acquire_publisher_lock(runtime_dir) as locked:
+            if not locked:
+                _log("[WARN] 已有另一个微信发布进程正在运行，跳过本轮避免抢占微信窗口。")
+                return 4
+
+            app = WeChatMiniProgram(window_regex=args.window_title, timeout=args.timeout)
+            try:
+                app.bind()
+                app.ensure_share_page()
+                app.select_pdd_tab()
+                app.clear_form()
+                _log(f"已绑定小程序窗口：{app.win.Name}")
+            except PublisherError as exc:
+                print(f"[ERROR] {exc}", file=sys.stderr)
+                return 3
+
+            publisher = Publisher(
+                app=app,
+                state=state,
+                interval=args.interval,
+                jitter=args.jitter,
+                retries=args.retries,
+                timeout=args.timeout,
+                link_map=link_map,
+            )
+            try:
+                # 整次运行前保存用户剪贴板，结束后恢复；单条 fill 内部不再重复恢复。
+                with ClipboardGuard(restore=not args.no_restore_clipboard):
+                    stats = publisher.run(
+                        actionable_items,
+                        force=args.force,
+                        retry_failed=args.retry_failed,
+                    )
+            except KeyboardInterrupt:
+                state.save()
+                print("\n[WARN] 已中断，进度已保存。", file=sys.stderr)
+                return 130
+            except WeChatUiError as exc:
+                state.save()
+                print(f"[ERROR] {exc}", file=sys.stderr)
+                return 3
+            finally:
+                app.restore_topmost()
+
+        total_skipped = stats.get("skipped", 0) + len(skipped_rows)
+        print(
+            "本次完成：成功 {success}，重复 {duplicate}，需补链接 {needs_product_link}，"
+            "口令无效 {invalid_token}，已结束 {expired}，链接无效 {link_invalid}，"
+            "失败 {failed}，跳过 {skipped}".format(
+                success=stats.get("success", 0),
+                duplicate=stats.get("duplicate", 0),
+                needs_product_link=stats.get("needs_product_link", 0),
+                invalid_token=stats.get("invalid_token", 0),
+                expired=stats.get("expired", 0),
+                link_invalid=stats.get("link_invalid", 0),
+                failed=stats.get("failed", 0),
+                skipped=total_skipped,
+            )
+        )
         return 0
-
-    if not items:
-        _log("没有需要发布的口令。可先用 --pull-cloud 拉取云端数据。")
-        return 0
-
-    if sys.platform != "win32":
-        print("[ERROR] 该发布脚本只能在 Windows（本机微信小程序）上运行。", file=sys.stderr)
-        return 2
-
-    app = WeChatMiniProgram(window_regex=args.window_title, timeout=args.timeout)
-    try:
-        app.bind()
-        app.ensure_share_page()
-        app.select_pdd_tab()
-        app.clear_form()
-        _log(f"已绑定小程序窗口：{app.win.Name}")
-    except PublisherError as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
-        return 3
-
-    publisher = Publisher(
-        app=app,
-        state=state,
-        interval=args.interval,
-        jitter=args.jitter,
-        retries=args.retries,
-        timeout=args.timeout,
-        link_map=link_map,
-    )
-    try:
-        # 整次运行前保存用户剪贴板，结束后恢复；单条 fill 内部不再重复恢复。
-        with ClipboardGuard(restore=not args.no_restore_clipboard):
-            stats = publisher.run(items, force=args.force, retry_failed=args.retry_failed)
-    except KeyboardInterrupt:
-        state.save()
-        print("\n[WARN] 已中断，进度已保存。", file=sys.stderr)
-        return 130
-    except WeChatUiError as exc:
-        state.save()
-        print(f"[ERROR] {exc}", file=sys.stderr)
-        return 3
     finally:
-        app.restore_topmost()
-
-    print(
-        "本次完成：成功 {success}，重复 {duplicate}，需补链接 {needs_product_link}，"
-        "口令无效 {invalid_token}，已结束 {expired}，链接无效 {link_invalid}，"
-        "失败 {failed}，跳过 {skipped}".format(**{k: stats.get(k, 0) for k in [
-            "success", "duplicate", "needs_product_link", "invalid_token",
-            "expired", "link_invalid", "failed", "skipped",
-        ]})
-    )
-    return 0
+        _setup_file_logger(None)
 
 
 if __name__ == "__main__":
