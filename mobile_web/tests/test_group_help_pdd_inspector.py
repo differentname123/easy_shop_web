@@ -1296,3 +1296,83 @@ def test_numeric_gid_mismatch_fail_closed_and_remain_sync(tmp_path: Path) -> Non
     assert col_real.docs["tok_REM1"]["group_status"] == "active"
     assert col_real.docs["tok_REM1"]["remain_people"] == 1
     assert json.loads(rec_changed_path.read_text(encoding="utf-8"))["cloud_takedown"]["action"] == "remain_updated"
+
+
+def test_subject_multi_goods_group_parse_and_fail_closed_takedown() -> None:
+    subject_raw = {
+        "store": {
+            "goodsInfo": {},
+            "groupInfo": {
+                "groupOrderId": "3524276069153012359",
+                "groupOrderType": 1,
+                "customerNum": 4,
+                "memberNumWithoutPromote": 4,
+                "groupStatus": 1,
+                "expireTime": 2000000000,
+                "groupUserList": [
+                    {
+                        "nickName": "兔子橙女士",
+                        "isOwner": True,
+                        "thumbUrl": "https://img.pddpic.com/owner_meatball.jpeg",
+                    }
+                ],
+                "subjectGroupGoodsList": [
+                    {
+                        "goodsId": 111111,
+                        "goodsName": "其他可选商品A",
+                        "hdThumbUrl": "https://img.pddpic.com/other_a.jpeg",
+                        "activityPrice": 1850,
+                        "originPrice": 6900,
+                        "groupOrderPriceReduce": 5050,
+                    },
+                    {
+                        "goodsId": 973286630707,
+                        "goodsName": "汕和臻丸 2斤潮汕牛肉丸",
+                        "brandName": "汕和臻丸",
+                        "hdThumbUrl": "https://img.pddpic.com/owner_meatball.jpeg",
+                        "activityPrice": 1410,
+                        "originPrice": 5960,
+                        "groupOrderPriceReduce": 4550,
+                        "salesTip": "已拼2万+包",
+                    },
+                ],
+            },
+        }
+    }
+    final_url = (
+        "https://mobile.yangkeduo.com/pincard_ask.html"
+        "?group_order_id=3524276069153012359&_ex_pcode=oGayN7329euXu"
+    )
+    parsed = mod.parse_pdd_group_payload(subject_raw, final_url=final_url, now_ts=1796650000)
+    assert parsed["goods_id"] == "973286630707"
+    assert parsed["goods_name"] == "汕和臻丸 2斤潮汕牛肉丸"
+    assert parsed["brand_name"] == "汕和臻丸"
+    assert parsed["group_price"] == 14.1
+    assert parsed["origin_price"] == 59.6
+    assert parsed["price_reduce"] == 45.5
+    assert parsed["status"] == "full"
+    assert parsed["remain_people"] == 0
+
+    record = {
+        "ok": True,
+        "group_order_id": "tok_oGayN7329euXu",
+        "share_code": "oGayN7329euXu",
+        "url_pcode": "oGayN7329euXu",
+        "url_group_order_id": "3524276069153012359",
+        **parsed,
+        "pdd_raw": mod.extract_compact_pdd_raw(subject_raw),
+    }
+    assert mod.is_verified_takedown_candidate(record) == (True, "full", "pdd_verified_full")
+
+    # Fail-Closed: 主题团缺 groupUserList / subjectGroupGoodsList / groupOrderId 必须拒绝下架
+    no_users = json.loads(json.dumps(record))
+    no_users["pdd_raw"]["groupInfo"]["groupUserList"] = []
+    assert mod.is_verified_takedown_candidate(no_users) == (False, "", "")
+
+    no_goods_list = json.loads(json.dumps(record))
+    no_goods_list["pdd_raw"]["groupInfo"]["subjectGroupGoodsList"] = []
+    assert mod.is_verified_takedown_candidate(no_goods_list) == (False, "", "")
+
+    no_raw_gid = json.loads(json.dumps(record))
+    no_raw_gid["pdd_raw"]["groupInfo"]["groupOrderId"] = ""
+    assert mod.is_verified_takedown_candidate(no_raw_gid) == (False, "", "")

@@ -1035,6 +1035,41 @@ def extract_compact_pdd_raw(raw_data: Optional[Dict[str, Any]]) -> Dict[str, Any
     return out
 
 
+def _resolve_effective_goods_info(
+    goods_info: Dict[str, Any],
+    group_info: Dict[str, Any],
+) -> Tuple[Dict[str, Any], bool]:
+    """解析有效商品字典；兼容“主题多选多人团”(groupOrderType=1, goodsInfo 为空，商品在 subjectGroupGoodsList)。"""
+    if isinstance(goods_info, dict) and str(goods_info.get("goodsName") or "").strip():
+        return goods_info, False
+
+    raw_list = group_info.get("subjectGroupGoodsList") if isinstance(group_info, dict) else None
+    if not isinstance(raw_list, list):
+        return {}, False
+
+    candidates = [
+        item for item in raw_list if isinstance(item, dict) and str(item.get("goodsName") or "").strip()
+    ]
+    if not candidates:
+        return {}, False
+
+    owner_thumb = ""
+    users = group_info.get("groupUserList") if isinstance(group_info, dict) else None
+    if isinstance(users, list):
+        for user in users:
+            if isinstance(user, dict) and user.get("isOwner") is True:
+                owner_thumb = str(user.get("thumbUrl") or "").strip()
+                break
+
+    if owner_thumb:
+        for cand in candidates:
+            for key in ("hdThumbUrl", "hdUrl", "whiteThumbUrl", "hdUrlOriginal"):
+                if str(cand.get(key) or "").strip() == owner_thumb:
+                    return cand, True
+
+    return candidates[0], True
+
+
 def parse_pdd_group_payload(
     raw_data: Optional[Dict[str, Any]],
     *,
@@ -1045,26 +1080,41 @@ def parse_pdd_group_payload(
     store = _get_store_dict(raw_data)
     goods_info = store.get("goodsInfo") if isinstance(store.get("goodsInfo"), dict) else {}
     group_info = store.get("groupInfo") if isinstance(store.get("groupInfo"), dict) else {}
+    eff_goods, is_subject_goods = _resolve_effective_goods_info(goods_info, group_info)
 
     pdd_group_order_id = str(group_info.get("groupOrderId") or "").strip() or extract_group_order_id_from_url(final_url)
-    goods_id = str(goods_info.get("goodsId") or "").strip()
-    goods_name = str(goods_info.get("goodsName") or "").strip()
-    brand_name = str(goods_info.get("brandName") or "").strip()
-    hd_thumb_url = str(goods_info.get("hdThumbUrl") or "").strip()
+    goods_id = str(eff_goods.get("goodsId") or "").strip()
+    goods_name = str(eff_goods.get("goodsName") or "").strip()
+    brand_name = str(eff_goods.get("brandName") or "").strip()
+    hd_thumb_url = str(eff_goods.get("hdThumbUrl") or "").strip()
 
-    group_price = _to_float_or_none(goods_info.get("activityPrice"))
-    if group_price is None:
-        origin_act_fen = _to_int_or_none(goods_info.get("originActivityPrice"))
-        if origin_act_fen is not None and origin_act_fen > 0:
-            group_price = round(origin_act_fen / 100.0, 2)
+    if is_subject_goods:
+        act_fen = _to_int_or_none(eff_goods.get("originActivityPrice"))
+        if act_fen is None or act_fen <= 0:
+            act_fen = _to_int_or_none(eff_goods.get("activityPrice"))
+        group_price = round(act_fen / 100.0, 2) if act_fen is not None and act_fen > 0 else None
 
-    origin_price = _to_float_or_none(goods_info.get("originPrice"))
-    price_reduce_fen = _to_int_or_none(goods_info.get("priceReduce"))
-    price_reduce = round(price_reduce_fen / 100.0, 2) if price_reduce_fen is not None and price_reduce_fen > 0 else None
+        orig_fen = _to_int_or_none(eff_goods.get("originPrice"))
+        origin_price = round(orig_fen / 100.0, 2) if orig_fen is not None and orig_fen > 0 else None
 
-    sales_tip = str(goods_info.get("salesTip") or "").strip()
+        reduce_fen = _to_int_or_none(eff_goods.get("groupOrderPriceReduce"))
+        if reduce_fen is None or reduce_fen <= 0:
+            reduce_fen = _to_int_or_none(eff_goods.get("priceReduce"))
+        price_reduce = round(reduce_fen / 100.0, 2) if reduce_fen is not None and reduce_fen > 0 else None
+    else:
+        group_price = _to_float_or_none(eff_goods.get("activityPrice"))
+        if group_price is None:
+            origin_act_fen = _to_int_or_none(eff_goods.get("originActivityPrice"))
+            if origin_act_fen is not None and origin_act_fen > 0:
+                group_price = round(origin_act_fen / 100.0, 2)
+
+        origin_price = _to_float_or_none(eff_goods.get("originPrice"))
+        price_reduce_fen = _to_int_or_none(eff_goods.get("priceReduce"))
+        price_reduce = round(price_reduce_fen / 100.0, 2) if price_reduce_fen is not None and price_reduce_fen > 0 else None
+
+    sales_tip = str(eff_goods.get("salesTip") or "").strip()
     tags: List[str] = []
-    for item in goods_info.get("tagInfoList") or []:
+    for item in eff_goods.get("tagInfoList") or []:
         if isinstance(item, dict):
             txt = str(item.get("text") or "").strip()
             if txt and txt not in tags:
@@ -1460,12 +1510,20 @@ def _has_verified_pdd_proof(record: Dict[str, Any]) -> bool:
         return False
     goods_info = pdd_raw.get("goodsInfo")
     group_info = pdd_raw.get("groupInfo")
-    if not isinstance(goods_info, dict) or not isinstance(group_info, dict):
+    if not isinstance(group_info, dict):
         return False
-    if not str(goods_info.get("goodsName") or "").strip():
+    eff_goods, is_subject_goods = _resolve_effective_goods_info(
+        goods_info if isinstance(goods_info, dict) else {},
+        group_info,
+    )
+    if not str(eff_goods.get("goodsName") or "").strip():
         return False
 
     raw_gid = str(group_info.get("groupOrderId") or "").strip()
+    if is_subject_goods:
+        users = group_info.get("groupUserList")
+        if not raw_gid or not isinstance(users, list) or len(users) == 0:
+            return False
     url_gid = str(record.get("url_group_order_id") or "").strip()
     if raw_gid and url_gid and raw_gid != url_gid:
         return False
