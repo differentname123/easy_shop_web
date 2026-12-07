@@ -278,6 +278,21 @@ def enrich_product_summary_value(item: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def resolve_pdd_super_rp_flag(promo_data: Any) -> Optional[bool]:
+    """
+    判定拼多多推广结果是否属于官方超级红包（三态严格语义，SSOT 唯一真源）：
+    - True: 非降级且 link_type 明确命中「超级红包」；
+    - False: 非降级且 link_type 为非空的非超红类型（如「常规推广」「多多礼金秒杀」）；
+    - None: 缺失、结构非法、兜底假卡(is_fallback=True)或空 link_type（无法实证）。
+    """
+    if not isinstance(promo_data, dict) or promo_data.get("is_fallback") is True:
+        return None
+    link_type = str(promo_data.get("link_type") or "").strip()
+    if not link_type:
+        return None
+    return "超级红包" in link_type
+
+
 _TB_CURRENCY_OR_EMOJI_CHARS = r"￥¥$€₴£¢💲🗝🔑🔐"
 _TB_WRAP_CHARS = _TB_CURRENCY_OR_EMOJI_CHARS + r"()（）/【】「」《》~|💰👉📲📦🎁"
 _SHARE_CODE_PREFIXES = r"(?:CZ|CA|AC|ZH|MF|HU|TG|AA|SY|YD|TK|MU|CB)"

@@ -79,6 +79,7 @@ COMMERCIAL_FIELDS = frozenset({
     "search_id",
     "coupon_info",
     "channel_type",
+    "has_super_rp",
     "platform_name",
     "updated_at",
 })

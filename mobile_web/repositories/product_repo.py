@@ -35,6 +35,7 @@ from models.product import (
     normalize_jd_material_url,
     normalize_platform,
     resolve_item_identity,
+    resolve_pdd_super_rp_flag,
     utc_millis,
 )
 from config import PROMOTION_LINK_TTL, logger, promotion_link_ttl_for_platform
@@ -342,6 +343,7 @@ class ProductRepository(BaseRepository):
             "coupon_amount", "has_coupon", "commission_rate", "commission_amount",
             "sales_tip", "image_url", "mall_name", "updated_at", "product_url", "coupon_url",
             "deal_source", "deal_source_name", "user_stats_score", "user_stats.unbuyable",
+            "has_super_rp", "default_promotion.link_type", "default_promotion.is_fallback",
             "format_status", "need_reformat", "format_activity_price", "format_name", "format_info",
             "deal_info.is_deal_tip", "deal_info.card_highlight",
             "deal_info.deal_price", "deal_info.format_deal_price",
@@ -727,7 +729,7 @@ class ProductRepository(BaseRepository):
             and float(raw_stats_score) > 0
             else 0.0
         )
-        return enrich_product_summary_value({
+        summary_payload: Dict[str, Any] = {
             "platform": platform,
             "platform_name": platform_name(platform),
             "product_id": goods_id or goods_sign,
@@ -756,7 +758,16 @@ class ProductRepository(BaseRepository):
             "mall_name": doc.get("mall_name") or "",
             "updated_at": updated_at_str,
             "user_stats_score": stats_score,
-        })
+        }
+        if platform == "pdd":
+            resolved_super_rp = (
+                doc["has_super_rp"]
+                if isinstance(doc.get("has_super_rp"), bool)
+                else resolve_pdd_super_rp_flag(doc.get("default_promotion"))
+            )
+            if resolved_super_rp is not None:
+                summary_payload["has_super_rp"] = resolved_super_rp
+        return enrich_product_summary_value(summary_payload)
 
     @classmethod
     def _positive_finite_float(cls, raw_val: Any) -> Optional[float]:
@@ -1726,6 +1737,10 @@ class ProductRepository(BaseRepository):
             "default_promotion_updated_at": now,
             "default_promotion_expires_at": expiry,
         })
+        if platform == "pdd":
+            super_rp = resolve_pdd_super_rp_flag(cache_data)
+            if super_rp is not None:
+                update_set["has_super_rp"] = super_rp
         insert_set["created_at"] = now
 
         try:
@@ -1745,6 +1760,33 @@ class ProductRepository(BaseRepository):
             logger.warning(
                 "❌ 【转链缓存写入异常】保存通用推广链接缓存到products集合失败 | 平台[%s] 商品[%s] 异常<%s> 排查方向<请检查MongoDB写入状态或唯一索引冲突>",
                 platform, gid or gsign, format_exc_summary(e),
+            )
+            return False
+
+    def set_pdd_super_rp_flag(
+        self,
+        *,
+        goods_id: Optional[str] = None,
+        goods_sign: Optional[str] = None,
+        goods_key: Optional[str] = None,
+        has_super_rp: bool,
+    ) -> bool:
+        """仅更新已有拼多多在推商品的 has_super_rp 标记（不写入个人推广链，不修改 updated_at）。"""
+        gid, gsign = self._promotion_identity(goods_id, goods_sign, goods_key)
+        existing_filter = self._promotion_match_filter("pdd", gid, gsign, active_only=True)
+        if not existing_filter:
+            return False
+        try:
+            self.col.update_one(
+                existing_filter,
+                {"$set": {"has_super_rp": bool(has_super_rp)}},
+                upsert=False,
+            )
+            return True
+        except Exception as exc:
+            logger.debug(
+                "更新拼多多超级红包状态标记失败 | 商品[%s] 异常<%s>",
+                gid or gsign, format_exc_summary(exc),
             )
             return False
 

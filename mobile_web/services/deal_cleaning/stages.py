@@ -48,7 +48,7 @@ from models.deal_constants import (
     parse_publish_time_epoch,
     resolve_reliability_score,
 )
-from models.product import _TB_WRAP_CHARS, get_source_site_name
+from models.product import _TB_WRAP_CHARS, get_source_site_name, resolve_pdd_super_rp_flag
 from services.deal_cleaning.cache_state import (
     AnchorConversionCache,
     query_active_formal_products,
@@ -791,6 +791,10 @@ def _attach_preseeded_default_promotion(
     product_doc["default_promotion"] = preseeded_promo
     product_doc["default_promotion_updated_at"] = now_utc_dt
     product_doc["default_promotion_expires_at"] = exp_utc_dt
+    if plat == "pdd":
+        super_rp_flag = resolve_pdd_super_rp_flag(preseeded_promo)
+        if super_rp_flag is not None:
+            product_doc["has_super_rp"] = super_rp_flag
 
 
 def convert_single_target(

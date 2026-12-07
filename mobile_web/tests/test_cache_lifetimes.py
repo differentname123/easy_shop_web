@@ -799,3 +799,156 @@ def test_jd_l2_promotion_cache_ignores_coupon_mismatch_and_uses_ttl_only(monkeyp
     assert adapter.convert_promotion_url.call_count == 1
     promote_module.PROMOTION_CACHE.clear()
 
+
+def test_pdd_super_rp_flag_resolution_persistence_and_public_exposure(monkeypatch):
+    """验证 PDD 超级红包三态判定、保存/更新落库、存量兼容派生、个人转链写标与出站脱敏保留。"""
+    from unittest.mock import MagicMock
+    from models.product import resolve_pdd_super_rp_flag
+    from public_boundary import sanitize_public_payload
+    from services.deal_cleaning.stages import _attach_preseeded_default_promotion
+    from services.product_cloud_sync import COMMERCIAL_FIELDS
+
+    # 1. SSOT 三态判定纯度
+    assert resolve_pdd_super_rp_flag({"link_type": "官方超级红包", "is_fallback": False}) is True
+    assert resolve_pdd_super_rp_flag({"link_type": "常规推广", "is_fallback": False}) is False
+    assert resolve_pdd_super_rp_flag({"link_type": "多多礼金秒杀", "is_fallback": False}) is False
+    assert resolve_pdd_super_rp_flag({"link_type": "官方超级红包", "is_fallback": True}) is None
+    assert resolve_pdd_super_rp_flag({"link_type": ""}) is None
+    assert resolve_pdd_super_rp_flag(None) is None
+
+    # 2. save_promotion_link_cache 写入 has_super_rp（仅 PDD），且支持存量记录兼容派生与公开接口保留
+    col = MemoryCollection()
+    col.docs.extend([
+        {
+            "platform": "pdd",
+            "product_id": "1001",
+            "goods_id": "1001",
+            "goods_sign": "E9_PDD_1001_SIGN",
+            "name": "维达抽纸24包",
+            "price": 19.9,
+            "activity_price": 19.9,
+            "original_price": 29.9,
+            "image_url": "https://img.example.com/1001.jpg",
+        },
+        {
+            "platform": "pdd",
+            "product_id": "1002",
+            "goods_id": "1002",
+            "goods_sign": "E9_PDD_1002_SIGN",
+            "name": "存量超红商品",
+            "price": 25.0,
+            "activity_price": 25.0,
+            "original_price": 35.0,
+            "image_url": "https://img.example.com/1002.jpg",
+            "default_promotion": {"link_type": "官方超级红包", "is_fallback": False, "final_link": "https://p.pinduoduo.com/legacy"},
+        },
+        {
+            "platform": "pdd",
+            "product_id": "1003",
+            "goods_id": "1003",
+            "goods_sign": "E9_PDD_1003_SIGN",
+            "name": "未转链PDD商品",
+            "price": 15.0,
+            "activity_price": 15.0,
+            "original_price": 20.0,
+            "image_url": "https://img.example.com/1003.jpg",
+        },
+        {
+            "platform": "jd",
+            "product_id": "jd_key_1",
+            "goods_id": "jd_key_1",
+            "name": "京东测试商品",
+            "price": 39.9,
+            "activity_price": 39.9,
+            "original_price": 49.9,
+            "image_url": "https://img.example.com/jd1.jpg",
+        },
+    ])
+    repo = ProductRepository(SimpleNamespace(get_collection=lambda _n: col))
+
+    assert "has_super_rp" in repo._SUMMARY_PROJECTION
+    assert "default_promotion.link_type" in repo._SUMMARY_PROJECTION
+    assert "has_super_rp" in COMMERCIAL_FIELDS
+
+    assert repo.save_promotion_link_cache(
+        platform="pdd",
+        data={"final_link": "https://p.pinduoduo.com/std1", "link_type": "常规推广", "is_fallback": False},
+        goods_id="1001",
+        goods_sign="E9_PDD_1001_SIGN",
+        only_if_exists=True,
+    )
+    assert col.find_one({"platform": "pdd", "product_id": "1001"})["has_super_rp"] is False
+
+    assert repo.save_promotion_link_cache(
+        platform="jd",
+        data={"final_link": "https://u.jd.com/abc", "link_type": "京东推广链接", "is_fallback": False},
+        goods_id="jd_key_1",
+        only_if_exists=True,
+    )
+    assert "has_super_rp" not in col.find_one({"platform": "jd", "product_id": "jd_key_1"})
+
+    s1 = repo._normalize_doc_summary(col.find_one({"platform": "pdd", "product_id": "1001"}))
+    s2 = repo._normalize_doc_summary(col.find_one({"platform": "pdd", "product_id": "1002"}))
+    s3 = repo._normalize_doc_summary(col.find_one({"platform": "pdd", "product_id": "1003"}))
+    s_jd = repo._normalize_doc_summary(col.find_one({"platform": "jd", "product_id": "jd_key_1"}))
+    assert s1["has_super_rp"] is False
+    assert s2["has_super_rp"] is True
+    assert "has_super_rp" not in s3
+    assert "has_super_rp" not in s_jd
+
+    sanitized = sanitize_public_payload({"status": "success", "data": [s1, s2, s3]})
+    assert sanitized["data"][0]["has_super_rp"] is False
+    assert sanitized["data"][1]["has_super_rp"] is True
+    assert "has_super_rp" not in sanitized["data"][2]
+
+    # 3. 已登录推手个人转链命中 PDD 超红时，只更新 has_super_rp 标，绝不覆盖公共 default_promotion
+    from models.product import ProductRef
+
+    adapter = MagicMock()
+    adapter.platform_code = "pdd"
+    adapter.requires_authorized_promotion = True
+    adapter.requires_numeric_promoter_id = False
+    adapter.requires_material_url = False
+    adapter.supports_coupon_enrichment = False
+    adapter.resolve_product_ref.side_effect = lambda key="", goods_id=None, goods_sign=None: ProductRef(
+        "pdd", str(goods_id or ""), str(goods_sign or "")
+    )
+    adapter.convert_promotion_url.return_value = {
+        "status": "success",
+        "final_link": "https://p.pinduoduo.com/personal_rp",
+        "link_type": "官方超级红包",
+        "is_fallback": False,
+        "uid": "u_00000001",
+    }
+    adapter.build_command_text.return_value = "口令"
+    user_service = MagicMock()
+    user_service.get_promotion_context.return_value = {
+        "status": "success",
+        "is_authorized": True,
+        "identity": {"uid": "u_00000001"},
+    }
+    monkeypatch.setattr(promote_module, "get_adapter", lambda _p: adapter)
+    promote_module.PROMOTION_CACHE.clear()
+    svc = promote_module.PromoteService(repo, user_service=user_service)
+    res_user = svc.convert_link("pdd", goods_id="1001", goods_sign="E9_PDD_1001_SIGN", uid="u_00000001")
+    assert res_user["status"] == "success"
+    updated_doc = col.find_one({"platform": "pdd", "product_id": "1001"})
+    assert updated_doc["has_super_rp"] is True
+    assert updated_doc["default_promotion"]["final_link"] == "https://p.pinduoduo.com/std1"
+    promote_module.PROMOTION_CACHE.clear()
+
+    # 4. 线报预置阶段 _attach_preseeded_default_promotion 同步落标 has_super_rp
+    staged_doc = {"name": "预置PDD商品", "price": 19.9, "coupon_amount": 5.0}
+    _attach_preseeded_default_promotion(
+        plat="pdd",
+        goods_id="1009",
+        goods_sign="E9_PDD_1009_SIGN",
+        main_conv={"promo_payload": {"final_link": "https://p.pinduoduo.com/stage_rp", "link_type": "官方超级红包", "is_fallback": False}},
+        adapter_res={},
+        my_promo_link="https://p.pinduoduo.com/stage_rp",
+        my_promo_token="",
+        product_doc=staged_doc,
+    )
+    assert staged_doc["has_super_rp"] is True
+
+

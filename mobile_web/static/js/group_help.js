@@ -15,7 +15,9 @@
   const DEFAULT_PAGE_TITLE = '拼多多多人团互助';
   const MAX_LOCAL_MY_GROUPS = 30;
   const REC_DEALS_LIMIT = 6;
+  const REC_SEARCH_FETCH_LIMIT = 12;
   const SIMILAR_DEALS_LIMIT = 3;
+  const LOCAL_MATCH_FETCH_LIMIT = 20;
   const MAX_SIMILAR_CACHE = 30;
   const PDD_FALLBACK_PAGE_SIZE = 10;
   const MAX_PDD_RP_PROBES = 5;
@@ -193,7 +195,7 @@
     const similarList = ref([]);
     const similarGroupId = ref('');
     const similarQuery = ref('');
-    const similarSource = ref(''); // 'local' | 'pdd_exact' | 'pdd_exact_rp' | 'pdd_top' | 'pdd_top_rp' | ''
+    const similarSource = ref(''); // 'local' | 'pdd_exact_rp' | 'pdd_top_rp' | ''
     const similarBanner = computed(() => {
       if (similarSource.value === 'pdd_exact_rp') {
         return {
@@ -212,12 +214,6 @@
           subHighlight: '实际付款比标价更便宜',
           isRp: true,
         };
-      }
-      if (similarSource.value === 'pdd_exact') {
-        return { badge: '同款不用拼', title: '拼多多有同款，不用拼团', sub: '点开直接领券单买，不用等凑人', subHighlight: '', isRp: false };
-      }
-      if (similarSource.value === 'pdd_top') {
-        return { badge: '单买推荐', title: '拼多多相关单买，不用拼团', sub: '点开直接领券单买，不用等凑人', subHighlight: '', isRp: false };
       }
       return { badge: '同款不用拼', title: '站内有同款商品，不用拼团', sub: '以下为同款单买优惠，点开直接领券买，不用等凑人', subHighlight: '', isRp: false };
     });
@@ -351,6 +347,13 @@
       );
     };
 
+    const isEligibleGroupHelpDeal = deal => {
+      if (!itemCodeSafe(deal)) return false;
+      const plat = String((deal && deal.platform) || '').trim().toLowerCase();
+      if (plat === 'pdd') return deal.has_super_rp === true;
+      return true;
+    };
+
     const setSimilarCache = (key, val) => {
       if (!key) return;
       if (!similarCache.has(key) && similarCache.size >= MAX_SIMILAR_CACHE) {
@@ -397,7 +400,7 @@
 
     const probePddConvert = async deal => {
       const code = itemCodeSafe(deal);
-      if (!code) return 'unavailable';
+      if (!code) return 'rejected';
       try {
         const res = await api.post('/api/promote/convert', { item_code: code });
         const json = res && res.data ? res.data : {};
@@ -407,19 +410,22 @@
           }
           return 'normal';
         }
+        if (res && res.status >= 400 && res.status < 500) {
+          return 'rejected';
+        }
       } catch (_) {}
-      return 'unavailable';
+      return 'error';
     };
 
     const pickFastestSuperRp = (probeList, gen) =>
       new Promise(resolve => {
         if (!probeList.length) {
-          resolve(null);
+          resolve({ item: null, isSuperRp: false, cacheable: true });
           return;
         }
         let settled = false;
         let remaining = probeList.length;
-        const normalResults = new Array(probeList.length).fill(null);
+        let sawReachableNonRp = false;
 
         const finish = result => {
           if (settled) return;
@@ -427,7 +433,7 @@
           resolve(result);
         };
 
-        probeList.forEach((candItem, idx) => {
+        probeList.forEach(candItem => {
           probePddConvert(candItem).then(probeStatus => {
             if (settled) return;
             if (gen !== similarGeneration) {
@@ -435,15 +441,15 @@
               return;
             }
             if (probeStatus === 'super_rp') {
-              finish({ item: candItem, isSuperRp: true });
+              finish({ item: candItem, isSuperRp: true, cacheable: true });
               return;
             }
-            if (probeStatus === 'normal') {
-              normalResults[idx] = candItem;
+            if (probeStatus === 'normal' || probeStatus === 'rejected') {
+              sawReachableNonRp = true;
             }
             remaining -= 1;
             if (remaining <= 0) {
-              finish({ item: normalResults.find(Boolean) || probeList[0], isSuperRp: false });
+              finish({ item: null, isSuperRp: false, cacheable: sawReachableNonRp });
             }
           });
         });
@@ -476,9 +482,9 @@
       lastKeyword = kw;
       loading.value = true;
       try {
-        const { items } = await fetchGoodsList(kw, REC_DEALS_LIMIT);
+        const { items } = await fetchGoodsList(kw, REC_SEARCH_FETCH_LIMIT);
         if (gen !== generation) return;
-        list.value = items.slice(0, REC_DEALS_LIMIT);
+        list.value = items.filter(isEligibleGroupHelpDeal).slice(0, REC_DEALS_LIMIT);
       } finally {
         if (gen === generation) {
           loading.value = false;
@@ -519,10 +525,12 @@
       let allOk = true;
       for (let i = 0; i < candidates.length; i += 1) {
         const cand = candidates[i];
-        const { ok, items: rawItems } = await fetchGoodsList(cand, REC_DEALS_LIMIT);
+        const { ok, items: rawItems } = await fetchGoodsList(cand, LOCAL_MATCH_FETCH_LIMIT);
         if (gen !== similarGeneration) return;
         allOk = allOk && ok;
-        const matched = rawItems.filter(it => isSimilarDeal(cand, it)).slice(0, SIMILAR_DEALS_LIMIT);
+        const matched = rawItems
+          .filter(it => isEligibleGroupHelpDeal(it) && isSimilarDeal(cand, it))
+          .slice(0, SIMILAR_DEALS_LIMIT);
         if (matched.length > 0) {
           setSimilarCache(cacheKey, { query: cand, items: matched, source: 'local' });
           similarList.value = matched;
@@ -543,20 +551,20 @@
           ...pddItems.filter(it => !exactSet.has(it)),
         ].slice(0, MAX_PDD_RP_PROBES);
         const raceRes = await pickFastestSuperRp(probeList, gen);
-        if (gen !== similarGeneration || !raceRes || !raceRes.item) return;
-        const isExact = exactSet.has(raceRes.item);
-        const src = isExact
-          ? raceRes.isSuperRp
-            ? 'pdd_exact_rp'
-            : 'pdd_exact'
-          : raceRes.isSuperRp
-            ? 'pdd_top_rp'
-            : 'pdd_top';
-        const displayItem = raceRes.isSuperRp ? { ...raceRes.item, has_super_rp: true } : raceRes.item;
-        setSimilarCache(cacheKey, { query: pddQuery, items: [displayItem], source: src });
-        similarList.value = [displayItem];
-        similarQuery.value = pddQuery;
-        similarSource.value = src;
+        if (gen !== similarGeneration || !raceRes) return;
+        if (raceRes.item && raceRes.isSuperRp) {
+          const isExact = exactSet.has(raceRes.item);
+          const src = isExact ? 'pdd_exact_rp' : 'pdd_top_rp';
+          const displayItem = { ...raceRes.item, has_super_rp: true };
+          setSimilarCache(cacheKey, { query: pddQuery, items: [displayItem], source: src });
+          similarList.value = [displayItem];
+          similarQuery.value = pddQuery;
+          similarSource.value = src;
+          return;
+        }
+        if (raceRes.cacheable) {
+          setSimilarCache(cacheKey, { query: '', items: [], source: '' });
+        }
         return;
       }
       if (pddOk) {

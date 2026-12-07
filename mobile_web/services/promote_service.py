@@ -20,6 +20,7 @@ from models.product import (
     is_jd_image_key,
     normalize_platform,
     resolve_item_identity,
+    resolve_pdd_super_rp_flag,
 )
 from models.user import normalize_promoter_id
 from repositories.product_repo import ProductRepository
@@ -478,6 +479,17 @@ class PromoteService:
                     goods_sign=ref.goods_sign or None, goods_key=ref.key, expires_at=expires_at,
                     only_if_exists=True,
                 )
+            elif uid and ref.key and ref.platform == "pdd":
+                super_rp = resolve_pdd_super_rp_flag(data)
+                if super_rp is not None:
+                    set_flag_fn = getattr(self.repo, "set_pdd_super_rp_flag", None)
+                    if callable(set_flag_fn):
+                        set_flag_fn(
+                            goods_id=ref.goods_id or None,
+                            goods_sign=ref.goods_sign or None,
+                            goods_key=ref.key,
+                            has_super_rp=super_rp,
+                        )
         return data
 
     _OFF_PROMOTION_KEYWORDS = ("该商品已下架", "已停止推广", "已取消推广", "商品已下架")

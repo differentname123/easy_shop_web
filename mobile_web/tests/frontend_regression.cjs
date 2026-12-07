@@ -5037,12 +5037,13 @@ test('group_help search loads clearly-labeled curated home deals below results w
   assert.equal(goodsParams.get('keyword'), '维达抽纸');
   assert.equal(goodsParams.get('sort_by'), 'cost_performance');
   assert.equal(goodsParams.get('page'), '1');
-  assert.equal(goodsParams.get('page_size'), '6');
+  assert.equal(goodsParams.get('page_size'), '12');
 
   const dealSample = {
     item_code: 'p1_REC_VIDA_1',
     platform: 'pdd',
     platform_name: '拼多多',
+    has_super_rp: true,
     name: '维达超韧抽纸3层130抽24包整箱装',
     price: 26.9,
     compare_price: 39.9,
@@ -5051,12 +5052,27 @@ test('group_help search loads clearly-labeled curated home deals below results w
     deal_highlight: '折合1.12元/包',
     image_url: '/test-product.svg',
   };
+  const taobaoDealSample = {
+    item_code: 'p1_REC_VIDA_TB',
+    platform: 'taobao',
+    platform_name: '淘宝',
+    name: '维达抽纸24包淘宝直购',
+    price: 28.9,
+    image_url: '/test-product.svg',
+  };
   await h.finish(goodsReqIdx, {
     status: 'success',
-    data: [dealSample, { platform: 'pdd', name: '缺少item_code的非法项' }],
+    data: [
+      dealSample,
+      { item_code: 'p1_PDD_FALSE', platform: 'pdd', has_super_rp: false, name: '维达抽纸疑似多人团' },
+      { item_code: 'p1_PDD_UNVERIFIED', platform: 'pdd', name: '维达抽纸未标注超红' },
+      taobaoDealSample,
+      { platform: 'pdd', name: '缺少item_code的非法项' },
+    ],
   });
-  assert.equal(h.page.recommendedDeals.value.length, 1);
+  assert.equal(h.page.recommendedDeals.value.length, 2);
   assert.equal(h.page.recommendedDeals.value[0].item_code, 'p1_REC_VIDA_1');
+  assert.equal(h.page.recommendedDeals.value[1].item_code, 'p1_REC_VIDA_TB');
   assert.equal(h.page.buildHomeSearchUrl('维达抽纸'), '/?tab=home&keyword=%E7%BB%B4%E8%BE%BE%E6%8A%BD%E7%BA%B8');
 
   // 3. 点击推荐单买商品：写入摘要缓存并跳转 /detail?item=...
@@ -5119,12 +5135,12 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
     js.includes('隐藏红包') &&
       js.includes('同款不用拼') &&
       js.includes('站内有同款商品，不用拼团') &&
-      js.includes('拼多多有同款，不用拼团') &&
       js.includes('拼多多同款，不用拼团') &&
       js.includes('拼多多单买，不用拼团') &&
-      js.includes('实际付款比标价更便宜') &&
-      js.includes('拼多多相关单买，不用拼团'),
+      js.includes('实际付款比标价更便宜'),
   );
+  assert.equal(js.includes('拼多多有同款，不用拼团'), false);
+  assert.equal(js.includes('拼多多相关单买，不用拼团'), false);
   assert.ok(
     css.includes('.gh-similar-box') &&
       css.includes('.gh-similar-sub-em') &&
@@ -5238,6 +5254,7 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
     item_code: 'p1_SIM_VIDA_1',
     platform: 'pdd',
     platform_name: '拼多多',
+    has_super_rp: true,
     name: '维达超韧抽纸3层130抽24包整箱装',
     price: 25.9,
     compare_price: 38.9,
@@ -5249,9 +5266,11 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
   await h.finish(goodsIdx2, {
     status: 'success',
     data: [
+      { item_code: 'p1_PDD_LOCAL_FALSE', platform: 'pdd', has_super_rp: false, name: '维达超韧抽纸3层130抽24包整箱装' },
+      { item_code: 'p1_PDD_LOCAL_NONE', platform: 'pdd', name: '维达超韧抽纸3层130抽24包家庭装' },
       vidaMatch,
       { item_code: 'p1_NOISE_1', platform: 'jd', name: '苹果快充数据线2米' },
-      { item_code: 'p1_NOISE_2', platform: 'pdd', name: '清风抽纸24包整箱' },
+      { item_code: 'p1_NOISE_2', platform: 'pdd', has_super_rp: true, name: '清风抽纸24包整箱' },
     ],
   });
   assert.equal(h.page.similarDealsGroupId.value, 'tok_TxtSim01');
@@ -5326,7 +5345,7 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
   assert.equal(new URL(h.requests[posterGoodsIdx].url, 'https://shop.test').searchParams.get('keyword'), '维达 抽纸');
   await h.finish(posterGoodsIdx, {
     status: 'success',
-    data: [{ item_code: 'p1_POSTER_MATCH', platform: 'pdd', name: '维达抽纸整箱', price: 24.5 }],
+    data: [{ item_code: 'p1_POSTER_MATCH', platform: 'pdd', has_super_rp: true, name: '维达抽纸整箱', price: 24.5 }],
   });
   await flush();
   assert.equal(h.page.similarDealsGroupId.value, '3495229659187900123');
@@ -5366,7 +5385,7 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
   assert.ok(dupGoodsIdx > reqStart5);
   await h.finish(dupGoodsIdx, {
     status: 'success',
-    data: [{ item_code: 'p1_JIEROU', platform: 'pdd', name: '洁柔抽纸整箱', price: 18.9 }],
+    data: [{ item_code: 'p1_JIEROU', platform: 'pdd', has_super_rp: true, name: '洁柔抽纸整箱', price: 18.9 }],
   });
   await flush();
   assert.equal(h.page.similarDeals.value.length, 1);
@@ -5569,7 +5588,31 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
   assert.equal(h.page.similarDealsBanner.value.subHighlight, '实际付款比标价更便宜');
   h.page.closeDetail();
 
-  // 8. 并发上限严格为 5 条 + 乱序返回全非超红时仍跳过下架品并按原序择优回退
+  // 8. 并发上限严格为 5 条 + 全非超红（常规推广/下架）严格宁缺毋滥不展示并缓存空结果（以及站内仅非超红PDD品时自动透传至全网超红探测）
+  const reqStart8Local = h.requests.length;
+  const pLocalRejectP = h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_LocalNoRp8',
+    parse_status: 'parsed',
+    goods_name: '蓝罐黄油曲奇饼干',
+  });
+  await h.finish(findLastGoodsReqIdx(reqStart8Local), {
+    status: 'success',
+    data: [
+      { item_code: 'p1_COOKIES_LOCAL_NO_RP', platform: 'pdd', has_super_rp: false, name: '蓝罐黄油曲奇饼干礼盒', price: 39.9 },
+    ],
+  });
+  await flush();
+  const pddSearchLocalRej = findLastPddSearchIdx(reqStart8Local);
+  assert.ok(pddSearchLocalRej > reqStart8Local, 'falls through to PDD super-RP search when local PDD matches all lack has_super_rp');
+  await h.finish(pddSearchLocalRej, {
+    status: 'success',
+    data: [{ item_code: 'p1_COOKIES_NET_RP', platform: 'pdd', name: '蓝罐黄油曲奇饼干礼盒官方', price: 38.9 }],
+  });
+  await flush();
+  await h.finish(findLastConvertIdx(reqStart8Local), { status: 'success', link_type: '官方超级红包', final_link: 'https://p.pinduoduo.com/cookies_rp' });
+  await pLocalRejectP;
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_COOKIES_NET_RP');
+
   const reqStart8 = h.requests.length;
   const pddTopP = h.page.matchSimilarDealsForGroup({
     group_order_id: 'tok_PddTop08',
@@ -5601,25 +5644,25 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
     'p1_PDD_TOP_4',
     'p1_PDD_TOP_5',
   ]);
-  // 模拟乱序完成：#4 先回常规，#1 下架，#5、#2、#3 依次回常规 -> 跳过 #1 并按排序优先级取首个可转链的 #2
+  // 模拟乱序完成：全非超红（#4/#5/#2/#3 常规推广、#1 下架）-> 严格宁缺毋滥不展示并缓存空结果
   await h.finish(convReqs8[3].idx, { status: 'success', link_type: '常规推广', final_link: 'https://p.pinduoduo.com/ok4' });
   await h.finish(convReqs8[0].idx, { status: 'error', error_code: 'PRODUCT_OFF_PROMOTION' }, { status: 400 });
   await h.finish(convReqs8[4].idx, { status: 'success', link_type: '常规推广', final_link: 'https://p.pinduoduo.com/ok5' });
   await h.finish(convReqs8[1].idx, { status: 'success', link_type: '常规推广', final_link: 'https://p.pinduoduo.com/ok2' });
   await h.finish(convReqs8[2].idx, { status: 'success', link_type: '常规推广', final_link: 'https://p.pinduoduo.com/ok3' });
   await pddTopP;
-  assert.equal(h.page.similarDeals.value.length, 1);
-  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_PDD_TOP_2', 'skips off-promotion #1 and preserves top-ranked convertible #2 even under out-of-order responses');
-  assert.equal(Boolean(h.page.similarDeals.value[0].has_super_rp), false, 'never mentions hidden red packet when fallback item is normal link_type');
-  assert.equal(h.page.similarDealsBanner.value.badge, '单买推荐');
-  assert.equal(h.page.similarDealsBanner.value.title, '拼多多相关单买，不用拼团');
-  assert.equal(h.page.similarDealsBanner.value.subHighlight, '');
-  assert.equal(h.page.similarDealsBanner.value.isRp, false);
-  h.page.openRecommendedDeal(h.page.similarDeals.value[0]);
-  assert.equal(h.context.location.href, '/detail?item=p1_PDD_TOP_2');
-  h.context.location.href = 'https://shop.test/group_help';
+  assert.equal(h.page.similarDeals.value.length, 0, 'omits recommendation when none of the 5 probes return super red packet');
 
-  // 8B. 探测途中切走看别的团：立即中止剩余探测并丢弃过期超红响应；探测全部 500 仍安全退回首条不报错
+  const countBeforeCachedEmpty8 = h.requests.length;
+  await h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_PddTop08_Reopen',
+    parse_status: 'parsed',
+    goods_name: '小众手工编织收纳篮',
+  });
+  assert.equal(h.requests.length, countBeforeCachedEmpty8, 'caches deterministic empty super-RP result to avoid repeat probes');
+  assert.equal(h.page.similarDeals.value.length, 0);
+
+  // 8B. 探测途中切走看别的团：立即中止剩余探测并丢弃过期超红响应；探测全部 500 严格不展示也不缓存，下次重开可重试恢复
   const reqStart8b = h.requests.length;
   const pProbeSlow = h.page.matchSimilarDealsForGroup({
     group_order_id: 'tok_ProbeSlow8b',
@@ -5652,8 +5695,28 @@ test('group_help unifies deal-library same-product lookup across hall openDetail
   await h.finish(slowConvertIdx, { status: 'success', link_type: '官方超级红包', final_link: 'https://p.pinduoduo.com/stale' });
   await pProbeSlow;
   assert.equal(h.page.similarDealsGroupId.value, 'tok_ProbeFast8b');
-  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_BOX_ERR500');
+  assert.equal(h.page.similarDeals.value.length, 0);
   assert.equal(h.page.toastMsg.value, toastBeforeErr);
+
+  const retry8bStart = h.requests.length;
+  const pRetry8b = h.page.matchSimilarDealsForGroup({
+    group_order_id: 'tok_ProbeFast8b_Retry',
+    parse_status: 'parsed',
+    goods_name: '亚克力展示盒',
+  });
+  const retry8bGoodsIdx = findLastGoodsReqIdx(retry8bStart);
+  assert.ok(retry8bGoodsIdx >= retry8bStart, 'transient 500 convert probe error is not cached as empty');
+  await h.finish(retry8bGoodsIdx, { status: 'success', data: [] });
+  await flush();
+  await h.finish(findLastPddSearchIdx(retry8bStart), {
+    status: 'success',
+    data: [{ item_code: 'p1_BOX_RECOVERED', platform: 'pdd', name: '亚克力手办防尘盒', price: 18.0 }],
+  });
+  await flush();
+  await h.finish(findLastConvertIdx(retry8bStart), { status: 'success', link_type: '官方超级红包', final_link: 'https://p.pinduoduo.com/box_ok' });
+  await pRetry8b;
+  assert.equal(h.page.similarDeals.value.length, 1);
+  assert.equal(h.page.similarDeals.value[0].item_code, 'p1_BOX_RECOVERED');
 
   // 9. 拼多多搜索兜底返回 500：静默降级且不缓存，下次重开可重试恢复
   const reqStart9 = h.requests.length;
