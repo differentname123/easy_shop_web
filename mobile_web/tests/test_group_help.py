@@ -4292,6 +4292,274 @@ def test_starter_bicheng_card_new_user_view_zero_escrow_confirm_and_auto_verify(
         assert service.get_viewer_guard(owner["uid"])["help_card_balance"] == 0
 
 
+def test_auto_reject_starter_claims_only_with_grace_closed_and_roster_guards(tmp_path):
+    """验证自动驳回仅针对新手 0 托管单(is_starter_bonus=True)，且严格受有效名单、45s 宽限期与成团状态门禁约束；团长放卡单永不自动驳回。"""
+    import time
+    from models.group_help import (
+        CLAIM_STATUS_CONFIRMED,
+        CLAIM_STATUS_PENDING,
+        CLAIM_STATUS_REJECTED,
+        HELPER_SOURCE_PDD_AUTO_REJECT,
+    )
+    from repositories.group_help_auto_verify import auto_verify_group_claims_from_pdd_members
+    from repositories.group_help_repo import format_claim_doc
+
+    mem_db = _MemoryDB()
+    repo = GroupHelpRepository(db_instance=mem_db)
+    service = GroupHelpService(repo=repo, poster_dir=tmp_path)
+
+    owner = {"uid": "u_rej_owner"}
+    u_new = {"uid": "u_rej_new"}
+    u_old = {"uid": "u_rej_old"}
+    for _u in (owner, u_new, u_old):
+        service.user_repo.col.insert_one(
+            {
+                "uid": _u["uid"],
+                "help_card_balance": 0,
+                "help_card_frozen": 0,
+                "has_used_help_card": False,
+            }
+        )
+    service.user_repo.grant_help_cards(owner["uid"], 3)
+
+    now = time.time()
+    repo.upsert_parsed_group(
+        {
+            "group_order_id": "tok_RejStarter1",
+            "goods_name": "新手测试商品A",
+            "group_price": 9.9,
+            "remain_people": 1,
+            "total_people": 2,
+            "source": "user_text",
+            "owner_uid": owner["uid"],
+            "escrow_cards": 0,
+            "reward_per_helper": 0,
+            "created_at": now - 10.0,
+        }
+    )
+    st_claim = service.claim_repo.create_claim(
+        {
+            "group_order_id": "tok_RejStarter1",
+            "goods_name": "新手测试商品A",
+            "owner_uid": owner["uid"],
+            "helper_uid": u_new["uid"],
+            "helper_pdd_nick": "虚假未下单新手",
+            "reward_cards": 1,
+            "is_starter_bonus": True,
+            "created_at": now,
+        }
+    )
+    repo.col.update_one({"group_order_id": "tok_RejStarter1"}, {"$set": {"pending_claim_count": 1}})
+
+    # 1. 空/残缺 groupUserList（无有效成员记录）必须 Fail-Closed，即使超 45s 或团关闭也绝不自动驳回
+    for bad_info in (
+        {},
+        {"groupStatus": 1, "groupUserList": []},
+        {"groupStatus": 1, "groupUserList": [{"nickName": "", "isOwner": True}]},
+    ):
+        r_bad = auto_verify_group_claims_from_pdd_members(
+            repo.col,
+            service.claim_repo.col,
+            service.user_repo.col,
+            group_order_id="tok_RejStarter1",
+            group_info=bad_info,
+            now_ts=now + 120.0,
+        )
+        assert r_bad["rejected"] == 0
+        assert r_bad["verified"] == 0
+        assert service.claim_repo.get_by_claim_id(st_claim["claim_id"])["status"] == CLAIM_STATUS_PENDING
+
+    owner_only_active = {
+        "groupStatus": 0,
+        "groupUserList": [{"nickName": "团长本人", "isOwner": True, "payTime": int(now - 5)}],
+    }
+
+    # 2. 进行中团 + 有效仅团长名单：无需等待 45s，首轮 (~8s) 拿到名单即立即自动驳回；dry_run 仅预览不改库
+    r_dry = auto_verify_group_claims_from_pdd_members(
+        repo.col,
+        service.claim_repo.col,
+        service.user_repo.col,
+        group_order_id="tok_RejStarter1",
+        group_info=owner_only_active,
+        now_ts=now + 8.0,
+        dry_run=True,
+    )
+    assert r_dry["would_reject"] == 1
+    assert r_dry["rejected"] == 0
+    assert r_dry["details"][0]["action"] == "would_reject"
+    assert r_dry["details"][0]["reject_reason"] == "starter_unmatched_in_pdd_roster"
+    assert service.claim_repo.get_by_claim_id(st_claim["claim_id"])["status"] == CLAIM_STATUS_PENDING
+
+    r_live = auto_verify_group_claims_from_pdd_members(
+        repo.col,
+        service.claim_repo.col,
+        service.user_repo.col,
+        group_order_id="tok_RejStarter1",
+        group_info=owner_only_active,
+        now_ts=now + 8.0,
+        dry_run=False,
+    )
+    assert r_live["rejected"] == 1
+    assert r_live["details"][0]["action"] == "rejected"
+    cl_after = service.claim_repo.get_by_claim_id(st_claim["claim_id"])
+    assert cl_after["status"] == CLAIM_STATUS_REJECTED
+    assert cl_after["resolve_by_uid"] == "pdd_inspector"
+    assert cl_after["resolve_source"] == HELPER_SOURCE_PDD_AUTO_REJECT
+    assert repo.get_by_group_order_id("tok_RejStarter1")["pending_claim_count"] == 0
+    fmt1 = format_claim_doc(cl_after)
+    assert fmt1["auto_rejected"] is True
+    assert fmt1["can_resubmit"] is True
+
+    # 4. 改昵称重交 1 次后，若团在 PDD 侧已关闭(groupStatus=1)且仍仅团长在列，即使才 5 秒也立即自动驳回且消耗掉重交机会
+    cl_resub = service.claim_repo.resubmit_rejected_claim(
+        st_claim["claim_id"],
+        new_pdd_nick="二刷假昵称",
+        now=now + 50.0,
+    )
+    assert cl_resub["status"] == CLAIM_STATUS_PENDING
+    assert cl_resub["resubmit_count"] == 1
+
+    r_closed = auto_verify_group_claims_from_pdd_members(
+        repo.col,
+        service.claim_repo.col,
+        service.user_repo.col,
+        group_order_id="tok_RejStarter1",
+        group_info={
+            "groupStatus": 1,
+            "groupUserList": [{"nickName": "团长本人", "isOwner": True, "payTime": int(now - 5)}],
+        },
+        now_ts=now + 55.0,
+    )
+    assert r_closed["rejected"] == 1
+    assert r_closed["details"][0]["reject_reason"] == "pdd_group_closed"
+    cl_final = service.claim_repo.get_by_claim_id(st_claim["claim_id"])
+    fmt2 = format_claim_doc(cl_final)
+    assert fmt2["status"] == CLAIM_STATUS_REJECTED
+    assert fmt2["auto_rejected"] is True
+    assert fmt2["can_resubmit"] is False
+    assert fmt2["needs_support"] is True
+
+    # 5. 团长悬赏托管卡单(is_starter_bonus=False)：即使已超 500 秒且 PDD 团已结束(groupStatus=2)，也永远不自动驳回
+    repo.upsert_parsed_group(
+        {
+            "group_order_id": "tok_KeepOwner1",
+            "goods_name": "团长放卡对照商品",
+            "group_price": 19.9,
+            "remain_people": 1,
+            "total_people": 2,
+            "source": "user_text",
+            "owner_uid": owner["uid"],
+            "escrow_cards": 1,
+            "reward_per_helper": 1,
+            "created_at": now - 10.0,
+        }
+    )
+    repo.col.update_one(
+        {"group_order_id": "tok_KeepOwner1"},
+        {"$set": {"escrow_cards": 1, "reward_per_helper": 1}},
+    )
+    own_claim = service.claim_repo.create_claim(
+        {
+            "group_order_id": "tok_KeepOwner1",
+            "goods_name": "团长放卡对照商品",
+            "owner_uid": owner["uid"],
+            "helper_uid": u_old["uid"],
+            "helper_pdd_nick": "拼友换马甲下单",
+            "reward_cards": 1,
+            "is_starter_bonus": False,
+            "created_at": now,
+        }
+    )
+    r_owner_guard = auto_verify_group_claims_from_pdd_members(
+        repo.col,
+        service.claim_repo.col,
+        service.user_repo.col,
+        group_order_id="tok_KeepOwner1",
+        group_info={
+            "groupStatus": 2,
+            "groupUserList": [{"nickName": "团长本人", "isOwner": True, "payTime": int(now - 5)}],
+        },
+        now_ts=now + 500.0,
+    )
+    assert r_owner_guard["rejected"] == 0
+    assert r_owner_guard["would_reject"] == 0
+    assert r_owner_guard["skipped"] == 1
+    assert service.claim_repo.get_by_claim_id(own_claim["claim_id"])["status"] == CLAIM_STATUS_PENDING
+    assert repo.get_by_group_order_id("tok_KeepOwner1")["escrow_cards"] == 1
+
+    # 6. 同团混合场景：首次 (~8s) 核对即刻实现真拼上新手自动通过、乱填昵称新手自动驳回
+    u_real = {"uid": "u_rej_real"}
+    u_fake = {"uid": "u_rej_fake"}
+    for _u in (u_real, u_fake):
+        service.user_repo.col.insert_one(
+            {
+                "uid": _u["uid"],
+                "help_card_balance": 0,
+                "help_card_frozen": 0,
+                "has_used_help_card": False,
+            }
+        )
+    repo.upsert_parsed_group(
+        {
+            "group_order_id": "tok_MixStarter1",
+            "goods_name": "混合核对商品",
+            "group_price": 12.9,
+            "remain_people": 1,
+            "total_people": 2,
+            "source": "user_text",
+            "owner_uid": owner["uid"],
+            "escrow_cards": 0,
+            "reward_per_helper": 0,
+            "created_at": now - 10.0,
+        }
+    )
+    c_real = service.claim_repo.create_claim(
+        {
+            "group_order_id": "tok_MixStarter1",
+            "goods_name": "混合核对商品",
+            "owner_uid": owner["uid"],
+            "helper_uid": u_real["uid"],
+            "helper_pdd_nick": "真下单拼友",
+            "reward_cards": 1,
+            "is_starter_bonus": True,
+            "created_at": now,
+        }
+    )
+    c_fake = service.claim_repo.create_claim(
+        {
+            "group_order_id": "tok_MixStarter1",
+            "goods_name": "混合核对商品",
+            "owner_uid": owner["uid"],
+            "helper_uid": u_fake["uid"],
+            "helper_pdd_nick": "钻空子假拼友",
+            "reward_cards": 1,
+            "is_starter_bonus": True,
+            "created_at": now,
+        }
+    )
+    r_mix = auto_verify_group_claims_from_pdd_members(
+        repo.col,
+        service.claim_repo.col,
+        service.user_repo.col,
+        group_order_id="tok_MixStarter1",
+        group_info={
+            "groupStatus": 0,
+            "groupUserList": [
+                {"nickName": "团长本人", "isOwner": True, "payTime": int(now - 5)},
+                {"nickName": "真下单拼友", "isOwner": False, "payTime": int(now + 8)},
+            ],
+        },
+        now_ts=now + 8.0,
+    )
+    assert r_mix["verified"] == 1
+    assert r_mix["rejected"] == 1
+    assert service.claim_repo.get_by_claim_id(c_real["claim_id"])["status"] == CLAIM_STATUS_CONFIRMED
+    assert service.claim_repo.get_by_claim_id(c_fake["claim_id"])["status"] == CLAIM_STATUS_REJECTED
+    assert service.get_viewer_guard(u_real["uid"])["help_card_balance"] == 1
+    assert service.get_viewer_guard(u_fake["uid"])["help_card_balance"] == 0
+
+
+
 
 
 

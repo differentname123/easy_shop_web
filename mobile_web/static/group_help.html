@@ -408,7 +408,7 @@
     <div v-if="!activeKeyword" class="gh-search-first-banner" @click="openHelpGuide(null)">
       <div class="gh-sfb-main">
         <span class="gh-sfb-badge">互助更快</span>
-        <span class="gh-sfb-title">先帮带「必成卡」标志的团拼单领卡，你的团用上也能快速拼成</span>
+        <span class="gh-sfb-title">先帮拼领必成卡，自己发团更快成</span>
       </div>
       <span class="gh-sfb-cta">怎么用 ›</span>
     </div>
@@ -978,7 +978,7 @@
   >
     <div class="gh-dialog gh-ob-dialog">
       <!-- 海报失败排查或传海报开启时的说明分支 -->
-      <template v-if="helpModal.failedItem || posterUploadEnabled">
+      <template v-if="helpModal.failedItem || (posterUploadEnabled && !helpModal.mandatory)">
         <div class="gh-dialog-title" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
           <span>{{ helpModal.failedItem ? '⚠️ 为什么这张图上传未成功？' : '多人团怎么用？' }}</span>
           <button type="button" class="gh-sheet-close" @click="closeHelpGuide" aria-label="关闭">×</button>
@@ -1122,12 +1122,12 @@
                 <span class="gh-reward-badge is-custom">拼成得 1 张必成卡</span>
                 <span class="gh-ob-demo-tip">← 认准标志</span>
               </div>
-              <div class="gh-ob-demo-foot">只有带这个标志的团，帮拼成功才会发卡</div>
+              <div class="gh-ob-demo-foot">只有带这个标志的团才发卡 · 拼完回本页点「我已拼单」领卡</div>
             </div>
             <div class="gh-ob-points">
               <div class="gh-ob-point">
                 <span class="gh-ob-point-ico" aria-hidden="true">🕒</span>
-                <span><strong class="gh-ob-em">闲暇顺手存卡：</strong>平时刷到合适商品，顺手帮带<span class="gh-ob-hl">必成卡</span>标志的团拼 1 单，卡存在账号里，<strong class="gh-ob-em">多帮多存、随时备用</strong>。</span>
+                <span><strong class="gh-ob-em">闲暇顺手存卡：</strong>平时刷到合适商品，帮带<span class="gh-ob-hl">必成卡</span>标志的团拼单后，<strong class="gh-ob-em">回本页点「我已拼单」登记领卡</strong>，存在账号随时备用。</span>
               </div>
               <div class="gh-ob-point">
                 <span class="gh-ob-point-ico" aria-hidden="true">🎯</span>

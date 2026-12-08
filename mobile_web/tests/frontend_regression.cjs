@@ -4450,7 +4450,7 @@ test('group_help simplified buyer UX focuses detail on copying token and opening
   assert.ok(groupHelpHtml.includes('多人团怎么用？'));
   assert.ok(groupHelpHtml.includes('gh-search-first-banner'));
   assert.ok(groupHelpHtml.includes('互助更快'));
-  assert.ok(groupHelpHtml.includes('先帮带「必成卡」标志的团拼单领卡，你的团用上也能快速拼成'));
+  assert.ok(groupHelpHtml.includes('先帮拼领必成卡，自己发团更快成'));
   assert.ok(groupHelpHtml.includes('怎么用'));
   assert.ok(groupHelpHtml.includes('openHelpGuide(null)'));
   assert.ok(groupHelpHtml.includes('gh-token-box'));
@@ -6954,6 +6954,7 @@ test('group_help mandatory 3-card onboarding teaches mutual-help, bicheng card r
     '放上「必成卡」，不用苦等求人',
     '没卡也能发',
     '有空顺手帮拼，把卡提前存好',
+    '回本页点「我已拼单」',
     '下一页：必成卡怎么吸引人',
     '下一页：平时怎么攒卡',
     '我明白了，进入大厅',
@@ -6970,6 +6971,7 @@ test('group_help mandatory 3-card onboarding teaches mutual-help, bicheng card r
   for (const bannedTone of ['发多人团需要几张卡', '免费领', '有多爽', '全额退', '零风险']) {
     assert.equal(html.includes(bannedTone), false, `HTML avoids misleading/salesy phrase: ${bannedTone}`);
   }
+  assert.ok(html.includes('helpModal.failedItem || (posterUploadEnabled && !helpModal.mandatory)'), 'mandatory onboarding never gets trapped in posterUploadEnabled branch');
   assert.ok(css.includes('.gh-ob-progress') && css.includes('.gh-ob-compare') && css.includes('.gh-ob-hl') && css.includes('.gh-ob-safe-pill'));
   assert.equal(/@media\s*\(\s*min-width:/i.test(css), false);
 
@@ -7053,6 +7055,84 @@ test('group_help mandatory 3-card onboarding teaches mutual-help, bicheng card r
   });
   assert.equal(hDeep.page.helpModal.value.visible, false);
   assert.equal(hDeep.page.selectedGroup.value.group_order_id, 'tok_ShareDeep1');
+});
+
+test('177. group_help auto_rejected status text and live poll transition toast differentiate system unverified from owner rejection', async () => {
+  const h = harness({ url: 'https://shop.test/group_help' });
+  h.context.localStorage.setItem('pdd_gh_onboarding_v1', '1');
+  h.load('session', 'format', 'group_help');
+  h.mounted[0]();
+  await flush();
+  await h.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+
+  // 1. auto_rejected 状态标签与非自动驳回区分
+  assert.equal(h.page.claimStatusText({ status: 'rejected', auto_rejected: true, can_resubmit: true }), '名单未查到 · 可改昵称重交');
+  assert.equal(h.page.claimStatusText({ status: 'rejected', auto_rejected: true, can_resubmit: false }), '名单未查到 · 可联系客服');
+  assert.equal(h.page.claimStatusText({ status: 'rejected', auto_rejected: false, can_resubmit: true }), '未核对到 · 可改昵称重交');
+
+  // 2. 登录后初始 pending，随后 refreshMyCenter 轮询变为 auto_rejected=true 触发精准系统驳回 Toast
+  h.page.openAuthModal();
+  h.page.authModal.value.phone = '13800137701';
+  h.page.authModal.value.password = 'pass1234';
+  const authIdx = h.requests.length;
+  const authP = h.page.submitInlineAuth();
+  await flush();
+  await h.finish(authIdx, { status: 'success', user: { uid: 'u_autorej_1', phone: '138****7701', auth_token: 'tok_autorej_1' } });
+  await flush();
+  await h.finish(h.requests.length - 1, { status: 'success', data: { items: [], total: 0, has_more: false, viewer_guard: { logged_in: true, uid: 'u_autorej_1', help_card_balance: 0 } } });
+  await flush();
+  await h.finish(h.requests.length - 1, {
+    status: 'success',
+    data: {
+      viewer_guard: { logged_in: true, uid: 'u_autorej_1', help_card_balance: 0, pdd_nick: '假号测试' },
+      owner_groups: [],
+      pending_claims_by_group: {},
+      my_submitted_claims: [
+        {
+          claim_id: 'cl_auto_rej_1',
+          group_order_id: 'tok_StAutoRej1',
+          goods_name: '自动驳回测试商品',
+          helper_pdd_nick: '假号测试',
+          reward_cards: 1,
+          status: 'pending',
+          auto_rejected: false,
+          can_resubmit: false,
+          needs_support: false,
+        },
+      ],
+    },
+  });
+  await authP;
+
+  const pollP = h.page.refreshMyCenter(true);
+  await flush();
+  await h.finish(h.requests.length - 1, {
+    status: 'success',
+    data: {
+      viewer_guard: { logged_in: true, uid: 'u_autorej_1', help_card_balance: 0, pdd_nick: '假号测试' },
+      owner_groups: [],
+      pending_claims_by_group: {},
+      my_submitted_claims: [
+        {
+          claim_id: 'cl_auto_rej_1',
+          group_order_id: 'tok_StAutoRej1',
+          goods_name: '自动驳回测试商品',
+          helper_pdd_nick: '假号测试',
+          reward_cards: 1,
+          status: 'rejected',
+          auto_rejected: true,
+          can_resubmit: true,
+          needs_support: false,
+        },
+      ],
+    },
+  });
+  await pollP;
+  assert.ok(
+    String(h.page.toastMsg.value || '').includes('拼多多真实名单暂未核对到你的参团'),
+    `expected auto-reject toast, got: ${JSON.stringify(h.page.toastMsg.value)}`
+  );
+  assert.equal(h.page.claimStatusText(h.page.mySubmittedClaims.value[0]), '名单未查到 · 可改昵称重交');
 });
 
 

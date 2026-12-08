@@ -4,11 +4,12 @@
 ================================================================================
 - 轻量独立设计：仅依赖标准库、`pymongo.ReturnDocument` 与 `models.group_help` 契约，不引入 `config`/OpenCV/FastAPI；
   因而服务端 `GroupHelpService` 与独立离线巡检脚本 `scripts/group_help_pdd_inspector.py` 复用同一份原子账务实现。
-- 严格 Fail-Closed 正向确认铁律：
+- 严格 Fail-Closed 正向确认与新手局精确防薅铁律：
   1. 仅当 `groupUserList` 中存在非团长（`isOwner!=True`）且非促销占位（`promote!=True`）的匹配昵称，
      且其 `payTime` 不早于团单发布前 300 秒、且还有未配对名额时，才原子将 `pending` 申请流转为 `confirmed` 并划转托管卡；
-  2. 永远不做“自动驳回”：未匹配到（例如拼多多实时延迟或用户换了马甲）一律保持 `pending`，交由团长人工核对或 24h 兜底；
-  3. 作为旁路增强“雪中送炭”能力，外部巡检停跑或未查到数据时不影响主链路正常运行。
+  2. 团长悬赏卡单（`is_starter_bonus=False`）永远不做“自动驳回”：未匹配到一律保持 `pending`，交由团长人工核对或 24h 兜底；
+  3. 仅针对「0 托管新手平台出卡单（`is_starter_bonus=True`）」：一旦拿到包含有效成员记录的 `groupUserList` 且未匹配到，立即（首次 ~8s 巡检即执行）自动原子驳回；
+  4. 作为旁路增强“雪中送炭”能力，外部巡检停跑或未查到数据时不影响主链路正常运行。
 ================================================================================
 """
 from __future__ import annotations
@@ -21,6 +22,8 @@ from pymongo import ReturnDocument
 from models.group_help import (
     CLAIM_STATUS_CONFIRMED,
     CLAIM_STATUS_PENDING,
+    CLAIM_STATUS_REJECTED,
+    HELPER_SOURCE_PDD_AUTO_REJECT,
     HELPER_SOURCE_PDD_AUTO_VERIFY,
     INITIAL_HELP_CARD_BALANCE,
     MAX_HELP_CARD_BALANCE,
@@ -30,6 +33,19 @@ from models.group_help import (
 )
 
 _PRE_PUBLISH_PAY_GRACE_SECONDS = 300
+
+
+def _has_valid_pdd_group_roster(group_info: Any) -> bool:
+    """Fail-Closed 检查拼多多 `groupUserList` 是否返回了有效成员名单（至少包含 1 条带昵称记录，如团长）。"""
+    if not isinstance(group_info, dict):
+        return False
+    raw_list = group_info.get("groupUserList")
+    if not isinstance(raw_list, list) or not raw_list:
+        return False
+    return any(
+        isinstance(item, dict) and bool(str(item.get("nickName") or "").strip())
+        for item in raw_list
+    )
 
 
 def _match_tier_label(score: int) -> str:
@@ -184,7 +200,7 @@ def auto_verify_group_claims_from_pdd_members(
     dry_run: bool = False,
     decrement_remain: bool = False,
 ) -> Dict[str, Any]:
-    """根据拼多多真实 `groupUserList` 对待核对领卡申请执行 Fail-Closed 正向自动审核。"""
+    """根据拼多多真实 `groupUserList` 对待核对领卡申请执行 Fail-Closed 正向审核，并对未匹配的新手 0 托管单在拿到有效名单后立即自动驳回。"""
     now = float(now_ts if now_ts is not None else time.time())
     gid = str(group_order_id or "").strip()
     report: Dict[str, Any] = {
@@ -192,14 +208,15 @@ def auto_verify_group_claims_from_pdd_members(
         "candidates": 0,
         "verified": 0,
         "would_verify": 0,
+        "rejected": 0,
+        "would_reject": 0,
         "skipped": 0,
         "details": [],
     }
     if not gid or groups_col is None or claims_col is None or users_col is None:
         return report
 
-    members = extract_verified_pdd_helper_members(group_info)
-    if not members:
+    if not _has_valid_pdd_group_roster(group_info):
         return report
 
     pending_claims = _collect_pending_claims(claims_col, gid)
@@ -210,6 +227,7 @@ def auto_verify_group_claims_from_pdd_members(
     if not isinstance(group_doc, dict):
         return report
 
+    members = extract_verified_pdd_helper_members(group_info)
     group_created_at = float(group_doc.get("created_at") or 0)
     eligible_members: List[Dict[str, Any]] = []
     for member in members:
@@ -223,8 +241,12 @@ def auto_verify_group_claims_from_pdd_members(
         if str(member.get("norm_nick") or ""):
             eligible_members.append(member)
 
-    if not eligible_members:
-        return report
+    pdd_status_raw = group_info.get("groupStatus") if isinstance(group_info, dict) else None
+    pdd_group_closed = (
+        str(pdd_status_raw).strip() in ("1", "2")
+        if pdd_status_raw is not None
+        else False
+    )
 
     used_indices: set[int] = set()
 
@@ -276,8 +298,64 @@ def auto_verify_group_claims_from_pdd_members(
         is_starter_bonus = bool(cl.get("is_starter_bonus"))
         needs_owner_escrow = not is_starter_bonus
         assigned = assignments.get(cid)
-        if not cid or assigned is None:
+        if not cid:
             report["skipped"] += 1
+            continue
+        if assigned is None:
+            if not is_starter_bonus:
+                report["skipped"] += 1
+                continue
+            reject_reason = (
+                "pdd_group_closed"
+                if pdd_group_closed
+                else "starter_unmatched_in_pdd_roster"
+            )
+            if dry_run:
+                report["would_reject"] += 1
+                report["details"].append(
+                    {
+                        "claim_id": cid,
+                        "helper_uid": helper_uid,
+                        "helper_pdd_nick": helper_nick,
+                        "matched_pdd_nick": "",
+                        "match_tier": "",
+                        "reward_cards": reward_cards,
+                        "is_starter_bonus": True,
+                        "reject_reason": reject_reason,
+                        "action": "would_reject",
+                    }
+                )
+                continue
+            rejected_doc = claims_col.find_one_and_update(
+                {"claim_id": cid, "status": CLAIM_STATUS_PENDING},
+                {
+                    "$set": {
+                        "status": CLAIM_STATUS_REJECTED,
+                        "resolved_at": now,
+                        "resolve_by_uid": "pdd_inspector",
+                        "resolve_source": HELPER_SOURCE_PDD_AUTO_REJECT,
+                    }
+                },
+                projection={"_id": 0},
+                return_document=ReturnDocument.AFTER,
+            )
+            if rejected_doc is None:
+                report["skipped"] += 1
+                continue
+            report["rejected"] += 1
+            report["details"].append(
+                {
+                    "claim_id": cid,
+                    "helper_uid": helper_uid,
+                    "helper_pdd_nick": helper_nick,
+                    "matched_pdd_nick": "",
+                    "match_tier": "",
+                    "reward_cards": reward_cards,
+                    "is_starter_bonus": True,
+                    "reject_reason": reject_reason,
+                    "action": "rejected",
+                }
+            )
             continue
         member_idx, match_score = assigned
         matched_nick = str(eligible_members[member_idx].get("nick_name") or "")
@@ -380,7 +458,7 @@ def auto_verify_group_claims_from_pdd_members(
             }
         )
 
-    if report["verified"] > 0 and not dry_run:
+    if (report["verified"] > 0 or report["rejected"] > 0) and not dry_run:
         remaining_pending = int(
             claims_col.count_documents({"group_order_id": gid, "status": CLAIM_STATUS_PENDING})
         )

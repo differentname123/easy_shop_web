@@ -1478,12 +1478,14 @@
                     break;
                   }
                   if (prev && prev.status === 'pending' && curSt === 'rejected') {
-                    showToast(
-                      cl.can_resubmit
+                    const rejectedMsg = cl.auto_rejected
+                      ? (cl.can_resubmit
+                        ? '⚠️ 拼多多真实名单暂未核对到你的参团，可在【我的团】点「改昵称重交」再提交 1 次'
+                        : `⚠️ 系统核对未查到你的参团记录，可在【我的团】联系客服 ${OFFICIAL_SUPPORT_WECHAT}`)
+                      : (cl.can_resubmit
                         ? '⚠️ 有团长未核对到你的参团，可在【我的团】点「改昵称重交」再提交 1 次'
-                        : `⚠️ 帮拼申请未通过，可在【我的团】联系客服 ${OFFICIAL_SUPPORT_WECHAT}`,
-                      4200
-                    );
+                        : `⚠️ 帮拼申请未通过，可在【我的团】联系客服 ${OFFICIAL_SUPPORT_WECHAT}`);
+                    showToast(rejectedMsg, 4200);
                     break;
                   }
                 }
@@ -3748,6 +3750,9 @@
             return claimOrStatus.auto_settled ? '逾期未核对 · 系统已自动补卡' : '已确认 · 已到账';
           }
           if (st === 'rejected') {
+            if (claimOrStatus.auto_rejected) {
+              return claimOrStatus.can_resubmit ? '名单未查到 · 可改昵称重交' : '名单未查到 · 可联系客服';
+            }
             return claimOrStatus.can_resubmit ? '未核对到 · 可改昵称重交' : '未核对到 · 可联系客服';
           }
           if (st === 'closed') return '该团必成卡已领完';

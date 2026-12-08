@@ -1667,6 +1667,79 @@ def test_fast_claim_auto_verifier_triggers_backoff_resubmit_budget_and_full_grou
     assert "tok_F_ST0" in inspected_batches[-1]
     assert "tok_F_NO0" not in inspected_batches[-1]
 
+    # 8. sync_cloud_takedowns 并行审卡：0 托管新手单刚提交仅 5s 未匹配到也立刻自动驳回并计入 auto_verify_rejected；有卡团长单保持 pending 不驳回
+    import time as _time
+    fresh_claim_ts = _time.time() - 5.0
+    claims_col.update_one(
+        {"claim_id": "cf_st0"},
+        {"$set": {"helper_pdd_nick": "虚假卡漏洞号", "created_at": fresh_claim_ts}},
+    )
+    groups_col.insert_one({
+        "group_order_id": "tok_F_OWN_KEEP",
+        "group_status": "active",
+        "parse_status": "parsed",
+        "owner_uid": "u_f_own",
+        "escrow_cards": 1,
+        "reward_per_helper": 1,
+        "created_at": fresh_claim_ts - 10,
+        "confirmed_helpers": [],
+    })
+    claims_col.insert_one({
+        "claim_id": "cf_own_keep",
+        "group_order_id": "tok_F_OWN_KEEP",
+        "owner_uid": "u_f_own",
+        "helper_uid": "u_f_h2",
+        "helper_pdd_nick": "未匹配但有托管卡号",
+        "reward_cards": 1,
+        "is_starter_bonus": False,
+        "status": "pending",
+        "created_at": fresh_claim_ts,
+    })
+    rej_rec_st = {
+        "ok": True,
+        "group_order_id": "tok_F_ST0",
+        "pdd_group_order_id": "3524276069153088801",
+        "status": "active",
+        "raw_group_status": 0,
+        "pdd_raw": {
+            "goodsInfo": {"goodsId": 1010, "goodsName": "新手防薅测试团"},
+            "groupInfo": {
+                "groupOrderId": "3524276069153088801",
+                "customerNum": 2,
+                "groupStatus": 0,
+                "groupUserList": [{"nickName": "普通团长", "isOwner": True, "payTime": int(fresh_claim_ts - 5)}],
+            },
+        },
+    }
+    rej_rec_own = {
+        "ok": True,
+        "group_order_id": "tok_F_OWN_KEEP",
+        "pdd_group_order_id": "3524276069153088802",
+        "status": "full",
+        "raw_group_status": 1,
+        "pdd_raw": {
+            "goodsInfo": {"goodsId": 1011, "goodsName": "团长有卡保底团"},
+            "groupInfo": {
+                "groupOrderId": "3524276069153088802",
+                "customerNum": 2,
+                "groupStatus": 1,
+                "groupUserList": [{"nickName": "放卡团长", "isOwner": True, "payTime": int(fresh_claim_ts - 5)}],
+            },
+        },
+    }
+    rep_rej = mod.sync_cloud_takedowns(
+        [rej_rec_st, rej_rec_own],
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        dry_run=False,
+        auto_verify_claims=True,
+        client_factory=lambda _u: _FastClient(),
+    )
+    assert rep_rej["auto_verify_rejected"] == 1
+    assert rep_rej["auto_verify_verified"] == 0
+    assert claims_col.find_one({"claim_id": "cf_st0"})["status"] == "rejected"
+    assert claims_col.find_one({"claim_id": "cf_st0"})["resolve_source"] == "pdd_auto_reject"
+    assert claims_col.find_one({"claim_id": "cf_own_keep"})["status"] == "pending"
+
 
 def test_run_daemon_loop_dual_cadence_fast_poll_and_risk_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1803,6 +1876,131 @@ def test_fast_claim_auto_verifier_persists_state_across_processes(tmp_path: Path
     now_box[0] += 5
     claims_col.insert_one({"claim_id": "cl_p2", "group_order_id": "tok_PERSIST1", "status": "pending", "resubmit_count": 0, "created_at": 1796800115.0})
     assert _make_verifier().poll_once() is None
+
+
+def test_inspect_single_token_waits_for_group_info_and_fast_verifier_retries_unknown(
+    tmp_path: Path,
+) -> None:
+    # 1. URL 跳到 pincard_ask.html 时，前两次仅含 search 页 rawData，第三次响应才带上 groupInfo -> 必须等到真实 groupInfo 且免除无截图多余静置
+    wait_calls: List[int] = []
+    listeners: Dict[str, List[Any]] = {}
+
+    class _FakeResp:
+        def __init__(self, url: str, html: str) -> None:
+            self.url = url
+            self.headers = {"content-type": "text/html; charset=utf-8"}
+            self._html = html
+
+        def text(self) -> str:
+            return self._html
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id=123"
+            self._dom_html = '<script>window.rawData = {"store": {"search": true}};</script>'
+
+        def on(self, event: str, fn: Any) -> None:
+            listeners.setdefault(event, []).append(fn)
+
+        def remove_listener(self, event: str, fn: Any) -> None:
+            arr = listeners.get(event) or []
+            if fn in arr:
+                arr.remove(fn)
+
+        def goto(self, _url: str, **_kwargs: Any) -> None:
+            return None
+
+        def content(self) -> str:
+            return self._dom_html
+
+        def wait_for_timeout(self, ms: int) -> None:
+            wait_calls.append(int(ms))
+            if len(wait_calls) == 3:
+                resp = _FakeResp(
+                    self.url,
+                    '<script>window.rawData = {"store": {"goodsInfo": {"goodsId": 88, "goodsName": "等数据面粉"}, "groupInfo": {"groupOrderId": "123", "groupStatus": 0, "customerNum": 2, "groupUserList": [{"nickName": "团长", "isOwner": true}]}}};</script>',
+                )
+                for fn in list(listeners.get("response") or []):
+                    fn(resp)
+
+    res = mod.inspect_single_token_on_page(
+        _FakePage(),
+        {"group_order_id": "tok_RACE1", "share_code": "RACE1", "share_text": "1:/⇥RACE1⇤ 测试"},
+        screenshots_dir=None,
+        render_settle_ms=1200,
+        raw_wait_ms=4000,
+    )
+    assert res["ok"] is True
+    assert res["status"] == "active"
+    assert res["pdd_raw"]["groupInfo"]["groupOrderId"] == "123"
+    assert len(res["pdd_raw"]["groupInfo"]["groupUserList"]) == 1
+    assert wait_calls == [200, 200, 200]
+
+    # 2. FastClaimAutoVerifier 对偶发 unknown/unresolved 给予最多 2 次 +12s 短补偿重查，达到上限后恢复 45s 正常退避保护限流
+    import sys as _sys
+    mw_dir = str(mod.MOBILE_WEB_DIR)
+    if mw_dir not in _sys.path:
+        _sys.path.insert(0, mw_dir)
+    from tests.test_group_help import _MemoryCollection
+
+    groups_col = _MemoryCollection()
+    claims_col = _MemoryCollection()
+    groups_col.insert_one({
+        "group_order_id": "tok_F_UNK",
+        "group_status": "active",
+        "parse_status": "parsed",
+        "escrow_cards": 1,
+        "share_code": "FUNK11",
+        "share_text": "1:/⇥FUNK11⇤ 瞬态空页团",
+    })
+    claims_col.insert_one({
+        "claim_id": "cl_unk1",
+        "group_order_id": "tok_F_UNK",
+        "status": "pending",
+        "resubmit_count": 0,
+        "created_at": 1796900000.0,
+    })
+
+    class _FastClient:
+        def __init__(self) -> None:
+            self._db = {mod.CLOUD_GROUP_COLLECTION: groups_col, mod.CLOUD_CLAIMS_COLLECTION: claims_col}
+
+        def __getitem__(self, _n: str) -> Dict[str, Any]:
+            return self._db
+
+        def close(self) -> None:
+            pass
+
+    now_box = [1796900010.0]
+    unk_runs: List[float] = []
+    state_file = tmp_path / "unk_state.json"
+
+    def _make_unk_verifier() -> mod.FastClaimAutoVerifier:
+        return mod.FastClaimAutoVerifier(
+            run_inspect_fn=lambda tasks: unk_runs.append(now_box[0])
+            or {"ok": True, "items": [{"group_order_id": t["group_order_id"], "status": "unknown"} for t in tasks]},
+            cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+            max_per_hour=10,
+            retry_delays=(45, 180),
+            state_file=state_file,
+            client_factory=lambda _u: _FastClient(),
+            now_fn=lambda: now_box[0],
+        )
+
+    assert _make_unk_verifier().poll_once() is not None
+    assert len(unk_runs) == 1
+    now_box[0] += 8.0
+    assert _make_unk_verifier().poll_once() is None  # < 12s
+    now_box[0] += 4.0  # +12s 第 1 次短补偿重查
+    assert _make_unk_verifier().poll_once() is not None
+    assert len(unk_runs) == 2
+    now_box[0] += 12.0  # +12s 第 2 次短补偿重查，耗尽 transient_retries=2 上限并落入正常 45s 退避
+    assert _make_unk_verifier().poll_once() is not None
+    assert len(unk_runs) == 3
+    now_box[0] += 20.0  # 受 45s 正常退避约束，不能无休止刷拼多多
+    assert _make_unk_verifier().poll_once() is None
+    assert len(unk_runs) == 3
+
 
 
 

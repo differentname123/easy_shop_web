@@ -1248,6 +1248,7 @@ def inspect_single_token_on_page(
     nav_timeout_ms: int = 25_000,
     wait_jump_ms: int = 8_000,
     render_settle_ms: int = 1_200,
+    raw_wait_ms: int = 4_000,
 ) -> Dict[str, Any]:
     """巡检单条多人团（口令搜索跳转或数字团单号直达）：提取结构化+原始数据、按原 DB 主键保存截图与 JSON。"""
     share_text = str(task.get("share_text") or "").strip()
@@ -1265,6 +1266,9 @@ def inspect_single_token_on_page(
     stem = _safe_file_stem(db_group_id)
     cloud_meta = dict(task.get("cloud_meta") or {})
     captured_raw: List[Dict[str, Any]] = []
+
+    def _has_group_info(obj: Any) -> bool:
+        return isinstance(extract_compact_pdd_raw(obj).get("groupInfo"), dict)
 
     def _on_response(resp: Any) -> None:
         try:
@@ -1350,7 +1354,27 @@ def inspect_single_token_on_page(
                     "checked_at": _now_iso(),
                 })
             if is_group_page_url(cur_url):
-                if render_settle_ms > 0:
+                max_raw_wait = max(0, int(raw_wait_ms))
+                raw_waited_ms = 0
+                raw_step_ms = 200
+                while not any(_has_group_info(item) for item in captured_raw):
+                    dom_obj = None
+                    if callable(getattr(page, "content", None)):
+                        try:
+                            dom_obj = extract_raw_data_from_html(page.content())
+                        except Exception:
+                            dom_obj = None
+                    if _has_group_info(dom_obj):
+                        captured_raw.append(dom_obj)
+                        break
+                    if raw_waited_ms >= max_raw_wait:
+                        break
+                    page.wait_for_timeout(raw_step_ms)
+                    raw_waited_ms += raw_step_ms
+                    post_wait_url = str(getattr(page, "url", "") or "")
+                    if is_login_url(post_wait_url) or is_risk_or_block_url(post_wait_url):
+                        break
+                if screenshots_dir is not None and render_settle_ms > 0:
                     page.wait_for_timeout(render_settle_ms)
                 break
             if "search_result.html" in cur_url.lower() and elapsed_ms >= 4_500:
@@ -1412,12 +1436,23 @@ def inspect_single_token_on_page(
                 "checked_at": _now_iso(),
             })
 
-        raw_obj = captured_raw[-1] if captured_raw else None
+        raw_obj = next(
+            (item for item in reversed(captured_raw) if _has_group_info(item)),
+            None,
+        )
+        dom_fallback = None
         if raw_obj is None and callable(getattr(page, "content", None)):
             try:
-                raw_obj = extract_raw_data_from_html(page.content())
+                dom_fallback = extract_raw_data_from_html(page.content())
             except Exception:
-                raw_obj = None
+                dom_fallback = None
+        if raw_obj is None:
+            if _has_group_info(dom_fallback):
+                raw_obj = dom_fallback
+            elif captured_raw:
+                raw_obj = captured_raw[-1]
+            else:
+                raw_obj = dom_fallback
         parsed = parse_pdd_group_payload(raw_obj, final_url=final_url)
         pdd_raw = extract_compact_pdd_raw(raw_obj)
         url_pcode = extract_pcode_from_url(final_url)
@@ -1712,6 +1747,8 @@ def sync_cloud_takedowns(
         "auto_verify_candidates": len(verify_candidates),
         "auto_verify_verified": 0,
         "auto_verify_would_verify": 0,
+        "auto_verify_rejected": 0,
+        "auto_verify_would_reject": 0,
         "auto_verify_details": [],
         "details": [],
     }
@@ -1760,6 +1797,8 @@ def sync_cloud_takedowns(
                     )
                     report["auto_verify_verified"] += int(v_res.get("verified") or 0)
                     report["auto_verify_would_verify"] += int(v_res.get("would_verify") or 0)
+                    report["auto_verify_rejected"] += int(v_res.get("rejected") or 0)
+                    report["auto_verify_would_reject"] += int(v_res.get("would_reject") or 0)
                     if v_res.get("details"):
                         report["auto_verify_details"].append(v_res)
                         rec["cloud_auto_verify"] = v_res
@@ -1927,13 +1966,18 @@ def sync_cloud_takedowns(
             if dry_run
             else f" | 剩余人数已更新 {report['remain_updated']}"
         )
-    verify_suffix = ""
-    if report["auto_verify_would_verify"] > 0 or report["auto_verify_verified"] > 0:
-        verify_suffix = (
-            f" | 并行自动审卡将通过 {report['auto_verify_would_verify']}"
-            if dry_run
-            else f" | 并行自动审卡已通过 {report['auto_verify_verified']}"
-        )
+    verify_parts: List[str] = []
+    if dry_run:
+        if report["auto_verify_would_verify"] > 0:
+            verify_parts.append(f"并行自动审卡将通过 {report['auto_verify_would_verify']}")
+        if report["auto_verify_would_reject"] > 0:
+            verify_parts.append(f"并行自动审卡将驳回 {report['auto_verify_would_reject']}")
+    else:
+        if report["auto_verify_verified"] > 0:
+            verify_parts.append(f"并行自动审卡已通过 {report['auto_verify_verified']}")
+        if report["auto_verify_rejected"] > 0:
+            verify_parts.append(f"并行自动审卡已驳回 {report['auto_verify_rejected']}")
+    verify_suffix = (" | " + " / ".join(verify_parts)) if verify_parts else ""
     if dry_run:
         emit_info(
             f"[演练 dry-run] 云端同步预览: 候选下架 {report['candidates']} / "
@@ -2322,6 +2366,7 @@ class FastClaimAutoVerifier:
                 loaded_state[str(gid)] = {
                     "sig": sig_tup,
                     "attempts": int(item.get("attempts") or 0),
+                    "transient_retries": int(item.get("transient_retries") or 0),
                     "next_allowed_ts": float(item.get("next_allowed_ts") or 0.0),
                     "last_ts": float(item.get("last_ts") or 0.0),
                 }
@@ -2339,6 +2384,7 @@ class FastClaimAutoVerifier:
                 gid: {
                     "sig": [[pair[0], pair[1]] for pair in st.get("sig") or ()],
                     "attempts": int(st.get("attempts") or 0),
+                    "transient_retries": int(st.get("transient_retries") or 0),
                     "next_allowed_ts": float(st.get("next_allowed_ts") or 0.0),
                     "last_ts": float(st.get("last_ts") or 0.0),
                 }
@@ -2494,12 +2540,15 @@ class FastClaimAutoVerifier:
             gid = str(task["group_order_id"])
             sig = picked_sigs[gid]
             prev = self._group_state.get(gid)
-            attempts = (int(prev.get("attempts") or 0) + 1) if (prev and prev.get("sig") == sig) else 1
+            same_sig = bool(prev and prev.get("sig") == sig)
+            attempts = (int(prev.get("attempts") or 0) + 1) if same_sig else 1
+            t_retries = int(prev.get("transient_retries") or 0) if same_sig else 0
             delay_idx = min(max(0, attempts - 1), len(self._retry_delays) - 1)
             delay = self._retry_delays[delay_idx]
             self._group_state[gid] = {
                 "sig": sig,
                 "attempts": attempts,
+                "transient_retries": t_retries,
                 "next_allowed_ts": now + delay,
                 "last_ts": now,
             }
@@ -2509,7 +2558,33 @@ class FastClaimAutoVerifier:
         self._emit_info(
             f"[快车道] 发现 {len(tasks_to_run)} 个有待审申请的拼团，立即拉取成员页极速自动核对..."
         )
-        return self._run_inspect_fn(tasks_to_run)
+        summary = self._run_inspect_fn(tasks_to_run)
+        if (
+            isinstance(summary, dict)
+            and not summary.get("offline")
+            and not summary.get("risk_blocked")
+            and isinstance(summary.get("items"), list)
+        ):
+            items_by_gid = {
+                str(it.get("group_order_id") or "").strip(): it
+                for it in summary["items"]
+                if isinstance(it, dict)
+            }
+            adjusted = False
+            for task in tasks_to_run:
+                gid = str(task["group_order_id"])
+                item = items_by_gid.get(gid)
+                if item and str(item.get("status") or "").strip() in ("unknown", "unresolved"):
+                    cur_st = self._group_state.get(gid)
+                    cur_tr = int(cur_st.get("transient_retries") or 0) if cur_st else 0
+                    if cur_st and cur_tr < 2:
+                        cur_st["attempts"] = max(0, int(cur_st.get("attempts") or 1) - 1)
+                        cur_st["transient_retries"] = cur_tr + 1
+                        cur_st["next_allowed_ts"] = now + 12.0
+                        adjusted = True
+            if adjusted:
+                self._save_state()
+        return summary
 
 
 def run_daemon_loop(
