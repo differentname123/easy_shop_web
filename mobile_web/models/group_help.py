@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """拼多多多人团互助：独立数据模型、链接解析规则与序列化工具。"""
+from datetime import datetime, timedelta, timezone
 import math
 import re
 import time
+import unicodedata
 import urllib.parse
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
@@ -52,13 +54,34 @@ PERMANENT_BAN_STRIKES = 2
 HELP_CARD_REWARD_TIERS = (1, 2, 3)
 INITIAL_HELP_CARD_BALANCE = 4
 MAX_HELP_CARD_BALANCE = 50
+WEEKLY_PDD_NICK_CLAIM_LIMIT = 4
+WEEKLY_HELPER_ACCOUNT_CLAIM_LIMIT = 12
+WEEKLY_HELPER_REJECT_LIMIT = 3
+MAX_CLAIM_RESUBMIT_COUNT = 1
+OWNER_AUTO_SETTLE_GRACE_SECONDS = 24 * 3600
+OFFICIAL_SUPPORT_WECHAT = "easyeverything98"
 
 CLAIM_STATUS_PENDING = "pending"
 CLAIM_STATUS_CONFIRMED = "confirmed"
 CLAIM_STATUS_REJECTED = "rejected"
+CLAIM_STATUS_CLOSED = "closed"
 
 HELPER_SOURCE_OWNER_CONFIRM = "owner_confirm"
 HELPER_SOURCE_SCRIPT_SYNC = "pdd_sync"
+HELPER_SOURCE_AUTO_SETTLE = "auto_settle"
+HELPER_SOURCE_PDD_AUTO_VERIFY = "pdd_auto_verify"
+
+_BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+def current_beijing_week_start_ts(now: Optional[float] = None) -> float:
+    """返回当前北京时间自然周起点（周一 00:00:00 UTC+8）的 Unix 时间戳。"""
+    current_ts = float(now if now is not None else time.time())
+    dt = datetime.fromtimestamp(current_ts, tz=_BEIJING_TZ)
+    monday = (dt - timedelta(days=dt.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return monday.timestamp()
 
 GROUP_ID_PATH_PATTERN = r"^(?:\d{15,24}|tok_[A-Za-z0-9]{6,28})$"
 _NUMERIC_GROUP_ORDER_ID_RE = re.compile(r"^\d{15,24}$")
@@ -128,7 +151,7 @@ def is_relist_feedback(doc: Dict[str, Any], action: str, remain_people: Optional
 
 class GroupFeedbackRequest(BaseModel):
     """用户共创维护拼团状态的请求载荷。"""
-    action: str = Field(..., description="动作类型: joined_one | mark_full | mark_expired | set_remain | confirm_publish")
+    action: str = Field(..., description="动作类型: joined_one | mark_full | mark_expired | set_remain | confirm_publish | cancel_match")
     remain_people: Optional[int] = Field(default=None, description="当 action=set_remain 时指定的剩余差额人数")
     owner_token: Optional[str] = Field(default=None, max_length=64, description="发团团长管理口令（仅团长本人本地持有）")
 
@@ -388,16 +411,19 @@ def extract_smart_fields_from_pdd_share_text(raw_text: str) -> Dict[str, Any]:
     if not text:
         return res
 
-    price_m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*元\s*拼团购买", text) or re.search(r"([0-9]+(?:\.[0-9]+)?)\s*元", text)
+    price_m = re.search(
+        r"(?:(?:¥|￥|拼团价|实付)\s*([0-9]+(?:\.[0-9]{1,2})?)|([0-9]+(?:\.[0-9]{1,2})?)\s*元)",
+        text,
+    )
     if price_m:
         try:
-            val = float(price_m.group(1))
+            val = float(price_m.group(1) or price_m.group(2))
             if 0 < val <= 50000:
                 res["group_price"] = round(val, 2)
         except ValueError:
             pass
 
-    rem_m = re.search(r"仅剩\s*([0-9]+)\s*个名额", text) or re.search(r"(?:还差|差)\s*([0-9]+)\s*人", text)
+    rem_m = re.search(r"(?:仅剩|还差|差|剩)\s*([0-9]{1,2})\s*(?:个名额|人)", text)
     if rem_m:
         try:
             rval = int(rem_m.group(1))
@@ -406,7 +432,7 @@ def extract_smart_fields_from_pdd_share_text(raw_text: str) -> Dict[str, Any]:
         except ValueError:
             pass
 
-    tot_m = re.search(r"([0-9]+)\s*人团", text)
+    tot_m = re.search(r"([0-9]{1,2})\s*人团", text)
     if tot_m:
         try:
             tval = int(tot_m.group(1))
@@ -415,9 +441,12 @@ def extract_smart_fields_from_pdd_share_text(raw_text: str) -> Dict[str, Any]:
         except ValueError:
             pass
 
-    title_m = re.search(r"拼团购买\s*(.*?)(?:\.\.\.|…|，仅剩|$)", text)
+    title_m = re.search(
+        r"拼团购买\s*(.*?)(?:\.\.\.|…|[,，。\s]+(?:¥|￥|拼团价|实付|[0-9]+(?:\.[0-9]{1,2})?\s*元|[0-9]{1,2}\s*人团|仅剩|还差|剩)|$)",
+        text,
+    )
     if title_m and len(title_m.group(1).strip()) >= 2:
-        t = title_m.group(1).strip()
+        t = title_m.group(1).strip().rstrip("，,。.")
         suffix_m = re.search(r"仅剩\s*[0-9]+\s*个名额[。，、\s]+(.+?)$", text)
         if suffix_m:
             s = _PDD_TOKEN_CODE_RE.sub(" ", suffix_m.group(1))
@@ -486,9 +515,9 @@ def parse_pdd_group_share_fields(
     try:
         price_val = float(group_price)
     except (TypeError, ValueError):
-        raise ValueError("请填写有效的拼团价格（0 ~ 50000 元）")
+        raise ValueError("请填写大于 0 的拼团价（最高 50000 元）")
     if isinstance(group_price, bool) or not math.isfinite(price_val) or price_val <= 0 or price_val > 50000:
-        raise ValueError("请填写有效的拼团价格（0 ~ 50000 元）")
+        raise ValueError("请填写大于 0 的拼团价（最高 50000 元）")
     price_val = round(price_val, 2)
 
     orig_val: Optional[float] = None
@@ -655,7 +684,11 @@ def parse_group_redirect_url(url: str) -> Dict[str, str]:
     }
 
 
-def format_group_doc(doc: Dict[str, Any], now: Optional[float] = None) -> Dict[str, Any]:
+def format_group_doc(
+    doc: Dict[str, Any],
+    now: Optional[float] = None,
+    viewer_uid: str = "",
+) -> Dict[str, Any]:
     """将数据库文档清洗为前端可直接渲染的字典。"""
     current_ts = float(now if now is not None else time.time())
     gid = str(doc.get("group_order_id") or "")
@@ -739,6 +772,7 @@ def format_group_doc(doc: Dict[str, Any], now: Optional[float] = None) -> Dict[s
         "entry_type": entry_type,
         "source": source,
         "is_local_user": is_local,
+        "is_owner": bool(viewer_uid and str(doc.get("owner_uid") or "").strip() == str(viewer_uid).strip()),
         "has_poster": has_poster,
         "goods_name": str(doc.get("goods_name") or "").strip() or fallback_name,
         "keywords": keywords,
@@ -746,6 +780,8 @@ def format_group_doc(doc: Dict[str, Any], now: Optional[float] = None) -> Dict[s
         "original_price": doc.get("original_price"),
         "total_people": int(doc.get("total_people") or 0),
         "remain_people": remain_people_val,
+        "pre_takedown_remain": max(1, int(doc.get("pre_takedown_remain") or 1)),
+        "closed_at": int(doc.get("closed_at") or 0),
         "parse_status": parse_status,
         "parse_error": str(doc.get("parse_error") or ""),
         "group_status": effective_status,
@@ -990,5 +1026,135 @@ def is_highly_similar_goods(name_a: str, name_b: str) -> bool:
     bg_b = {norm_b[i : i + 2] for i in range(len(norm_b) - 1)}
     dice = (2.0 * len(bg_a & bg_b)) / (len(bg_a) + len(bg_b)) if (bg_a and bg_b) else 0.0
     return dice >= 0.75
+
+
+def normalize_pdd_nick_for_match(nick: Any) -> str:
+    """归一化拼多多昵称用于跨端/自动核对匹配（Unicode NFKC 统一全半角、合并空白、忽略大小写）。"""
+    nfkc = unicodedata.normalize("NFKC", str(nick or ""))
+    return re.sub(r"\s+", " ", nfkc).strip().casefold()
+
+
+_MASKED_PHONE_NICK_RE = re.compile(r"^(\d{3})\*{3,5}(\d{4})$")
+_NICK_CORE_STRIP_RE = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
+
+
+def extract_nick_core_for_match(nick: Any) -> str:
+    """提取拼多多昵称中的中英文与数字骨架（剥离表情符号、装饰符、标点与空格）。"""
+    nfkc = unicodedata.normalize("NFKC", str(nick or "")).casefold()
+    return _NICK_CORE_STRIP_RE.sub("", nfkc)
+
+
+def _levenshtein_distance(a: str, b: str, max_dist: int = 2) -> int:
+    """计算两个字符串的编辑距离，超过阈值 `max_dist` 时提前剪枝退出。"""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_dist:
+        return max_dist + 1
+    if a == b:
+        return 0
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    if la < lb:
+        a, b = b, a
+        la, lb = lb, la
+    prev = list(range(lb + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        row_min = i
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            val = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            curr.append(val)
+            if val < row_min:
+                row_min = val
+        if row_min > max_dist:
+            return max_dist + 1
+        prev = curr
+    return prev[-1]
+
+
+def score_pdd_nick_match(claim_nick: Any, pdd_nick: Any) -> int:
+    """
+    人性化 4 级拼多多昵称匹配评分（返回 0 表示不匹配，分值越高越确定）：
+    - 100: 精确归一化匹配（NFKC 全半角/大小写/多余空白，含纯符号/Emoji如💕、π）
+    - 90:  核心骨架一致（自动容忍丢失 Emoji、前后标点装饰符如 `·`、`!`、空格差异，要求核心字符 >= 2）
+    - 85:  脱敏手机号匹配（如 `187****4039` 匹配 11 位完整号 `18712344039`）
+    - 70:  轻微打字笔误容错（核心长度 >= 3 时允许 1 字之差，如同音错别字/漏打1字）
+    - 60:  长昵称笔误容错（核心长度 >= 6 时允许最多 2 字之差）
+    """
+    norm_claim = normalize_pdd_nick_for_match(claim_nick)
+    norm_pdd = normalize_pdd_nick_for_match(pdd_nick)
+    if not norm_claim or not norm_pdd:
+        return 0
+
+    if norm_claim == norm_pdd:
+        return 100
+
+    # 脱敏手机号专属分支：防止脱敏号 `187****4039` 剥离星号后误触编辑距离模糊匹配
+    m_pdd = _MASKED_PHONE_NICK_RE.fullmatch(norm_pdd)
+    m_claim = _MASKED_PHONE_NICK_RE.fullmatch(norm_claim)
+    if m_pdd or m_claim:
+        masked_m = m_pdd or m_claim
+        other_norm = norm_claim if m_pdd else norm_pdd
+        digits = re.sub(r"\D+", "", other_norm)
+        if (
+            len(digits) == 11
+            and digits.startswith(masked_m.group(1))
+            and digits.endswith(masked_m.group(2))
+        ):
+            return 85
+        return 0
+
+    core_claim = extract_nick_core_for_match(claim_nick)
+    core_pdd = extract_nick_core_for_match(pdd_nick)
+    if len(core_claim) >= 2 and core_claim == core_pdd:
+        return 90
+
+    min_len = min(len(core_claim), len(core_pdd))
+    if min_len >= 3 and _levenshtein_distance(core_claim, core_pdd, max_dist=1) <= 1:
+        return 70
+    if min_len >= 6 and _levenshtein_distance(core_claim, core_pdd, max_dist=2) <= 2:
+        return 60
+    return 0
+
+
+def extract_verified_pdd_helper_members(group_info: Any) -> List[Dict[str, Any]]:
+    """
+    从拼多多落地页 `groupInfo.groupUserList` 中严格提取真实参团帮拼成员：
+    - 必须为真实成团成员：`isOwner` 不为 True，且 `promote` 不为 True（排除拼多多“少拉1人卡”促销占位）；
+    - `nickName` 清洗空白后非空；
+    - 返回 `[{"nick_name": ..., "norm_nick": ..., "pay_time": int}]`。
+    """
+    if not isinstance(group_info, dict):
+        return []
+    users = group_info.get("groupUserList")
+    if not isinstance(users, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in users:
+        if not isinstance(item, dict):
+            continue
+        if item.get("isOwner") is True or item.get("promote") is True:
+            continue
+        raw_nick = str(item.get("nickName") or "")
+        clean_nick = re.sub(r"\s+", " ", raw_nick).strip()
+        if not clean_nick:
+            continue
+        norm_nick = normalize_pdd_nick_for_match(clean_nick)
+        if not norm_nick:
+            continue
+        try:
+            pay_time = max(0, int(item.get("payTime") or 0))
+        except (TypeError, ValueError):
+            pay_time = 0
+        out.append(
+            {
+                "nick_name": clean_nick,
+                "norm_nick": norm_nick,
+                "pay_time": pay_time,
+            }
+        )
+    return out
 
 

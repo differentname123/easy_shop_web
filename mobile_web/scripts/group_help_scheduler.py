@@ -6,14 +6,15 @@
   1. 本调度器绝不 import `group_help_pdd_inspector` 或 `group_help_wechat_publisher`；
      每轮任务都在独立 OS 子进程中运行 `--once` / 单轮命令，彼此状态文件、浏览器目录、
      日志目录完全隔离，唯一衔接媒介是云端数据库。
-  2. 每个任务可独立配置执行周期（默认：拼多多核验更新 10 分钟、微信发布 20 分钟）。
-  3. 任一任务崩溃、超时、触发拼多多风控/掉线或微信窗口未打开，绝不连累另一任务：
-     - 拼多多掉线(退出码 2) / 风控(退出码 3)：仅立即暂停巡检任务以保护账号，微信发布继续跑；
+  2. 每个任务可独立配置执行周期（默认：极速自动审核 8 秒、拼多多核验更新 10 分钟、微信发布 20 分钟）。
+  3. 同享拼多多浏览器目录的「极速自动审核」与「拼多多核验更新」通过 `mutex_group="pdd_browser"` 严格互斥，绝不并发抢占浏览器锁；
+     任一任务触发拼多多掉线/风控或崩溃超时，绝不连累微信自动发布：
+     - 拼多多掉线(退出码 2) / 风控(退出码 3)：仅联动暂停拼多多侧互斥任务以保护账号，微信发布继续跑；
      - 微信窗口未打开/锁屏(退出码 3) / 冲突(退出码 4)：跳过本轮不计连错，下周期自动重试；
      - 任一任务意外崩溃或超时累计达阈值：仅暂停该异常任务，另一正常任务继续稳定运行。
 - 常用命令：
     python mobile_web/scripts/group_help_scheduler.py
-    python mobile_web/scripts/group_help_scheduler.py --inspect-min 10 --publish-min 20
+    python mobile_web/scripts/group_help_scheduler.py --verify-every 5 --inspect-min 10 --publish-min 20
     python mobile_web/scripts/group_help_scheduler.py --once --dry-run
     python mobile_web/scripts/group_help_scheduler.py --status
 ================================================================================
@@ -53,12 +54,15 @@ PUBLISHER_SCRIPT = SCRIPTS_DIR / "group_help_wechat_publisher.py"
 DEFAULT_DATA_DIR = MOBILE_WEB_DIR / "runtime" / "group_help_scheduler"
 
 SCHEDULER_CONFIG: Dict[str, Any] = {
+    "verify_interval_sec": 8,          # 极速自动审核待审申请周期（默认 8 秒，有单才启动浏览器）
     "inspector_interval_sec": 600,     # 拼多多核验更新周期（默认 10 分钟 = 600 秒）
     "publisher_interval_sec": 1200,    # 微信自动发布周期（默认 20 分钟 = 1200 秒）
     "publisher_start_delay_sec": 60,   # 启动后微信发布延后秒数（先让巡检下架已满团）
+    "verify_timeout_sec": 120,         # 极速自动审核单轮超时上限（秒）
     "inspector_timeout_sec": 240,      # 拼多多核验单轮超时上限（秒）
     "publisher_timeout_sec": 300,      # 微信发布单轮超时上限（秒）
     "max_consecutive_errors": 3,       # 单任务连续意外异常达 N 次仅暂停该任务
+    "enable_verify": True,
     "enable_inspector": True,
     "enable_publisher": True,
     "data_dir": str(DEFAULT_DATA_DIR),
@@ -194,6 +198,8 @@ class TaskSpec:
     start_delay_sec: int = 0
     timeout_sec: int = 240
     max_consecutive_errors: int = 3
+    mutex_group: str = ""
+    quiet_when_idle: bool = False
     fatal_exit_codes: Dict[int, str] = field(default_factory=dict)
     soft_skip_exit_codes: Dict[int, str] = field(default_factory=dict)
     cwd: str = str(REPO_ROOT)
@@ -222,11 +228,14 @@ class TaskRuntime:
 
 def build_default_tasks(
     *,
+    enable_verify: bool = True,
     enable_inspector: bool = True,
     enable_publisher: bool = True,
+    verify_interval_sec: int = 8,
     inspector_interval_sec: int = 600,
     publisher_interval_sec: int = 1200,
     publisher_start_delay_sec: int = 60,
+    verify_timeout_sec: int = 120,
     inspector_timeout_sec: int = 240,
     publisher_timeout_sec: int = 300,
     max_consecutive_errors: int = 3,
@@ -234,10 +243,34 @@ def build_default_tasks(
     inspector_python: str = "",
     publisher_python: str = "",
 ) -> List[TaskSpec]:
-    """构建互不耦合的两条独立子任务规格。"""
+    """构建互不耦合的三条独立子任务规格：极速审卡 + 巡检下架 + 微信发布。"""
     tasks: List[TaskSpec] = []
     insp_py = str(inspector_python or sys.executable).strip()
     pub_py = str(publisher_python or sys.executable).strip()
+    pdd_fatal_codes = {
+        2: "拼多多账号未登录或已掉线，请先运行 `group_help_pdd_inspector.py --login` 重新扫码",
+        3: "触发拼多多安全验证或风控拦截，已立即暂停拼多多侧任务以保护账号",
+    }
+
+    if enable_verify:
+        ver_cmd = [insp_py, str(INSPECTOR_SCRIPT), "--fast-only", "--once"]
+        if dry_run:
+            ver_cmd.append("--dry-run")
+        tasks.append(
+            TaskSpec(
+                name="claim_auto_verify",
+                label="极速自动审核",
+                command=ver_cmd,
+                interval_sec=max(3, int(verify_interval_sec)),
+                start_delay_sec=0,
+                timeout_sec=max(15, int(verify_timeout_sec)),
+                max_consecutive_errors=max(1, int(max_consecutive_errors)),
+                mutex_group="pdd_browser",
+                quiet_when_idle=True,
+                fatal_exit_codes=dict(pdd_fatal_codes),
+                soft_skip_exit_codes={},
+            )
+        )
 
     if enable_inspector:
         insp_cmd = [insp_py, str(INSPECTOR_SCRIPT), "--once"]
@@ -252,10 +285,8 @@ def build_default_tasks(
                 start_delay_sec=0,
                 timeout_sec=max(15, int(inspector_timeout_sec)),
                 max_consecutive_errors=max(1, int(max_consecutive_errors)),
-                fatal_exit_codes={
-                    2: "拼多多账号未登录或已掉线，请先运行 `group_help_pdd_inspector.py --login` 重新扫码",
-                    3: "触发拼多多安全验证或风控拦截，已立即暂停巡检以保护账号",
-                },
+                mutex_group="pdd_browser",
+                fatal_exit_codes=dict(pdd_fatal_codes),
                 soft_skip_exit_codes={},
             )
         )
@@ -273,6 +304,7 @@ def build_default_tasks(
                 start_delay_sec=max(0, int(publisher_start_delay_sec)),
                 timeout_sec=max(15, int(publisher_timeout_sec)),
                 max_consecutive_errors=max(1, int(max_consecutive_errors)),
+                mutex_group="",
                 fatal_exit_codes={},
                 soft_skip_exit_codes={
                     3: "微信/小程序窗口暂不可用（可能未打开或已锁屏），跳过本轮，下周期自动重试",
@@ -342,6 +374,7 @@ class IsolatedTaskScheduler:
 
         now_mono = self._clock()
         now_wall = self._wall()
+        self._last_status_write_mono = now_mono
         self.runtimes: List[TaskRuntime] = []
         for spec in tasks:
             delay = 0 if self.once else max(0, int(spec.start_delay_sec))
@@ -394,6 +427,7 @@ class IsolatedTaskScheduler:
             },
         }
         atomic_write_json(self.status_path, payload)
+        self._last_status_write_mono = self._clock()
 
     def _handle_unexpected_failure(self, rt: TaskRuntime, summary_msg: str, exit_code: Optional[int]) -> None:
         now_mono = self._clock()
@@ -436,6 +470,13 @@ class IsolatedTaskScheduler:
                 continue
             if now_mono < rt.next_run_mono:
                 continue
+            if rt.spec.mutex_group and any(
+                other is not rt
+                and other.proc is not None
+                and other.spec.mutex_group == rt.spec.mutex_group
+                for other in self.runtimes
+            ):
+                continue
 
             self.data_dir.mkdir(parents=True, exist_ok=True)
             log_file = self.data_dir / f"last_{rt.spec.name}.log"
@@ -455,7 +496,9 @@ class IsolatedTaskScheduler:
                 )
                 rt.log_fp = log_fp
                 rt.started_mono = now_mono
-                self._emit("info", f"[{rt.spec.label}] 启动第 {rt.run_count + 1} 轮 (间隔 {rt.spec.interval_sec}s)")
+                if not rt.spec.quiet_when_idle:
+                    self._emit("info", f"[{rt.spec.label}] 启动第 {rt.run_count + 1} 轮 (间隔 {rt.spec.interval_sec}s)")
+                    changed = True
             except Exception as exc:
                 if log_fp is not None:
                     try:
@@ -466,7 +509,7 @@ class IsolatedTaskScheduler:
                 rt.log_fp = None
                 rt.run_count += 1
                 self._handle_unexpected_failure(rt, f"启动子进程失败: {exc}", None)
-            changed = True
+                changed = True
 
         return changed
 
@@ -528,27 +571,40 @@ class IsolatedTaskScheduler:
 
             if rc == 0:
                 rt.consecutive_errors = 0
-                rt.last_summary = tail_summary
                 rt.next_run_mono = now_mono + rt.spec.interval_sec
                 rt.next_run_epoch = now_wall + rt.spec.interval_sec
-                self._emit(
-                    "info",
-                    f"[{rt.spec.label}] 第 {rt.run_count} 轮完成 ({rt.last_duration_sec}s) | {tail_summary}",
-                )
+                if rt.spec.quiet_when_idle and not tail:
+                    rt.last_summary = "空闲（无待审或冷却中）"
+                    if now_mono - self._last_status_write_mono >= 60.0:
+                        changed = True
+                else:
+                    rt.last_summary = tail_summary
+                    self._emit(
+                        "info",
+                        f"[{rt.spec.label}] 第 {rt.run_count} 轮完成 ({rt.last_duration_sec}s) | {tail_summary}",
+                    )
+                    changed = True
             elif rc in rt.spec.fatal_exit_codes:
                 reason = rt.spec.fatal_exit_codes[rc]
                 rt.paused = True
                 rt.paused_reason = reason
                 rt.last_summary = reason
+                if rt.spec.mutex_group:
+                    for peer in self.runtimes:
+                        if peer is not rt and not peer.paused and peer.spec.mutex_group == rt.spec.mutex_group:
+                            peer.paused = True
+                            peer.last_exit_code = int(rc)
+                            peer.paused_reason = f"同账号任务 [{rt.spec.label}] 联动暂停: {reason}"
                 self._emit(
                     "error",
                     "\n"
                     + "!" * 68
-                    + f"\n【关键告警停机】[{rt.spec.label}] 退出码={rc}，已仅暂停该任务（其它任务不受影响继续运行）！\n"
+                    + f"\n【关键告警停机】[{rt.spec.label}] 退出码={rc}，已仅暂停拼多多侧任务（其它任务不受影响继续运行）！\n"
                     + f"原因: {reason}\n"
                     + (f"日志: {rt.log_file}\n" if rt.log_file else "")
                     + "!" * 68,
                 )
+                changed = True
             elif rc in rt.spec.soft_skip_exit_codes:
                 reason = rt.spec.soft_skip_exit_codes[rc]
                 rt.last_summary = reason
@@ -558,11 +614,11 @@ class IsolatedTaskScheduler:
                     "warning",
                     f"[{rt.spec.label}] 跳过本轮 (退出码={rc}) | {reason}",
                 )
+                changed = True
             else:
                 detail = " | ".join(tail[-2:]) if tail else f"进程异常退出 (code={rc})"
                 self._handle_unexpected_failure(rt, detail, int(rc))
-
-            changed = True
+                changed = True
 
         return changed
 
@@ -669,12 +725,15 @@ def _resolve_interval_seconds(
     override_sec: Optional[int],
     minutes: Optional[float],
     default_sec: int,
+    *,
+    min_sec: int = 10,
 ) -> int:
+    floor = max(1, int(min_sec))
     if override_sec is not None:
-        return max(10, int(override_sec))
+        return max(floor, int(override_sec))
     if minutes is not None:
-        return max(10, int(round(float(minutes) * 60)))
-    return max(10, int(default_sec))
+        return max(floor, int(round(float(minutes) * 60)))
+    return max(floor, int(default_sec))
 
 
 def _print_status(status_path: Path) -> int:
@@ -711,8 +770,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     _configure_console_utf8()
 
     parser = argparse.ArgumentParser(
-        description="拼多多核验更新 + 微信自动发布 零耦合独立多任务定时调度器"
+        description="极速自动审核 + 拼多多核验更新 + 微信自动发布 零耦合独立三任务定时调度器"
     )
+    parser.add_argument(
+        "--verify-every",
+        type=int,
+        default=None,
+        help=f"极速自动审核待审申请周期（秒，默认 {SCHEDULER_CONFIG['verify_interval_sec']} 秒，最小 3 秒）",
+    )
+    parser.add_argument(
+        "--verify-timeout",
+        type=int,
+        default=int(SCHEDULER_CONFIG["verify_timeout_sec"]),
+        help=f"极速自动审核单轮超时秒数（默认 {SCHEDULER_CONFIG['verify_timeout_sec']}）",
+    )
+    parser.add_argument("--no-verify", action="store_true", help="暂不调度极速自动审核（仅跑巡检+发布）")
     parser.add_argument(
         "--inspect-min",
         type=float,
@@ -774,6 +846,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.status:
         return _print_status(data_dir / "status.json")
 
+    verify_sec = _resolve_interval_seconds(
+        args.verify_every,
+        None,
+        int(SCHEDULER_CONFIG["verify_interval_sec"]),
+        min_sec=3,
+    )
     insp_sec = _resolve_interval_seconds(
         args.inspect_every,
         args.inspect_min,
@@ -792,11 +870,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         pub_delay = int(SCHEDULER_CONFIG["publisher_start_delay_sec"])
 
     tasks = build_default_tasks(
+        enable_verify=bool(SCHEDULER_CONFIG["enable_verify"] and not args.no_verify),
         enable_inspector=bool(SCHEDULER_CONFIG["enable_inspector"] and not args.no_inspect),
         enable_publisher=bool(SCHEDULER_CONFIG["enable_publisher"] and not args.no_publish),
+        verify_interval_sec=verify_sec,
         inspector_interval_sec=insp_sec,
         publisher_interval_sec=pub_sec,
         publisher_start_delay_sec=pub_delay,
+        verify_timeout_sec=args.verify_timeout,
         inspector_timeout_sec=args.inspect_timeout,
         publisher_timeout_sec=args.publish_timeout,
         max_consecutive_errors=int(SCHEDULER_CONFIG["max_consecutive_errors"]),

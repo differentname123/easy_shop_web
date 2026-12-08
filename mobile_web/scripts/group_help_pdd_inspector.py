@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -82,6 +83,8 @@ DEFAULT_PROFILE_DIR = MOBILE_WEB_DIR / "runtime" / "pdd_browser_profile"
 DEFAULT_DATA_DIR = MOBILE_WEB_DIR / "runtime" / "group_help_pdd"
 DEFAULT_CONFIG_FILE = MOBILE_WEB_DIR / "config.local.json"
 CLOUD_GROUP_COLLECTION = "pdd_multi_groups"
+CLOUD_CLAIMS_COLLECTION = "pdd_group_claims"
+CLOUD_USERS_COLLECTION = "users"
 ENV_PROFILE_DIR = "PDD_BROWSER_PROFILE_DIR"
 LOCAL_GROUP_SOURCES = ("user_text", "user_upload")
 
@@ -107,6 +110,10 @@ INSPECTOR_CONFIG: Dict[str, Any] = {
     "channel": "chrome",
     "save_screenshot": True,
     "sync_takedown": True,    # 云端定时/单轮维护默认开启严格 Fail-Closed 下架；手工传口令默认只读
+    "auto_verify_claims": True,  # 顺手并行核对待审帮拼领卡申请（仅正向实证发卡，失败静默退回团长人工）
+    "fast_claim_poll_seconds": 8,  # 快车道：每隔 N 秒轻查云端是否有待审申请，命中立即拉团页核对
+    "fast_claim_max_per_hour": 60,  # 快车道单小时最大触发拉团页次数，防风控限流
+    "fast_claim_retry_delays": (45, 180),  # 同团未变动申请的重试退避秒数（首次即时 -> 45s -> 180s 后退回 10 分钟常规巡检）
     "window_width": DEFAULT_WINDOW_WIDTH,
     "window_height": DEFAULT_WINDOW_HEIGHT,
 }
@@ -717,6 +724,58 @@ def _to_int_or_none(val: Any) -> Optional[int]:
         return None
 
 
+def _build_task_from_cloud_group_doc(
+    raw: Dict[str, Any],
+    *,
+    now_ts: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """把云端 `pdd_multi_groups` 文档或 `/list` 条目统一组装为巡检任务契约。"""
+    if not isinstance(raw, dict):
+        return None
+    raw_gid = str(raw.get("group_order_id") or "").strip()
+    entry_type = str(raw.get("entry_type") or "").strip()
+    share_text = str(raw.get("share_text") or "").strip()
+    share_code = str(raw.get("share_code") or "").strip() or extract_share_code(share_text)
+
+    if _GROUP_ID_RE.fullmatch(raw_gid):
+        inspect_mode = "direct_gid"
+        db_group_id = raw_gid
+        eff_entry_type = entry_type or "link"
+    elif share_text or share_code:
+        if not share_text and share_code:
+            share_text = f"⇥{share_code}⇤"
+        inspect_mode = "token"
+        db_group_id = derive_db_group_id(share_code, share_text, raw_gid)
+        eff_entry_type = entry_type or "token"
+    else:
+        return None
+
+    return {
+        "group_order_id": db_group_id,
+        "entry_type": eff_entry_type,
+        "inspect_mode": inspect_mode,
+        "share_code": share_code,
+        "share_text": share_text,
+        "cloud_meta": {
+            "group_order_id": db_group_id,
+            "entry_type": eff_entry_type,
+            "source": str(raw.get("source") or ""),
+            "is_local_user": bool(raw.get("is_local_user") or raw.get("source") in LOCAL_GROUP_SOURCES),
+            "goods_name": str(raw.get("goods_name") or ""),
+            "group_price": raw.get("group_price"),
+            "total_people": raw.get("total_people"),
+            "remain_people": raw.get("remain_people"),
+            "pending_claim_count": int(raw.get("pending_claim_count") or 0),
+            "group_status": str(raw.get("group_status") or ""),
+            "user_takedown": bool(raw.get("user_takedown")),
+            "created_at": raw.get("created_at"),
+            "expires_at": raw.get("expires_at"),
+            "remaining_seconds": raw.get("remaining_seconds"),
+            "checked_at": now_ts if now_ts is not None else time.time(),
+        },
+    }
+
+
 def fetch_cloud_active_tokens(
     *,
     api_base: str = DEFAULT_API_BASE,
@@ -737,6 +796,7 @@ def fetch_cloud_active_tokens(
         sess.trust_env = False
 
     target_limit = max(0, int(limit or 0))
+    fetch_cap = max(target_limit * 3, 60) if target_limit > 0 else 0
     page_size = 50
     offset = 0
     stats = {
@@ -756,7 +816,7 @@ def fetch_cloud_active_tokens(
 
     try:
         while stats["scanned"] < max_scan:
-            if target_limit > 0 and len(tasks) >= target_limit:
+            if fetch_cap > 0 and len(tasks) >= fetch_cap:
                 break
 
             payload: Optional[Dict[str, Any]] = None
@@ -820,61 +880,41 @@ def fetch_cloud_active_tokens(
                     stats["skipped_takedown_or_inactive"] += 1
                     continue
 
-                raw_gid = str(raw.get("group_order_id") or "").strip()
-                entry_type = str(raw.get("entry_type") or "").strip()
-                share_text = str(raw.get("share_text") or "").strip()
-                share_code = str(raw.get("share_code") or "").strip() or extract_share_code(share_text)
-
-                if _GROUP_ID_RE.fullmatch(raw_gid):
-                    inspect_mode = "direct_gid"
-                    db_group_id = raw_gid
-                    eff_entry_type = entry_type or "link"
-                elif share_text:
-                    inspect_mode = "token"
-                    db_group_id = derive_db_group_id(share_code, share_text, raw_gid)
-                    eff_entry_type = entry_type or "token"
-                else:
+                task = _build_task_from_cloud_group_doc(raw, now_ts=now_ts)
+                if task is None:
                     stats["skipped_unsupported"] += 1
                     continue
 
+                db_group_id = str(task["group_order_id"])
                 if db_group_id in seen_ids:
                     continue
                 seen_ids.add(db_group_id)
 
-                if inspect_mode == "direct_gid":
+                if task["inspect_mode"] == "direct_gid":
                     stats["matched_direct"] += 1
                 else:
                     stats["matched_token"] += 1
 
-                tasks.append({
-                    "group_order_id": db_group_id,
-                    "entry_type": eff_entry_type,
-                    "inspect_mode": inspect_mode,
-                    "share_code": share_code,
-                    "share_text": share_text,
-                    "cloud_meta": {
-                        "group_order_id": db_group_id,
-                        "entry_type": eff_entry_type,
-                        "source": str(raw.get("source") or ""),
-                        "is_local_user": bool(raw.get("is_local_user")),
-                        "goods_name": str(raw.get("goods_name") or ""),
-                        "group_price": raw.get("group_price"),
-                        "total_people": raw.get("total_people"),
-                        "remain_people": raw.get("remain_people"),
-                        "group_status": str(raw.get("group_status") or ""),
-                        "user_takedown": bool(raw.get("user_takedown")),
-                        "created_at": raw.get("created_at"),
-                        "expires_at": raw.get("expires_at"),
-                        "remaining_seconds": raw.get("remaining_seconds"),
-                    },
-                })
+                tasks.append(task)
                 stats["matched"] += 1
-                if target_limit > 0 and len(tasks) >= target_limit:
+                if fetch_cap > 0 and len(tasks) >= fetch_cap:
                     break
 
             if len(page_items) < page_size:
                 break
             offset += len(page_items)
+
+        # 优先巡检有待核对帮拼申请的团，让在线等待发卡的拼友最快被“雪中送炭”自动审过
+        tasks.sort(
+            key=lambda t: 0
+            if int(((t.get("cloud_meta") or {}).get("pending_claim_count") or 0)) > 0
+            else 1
+        )
+        if target_limit > 0 and len(tasks) > target_limit:
+            tasks = tasks[:target_limit]
+            stats["matched"] = len(tasks)
+            stats["matched_direct"] = sum(1 for t in tasks if t.get("inspect_mode") == "direct_gid")
+            stats["matched_token"] = sum(1 for t in tasks if t.get("inspect_mode") == "token")
     finally:
         if own_session:
             try:
@@ -1607,20 +1647,49 @@ def is_verified_remain_update_candidate(
     return True, rem_from_raw
 
 
+def _load_auto_verify_helpers() -> Tuple[Any, Any]:
+    mw_str = str(MOBILE_WEB_DIR)
+    if mw_str not in sys.path:
+        sys.path.insert(0, mw_str)
+    from repositories.group_help_auto_verify import (
+        auto_verify_group_claims_from_pdd_members,
+        refund_unreserved_escrow_on_close,
+    )
+
+    return auto_verify_group_claims_from_pdd_members, refund_unreserved_escrow_on_close
+
+
+def _resolve_aux_collection(db_obj: Any, col_name: str) -> Any:
+    if isinstance(db_obj, dict):
+        return db_obj.get(col_name)
+    try:
+        return db_obj[col_name]
+    except Exception:
+        return None
+
+
 def sync_cloud_takedowns(
     records: Sequence[Dict[str, Any]],
     *,
     config_file: Optional[Path | str] = None,
     cloud_mongo_uri: str = "",
     dry_run: bool = False,
+    auto_verify_claims: bool = True,
     client_factory: Optional[Callable[[str], Any]] = None,
     log: Optional[logging.Logger] = None,
 ) -> Dict[str, Any]:
-    """将拼多多实测确认已满/过期的拼团记录安全下架，并对仍在拼的记录精确同步剩余人数到云端 `pdd_multi_groups`。"""
+    """将拼多多实测确认已满/过期的拼团记录安全下架、同步剩余人数，并顺手并行自动核对领卡申请。"""
     emit_info = log.info if log is not None else print
+    emit_warn = log.warning if log is not None else print
     eligible: List[Tuple[Dict[str, Any], str, str]] = []
     remain_eligible: List[Tuple[Dict[str, Any], int]] = []
+    verify_candidates: List[Dict[str, Any]] = []
     for rec in records:
+        if auto_verify_claims and _has_verified_pdd_proof(rec):
+            group_info = (rec.get("pdd_raw") or {}).get("groupInfo") or {}
+            users_list = group_info.get("groupUserList") if isinstance(group_info, dict) else None
+            if isinstance(users_list, list) and users_list:
+                verify_candidates.append(rec)
         ok_cand, target_status, reason = is_verified_takedown_candidate(rec)
         if ok_cand:
             eligible.append((rec, target_status, reason))
@@ -1640,9 +1709,13 @@ def sync_cloud_takedowns(
         "remain_candidates": len(remain_eligible),
         "remain_updated": 0,
         "remain_would_update": 0,
+        "auto_verify_candidates": len(verify_candidates),
+        "auto_verify_verified": 0,
+        "auto_verify_would_verify": 0,
+        "auto_verify_details": [],
         "details": [],
     }
-    if not eligible and not remain_eligible:
+    if not eligible and not remain_eligible and not verify_candidates:
         emit_info("云端同步检查: 本轮没有需要下架或更新剩余人数的拼团")
         return report
 
@@ -1659,7 +1732,62 @@ def sync_cloud_takedowns(
         )
 
     try:
-        col = client[db_name][CLOUD_GROUP_COLLECTION]
+        db_obj = client[db_name]
+        col = db_obj[CLOUD_GROUP_COLLECTION]
+        claims_col = _resolve_aux_collection(db_obj, CLOUD_CLAIMS_COLLECTION)
+        users_col = _resolve_aux_collection(db_obj, CLOUD_USERS_COLLECTION)
+        auto_verify_fn = None
+        refund_escrow_fn = None
+        if (verify_candidates or eligible) and claims_col is not None and users_col is not None:
+            try:
+                auto_verify_fn, refund_escrow_fn = _load_auto_verify_helpers()
+            except Exception as exc:
+                emit_warn(f"自动审核辅助模块加载失败，已降级跳过并行核对: {exc}")
+
+        if auto_verify_claims and verify_candidates and auto_verify_fn is not None:
+            for rec in verify_candidates:
+                gid = str(rec.get("group_order_id") or "").strip()
+                group_info = ((rec.get("pdd_raw") or {}).get("groupInfo")) or {}
+                try:
+                    v_res = auto_verify_fn(
+                        col,
+                        claims_col,
+                        users_col,
+                        group_order_id=gid,
+                        group_info=group_info,
+                        dry_run=dry_run,
+                        decrement_remain=False,
+                    )
+                    report["auto_verify_verified"] += int(v_res.get("verified") or 0)
+                    report["auto_verify_would_verify"] += int(v_res.get("would_verify") or 0)
+                    if v_res.get("details"):
+                        report["auto_verify_details"].append(v_res)
+                        rec["cloud_auto_verify"] = v_res
+                        record_file = str(rec.get("record_file") or "").strip()
+                        if record_file and Path(record_file).is_file():
+                            atomic_write_json(record_file, rec)
+                    if (
+                        not dry_run
+                        and int(v_res.get("verified") or 0) > 0
+                        and refund_escrow_fn is not None
+                        and claims_col is not None
+                        and users_col is not None
+                    ):
+                        g_cur = col.find_one({"group_order_id": gid}, {"_id": 0, "group_status": 1})
+                        if isinstance(g_cur, dict) and str(g_cur.get("group_status") or "") in ("full", "expired"):
+                            try:
+                                refund_escrow_fn(
+                                    col,
+                                    claims_col,
+                                    users_col,
+                                    group_order_id=gid,
+                                    now_ts=time.time(),
+                                )
+                            except Exception as exc_ref:
+                                emit_warn(f"已结束团单 {gid} 自动核对后退回多余托管卡异常: {exc_ref}")
+                except Exception as exc:
+                    emit_warn(f"并行自动核对团单 {gid} 异常，已留待团长人工核对: {exc}")
+
         for rec, target_status, reason in eligible:
             gid = str(rec["group_order_id"]).strip()
             if dry_run:
@@ -1686,6 +1814,7 @@ def sync_cloud_takedowns(
                             "remain_people": 0,
                             "matched_group_order_id": "",
                             "offline_reason": reason,
+                            "closed_at": now_ts,
                             "updated_at": now_ts,
                         }
                     },
@@ -1693,6 +1822,17 @@ def sync_cloud_takedowns(
                 if int(getattr(res, "modified_count", 0) or 0) > 0:
                     action = "updated"
                     report["updated"] += 1
+                    if refund_escrow_fn is not None and claims_col is not None and users_col is not None:
+                        try:
+                            refund_escrow_fn(
+                                col,
+                                claims_col,
+                                users_col,
+                                group_order_id=gid,
+                                now_ts=now_ts,
+                            )
+                        except Exception as exc:
+                            emit_warn(f"下架团单 {gid} 退回未用托管卡异常: {exc}")
                 elif int(getattr(res, "matched_count", 0) or 0) == 0:
                     exists_doc = col.find_one({"group_order_id": gid}, {"_id": 0, "group_status": 1})
                     if exists_doc is None:
@@ -1787,17 +1927,26 @@ def sync_cloud_takedowns(
             if dry_run
             else f" | 剩余人数已更新 {report['remain_updated']}"
         )
+    verify_suffix = ""
+    if report["auto_verify_would_verify"] > 0 or report["auto_verify_verified"] > 0:
+        verify_suffix = (
+            f" | 并行自动审卡将通过 {report['auto_verify_would_verify']}"
+            if dry_run
+            else f" | 并行自动审卡已通过 {report['auto_verify_verified']}"
+        )
     if dry_run:
         emit_info(
             f"[演练 dry-run] 云端同步预览: 候选下架 {report['candidates']} / "
             f"将下架 {report['would_update']} / 已离线 {report['already_offline']} / 未找到 {report['not_found']}"
             + rem_suffix
+            + verify_suffix
         )
     else:
         emit_info(
             f"云端自动同步完成: 候选下架 {report['candidates']} / "
             f"已下架 {report['updated']} / 已离线 {report['already_offline']} / 未找到 {report['not_found']}"
             + rem_suffix
+            + verify_suffix
         )
     return report
 
@@ -1815,6 +1964,7 @@ def run_inspection(
     pull_stats: Optional[Dict[str, int]] = None,
     sync_takedown: bool = False,
     dry_run_takedown: bool = False,
+    auto_verify_claims: bool = True,
     config_file: Optional[Path | str] = None,
     cloud_mongo_uri: str = "",
     mongo_client_factory: Optional[Callable[[str], Any]] = None,
@@ -1993,6 +2143,7 @@ def run_inspection(
             config_file=config_file,
             cloud_mongo_uri=cloud_mongo_uri,
             dry_run=dry_run_takedown,
+            auto_verify_claims=auto_verify_claims,
             client_factory=mongo_client_factory,
             log=log,
         )
@@ -2109,6 +2260,257 @@ def _record_daemon_stop_reason(
     atomic_write_json(summary_path, payload)
 
 
+class FastClaimAutoVerifier:
+    """
+    待审核领卡申请「快车道」极速核对器（单进程轻轮询 + 退避防风控）。
+    - 每隔几秒轻查云端 `pdd_group_claims` 中的 `status="pending"` 记录；无待审申请时直接返回，绝不拉起浏览器。
+    - 有待审团单时按团单聚合，带两道护城河保护拼多多账号：
+      1. 同团未变动申请签名采用渐进退避（即时 -> 45s -> 180s 后交回 10 分钟常规巡检）；一旦有新申请或改昵称重交，立刻打破冷却。
+      2. 滑动 1 小时总抓取预算上限（默认 60 次/小时），防止突发刷单打爆号池。
+    """
+
+    def __init__(
+        self,
+        *,
+        run_inspect_fn: Callable[[List[Dict[str, Any]]], Dict[str, Any]],
+        config_file: Optional[Path | str] = None,
+        cloud_mongo_uri: str = "",
+        max_per_hour: int = int(INSPECTOR_CONFIG["fast_claim_max_per_hour"]),
+        retry_delays: Sequence[int] = tuple(INSPECTOR_CONFIG["fast_claim_retry_delays"]),
+        max_batch: int = 5,
+        state_file: Optional[Path | str] = None,
+        dry_run: bool = False,
+        client_factory: Optional[Callable[[str], Any]] = None,
+        now_fn: Callable[[], float] = time.time,
+        log: Optional[logging.Logger] = None,
+    ) -> None:
+        self._run_inspect_fn = run_inspect_fn
+        self._config_file = config_file
+        self._cloud_mongo_uri = cloud_mongo_uri
+        self._max_per_hour = max(1, int(max_per_hour or 60))
+        self._retry_delays = tuple(max(1, int(d)) for d in retry_delays) if retry_delays else (45, 180)
+        self._max_batch = max(1, int(max_batch or 5))
+        self._state_file = Path(state_file) if state_file else None
+        self._dry_run = bool(dry_run)
+        self._client_factory = client_factory
+        self._now_fn = now_fn
+        self._log = log
+        self._group_state: Dict[str, Dict[str, Any]] = {}
+        self._recent_checks: deque[float] = deque()
+
+    def _load_state(self) -> None:
+        if self._state_file is None or not self._state_file.is_file():
+            return
+        try:
+            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        loaded_state: Dict[str, Dict[str, Any]] = {}
+        raw_gs = raw.get("group_state")
+        if isinstance(raw_gs, dict):
+            for gid, item in raw_gs.items():
+                if not isinstance(item, dict):
+                    continue
+                sig_raw = item.get("sig") or []
+                sig_tup = tuple(
+                    (str(pair[0]), int(pair[1]))
+                    for pair in sig_raw
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2
+                )
+                loaded_state[str(gid)] = {
+                    "sig": sig_tup,
+                    "attempts": int(item.get("attempts") or 0),
+                    "next_allowed_ts": float(item.get("next_allowed_ts") or 0.0),
+                    "last_ts": float(item.get("last_ts") or 0.0),
+                }
+        self._group_state = loaded_state
+        recent_raw = raw.get("recent_checks") or []
+        self._recent_checks = deque(
+            float(ts) for ts in recent_raw if isinstance(ts, (int, float))
+        )
+
+    def _save_state(self) -> None:
+        if self._state_file is None or self._dry_run:
+            return
+        payload = {
+            "group_state": {
+                gid: {
+                    "sig": [[pair[0], pair[1]] for pair in st.get("sig") or ()],
+                    "attempts": int(st.get("attempts") or 0),
+                    "next_allowed_ts": float(st.get("next_allowed_ts") or 0.0),
+                    "last_ts": float(st.get("last_ts") or 0.0),
+                }
+                for gid, st in self._group_state.items()
+            },
+            "recent_checks": [float(ts) for ts in self._recent_checks],
+        }
+        try:
+            atomic_write_json(self._state_file, payload)
+        except Exception:
+            pass
+
+    def _emit_info(self, msg: str) -> None:
+        if self._log is not None:
+            self._log.info(msg)
+        else:
+            print(msg)
+
+    def _emit_warn(self, msg: str) -> None:
+        if self._log is not None:
+            self._log.warning(msg)
+        else:
+            print(msg)
+
+    def _open_mongo_client(self) -> Tuple[Any, str]:
+        uri, db_name = resolve_cloud_mongo_config(
+            config_file=self._config_file,
+            explicit_uri=self._cloud_mongo_uri,
+        )
+        if self._client_factory is not None:
+            return self._client_factory(uri), db_name
+        MongoClient = _import_pymongo_client()
+        client = MongoClient(
+            uri,
+            serverSelectionTimeoutMS=5000,
+            connectTimeoutMS=5000,
+            socketTimeoutMS=10000,
+        )
+        return client, db_name
+
+    def poll_once(self) -> Optional[Dict[str, Any]]:
+        now = float(self._now_fn())
+        self._load_state()
+        state_dirty = False
+        client, db_name = self._open_mongo_client()
+        tasks_to_run: List[Dict[str, Any]] = []
+        picked_sigs: Dict[str, Tuple[Tuple[str, int], ...]] = {}
+
+        try:
+            db_obj = client[db_name]
+            groups_col = _resolve_aux_collection(db_obj, CLOUD_GROUP_COLLECTION)
+            claims_col = _resolve_aux_collection(db_obj, CLOUD_CLAIMS_COLLECTION)
+            if groups_col is None or claims_col is None:
+                return None
+
+            pending_rows = [
+                dict(doc)
+                for doc in list(claims_col.find({"status": "pending"}, {"_id": 0}))
+                if isinstance(doc, dict) and str(doc.get("group_order_id") or "").strip()
+            ]
+            if not pending_rows:
+                if self._group_state:
+                    self._group_state.clear()
+                    state_dirty = True
+                if state_dirty:
+                    self._save_state()
+                return None
+
+            pending_by_gid: Dict[str, List[Dict[str, Any]]] = {}
+            earliest_ts: Dict[str, float] = {}
+            for row in pending_rows:
+                gid = str(row["group_order_id"]).strip()
+                pending_by_gid.setdefault(gid, []).append(row)
+                c_at = float(row.get("created_at") or 0)
+                if gid not in earliest_ts or c_at < earliest_ts[gid]:
+                    earliest_ts[gid] = c_at
+
+            # 清理已核完的团缓存，防止字典无界增长
+            for stale_gid in [k for k in self._group_state if k not in pending_by_gid]:
+                self._group_state.pop(stale_gid, None)
+                state_dirty = True
+            if len(self._group_state) > 500:
+                oldest = sorted(
+                    self._group_state.items(),
+                    key=lambda kv: float(kv[1].get("last_ts") or 0),
+                )
+                for k_drop, _ in oldest[: len(self._group_state) - 500]:
+                    self._group_state.pop(k_drop, None)
+                state_dirty = True
+
+            cutoff_hour = now - 3600.0
+            while self._recent_checks and self._recent_checks[0] < cutoff_hour:
+                self._recent_checks.popleft()
+                state_dirty = True
+            budget = max(0, self._max_per_hour - len(self._recent_checks))
+            if budget <= 0:
+                self._emit_warn(
+                    f"[快车道] 过去 1 小时已达巡检上限 ({self._max_per_hour} 次)，本次暂缓抓取以保护拼多多账号"
+                )
+                if state_dirty:
+                    self._save_state()
+                return None
+
+            ordered_gids = sorted(pending_by_gid.keys(), key=lambda g: earliest_ts.get(g, 0.0))
+            max_pick = min(self._max_batch, budget)
+            max_attempts = 1 + len(self._retry_delays)
+
+            for gid in ordered_gids:
+                if len(tasks_to_run) >= max_pick:
+                    break
+                arr = pending_by_gid[gid]
+                sig = tuple(
+                    sorted(
+                        (str(c.get("claim_id") or ""), int(c.get("resubmit_count") or 0))
+                        for c in arr
+                    )
+                )
+                st = self._group_state.get(gid)
+                if st is not None and st.get("sig") == sig:
+                    if int(st.get("attempts") or 0) >= max_attempts:
+                        continue
+                    if now < float(st.get("next_allowed_ts") or 0):
+                        continue
+
+                gdoc = groups_col.find_one({"group_order_id": gid}, {"_id": 0})
+                if not isinstance(gdoc, dict):
+                    continue
+                if str(gdoc.get("parse_status") or "") != "parsed":
+                    continue
+                if str(gdoc.get("group_status") or "") not in ("active", "full"):
+                    continue
+                if int(gdoc.get("escrow_cards") or 0) <= 0:
+                    continue
+
+                task = _build_task_from_cloud_group_doc(gdoc, now_ts=now)
+                if task is None:
+                    continue
+                tasks_to_run.append(task)
+                picked_sigs[gid] = sig
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+        if not tasks_to_run:
+            if state_dirty:
+                self._save_state()
+            return None
+
+        for task in tasks_to_run:
+            gid = str(task["group_order_id"])
+            sig = picked_sigs[gid]
+            prev = self._group_state.get(gid)
+            attempts = (int(prev.get("attempts") or 0) + 1) if (prev and prev.get("sig") == sig) else 1
+            delay_idx = min(max(0, attempts - 1), len(self._retry_delays) - 1)
+            delay = self._retry_delays[delay_idx]
+            self._group_state[gid] = {
+                "sig": sig,
+                "attempts": attempts,
+                "next_allowed_ts": now + delay,
+                "last_ts": now,
+            }
+            self._recent_checks.append(now)
+
+        self._save_state()
+        self._emit_info(
+            f"[快车道] 发现 {len(tasks_to_run)} 个有待审申请的拼团，立即拉取成员页极速自动核对..."
+        )
+        return self._run_inspect_fn(tasks_to_run)
+
+
 def run_daemon_loop(
     *,
     run_once_fn: Callable[[int], Dict[str, Any]],
@@ -2118,18 +2520,76 @@ def run_daemon_loop(
     stop_event: Optional[threading.Event] = None,
     data_dir: Optional[Path] = None,
     retention_days: int = 7,
+    fast_poll_fn: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+    fast_poll_seconds: int = 0,
+    fast_only: bool = False,
     log: Optional[logging.Logger] = None,
 ) -> int:
-    """简洁可靠的定时守护循环：安全优先，账号掉线或风控立即停机告警。"""
+    """简洁可靠的定时守护循环：支持 10 分钟常规巡检 + 数秒级待审快车道双轨协同，掉线或风控立即停机。"""
     emit_info = log.info if log is not None else print
     emit_warn = log.warning if log is not None else print
     emit_err = log.error if log is not None else print
 
     evt = stop_event or threading.Event()
     interval = max(1, int(cycle_seconds or 600))
+    fast_step = max(0, int(fast_poll_seconds or 0))
     err_limit = max(1, int(max_consecutive_errors or 3))
     consecutive_errors = 0
     cycle = 0
+
+    def _check_fatal_stop(summary: Optional[Dict[str, Any]]) -> Optional[int]:
+        if not isinstance(summary, dict):
+            return None
+        err_code = str(summary.get("error_code") or "").strip()
+        if err_code in ("PROFILE_EMPTY", "ACCOUNT_OFFLINE"):
+            reason = f"{err_code}: {summary.get('message') or '拼多多账号未登录或已掉线'}"
+            _record_daemon_stop_reason(data_dir, summary, reason)
+            emit_err(
+                "\n" + "!" * 68 + "\n"
+                "【账号异常停机告警】检测到拼多多账号未登录或已掉线，定时任务已立即停止！\n"
+                f"原因: {summary.get('message')}\n"
+                "恢复方法: 请先运行 `python mobile_web/scripts/group_help_pdd_inspector.py --login` 重新扫码登录。\n"
+                + "!" * 68
+            )
+            return 2
+        if err_code == "RISK_BLOCKED":
+            reason = f"{err_code}: {summary.get('message') or '触发拼多多安全验证/风控拦截'}"
+            _record_daemon_stop_reason(data_dir, summary, reason)
+            emit_err(
+                "\n" + "!" * 68 + "\n"
+                "【风控拦截停机告警】检测到拼多多安全验证/风控页，定时任务已立即停止以保护账号！\n"
+                f"原因: {summary.get('message')}\n"
+                "建议: 请暂停自动巡检，必要时用 `--login` 手动打开浏览器查看账号状态。\n"
+                + "!" * 68
+            )
+            return 3
+        if err_code == "PLAYWRIGHT_MISSING":
+            emit_err(f"环境缺少 Playwright/Patchright，无法继续: {summary.get('message')}")
+            return 1
+        return None
+
+    def _run_fast_tick() -> Optional[int]:
+        if fast_poll_fn is None:
+            return None
+        try:
+            fast_summary = fast_poll_fn()
+        except Exception as exc:
+            emit_warn(f"[快车道异常] 本次轻轮询跳过，待下一轮重试: {exc}")
+            return None
+        return _check_fatal_stop(fast_summary)
+
+    if fast_only and fast_poll_fn is not None:
+        wait_sec = max(1, fast_step or 8)
+        while not evt.is_set():
+            cycle += 1
+            fatal_rc = _run_fast_tick()
+            if fatal_rc is not None:
+                return fatal_rc
+            if max_cycles > 0 and cycle >= max_cycles:
+                break
+            if evt.wait(timeout=wait_sec):
+                break
+        return 0
 
     while not evt.is_set():
         cycle += 1
@@ -2147,32 +2607,9 @@ def run_daemon_loop(
                 return 1
         else:
             consecutive_errors = 0
-            err_code = str(summary.get("error_code") or "").strip()
-            if err_code in ("PROFILE_EMPTY", "ACCOUNT_OFFLINE"):
-                reason = f"{err_code}: {summary.get('message') or '拼多多账号未登录或已掉线'}"
-                _record_daemon_stop_reason(data_dir, summary, reason)
-                emit_err(
-                    "\n" + "!" * 68 + "\n"
-                    "【账号异常停机告警】检测到拼多多账号未登录或已掉线，定时任务已立即停止！\n"
-                    f"原因: {summary.get('message')}\n"
-                    "恢复方法: 请先运行 `python mobile_web/scripts/group_help_pdd_inspector.py --login` 重新扫码登录。\n"
-                    + "!" * 68
-                )
-                return 2
-            if err_code == "RISK_BLOCKED":
-                reason = f"{err_code}: {summary.get('message') or '触发拼多多安全验证/风控拦截'}"
-                _record_daemon_stop_reason(data_dir, summary, reason)
-                emit_err(
-                    "\n" + "!" * 68 + "\n"
-                    "【风控拦截停机告警】检测到拼多多安全验证/风控页，定时任务已立即停止以保护账号！\n"
-                    f"原因: {summary.get('message')}\n"
-                    "建议: 请暂停自动巡检，必要时用 `--login` 手动打开浏览器查看账号状态。\n"
-                    + "!" * 68
-                )
-                return 3
-            if err_code == "PLAYWRIGHT_MISSING":
-                emit_err(f"环境缺少 Playwright/Patchright，无法继续: {summary.get('message')}")
-                return 1
+            fatal_rc = _check_fatal_stop(summary)
+            if fatal_rc is not None:
+                return fatal_rc
 
             if data_dir is not None and retention_days > 0:
                 pruned = prune_old_artifacts(data_dir, retention_days=retention_days)
@@ -2182,9 +2619,26 @@ def run_daemon_loop(
         if max_cycles > 0 and cycle >= max_cycles:
             break
 
-        emit_info(f"第 {cycle} 轮结束，{interval} 秒后进入下一轮（按 Ctrl+C 安全退出）")
-        if evt.wait(timeout=interval):
-            break
+        if fast_poll_fn is None or fast_step <= 0:
+            emit_info(f"第 {cycle} 轮结束，{interval} 秒后进入下一轮（按 Ctrl+C 安全退出）")
+            if evt.wait(timeout=interval):
+                break
+        else:
+            emit_info(
+                f"第 {cycle} 轮结束，{interval} 秒后进入下一轮（期间每 {fast_step} 秒快查待审帮拼申请，按 Ctrl+C 安全退出）"
+            )
+            next_full_at = time.monotonic() + float(interval)
+            while not evt.is_set():
+                rem = next_full_at - time.monotonic()
+                if rem <= 0:
+                    break
+                if evt.wait(timeout=min(float(fast_step), rem)):
+                    break
+                if evt.is_set() or time.monotonic() >= next_full_at:
+                    break
+                fatal_rc = _run_fast_tick()
+                if fatal_rc is not None:
+                    return fatal_rc
 
     return 0
 
@@ -2309,6 +2763,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="演练模式：只读对比云端将被下架的记录，不实际写入修改",
     )
     parser.add_argument(
+        "--no-auto-verify",
+        action="store_true",
+        help="关闭顺手并行自动核对帮拼领卡申请，仅做状态巡检与下架同步",
+    )
+    parser.add_argument(
+        "--fast-poll",
+        type=int,
+        default=int(INSPECTOR_CONFIG["fast_claim_poll_seconds"]),
+        help=f"待审申请快车道轻轮询间隔秒数（默认 {INSPECTOR_CONFIG['fast_claim_poll_seconds']} 秒；设为 0 关闭）",
+    )
+    parser.add_argument(
+        "--no-fast-poll",
+        action="store_true",
+        help="关闭待审申请快车道（仅保留 10 分钟常规全量巡检）",
+    )
+    parser.add_argument(
+        "--fast-only",
+        action="store_true",
+        help="仅运行极速待审快车道（只盯有待核对领卡申请的拼团，不跑全量下架巡检）",
+    )
+    parser.add_argument(
         "--config-file",
         type=str,
         default="",
@@ -2379,6 +2854,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0 if res.get("ok") else 1
 
         save_shot = bool(INSPECTOR_CONFIG["save_screenshot"] and not args.no_screenshot)
+        eff_auto_verify = (not bool(args.no_auto_verify)) and bool(
+            INSPECTOR_CONFIG.get("auto_verify_claims", True)
+        )
 
         if args.tokens:
             tasks: List[Dict[str, Any]] = []
@@ -2429,6 +2907,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 interval_sec=float(args.interval),
                 sync_takedown=bool(args.sync_takedown and not args.no_takedown),
                 dry_run_takedown=bool(args.dry_run),
+                auto_verify_claims=eff_auto_verify,
                 config_file=args.config_file or None,
                 cloud_mongo_uri=args.cloud_mongo_uri,
                 log=log,
@@ -2468,13 +2947,61 @@ def main(argv: Optional[List[str]] = None) -> int:
                 pull_stats=pull_stats,
                 sync_takedown=eff_sync_takedown,
                 dry_run_takedown=bool(args.dry_run),
+                auto_verify_claims=eff_auto_verify,
                 config_file=args.config_file or None,
                 cloud_mongo_uri=args.cloud_mongo_uri,
                 log=log,
             )
 
+        def _run_fast_claim_round(fast_tasks: List[Dict[str, Any]]) -> Dict[str, Any]:
+            return run_inspection(
+                fast_tasks,
+                profile_dir=target_profile,
+                data_dir=data_dir,
+                headless=not bool(args.headed),
+                channel=args.channel,
+                save_screenshot=False,
+                interval_sec=min(1.5, float(args.interval)),
+                sync_takedown=True,
+                dry_run_takedown=bool(args.dry_run),
+                auto_verify_claims=True,
+                config_file=args.config_file or None,
+                cloud_mongo_uri=args.cloud_mongo_uri,
+                log=log,
+            )
+
+        eff_fast_poll = (
+            max(0, int(args.fast_poll))
+            if (eff_auto_verify and not bool(args.no_fast_poll))
+            else 0
+        )
+        fast_verifier = (
+            FastClaimAutoVerifier(
+                run_inspect_fn=_run_fast_claim_round,
+                config_file=args.config_file or None,
+                cloud_mongo_uri=args.cloud_mongo_uri,
+                max_per_hour=int(INSPECTOR_CONFIG["fast_claim_max_per_hour"]),
+                retry_delays=tuple(INSPECTOR_CONFIG["fast_claim_retry_delays"]),
+                state_file=data_dir / "fast_verify_state.json",
+                dry_run=bool(args.dry_run),
+                log=log,
+            )
+            if eff_fast_poll > 0
+            else None
+        )
+
         if args.once:
-            summary = _run_cloud_round(1)
+            if args.fast_only:
+                if fast_verifier is None:
+                    return 0
+                fast_res = fast_verifier.poll_once()
+                if fast_res is None:
+                    if args.json:
+                        print(json.dumps({"ok": True, "total": 0, "resolved": 0, "items": []}, ensure_ascii=False, indent=2))
+                    return 0
+                summary = fast_res
+            else:
+                summary = _run_cloud_round(1)
             if args.json:
                 print(json.dumps(summary, ensure_ascii=False, indent=2))
             err_code = str(summary.get("error_code") or "")
@@ -2486,13 +3013,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         cycle_sec = max(10, int(args.every))
         mode_tag = (
-            "演练(dry-run)"
-            if args.dry_run
-            else ("仅采集不下架" if not eff_sync_takedown else "自动核验并安全下架")
+            "仅待审极速快车道"
+            if args.fast_only
+            else (
+                "演练(dry-run)"
+                if args.dry_run
+                else ("仅采集不下架" if not eff_sync_takedown else "自动核验并安全下架")
+            )
         )
+        fast_tag = f" + 待审快车道({eff_fast_poll}s)" if (fast_verifier is not None and not args.fast_only) else ""
         log.info(
-            f"启动拼多多多人团定时维护守护 | 周期=每 {cycle_sec} 秒一轮 | "
-            f"模式={mode_tag} | 目录={target_profile} | 数据={data_dir}"
+            f"启动拼多多多人团定时维护守护 | 周期=每 {eff_fast_poll if args.fast_only else cycle_sec} 秒 | "
+            f"模式={mode_tag}{fast_tag} | 目录={target_profile} | 数据={data_dir}"
         )
         stop_event = threading.Event()
         _install_shutdown_signals(stop_event, log)
@@ -2504,6 +3036,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             stop_event=stop_event,
             data_dir=data_dir,
             retention_days=int(INSPECTOR_CONFIG["retention_days"]),
+            fast_poll_fn=fast_verifier.poll_once if fast_verifier is not None else None,
+            fast_poll_seconds=eff_fast_poll,
+            fast_only=bool(args.fast_only),
             log=log,
         )
     except Exception as exc:

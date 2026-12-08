@@ -1376,3 +1376,422 @@ def test_subject_multi_goods_group_parse_and_fail_closed_takedown() -> None:
     no_raw_gid = json.loads(json.dumps(record))
     no_raw_gid["pdd_raw"]["groupInfo"]["groupOrderId"] = ""
     assert mod.is_verified_takedown_candidate(no_raw_gid) == (False, "", "")
+
+
+def test_fetch_cloud_active_tokens_prioritizes_pending_claims(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    items = [
+        {"group_order_id": "tok_IDLE0001", "entry_type": "token", "is_local_user": True, "source": "user_text", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "pending_claim_count": 0, "share_text": "1:/⇥IDLE0001⇤"},
+        {"group_order_id": "tok_IDLE0002", "entry_type": "token", "is_local_user": True, "source": "user_text", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "pending_claim_count": 0, "share_text": "1:/⇥IDLE0002⇤"},
+        {"group_order_id": "tok_PEND0001", "entry_type": "token", "is_local_user": True, "source": "user_text", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "pending_claim_count": 2, "share_text": "1:/⇥PEND0001⇤"},
+    ]
+
+    class _HttpResp:
+        status_code = 200
+        def raise_for_status(self) -> None: pass
+        def json(self) -> Dict[str, Any]:
+            return {"status": "success", "data": {"items": items}}
+
+    class _FakeSession:
+        def __init__(self) -> None: self.trust_env = True
+        def get(self, _u: str, params: Dict[str, Any], headers: Dict[str, str], timeout: int) -> _HttpResp:
+            return _HttpResp() if int(params["offset"]) == 0 else type("Empty", (), {"status_code": 200, "raise_for_status": lambda s: None, "json": lambda s: {"status": "success", "data": {"items": []}}})()
+        def close(self) -> None: pass
+
+    monkeypatch.setattr(mod.requests, "Session", _FakeSession)
+    tasks, stats = mod.fetch_cloud_active_tokens(source="local", limit=2)
+    assert [t["group_order_id"] for t in tasks] == ["tok_PEND0001", "tok_IDLE0001"]
+    assert stats["matched"] == 2
+
+
+def test_sync_cloud_takedowns_parallel_auto_verify_and_fault_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    mw_dir = str(mod.MOBILE_WEB_DIR)
+    if mw_dir not in sys.path:
+        sys.path.insert(0, mw_dir)
+    from tests.test_group_help import _MemoryCollection
+
+    groups_col = _MemoryCollection()
+    groups_col.insert_one({
+        "group_order_id": "tok_AV_FULL",
+        "group_status": "active",
+        "remain_people": 1,
+        "owner_uid": "u_av_owner",
+        "escrow_cards": 3,
+        "reward_per_helper": 1,
+        "created_at": 1796600000.0,
+        "confirmed_helpers": [],
+    })
+    claims_col = _MemoryCollection()
+    claims_col.insert_one({"claim_id": "cl_match", "group_order_id": "tok_AV_FULL", "owner_uid": "u_av_owner", "helper_uid": "u_av_h1", "helper_pdd_nick": "实名帮拼人", "reward_cards": 1, "status": "pending", "created_at": 1796600100.0})
+    claims_col.insert_one({"claim_id": "cl_wait", "group_order_id": "tok_AV_FULL", "owner_uid": "u_av_owner", "helper_uid": "u_av_h2", "helper_pdd_nick": "未知马甲", "reward_cards": 1, "status": "pending", "created_at": 1796600200.0})
+    users_col = _MemoryCollection()
+    users_col.insert_one({"uid": "u_av_owner", "help_card_balance": 1, "help_card_frozen": 3})
+    users_col.insert_one({"uid": "u_av_h1", "help_card_balance": 4, "help_card_frozen": 0})
+
+    class _AuxClient:
+        def __init__(self) -> None:
+            self._db = {
+                mod.CLOUD_GROUP_COLLECTION: groups_col,
+                mod.CLOUD_CLAIMS_COLLECTION: claims_col,
+                mod.CLOUD_USERS_COLLECTION: users_col,
+            }
+        def __getitem__(self, _name: str) -> Dict[str, Any]:
+            return self._db
+        def close(self) -> None:
+            pass
+
+    rec_path = tmp_path / "tok_AV_FULL.json"
+    record = {
+        "ok": True,
+        "group_order_id": "tok_AV_FULL",
+        "pdd_group_order_id": "3524276069153099001",
+        "status": "full",
+        "raw_group_status": 1,
+        "record_file": str(rec_path),
+        "pdd_raw": {
+            "goodsInfo": {"goodsId": 1001, "goodsName": "并行审卡商品"},
+            "groupInfo": {
+                "groupOrderId": "3524276069153099001",
+                "customerNum": 3,
+                "groupStatus": 1,
+                "groupUserList": [
+                    {"nickName": "团长", "isOwner": True, "payTime": 1796600010},
+                    {"nickName": "实名帮拼人", "isOwner": False, "payTime": 1796600120},
+                ],
+            },
+        },
+    }
+
+    # 1. auto_verify_claims=False 跳过并行审卡
+    rep_disabled = mod.sync_cloud_takedowns(
+        [dict(record)],
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        dry_run=True,
+        auto_verify_claims=False,
+        client_factory=lambda _u: _AuxClient(),
+    )
+    assert rep_disabled["auto_verify_candidates"] == 0
+    assert rep_disabled["auto_verify_would_verify"] == 0
+
+    # 2. dry_run=True 预览即将通过 1 笔，不写库
+    rep_dry = mod.sync_cloud_takedowns(
+        [dict(record)],
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        dry_run=True,
+        auto_verify_claims=True,
+        client_factory=lambda _u: _AuxClient(),
+    )
+    assert rep_dry["auto_verify_would_verify"] == 1
+    assert claims_col.find_one({"claim_id": "cl_match"})["status"] == "pending"
+
+    # 3. dry_run=False：先审过 cl_match 并给 h1 发 1 卡，再下架满员团并设 closed_at，同时退回多余未用托管卡（保留 cl_wait 所需的 1 张）
+    rep_apply = mod.sync_cloud_takedowns(
+        [dict(record)],
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        dry_run=False,
+        auto_verify_claims=True,
+        client_factory=lambda _u: _AuxClient(),
+    )
+    assert rep_apply["auto_verify_verified"] == 1
+    assert rep_apply["updated"] == 1
+    assert claims_col.find_one({"claim_id": "cl_match"})["status"] == "confirmed"
+    assert claims_col.find_one({"claim_id": "cl_match"})["resolve_source"] == "pdd_auto_verify"
+    assert claims_col.find_one({"claim_id": "cl_wait"})["status"] == "pending"  # 绝不自动驳回
+    assert users_col.find_one({"uid": "u_av_h1"})["help_card_balance"] == 5
+    # 原托管 3 张 -> 发给 h1 用掉 1 张 -> 剩 2 张 -> 仅保留 cl_wait 的 1 张，多余 1 张退回团长可用余额(1+1=2)
+    assert users_col.find_one({"uid": "u_av_owner"})["help_card_balance"] == 2
+    assert users_col.find_one({"uid": "u_av_owner"})["help_card_frozen"] == 1
+    g_after = groups_col.find_one({"group_order_id": "tok_AV_FULL"})
+    assert g_after["group_status"] == "full"
+    assert float(g_after["closed_at"]) > 0
+    assert g_after["escrow_cards"] == 1
+    assert g_after["reward_per_helper"] == 0
+
+    # 4. 故障隔离：即使自动审核内部抛异常，主链路下架与 CLI --no-auto-verify 依然照常完成
+    groups_col.update_one({"group_order_id": "tok_AV_FULL"}, {"$set": {"group_status": "active", "remain_people": 1}})
+    monkeypatch.setattr(mod, "_load_auto_verify_helpers", lambda: (_ for _ in ()).throw(RuntimeError("mock auto fail")))
+    rep_isolated = mod.sync_cloud_takedowns(
+        [dict(record)],
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        dry_run=False,
+        auto_verify_claims=True,
+        client_factory=lambda _u: _AuxClient(),
+    )
+    assert rep_isolated["updated"] == 1
+    assert groups_col.find_one({"group_order_id": "tok_AV_FULL"})["group_status"] == "full"
+
+    # 验证 CLI --no-auto-verify 透传 auto_verify_claims=False
+    captured_args: Dict[str, Any] = {}
+    monkeypatch.setattr(mod, "fetch_cloud_active_tokens", lambda **_kw: ([{"token": "tok_X", "group_order_id": "tok_X"}], {"scanned": 1, "matched": 1}))
+    def _fake_run(_tasks: Any, **kw: Any) -> Dict[str, Any]:
+        captured_args.update(kw)
+        return {"total": 1, "ok": 1, "resolved": 1, "failed": 0, "aborted_reason": "", "status_counts": {"active": 1}, "items": [], "takedown_report": {"updated": 0}}
+    monkeypatch.setattr(mod, "run_inspection", _fake_run)
+    rc = mod.main(["--dir", str(tmp_path / "cli_prof"), "--data-dir", str(tmp_path / "cli_data"), "--once", "--no-takedown", "--no-auto-verify", "--no-screenshot", "--json"])
+    assert rc == 0
+    assert captured_args["auto_verify_claims"] is False
+
+
+def test_fast_claim_auto_verifier_triggers_backoff_resubmit_budget_and_full_group(
+    tmp_path: Path,
+) -> None:
+    import sys
+    mw_dir = str(mod.MOBILE_WEB_DIR)
+    if mw_dir not in sys.path:
+        sys.path.insert(0, mw_dir)
+    from tests.test_group_help import _MemoryCollection
+
+    groups_col = _MemoryCollection()
+    claims_col = _MemoryCollection()
+    users_col = _MemoryCollection()
+
+    class _FastClient:
+        def __init__(self) -> None:
+            self._db = {
+                mod.CLOUD_GROUP_COLLECTION: groups_col,
+                mod.CLOUD_CLAIMS_COLLECTION: claims_col,
+                mod.CLOUD_USERS_COLLECTION: users_col,
+            }
+        def __getitem__(self, _name: str) -> Dict[str, Any]:
+            return self._db
+        def close(self) -> None:
+            pass
+
+    now_box = [1796700000.0]
+    inspected_batches: List[List[str]] = []
+
+    verifier = mod.FastClaimAutoVerifier(
+        run_inspect_fn=lambda tasks: inspected_batches.append([t["group_order_id"] for t in tasks]) or {"ok": True, "resolved": len(tasks)},
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        max_per_hour=4,
+        retry_delays=(45, 180),
+        max_batch=5,
+        client_factory=lambda _u: _FastClient(),
+        now_fn=lambda: now_box[0],
+    )
+
+    # 1. 无待审申请时绝不触发浏览器
+    assert verifier.poll_once() is None
+    assert inspected_batches == []
+
+    # 2. 同时存在 active 团和刚已满但仍有托管卡的 full 团 -> 立即一起拉取核对
+    groups_col.insert_one({"group_order_id": "tok_F_ACT", "group_status": "active", "parse_status": "parsed", "escrow_cards": 2, "share_code": "FACT11", "share_text": "1:/⇥FACT11⇤ 商品A"})
+    groups_col.insert_one({"group_order_id": "tok_F_FULL", "group_status": "full", "parse_status": "parsed", "escrow_cards": 1, "share_code": "FFULL22", "share_text": "1:/⇥FFULL22⇤ 商品B"})
+    claims_col.insert_one({"claim_id": "cf_1", "group_order_id": "tok_F_ACT", "status": "pending", "resubmit_count": 0, "created_at": 1796699900.0})
+    claims_col.insert_one({"claim_id": "cf_2", "group_order_id": "tok_F_FULL", "status": "pending", "resubmit_count": 0, "created_at": 1796699910.0})
+
+    res1 = verifier.poll_once()
+    assert res1 is not None
+    assert inspected_batches[-1] == ["tok_F_ACT", "tok_F_FULL"]
+
+    # 3. 10秒后无变动 -> 受 45s 退避保护，不重复打拼多多
+    now_box[0] += 10
+    assert verifier.poll_once() is None
+
+    # 4. 46秒后进入第 2 次快查重试
+    now_box[0] += 36
+    assert verifier.poll_once() is not None
+    assert len(inspected_batches) == 2
+
+    # 5. 帮拼人立刻改昵称重交 (resubmit_count 0->1) 打破 180s 退避冷却，立即触发（但此时已用掉 2+2=4 次小时预算，先 verify 仅拿前几个不超预算）
+    now_box[0] += 5
+    claims_col.update_one({"claim_id": "cf_1"}, {"$set": {"resubmit_count": 1}})
+    claims_col.update_one({"claim_id": "cf_2"}, {"$set": {"status": "confirmed"}})
+    # 过去 1 小时已消耗 4 次达到 max_per_hour=4 上限 -> 自动限流缓行
+    assert verifier.poll_once() is None
+
+    # 推进 1 小时后释放预算，新签名立即可检
+    now_box[0] += 3605
+    assert verifier.poll_once() is not None
+    assert inspected_batches[-1] == ["tok_F_ACT"]
+
+    # 6. 验证 sync_cloud_takedowns 在已满(full)团单通过快车道自动核对后，顺手退回剩余多余托管卡
+    groups_col.insert_one({
+        "group_order_id": "tok_F_REF",
+        "group_status": "full",
+        "remain_people": 0,
+        "owner_uid": "u_f_own",
+        "escrow_cards": 3,
+        "reward_per_helper": 1,
+        "created_at": 1796600000.0,
+        "confirmed_helpers": [],
+    })
+    claims_col.insert_one({"claim_id": "cf_ref_1", "group_order_id": "tok_F_REF", "owner_uid": "u_f_own", "helper_uid": "u_f_h1", "helper_pdd_nick": "快车道拼友", "reward_cards": 1, "status": "pending", "created_at": 1796600100.0})
+    users_col.insert_one({"uid": "u_f_own", "help_card_balance": 1, "help_card_frozen": 3})
+    users_col.insert_one({"uid": "u_f_h1", "help_card_balance": 4, "help_card_frozen": 0})
+    full_rec = {
+        "ok": True,
+        "group_order_id": "tok_F_REF",
+        "pdd_group_order_id": "3524276069153077777",
+        "status": "full",
+        "raw_group_status": 1,
+        "pdd_raw": {
+            "goodsInfo": {"goodsId": 1009, "goodsName": "已满团快查商品"},
+            "groupInfo": {
+                "groupOrderId": "3524276069153077777",
+                "customerNum": 3,
+                "groupStatus": 1,
+                "groupUserList": [
+                    {"nickName": "团长", "isOwner": True, "payTime": 1796600010},
+                    {"nickName": "快车道拼友", "isOwner": False, "payTime": 1796600150},
+                ],
+            },
+        },
+    }
+    rep_ref = mod.sync_cloud_takedowns(
+        [full_rec],
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        dry_run=False,
+        auto_verify_claims=True,
+        client_factory=lambda _u: _FastClient(),
+    )
+    assert rep_ref["auto_verify_verified"] == 1
+    assert users_col.find_one({"uid": "u_f_h1"})["help_card_balance"] == 5
+    # 该团原本已是 full 状态，核过 1 张后剩余 2 张无人占用的托管卡应立刻退回给团长 (1+2=3)
+    assert users_col.find_one({"uid": "u_f_own"})["help_card_balance"] == 3
+    assert users_col.find_one({"uid": "u_f_own"})["help_card_frozen"] == 0
+    assert groups_col.find_one({"group_order_id": "tok_F_REF"})["escrow_cards"] == 0
+
+
+def test_run_daemon_loop_dual_cadence_fast_poll_and_risk_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. 双轨模式：常规巡检等待期间触发多次快车道轻轮询，且快车道偶发异常不拖垮主循环
+    fast_hits: List[int] = []
+    def _fast_flaky() -> Optional[Dict[str, Any]]:
+        fast_hits.append(len(fast_hits) + 1)
+        if len(fast_hits) == 1:
+            raise RuntimeError("transient fast poll err")
+        return None
+
+    rc_dual = mod.run_daemon_loop(
+        run_once_fn=lambda _c: {"ok": True, "error_code": ""},
+        cycle_seconds=3,
+        max_cycles=2,
+        fast_poll_fn=_fast_flaky,
+        fast_poll_seconds=1,
+        data_dir=tmp_path / "d_dual",
+    )
+    assert rc_dual == 0
+    assert len(fast_hits) >= 2
+
+    # 2. 快车道中触发风控拦截 RISK_BLOCKED 必须立刻熔断退出码 3
+    d_risk = tmp_path / "d_fast_risk"
+    rc_fast_risk = mod.run_daemon_loop(
+        run_once_fn=lambda _c: {"ok": True, "error_code": ""},
+        cycle_seconds=10,
+        max_cycles=3,
+        fast_poll_fn=lambda: {"ok": False, "error_code": "RISK_BLOCKED", "message": "快车道触发验证"},
+        fast_poll_seconds=1,
+        fast_only=True,
+        data_dir=d_risk,
+    )
+    assert rc_fast_risk == 3
+    assert json.loads((d_risk / "latest_summary.json").read_text(encoding="utf-8"))["daemon_stopped_reason"].startswith("RISK_BLOCKED")
+
+    # 3. 快车道中账号掉线 ACCOUNT_OFFLINE 必须立刻停机退出码 2
+    rc_fast_off = mod.run_daemon_loop(
+        run_once_fn=lambda _c: {"ok": True, "error_code": ""},
+        fast_poll_fn=lambda: {"ok": False, "error_code": "ACCOUNT_OFFLINE", "message": "账号掉线"},
+        fast_poll_seconds=1,
+        fast_only=True,
+        data_dir=tmp_path / "d_fast_off",
+    )
+    assert rc_fast_off == 2
+
+    # 4. CLI --fast-only --once 单轮透传验证
+    seen_fast_tasks: List[List[Dict[str, Any]]] = []
+    class _FakeFastVerifier:
+        def __init__(self, **kw: Any) -> None:
+            self._fn = kw["run_inspect_fn"]
+        def poll_once(self) -> Dict[str, Any]:
+            return self._fn([{"group_order_id": "tok_CLI_FAST", "inspect_mode": "token", "share_text": "1:/⇥CLIFAST⇤"}])
+    cli_kw: Dict[str, Any] = {}
+    def _fake_inspect(tasks: List[Dict[str, Any]], **kw: Any) -> Dict[str, Any]:
+        seen_fast_tasks.append(tasks)
+        cli_kw.update(kw)
+        return {"ok": True, "total": len(tasks), "resolved": len(tasks), "items": []}
+
+    monkeypatch.setattr(mod, "FastClaimAutoVerifier", _FakeFastVerifier)
+    monkeypatch.setattr(mod, "run_inspection", _fake_inspect)
+    rc_cli = mod.main([
+        "--dir", str(tmp_path / "cli_fp"),
+        "--data-dir", str(tmp_path / "cli_fd"),
+        "--fast-only",
+        "--once",
+        "--json",
+    ])
+    assert rc_cli == 0
+    assert seen_fast_tasks[0][0]["group_order_id"] == "tok_CLI_FAST"
+    assert cli_kw["auto_verify_claims"] is True
+    assert cli_kw["save_screenshot"] is False
+
+
+def test_fast_claim_auto_verifier_persists_state_across_processes(tmp_path: Path) -> None:
+    """验证调度器每 8 秒拉起独立 `--fast-only --once` 短进程时，冷却退避、重交破冰与小时限额可通过 state_file 跨进程持久化。"""
+    import sys
+    mw_dir = str(mod.MOBILE_WEB_DIR)
+    if mw_dir not in sys.path:
+        sys.path.insert(0, mw_dir)
+    from tests.test_group_help import _MemoryCollection
+
+    groups_col = _MemoryCollection()
+    claims_col = _MemoryCollection()
+    groups_col.insert_one({"group_order_id": "tok_PERSIST1", "group_status": "active", "parse_status": "parsed", "escrow_cards": 2, "share_code": "PERS11", "share_text": "1:/⇥PERS11⇤ 持久化商品"})
+    claims_col.insert_one({"claim_id": "cl_p1", "group_order_id": "tok_PERSIST1", "status": "pending", "resubmit_count": 0, "created_at": 1796800000.0})
+
+    class _FastClient:
+        def __init__(self) -> None:
+            self._db = {mod.CLOUD_GROUP_COLLECTION: groups_col, mod.CLOUD_CLAIMS_COLLECTION: claims_col}
+        def __getitem__(self, _n: str) -> Dict[str, Any]:
+            return self._db
+        def close(self) -> None:
+            pass
+
+    state_file = tmp_path / "fast_verify_state.json"
+    now_box = [1796800100.0]
+    runs: List[List[str]] = []
+
+    def _make_verifier(*, dry_run: bool = False) -> mod.FastClaimAutoVerifier:
+        return mod.FastClaimAutoVerifier(
+            run_inspect_fn=lambda tasks: runs.append([t["group_order_id"] for t in tasks]) or {"ok": True, "resolved": len(tasks)},
+            cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+            max_per_hour=2,
+            retry_delays=(45, 180),
+            state_file=state_file,
+            dry_run=dry_run,
+            client_factory=lambda _u: _FastClient(),
+            now_fn=lambda: now_box[0],
+        )
+
+    # 1. dry_run=True 不落盘污染正式状态
+    assert _make_verifier(dry_run=True).poll_once() is not None
+    assert not state_file.exists()
+
+    # 2. 进程 A 首次命中即检并落盘 state_file
+    assert _make_verifier().poll_once() is not None
+    assert len(runs) == 2
+    assert state_file.is_file()
+
+    # 3. 8 秒后进程 B（全新实例）读取 state_file，命中 45s 退避冷却，跳过不拉浏览器
+    now_box[0] += 8
+    assert _make_verifier().poll_once() is None
+    assert len(runs) == 2
+
+    # 4. 改昵称重交 (resubmit_count 0->1) -> 进程 C 立刻打破退避冷却触发第 2 次真实核对
+    now_box[0] += 5
+    claims_col.update_one({"claim_id": "cl_p1"}, {"$set": {"resubmit_count": 1}})
+    assert _make_verifier().poll_once() is not None
+    assert len(runs) == 3
+
+    # 5. 已用完 max_per_hour=2 次预算 -> 再新增第 2 笔也被全新实例跨进程限流拦截
+    now_box[0] += 5
+    claims_col.insert_one({"claim_id": "cl_p2", "group_order_id": "tok_PERSIST1", "status": "pending", "resubmit_count": 0, "created_at": 1796800115.0})
+    assert _make_verifier().poll_once() is None
+
+
+

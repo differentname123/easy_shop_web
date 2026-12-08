@@ -379,6 +379,7 @@ def test_scheduler_cli_once_dry_run_status_and_lock(
 
     rc = sched_mod.main([
         "--data-dir", str(data_dir),
+        "--verify-every", "5",
         "--inspect-min", "10",
         "--publish-min", "20",
         "--once",
@@ -386,18 +387,105 @@ def test_scheduler_cli_once_dry_run_status_and_lock(
     ])
     assert rc == 0
     assert logging.getLogger().handlers == before_root
-    assert len(recorded_cmds) == 2
-    assert any("group_help_pdd_inspector.py" in c[1] and "--once" in c and "--dry-run" in c for c in recorded_cmds)
+    assert len(recorded_cmds) == 3
+    assert any("group_help_pdd_inspector.py" in c[1] and "--fast-only" in c and "--once" in c and "--dry-run" in c for c in recorded_cmds)
+    assert any("group_help_pdd_inspector.py" in c[1] and "--fast-only" not in c and "--once" in c and "--dry-run" in c for c in recorded_cmds)
     assert any("group_help_wechat_publisher.py" in c[1] and "--dry-run" in c for c in recorded_cmds)
 
     status_rc = sched_mod.main(["--data-dir", str(data_dir), "--status"])
     assert status_rc == 0
     out = capsys.readouterr().out
+    assert "极速自动审核" in out
+    assert "5s" in out
     assert "拼多多核验更新" in out
     assert "微信自动发布" in out
     assert "1200s" in out
+
+    # --no-verify 仅跑 2 个任务
+    recorded_cmds.clear()
+    assert sched_mod.main([
+        "--data-dir", str(data_dir),
+        "--no-verify",
+        "--once",
+        "--dry-run",
+    ]) == 0
+    assert len(recorded_cmds) == 2
+    assert not any("--fast-only" in c for c in recorded_cmds)
 
     # 单实例锁验证：已被占用时返回 4
     with sched_mod.acquire_scheduler_lock(data_dir) as locked1:
         assert locked1 is True
         assert sched_mod.main(["--data-dir", str(data_dir), "--once", "--dry-run"]) == 4
+
+
+def test_scheduler_mutex_group_prevents_overlap_and_propagates_pdd_fatal_only(tmp_path: Path) -> None:
+    """验证同浏览器目录任务互斥不抢锁，且拼多多风控/掉线只联动暂停同组任务、绝不连累微信发布。"""
+    clock = _VirtualClock()
+    stop_evt = threading.Event()
+    active_pdd = {"n": 0, "max": 0}
+    pub_calls = {"n": 0}
+    ver_calls = {"n": 0}
+    insp_calls = {"n": 0}
+
+    class _TrackedSubprocess(_FakeSubprocess):
+        def __init__(self, group_tag: str, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._group_tag = group_tag
+            self._released = False
+            if group_tag == "pdd_browser":
+                active_pdd["n"] += 1
+                active_pdd["max"] = max(active_pdd["max"], active_pdd["n"])
+
+        def poll(self) -> Optional[int]:
+            rc = super().poll()
+            if rc is not None and not self._released and self._group_tag == "pdd_browser":
+                self._released = True
+                active_pdd["n"] -= 1
+            return rc
+
+    def _popen(cmd: List[str], *, stdout: Any, **_kw: Any) -> _FakeSubprocess:
+        tag = cmd[0]
+        if tag == "verify":
+            ver_calls["n"] += 1
+            # 第1轮静默空闲(无输出)，第2轮退出码3触发拼多多风控
+            if ver_calls["n"] == 1:
+                return _TrackedSubprocess("pdd_browser", clock, duration_sec=3.0, exit_code=0, log_fp=stdout, output_text="")
+            return _TrackedSubprocess("pdd_browser", clock, duration_sec=3.0, exit_code=3, log_fp=stdout, output_text="RISK_BLOCKED")
+        if tag == "inspect":
+            insp_calls["n"] += 1
+            return _TrackedSubprocess("pdd_browser", clock, duration_sec=12.0, exit_code=0, log_fp=stdout, output_text="inspect ok")
+        pub_calls["n"] += 1
+        return _TrackedSubprocess("", clock, duration_sec=12.0, exit_code=0, log_fp=stdout, output_text="publish ok")
+
+    def _sleep(dt: float) -> None:
+        clock.advance(dt)
+        if clock.now >= 1000.0 + 75.0:
+            stop_evt.set()
+
+    pdd_fatal = {2: "掉线", 3: "风控"}
+    tasks = [
+        sched_mod.TaskSpec(name="claim_auto_verify", label="极速自动审核", command=["verify"], interval_sec=8, mutex_group="pdd_browser", quiet_when_idle=True, fatal_exit_codes=dict(pdd_fatal)),
+        sched_mod.TaskSpec(name="pdd_inspector", label="拼多多核验更新", command=["inspect"], interval_sec=60, mutex_group="pdd_browser", fatal_exit_codes=dict(pdd_fatal)),
+        sched_mod.TaskSpec(name="wechat_publisher", label="微信自动发布", command=["publish"], interval_sec=25, mutex_group=""),
+    ]
+    sched = sched_mod.IsolatedTaskScheduler(
+        tasks,
+        data_dir=tmp_path / "sched_mutex",
+        poll_interval_sec=2.0,
+        popen_factory=_popen,
+        clock_fn=clock.mono,
+        wall_fn=clock.epoch,
+        sleep_fn=_sleep,
+    )
+    rc = sched.run(stop_event=stop_evt)
+    assert rc == 0
+    # 同一时刻绝不可能有两个 pdd_browser 进程并发抢浏览器目录锁
+    assert active_pdd["max"] == 1
+    assert insp_calls["n"] >= 1
+    assert ver_calls["n"] == 2
+    # claim_auto_verify 第2轮触发风控(退出码3)后，同组 pdd_inspector 一并联动暂停，但 wechat_publisher 照常跑到至少2轮！
+    assert sched.runtimes[0].paused is True
+    assert sched.runtimes[1].paused is True
+    assert "联动暂停" in sched.runtimes[1].paused_reason
+    assert sched.runtimes[2].paused is False
+    assert pub_calls["n"] >= 2

@@ -197,6 +197,18 @@ class _MemoryCollection:
             if "$in" in expr:
                 needle_expr, haystack_expr = expr["$in"]
                 return cls._eval_expr(doc, needle_expr) in cls._eval_expr(doc, haystack_expr)
+            if "$and" in expr:
+                return all(bool(cls._eval_expr(doc, sub)) for sub in (expr["$and"] or []))
+            if "$gt" in expr:
+                lhs, rhs = expr["$gt"]
+                lv = cls._eval_expr(doc, lhs)
+                rv = cls._eval_expr(doc, rhs)
+                return lv is not None and rv is not None and lv > rv
+            if "$gte" in expr:
+                lhs, rhs = expr["$gte"]
+                lv = cls._eval_expr(doc, lhs)
+                rv = cls._eval_expr(doc, rhs)
+                return lv is not None and rv is not None and lv >= rv
             if "$cond" in expr:
                 cond_expr, then_expr, else_expr = expr["$cond"]
                 return cls._eval_expr(doc, then_expr) if cls._eval_expr(doc, cond_expr) else cls._eval_expr(doc, else_expr)
@@ -248,6 +260,13 @@ class _MemoryCollection:
                 self._apply_update(d, update)
                 count += 1
         return SimpleNamespace(modified_count=count)
+
+    def delete_one(self, query):
+        for i, d in enumerate(self.docs):
+            if self._match(d, query):
+                self.docs.pop(i)
+                return SimpleNamespace(deleted_count=1)
+        return SimpleNamespace(deleted_count=0)
 
 
 class _MemoryDB:
@@ -542,11 +561,11 @@ def test_24h_auto_expiration():
 
 
 def test_search_sorts_by_click_count_ascending_first():
-    """验证搜索与列表排序：前往次数少(click_count升序)的团排在前面，同名次下差人数少的优先。"""
+    """验证搜索与列表排序：仅放且托管足够的团置顶，其次仅差人少的团优先(remain_people升序)，同差人数下前往次数少(click_count升序)优先。"""
     repo = GroupHelpRepository(db_instance=_MemoryDB())
     base_ts = 1_700_000_000.0
 
-    # 团 A：较早发布，但 0 人前往 (click_count = 0)
+    # 团 A：较早发布，0 人前往，但还差 2 人 (remain_people = 2, click_count = 0)
     repo.create_or_refresh_initial_group(
         {
             "group_order_id": "3495229659187100001",
@@ -561,7 +580,7 @@ def test_search_sorts_by_click_count_ascending_first():
         now=base_ts + 15,
     )
 
-    # 团 B：最新入库，但已有 3 人点击前往 (click_count = 3)
+    # 团 B：仅差 1 人，已有 3 人点击前往 (remain_people = 1, click_count = 3)
     repo.create_or_refresh_initial_group(
         {
             "group_order_id": "3495229659187100002",
@@ -578,7 +597,7 @@ def test_search_sorts_by_click_count_ascending_first():
     for _ in range(3):
         repo.increment_click("3495229659187100002", now=base_ts + 110)
 
-    # 团 C：已有 1 人点击前往 (click_count = 1)
+    # 团 C：仅差 1 人，仅有 1 人点击前往 (remain_people = 1, click_count = 1)
     repo.create_or_refresh_initial_group(
         {
             "group_order_id": "3495229659187100003",
@@ -594,12 +613,52 @@ def test_search_sorts_by_click_count_ascending_first():
     )
     repo.increment_click("3495229659187100003", now=base_ts + 60)
 
+    # 团 D：空悬赏（reward_per_helper=2 但 escrow_cards=1 < 2），不应获得置顶加权；团 E：托管充足（1<=1），置顶
+    repo.create_or_refresh_initial_group(
+        {
+            "group_order_id": "3495229659187100004",
+            "short_url": "https://file-link.pinduoduo.com/d",
+            "redirect_url": "https://mobile.yangkeduo.com/group7.html?group_order_id=3495229659187100004",
+            "created_at": base_ts + 120,
+        }
+    )
+    repo.mark_parse_succeeded(
+        "3495229659187100004",
+        {"goods_name": "安耳悠防噪耳塞", "group_price": 23.2, "total_people": 3, "remain_people": 2},
+        now=base_ts + 125,
+    )
+    repo.col.update_one(
+        {"group_order_id": "3495229659187100004"},
+        {"$set": {"reward_per_helper": 2, "escrow_cards": 1}},
+    )
+    repo.increment_click("3495229659187100004", now=base_ts + 126)
+
+    repo.create_or_refresh_initial_group(
+        {
+            "group_order_id": "3495229659187100005",
+            "short_url": "https://file-link.pinduoduo.com/e",
+            "redirect_url": "https://mobile.yangkeduo.com/group7.html?group_order_id=3495229659187100005",
+            "created_at": base_ts + 130,
+        }
+    )
+    repo.mark_parse_succeeded(
+        "3495229659187100005",
+        {"goods_name": "安耳悠旗舰耳塞", "group_price": 23.2, "total_people": 3, "remain_people": 2},
+        now=base_ts + 135,
+    )
+    repo.col.update_one(
+        {"group_order_id": "3495229659187100005"},
+        {"$set": {"reward_per_helper": 1, "escrow_cards": 1}},
+    )
+
     res = repo.search_groups(keyword="耳塞", now=base_ts + 200)
     ordered_ids = [item["group_order_id"] for item in res["items"]]
     assert ordered_ids == [
-        "3495229659187100001",  # 0 人前往
-        "3495229659187100003",  # 1 人前往
-        "3495229659187100002",  # 3 人前往
+        "3495229659187100005",  # 有真实托管卡置顶
+        "3495229659187100003",  # 仅差1人 + 1人前往
+        "3495229659187100002",  # 仅差1人 + 3人前往
+        "3495229659187100001",  # 差2人 + 0人前往
+        "3495229659187100004",  # 托管不足不置顶，差2人 + 1人前往
     ]
 
 
@@ -2904,9 +2963,16 @@ def test_help_card_initial_4_cards_zero_card_guard_confirm_and_script_sync(tmp_p
     from models.group_help import HELPER_SOURCE_SCRIPT_SYNC, INITIAL_HELP_CARD_BALANCE, format_group_doc
     from services.user_service import UserService
 
+    def _fake_get(url, headers=None, allow_redirects=False, timeout=8):
+        return SimpleNamespace(
+            status_code=307,
+            headers={"Location": "https://mobile.yangkeduo.com/group7.html?group_order_id=3495229659187999999"},
+            text="",
+        )
+
     mem_db = _MemoryDB()
     repo = GroupHelpRepository(db_instance=mem_db)
-    service = GroupHelpService(repo=repo, poster_dir=tmp_path)
+    service = GroupHelpService(repo=repo, poster_dir=tmp_path, http_get=_fake_get)
     monkeypatch.setattr(group_help_api, "group_help_service", service)
     monkeypatch.setattr(user_api, "user_service", UserService(user_repo=service.user_repo))
     monkeypatch.setattr(
@@ -3083,9 +3149,16 @@ def test_help_card_reward_tiers_sorting_and_escrow_refund_lifecycle(tmp_path, mo
     from api import user as user_api
     from services.user_service import UserService
 
+    def _fake_get(url, headers=None, allow_redirects=False, timeout=8):
+        return SimpleNamespace(
+            status_code=307,
+            headers={"Location": "https://mobile.yangkeduo.com/group7.html?group_order_id=3495229659187999999"},
+            text="",
+        )
+
     mem_db = _MemoryDB()
     repo = GroupHelpRepository(db_instance=mem_db)
-    service = GroupHelpService(repo=repo, poster_dir=tmp_path)
+    service = GroupHelpService(repo=repo, poster_dir=tmp_path, http_get=_fake_get)
     monkeypatch.setattr(group_help_api, "group_help_service", service)
     monkeypatch.setattr(user_api, "user_service", UserService(user_repo=service.user_repo))
     monkeypatch.setattr(
@@ -3242,9 +3315,16 @@ def test_help_card_anonymous_bind_repeat_help_and_post_takedown_confirm(tmp_path
     from api import user as user_api
     from services.user_service import UserService
 
+    def _fake_get(url, headers=None, allow_redirects=False, timeout=8):
+        return SimpleNamespace(
+            status_code=307,
+            headers={"Location": "https://mobile.yangkeduo.com/group7.html?group_order_id=3495229659187999999"},
+            text="",
+        )
+
     mem_db = _MemoryDB()
     repo = GroupHelpRepository(db_instance=mem_db)
-    service = GroupHelpService(repo=repo, poster_dir=tmp_path)
+    service = GroupHelpService(repo=repo, poster_dir=tmp_path, http_get=_fake_get)
     monkeypatch.setattr(group_help_api, "group_help_service", service)
     monkeypatch.setattr(user_api, "user_service", UserService(user_repo=service.user_repo))
     monkeypatch.setattr(
@@ -3259,6 +3339,7 @@ def test_help_card_anonymous_bind_repeat_help_and_post_takedown_confirm(tmp_path
             "/api/user/register_or_login",
             json={"phone": "13900003001", "password": "password123", "mode": "register"},
         ).json()["user"]
+        assert str(owner.get("nickname") or "").startswith("好价买家_")
         helper = client.post(
             "/api/user/register_or_login",
             json={"phone": "13900003999", "password": "password123", "mode": "register"},
@@ -3311,16 +3392,29 @@ def test_help_card_anonymous_bind_repeat_help_and_post_takedown_confirm(tmp_path
         assert [h["pdd_nick"] for h in r_anon_conf.json()["data"]["confirmed_helpers"]] == ["拼友X"]
         assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 5
 
-        # 2. 同拼友无所谓“7天冷却”或“每日3次”硬限制：只要团长实打实放了卡，同一拼友帮忙多个团都能正常领卡
+        # 2. 同账号+同一拼多多昵称一周最多 4 次，第 5 次返回 429 并提示更换拼多多号+改昵称
         service.user_repo.grant_help_cards(owner["uid"], 5)  # 余额 3+5=8
-        for i in range(4):
+        for i in range(3):
             gi = _pub_group(f"RealRep10{i}", headers=owner_h, price=11.0 + i, name=f"复购日用品{i}")["data"]["group_order_id"]
             assert client.post(f"/api/group_help/reward/{gi}", headers=owner_h, json={"reward_per_helper": 1}).status_code == 200
             ci = client.post(f"/api/group_help/claims/{gi}", headers=helper_h, json={"pdd_nick": "拼友X"}).json()["claim"]["claim_id"]
             assert client.post(f"/api/group_help/claims/{ci}/resolve", headers=owner_h, json={"decision": "confirm"}).status_code == 200
+        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 8
+
+        gi_5th = _pub_group("RealRep104", headers=owner_h, price=15.0, name="复购日用品5号")["data"]["group_order_id"]
+        assert client.post(f"/api/group_help/reward/{gi_5th}", headers=owner_h, json={"reward_per_helper": 1}).status_code == 200
+        r_limit = client.post(f"/api/group_help/claims/{gi_5th}", headers=helper_h, json={"pdd_nick": "拼友X"})
+        assert r_limit.status_code == 429
+        assert r_limit.json()["error_code"] == "weekly_pdd_nick_limit"
+        assert "4" in r_limit.json()["error_msg"] and "昵称" in r_limit.json()["error_msg"]
+
+        r_switch_nick = client.post(f"/api/group_help/claims/{gi_5th}", headers=helper_h, json={"pdd_nick": "拼友X小号2"})
+        assert r_switch_nick.status_code == 200
+        ci_5th = r_switch_nick.json()["claim"]["claim_id"]
+        assert client.post(f"/api/group_help/claims/{ci_5th}/resolve", headers=owner_h, json={"decision": "confirm"}).status_code == 200
         assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 9
 
-        # 3. 团长放 2 张卡并收到申请后，团长先点「已满」退回 2 张托管卡，再去点「确认已拼」-> 仍可从余额扣 2 张补发给帮拼人
+        # 3. 团长放 2 张卡并收到申请后，团长先点「已满」-> 保留待核对所需的 2 张托管卡不误退；确认已拼后直接从保留托管卡结算
         g_post_td = _pub_group("PostTd202", headers=owner_h, price=33.3, name="先下架后确认商品")["data"]["group_order_id"]
         assert client.post(f"/api/group_help/reward/{g_post_td}", headers=owner_h, json={"reward_per_helper": 2}).status_code == 200
         bal_after_freeze = service.get_viewer_guard(owner["uid"])["help_card_balance"]
@@ -3332,8 +3426,8 @@ def test_help_card_anonymous_bind_repeat_help_and_post_takedown_confirm(tmp_path
 
         r_td = client.post(f"/api/group_help/feedback/{g_post_td}", headers=owner_h, json={"action": "mark_full"})
         assert r_td.status_code == 200
-        assert r_td.json()["data"]["escrow_cards"] == 0
-        assert service.get_viewer_guard(owner["uid"])["help_card_balance"] == bal_after_freeze + 2
+        assert r_td.json()["data"]["escrow_cards"] == 2
+        assert service.get_viewer_guard(owner["uid"])["help_card_balance"] == bal_after_freeze
 
         helper_bal_before = service.get_viewer_guard(helper["uid"])["help_card_balance"]
         r_post_conf = client.post(
@@ -3345,6 +3439,637 @@ def test_help_card_anonymous_bind_repeat_help_and_post_takedown_confirm(tmp_path
         assert r_post_conf.json()["granted_cards"] == 2
         assert service.get_viewer_guard(owner["uid"])["help_card_balance"] == bal_after_freeze
         assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == helper_bal_before + 2
+
+
+def test_help_card_round2_guards_resubmit_and_cancel_match(tmp_path, monkeypatch):
+    """验证待核对拦截发新团、重交1次/2次申诉、周驳回3次上限、cancel_match删草稿、闭环退卡与pre_takedown_remain。"""
+    from dataclasses import replace
+    import config
+    import main as main_module
+    from api import user as user_api
+    from services.user_service import UserService
+
+    def _fake_get(url, headers=None, allow_redirects=False, timeout=8):
+        return SimpleNamespace(
+            status_code=307,
+            headers={"Location": "https://mobile.yangkeduo.com/group7.html?group_order_id=3495229659187999999"},
+            text="",
+        )
+
+    mem_db = _MemoryDB()
+    repo = GroupHelpRepository(db_instance=mem_db)
+    service = GroupHelpService(repo=repo, poster_dir=tmp_path, http_get=_fake_get)
+    monkeypatch.setattr(group_help_api, "group_help_service", service)
+    monkeypatch.setattr(user_api, "user_service", UserService(user_repo=service.user_repo))
+    monkeypatch.setattr(
+        main_module,
+        "settings",
+        replace(config.settings, warmup_enabled=False, detail_prefetch_enabled=False),
+    )
+
+    app = create_app()
+    with TestClient(app) as client:
+        owner = client.post(
+            "/api/user/register_or_login",
+            json={"phone": "13900004001", "password": "password123", "mode": "register"},
+        ).json()["user"]
+        helper = client.post(
+            "/api/user/register_or_login",
+            json={"phone": "13900004002", "password": "password123", "mode": "register"},
+        ).json()["user"]
+        owner_h = {"Authorization": f"Bearer {owner['auth_token']}"}
+        helper_h = {"Authorization": f"Bearer {helper['auth_token']}"}
+
+        # 1. 同一个人连发两款相近标题不触发自己撞自己，他人发同款则进 pending_confirm，选 cancel_match 删除草稿且同一口令可重发
+        r_own1 = client.post(
+            "/api/group_help/submit_text",
+            headers=owner_h,
+            json={
+                "share_text": "H:/⇥OwnSelf01⇤ 25.0元拼团购买清风纯品抽纸整箱",
+                "goods_name": "清风纯品抽纸整箱",
+                "group_price": 25.0,
+                "remain_people": 2,
+            },
+        )
+        assert r_own1.status_code == 200
+        g_own1 = r_own1.json()["data"]["group_order_id"]
+        assert r_own1.json()["data"]["is_owner"] is True
+
+        r_own2 = client.post(
+            "/api/group_help/submit_text",
+            headers=owner_h,
+            json={
+                "share_text": "H:/⇥OwnSelf02⇤ 25.0元拼团购买清风纯品抽纸整箱",
+                "goods_name": "清风纯品抽纸整箱",
+                "group_price": 25.0,
+                "remain_people": 1,
+            },
+        )
+        assert r_own2.status_code == 200
+        assert r_own2.json()["data"]["group_status"] == "active"
+
+        r_other_match = client.post(
+            "/api/group_help/submit_text",
+            headers=helper_h,
+            json={
+                "share_text": "H:/⇥MatchDraft1⇤ 25.0元拼团购买清风纯品抽纸整箱",
+                "goods_name": "清风纯品抽纸整箱",
+                "group_price": 25.0,
+                "remain_people": 1,
+            },
+        )
+        assert r_other_match.status_code == 200
+        draft_gid = r_other_match.json()["data"]["group_order_id"]
+        assert r_other_match.json()["data"]["group_status"] == "pending_confirm"
+
+        r_cancel = client.post(
+            f"/api/group_help/feedback/{draft_gid}",
+            headers=helper_h,
+            json={"action": "cancel_match"},
+        )
+        assert r_cancel.status_code == 200
+        assert repo.get_by_group_order_id(draft_gid) is None
+
+        r_repub = client.post(
+            "/api/group_help/submit_text",
+            headers=helper_h,
+            json={
+                "share_text": "H:/⇥MatchDraft1⇤ 25.0元拼团购买清风纯品抽纸整箱",
+                "goods_name": "清风纯品抽纸整箱",
+                "group_price": 25.0,
+                "remain_people": 1,
+            },
+        )
+        assert r_repub.status_code == 200
+        assert r_repub.json()["data"]["group_status"] == "pending_confirm"
+
+        # 详情页 & 列表返回 is_owner
+        assert client.get(f"/api/group_help/detail/{g_own1}", headers=owner_h).json()["data"]["is_owner"] is True
+        assert client.get(f"/api/group_help/detail/{g_own1}", headers=helper_h).json()["data"]["is_owner"] is False
+
+        # 下架差2人团后，pre_takedown_remain 记住2并允许恢复
+        r_mkfull = client.post(f"/api/group_help/feedback/{g_own1}", headers=owner_h, json={"action": "mark_full"})
+        assert r_mkfull.status_code == 200
+        assert r_mkfull.json()["data"]["pre_takedown_remain"] == 2
+
+        # 2. 放卡并有待核对申请时：拦截发新团（submit_text + upload 均 403 owner_has_pending_claims）
+        assert client.post(f"/api/group_help/feedback/{g_own1}", headers=owner_h, json={"action": "set_remain", "remain_people": 2}).status_code == 200
+        # 给 g_own1 上 1 张卡/人（需2张）
+        assert client.post(f"/api/group_help/reward/{g_own1}", headers=owner_h, json={"reward_per_helper": 1}).status_code == 200
+
+        r_cl = client.post(f"/api/group_help/claims/{g_own1}", headers=helper_h, json={"pdd_nick": "错昵称A"})
+        assert r_cl.status_code == 200
+        cid = r_cl.json()["claim"]["claim_id"]
+
+        r_blk_txt = client.post(
+            "/api/group_help/submit_text",
+            headers=owner_h,
+            json={"share_text": "H:/⇥BlockNew01⇤ 12.9元拼团购买维达抽纸三层", "goods_name": "维达抽纸三层", "group_price": 12.9},
+        )
+        assert r_blk_txt.status_code == 403
+        assert r_blk_txt.json()["error_code"] == "owner_has_pending_claims"
+
+        poster_b64 = base64.b64encode(_make_poster_image_bytes("https://file-link.pinduoduo.com/BlkQrTest1")).decode()
+        r_blk_up = client.post(
+            "/api/group_help/upload",
+            headers=owner_h,
+            json={"image_base64": f"data:image/png;base64,{poster_b64}"},
+        )
+        assert r_blk_up.status_code == 403
+        assert r_blk_up.json()["error_code"] == "owner_has_pending_claims"
+
+        # 3. 1st 驳回可改昵称重交1次，2nd 驳回需联系客服 easyeverything98，且同一拼友周驳回>=3被风控 429
+        assert client.post(f"/api/group_help/claims/{cid}/resolve", headers=owner_h, json={"decision": "reject"}).status_code == 200
+        mc1 = client.post("/api/group_help/my_center", headers=helper_h, json={}).json()["data"]["my_submitted_claims"]
+        assert mc1[0]["can_resubmit"] is True and mc1[0]["needs_support"] is False
+
+        r_resub = client.post(f"/api/group_help/claims/{g_own1}", headers=helper_h, json={"pdd_nick": "对昵称A"})
+        assert r_resub.status_code == 200
+        assert r_resub.json()["claim"]["resubmit_count"] == 1
+
+        # 第2次驳回
+        assert client.post(f"/api/group_help/claims/{cid}/resolve", headers=owner_h, json={"decision": "reject"}).status_code == 200
+        mc2 = client.post("/api/group_help/my_center", headers=helper_h, json={}).json()["data"]["my_submitted_claims"]
+        assert mc2[0]["can_resubmit"] is False and mc2[0]["needs_support"] is True
+
+        r_resub2 = client.post(f"/api/group_help/claims/{g_own1}", headers=helper_h, json={"pdd_nick": "再改昵称A"})
+        assert r_resub2.status_code == 400
+        assert r_resub2.json()["error_code"] == "claim_needs_support"
+        assert "easyeverything98" in r_resub2.json()["error_msg"]
+
+        # 核对完后团长可正常发新团
+        assert client.post(
+            "/api/group_help/submit_text",
+            headers=owner_h,
+            json={"share_text": "H:/⇥Unblock01⇤ 12.9元拼团购买维达抽纸三层", "goods_name": "维达抽纸三层", "group_price": 12.9},
+        ).status_code == 200
+
+        # 4. 已下架团拒绝最后一笔 pending 申请时，保留的托管卡应退回给团长；且周内累计 3 次驳回拦住第4次提交
+        g_own2_id = r_own2.json()["data"]["group_order_id"]
+        assert client.post(f"/api/group_help/reward/{g_own2_id}", headers=owner_h, json={"reward_per_helper": 1}).status_code == 200
+        c2 = client.post(f"/api/group_help/claims/{g_own2_id}", headers=helper_h, json={"pdd_nick": "测试号B"}).json()["claim"]["claim_id"]
+        assert client.post(f"/api/group_help/feedback/{g_own2_id}", headers=owner_h, json={"action": "mark_full"}).status_code == 200
+        bal_before_rej = service.get_viewer_guard(owner["uid"])["help_card_balance"]
+        assert client.post(f"/api/group_help/claims/{c2}/resolve", headers=owner_h, json={"decision": "reject"}).status_code == 200
+        assert service.get_viewer_guard(owner["uid"])["help_card_balance"] == bal_before_rej + 1
+
+        # 在第2、第3次驳回累积下，手动补齐到3次本周驳回记录测试周驳回上限 429
+        # 目前 helper 已经有 cid(已驳回1次记录状态rejected) + c2(rejected) = 2条 rejected 记录，再造第3条
+        r_g3 = client.post(
+            "/api/group_help/submit_text",
+            headers=owner_h,
+            json={"share_text": "H:/⇥RejThird1⇤ 15.0元拼团购买心相印抽纸", "goods_name": "心相印抽纸", "group_price": 15.0},
+        ).json()["data"]["group_order_id"]
+        assert client.post(f"/api/group_help/reward/{r_g3}", headers=owner_h, json={"reward_per_helper": 1}).status_code == 200
+        c3 = client.post(f"/api/group_help/claims/{r_g3}", headers=helper_h, json={"pdd_nick": "测试号C"}).json()["claim"]["claim_id"]
+        assert client.post(f"/api/group_help/claims/{c3}/resolve", headers=owner_h, json={"decision": "reject"}).status_code == 200
+
+        r_g4 = client.post(
+            "/api/group_help/submit_text",
+            headers=owner_h,
+            json={"share_text": "H:/⇥RejFour01⇤ 16.0元拼团购买洁柔抽纸整箱", "goods_name": "洁柔抽纸整箱", "group_price": 16.0},
+        ).json()["data"]["group_order_id"]
+        assert client.post(f"/api/group_help/reward/{r_g4}", headers=owner_h, json={"reward_per_helper": 1}).status_code == 200
+        r_rej_cap = client.post(f"/api/group_help/claims/{r_g4}", headers=helper_h, json={"pdd_nick": "测试号D"})
+        assert r_rej_cap.status_code == 429
+        assert r_rej_cap.json()["error_code"] == "weekly_reject_limit"
+
+
+def test_help_card_auto_settle_overdue_after_24h(tmp_path):
+    """验证闭环超时24小时后，后台自动按申请顺序用剩余托管卡结算待核对申请（不超发、不足则收尾）。"""
+    import time
+    from repositories.user_repo import UserRepository
+    from services.user_service import UserService
+
+    mem_db = _MemoryDB()
+    repo = GroupHelpRepository(db_instance=mem_db)
+    user_repo = UserRepository(db_instance=mem_db)
+    user_svc = UserService(user_repo=user_repo)
+    service = GroupHelpService(repo=repo, user_repo=user_repo, poster_dir=tmp_path)
+
+    owner = user_svc.register_or_login("13900005001", "pass1234", mode="register")["user"]
+    h1 = user_svc.register_or_login("13900005002", "pass1234", mode="register")["user"]
+    h2 = user_svc.register_or_login("13900005003", "pass1234", mode="register")["user"]
+
+    now = time.time()
+    repo.col.insert_one(
+        {
+            "group_order_id": "tok_AutoSettle1",
+            "goods_name": "超24h未核对商品",
+            "group_price": 19.9,
+            "remain_people": 0,
+            "group_status": "full",
+            "parse_status": "parsed",
+            "owner_uid": owner["uid"],
+            "escrow_cards": 1,
+            "reward_per_helper": 1,
+            "closed_at": now - 90000.0,
+            "created_at": now - 100000.0,
+            "expires_at": now - 90000.0,
+            "confirmed_helpers": [],
+        }
+    )
+    service.claim_repo.create_claim(
+        {
+            "group_order_id": "tok_AutoSettle1",
+            "goods_name": "超24h未核对商品",
+            "owner_uid": owner["uid"],
+            "helper_uid": h1["uid"],
+            "helper_pdd_nick": "先拼友",
+            "reward_cards": 1,
+        }
+    )
+    # 确保第2笔 created_at 晚一点
+    c2_doc = service.claim_repo.create_claim(
+        {
+            "group_order_id": "tok_AutoSettle1",
+            "goods_name": "超24h未核对商品",
+            "owner_uid": owner["uid"],
+            "helper_uid": h2["uid"],
+            "helper_pdd_nick": "后拼友",
+            "reward_cards": 1,
+        }
+    )
+    service.claim_repo.col.update_one({"claim_id": c2_doc["claim_id"]}, {"$set": {"created_at": now + 10}})
+
+    # 未超24小时的团不提前结算
+    repo.col.insert_one(
+        {
+            "group_order_id": "tok_FreshClose2",
+            "goods_name": "刚结束1小时商品",
+            "group_price": 29.9,
+            "remain_people": 0,
+            "group_status": "full",
+            "parse_status": "parsed",
+            "owner_uid": owner["uid"],
+            "escrow_cards": 1,
+            "reward_per_helper": 1,
+            "closed_at": now - 3600.0,
+            "created_at": now - 5000.0,
+            "expires_at": now + 50000.0,
+            "confirmed_helpers": [],
+        }
+    )
+    c_fresh = service.claim_repo.create_claim(
+        {
+            "group_order_id": "tok_FreshClose2",
+            "goods_name": "刚结束1小时商品",
+            "owner_uid": owner["uid"],
+            "helper_uid": h2["uid"],
+            "helper_pdd_nick": "新拼友",
+            "reward_cards": 1,
+        }
+    )
+
+    stats = service.auto_settle_overdue_claims()
+    assert stats["settled"] == 1
+    assert stats["closed"] == 1
+    assert service.get_viewer_guard(h1["uid"])["help_card_balance"] == 5  # 初始4 + 自动补偿1
+    assert service.get_viewer_guard(h2["uid"])["help_card_balance"] == 4  # 托管耗尽仅收尾不超发
+    assert repo.get_by_group_order_id("tok_AutoSettle1")["escrow_cards"] == 0
+    fresh_claim = service.claim_repo.col.find_one({"claim_id": c_fresh["claim_id"]})
+    assert fresh_claim["status"] == "pending"
+
+
+def test_submit_help_claim_blocks_same_nick_resubmit_and_closed_group_resubmit_routes_to_support(tmp_path):
+    """验证重交保护：同昵称重交拦截、已结束团重交引导人工申诉、改新昵称重交不可绕过周4次上限。"""
+    import time
+    from repositories.user_repo import UserRepository
+    from services.group_help_service import GroupHelpInputError, GroupHelpPermissionError
+    from services.user_service import UserService
+
+    mem_db = _MemoryDB()
+    repo = GroupHelpRepository(db_instance=mem_db)
+    user_repo = UserRepository(db_instance=mem_db)
+    user_svc = UserService(user_repo=user_repo)
+    service = GroupHelpService(repo=repo, user_repo=user_repo, poster_dir=tmp_path)
+
+    owner = user_svc.register_or_login("13900006001", "pass1234", mode="register")["user"]
+    helper = user_svc.register_or_login("13900006002", "pass1234", mode="register")["user"]
+    now = time.time()
+
+    def _seed_group(gid: str, status: str = "active", rem: int = 2) -> None:
+        repo.col.insert_one(
+            {
+                "group_order_id": gid,
+                "goods_name": f"测试商品_{gid}",
+                "group_price": 19.9,
+                "remain_people": rem,
+                "group_status": status,
+                "parse_status": "parsed",
+                "source": "user_text",
+                "owner_uid": owner["uid"],
+                "escrow_cards": 3,
+                "reward_per_helper": 1,
+                "created_at": now - 100,
+                "expires_at": now + 36000,
+                "confirmed_helpers": [],
+            }
+        )
+
+    _seed_group("tok_ResubOpen1", "active", 2)
+    c1 = service.submit_help_claim("tok_ResubOpen1", viewer_uid=helper["uid"], pdd_nick="老马甲")["claim"]
+    service.resolve_help_claim(c1["claim_id"], "reject", viewer_uid=owner["uid"])
+
+    # 1. 同昵称重交（含大小写空格归一）必须拦截
+    with pytest.raises(GroupHelpInputError) as same_err:
+        service.submit_help_claim("tok_ResubOpen1", viewer_uid=helper["uid"], pdd_nick=" 老马甲 ")
+    assert same_err.value.error_code == "same_pdd_nick_resubmit"
+
+    # 2. 先用「满额号」在本周占满 4 次，再用改昵称重交切到「满额号」也不许绕过周 4 次限额
+    for idx in range(4):
+        gid_n = f"tok_NickCap{idx}"
+        _seed_group(gid_n, "active", 2)
+        service.submit_help_claim(gid_n, viewer_uid=helper["uid"], pdd_nick="满额号")
+
+    with pytest.raises(GroupHelpPermissionError) as cap_err:
+        service.submit_help_claim("tok_ResubOpen1", viewer_uid=helper["uid"], pdd_nick="满额号")
+    assert cap_err.value.error_code == "weekly_pdd_nick_limit"
+    assert cap_err.value.status_code == 429
+
+    # 3. 拼团已满员下架后，曾被驳回的重交机会也应直接分流客服申诉 claim_needs_support
+    repo.col.update_one(
+        {"group_order_id": "tok_ResubOpen1"},
+        {"$set": {"group_status": "full", "remain_people": 0}},
+    )
+    with pytest.raises(GroupHelpInputError) as closed_err:
+        service.submit_help_claim("tok_ResubOpen1", viewer_uid=helper["uid"], pdd_nick="换个新号")
+    assert closed_err.value.error_code == "claim_needs_support"
+
+
+def test_submit_help_claim_weekly_account_claim_limit_12(tmp_path):
+    """验证站内账号宽松安全兜底上限：同一用户换多拼多多马甲每昵称 <=4，但单周总登记达12次后第13次返回429。"""
+    import time
+    from repositories.user_repo import UserRepository
+    from services.group_help_service import GroupHelpPermissionError
+    from services.user_service import UserService
+
+    mem_db = _MemoryDB()
+    repo = GroupHelpRepository(db_instance=mem_db)
+    user_repo = UserRepository(db_instance=mem_db)
+    user_svc = UserService(user_repo=user_repo)
+    service = GroupHelpService(repo=repo, user_repo=user_repo, poster_dir=tmp_path)
+
+    owner = user_svc.register_or_login("13900007001", "pass1234", mode="register")["user"]
+    helper = user_svc.register_or_login("13900007002", "pass1234", mode="register")["user"]
+    now = time.time()
+
+    nicks = ["马甲一", "马甲二", "马甲三", "马甲四"]
+    for idx in range(13):
+        gid = f"tok_AcctCap{idx:02d}"
+        repo.col.insert_one(
+            {
+                "group_order_id": gid,
+                "goods_name": f"商品{idx}",
+                "group_price": 9.9,
+                "remain_people": 2,
+                "group_status": "active",
+                "parse_status": "parsed",
+                "source": "user_text",
+                "owner_uid": owner["uid"],
+                "escrow_cards": 2,
+                "reward_per_helper": 1,
+                "created_at": now - 60,
+                "expires_at": now + 36000,
+                "confirmed_helpers": [],
+            }
+        )
+        nick = nicks[idx // 4]
+        if idx < 12:
+            res = service.submit_help_claim(gid, viewer_uid=helper["uid"], pdd_nick=nick)
+            assert res["claim"]["status"] == "pending"
+        else:
+            with pytest.raises(GroupHelpPermissionError) as acct_err:
+                service.submit_help_claim(gid, viewer_uid=helper["uid"], pdd_nick=nick)
+            assert acct_err.value.error_code == "weekly_account_claim_limit"
+            assert acct_err.value.status_code == 429
+            # 被 429 拦截的失败提交绝不能覆盖用户已保存的拼多多昵称
+            assert service.get_viewer_guard(helper["uid"])["pdd_nick"] == "马甲三"
+
+
+def test_auto_verify_claims_from_pdd_members_fail_closed_and_idempotent(tmp_path):
+    """验证旁路并行自动审卡：正向匹配发卡、忽略团长/少拉1人卡/发团前payTime、同名双槽位去重、绝不自动驳回且幂等。"""
+    import time
+    from repositories.group_help_repo import format_claim_doc
+    from repositories.user_repo import UserRepository
+    from services.user_service import UserService
+
+    mem_db = _MemoryDB()
+    repo = GroupHelpRepository(db_instance=mem_db)
+    user_repo = UserRepository(db_instance=mem_db)
+    user_svc = UserService(user_repo=user_repo)
+    service = GroupHelpService(repo=repo, user_repo=user_repo, poster_dir=tmp_path)
+
+    owner = user_svc.register_or_login("13900008001", "pass1234", mode="register")["user"]
+    h_real = user_svc.register_or_login("13900008002", "pass1234", mode="register")["user"]
+    h_same_nick = user_svc.register_or_login("13900008003", "pass1234", mode="register")["user"]
+    h_promo = user_svc.register_or_login("13900008004", "pass1234", mode="register")["user"]
+    h_old = user_svc.register_or_login("13900008005", "pass1234", mode="register")["user"]
+    h_unmatched = user_svc.register_or_login("13900008006", "pass1234", mode="register")["user"]
+
+    # 模拟老账号无 help_card_balance 字段，检验自动发卡前置初始化保护
+    user_repo.col.update_one({"uid": h_real["uid"]}, {"$set": {"help_card_balance": None}})
+    user_repo.freeze_help_cards(owner["uid"], 3)
+
+    now = time.time()
+    repo.col.insert_one(
+        {
+            "group_order_id": "tok_AutoVerify1",
+            "goods_name": "自动审核测试商品",
+            "group_price": 29.9,
+            "remain_people": 2,
+            "group_status": "active",
+            "parse_status": "parsed",
+            "source": "user_text",
+            "owner_uid": owner["uid"],
+            "escrow_cards": 3,
+            "reward_per_helper": 1,
+            "created_at": now - 1000,
+            "expires_at": now + 36000,
+            "confirmed_helpers": [],
+        }
+    )
+
+    c_real = service.claim_repo.create_claim(
+        {"group_order_id": "tok_AutoVerify1", "goods_name": "自动审核测试商品", "owner_uid": owner["uid"], "helper_uid": h_real["uid"], "helper_pdd_nick": "微信用户", "reward_cards": 1}
+    )
+    c_dup_slot = service.claim_repo.create_claim(
+        {"group_order_id": "tok_AutoVerify1", "goods_name": "自动审核测试商品", "owner_uid": owner["uid"], "helper_uid": h_same_nick["uid"], "helper_pdd_nick": "微信用户", "reward_cards": 1}
+    )
+    c_promo = service.claim_repo.create_claim(
+        {"group_order_id": "tok_AutoVerify1", "goods_name": "自动审核测试商品", "owner_uid": owner["uid"], "helper_uid": h_promo["uid"], "helper_pdd_nick": "少拉1人卡", "reward_cards": 1}
+    )
+    c_old = service.claim_repo.create_claim(
+        {"group_order_id": "tok_AutoVerify1", "goods_name": "自动审核测试商品", "owner_uid": owner["uid"], "helper_uid": h_old["uid"], "helper_pdd_nick": "发团前参团号", "reward_cards": 1}
+    )
+    c_unmatched = service.claim_repo.create_claim(
+        {"group_order_id": "tok_AutoVerify1", "goods_name": "自动审核测试商品", "owner_uid": owner["uid"], "helper_uid": h_unmatched["uid"], "helper_pdd_nick": "未出单马甲", "reward_cards": 1}
+    )
+
+    group_info = {
+        "groupOrderId": "3524276069153019999",
+        "groupUserList": [
+            {"nickName": "微信用户", "isOwner": True, "payTime": int(now - 900)},      # 团长同名占位，必须排除
+            {"nickName": "少拉1人卡", "isOwner": False, "promote": True, "payTime": int(now - 100)},  # 促销占位，必须排除
+            {"nickName": "发团前参团号", "isOwner": False, "payTime": int(now - 2000)},  # 早于发布前300秒，必须排除
+            {"nickName": "微信用户", "isOwner": False, "payTime": int(now - 200)},     # 唯一真实帮拼槽位
+        ],
+    }
+
+    rep1 = service.auto_verify_claims_from_pdd_members("tok_AutoVerify1", group_info, now=now)
+    assert rep1["verified"] == 1
+    assert rep1["skipped"] == 4
+
+    d_real = service.claim_repo.get_by_claim_id(c_real["claim_id"])
+    assert d_real["status"] == "confirmed"
+    assert d_real["resolve_source"] == "pdd_auto_verify"
+    assert format_claim_doc(d_real)["auto_verified"] is True
+    assert service.get_viewer_guard(h_real["uid"])["help_card_balance"] == 5  # 补齐初始4 + 自动发卡1
+    assert service.get_viewer_guard(owner["uid"])["help_card_frozen"] == 2
+
+    # 第二位同名「微信用户」、促销占位、发团前记录、未匹配马甲：绝不超发、绝不自动驳回（均保留 pending）
+    for cid in (c_dup_slot["claim_id"], c_promo["claim_id"], c_old["claim_id"], c_unmatched["claim_id"]):
+        assert service.claim_repo.get_by_claim_id(cid)["status"] == "pending"
+
+    # 幂等重跑不可重复发卡，也不可消耗第2笔
+    rep2 = service.auto_verify_claims_from_pdd_members("tok_AutoVerify1", group_info, now=now + 5)
+    assert rep2["verified"] == 0
+    assert service.get_viewer_guard(h_real["uid"])["help_card_balance"] == 5
+
+    # 当拼多多新增第2位真实同名「微信用户」时，应通过 helper_uid 区分并顺利核过第2位
+    group_info["groupUserList"].append({"nickName": "微信用户", "isOwner": False, "payTime": int(now - 10)})
+    rep3 = service.auto_verify_claims_from_pdd_members("tok_AutoVerify1", group_info, now=now + 10)
+    assert rep3["verified"] == 1
+    assert service.claim_repo.get_by_claim_id(c_dup_slot["claim_id"])["status"] == "confirmed"
+    helpers_saved = repo.get_by_group_order_id("tok_AutoVerify1")["confirmed_helpers"]
+    assert [h["uid"] for h in helpers_saved] == [h_real["uid"], h_same_nick["uid"]]
+
+
+def test_score_pdd_nick_match_humanized_tiers_and_safety_boundaries():
+    """验证人性化 4 级昵称匹配打分与防误杀边界：全半角/空格/Emoji/标点/脱敏手机号/轻度错别字与短词拒误杀。"""
+    from models.group_help import score_pdd_nick_match
+
+    # Tier 1: NFKC全半角、大小写、空白与纯符号/Emoji 精确匹配
+    assert score_pdd_nick_match("Ａｕｒｏｒａ  曙光", "aurora 曙光") == 100
+    assert score_pdd_nick_match("先吃饭吧！", "先吃饭吧!") == 100
+    assert score_pdd_nick_match("💕", "💕") == 100
+    assert score_pdd_nick_match("💕", "❤️") == 0
+
+    # Tier 2: 核心骨架匹配（丢失Emoji、首尾修饰符、标点空格差异，需核心 >= 2）
+    assert score_pdd_nick_match("在水中游", "🐟在水中游") == 90
+    assert score_pdd_nick_match("兔子橙女士", "兔子橙女士🍊") == 90
+    assert score_pdd_nick_match("朵拉和蘑古力的爱情故事", "·朵拉和蘑古力的爱情故事·") == 90
+    assert score_pdd_nick_match("thx", "THX.") == 90
+    assert score_pdd_nick_match("know know", "Know&know") == 90
+
+    # Tier 3: 拼多多脱敏手机号专属分支（11位精确首尾核对，绝不因去星号落入模糊匹配）
+    assert score_pdd_nick_match("18712344039", "187****4039") == 85
+    assert score_pdd_nick_match("1874039", "187****4039") == 0
+    assert score_pdd_nick_match("18712344038", "187****4039") == 0
+
+    # Tier 4: 人性化笔误容错（>=3字容1字错/漏；>=6字容2字错；2字短名坚决拒模糊防撞名）
+    assert score_pdd_nick_match("小木子", "小林子") == 70
+    assert score_pdd_nick_match("手可摘星辰", "手可摘星陈") == 70
+    assert score_pdd_nick_match("朵拉和蘑菇力的爱情故事", "·朵拉和蘑古力的爱情故事·") == 70
+    assert score_pdd_nick_match("朵拉和蘑菇历的爱情故事", "·朵拉和蘑古力的爱情故事·") == 60
+    assert score_pdd_nick_match("小王", "小李") == 0
+    assert score_pdd_nick_match("张三", "李四五") == 0
+
+
+def test_auto_verify_two_pass_exact_before_fuzzy_and_emoji_match(tmp_path):
+    """验证自动审核两轮择优配对：精确/去Emoji先于模糊错字，且同一真实成员只发 1 次卡。"""
+    import time
+    from repositories.user_repo import UserRepository
+    from services.user_service import UserService
+
+    mem_db = _MemoryDB()
+    repo = GroupHelpRepository(db_instance=mem_db)
+    user_repo = UserRepository(db_instance=mem_db)
+    user_svc = UserService(user_repo=user_repo)
+    service = GroupHelpService(repo=repo, user_repo=user_repo, poster_dir=tmp_path)
+
+    owner = user_svc.register_or_login("13900009001", "pass1234", mode="register")["user"]
+    h_fuzzy_first = user_svc.register_or_login("13900009002", "pass1234", mode="register")["user"]
+    h_exact_later = user_svc.register_or_login("13900009003", "pass1234", mode="register")["user"]
+    h_emoji = user_svc.register_or_login("13900009004", "pass1234", mode="register")["user"]
+    h_phone = user_svc.register_or_login("13900009005", "pass1234", mode="register")["user"]
+    user_repo.freeze_help_cards(owner["uid"], 4)
+
+    now = time.time()
+    repo.col.insert_one(
+        {
+            "group_order_id": "tok_TwoPass1",
+            "goods_name": "两轮择优审核商品",
+            "group_price": 19.9,
+            "remain_people": 1,
+            "group_status": "active",
+            "parse_status": "parsed",
+            "source": "user_text",
+            "owner_uid": owner["uid"],
+            "escrow_cards": 4,
+            "reward_per_helper": 1,
+            "created_at": now - 1000,
+            "expires_at": now + 36000,
+            "confirmed_helpers": [],
+        }
+    )
+
+    # 先来一个仅1字之差的错别字申请人，后来一个完全匹配该成员的人 -> 必须把这1个槽位留给精确匹配！
+    c_fuzzy = service.claim_repo.create_claim(
+        {"group_order_id": "tok_TwoPass1", "goods_name": "两轮择优审核商品", "owner_uid": owner["uid"], "helper_uid": h_fuzzy_first["uid"], "helper_pdd_nick": "手可摘星辰", "reward_cards": 1}
+    )
+    c_exact = service.claim_repo.create_claim(
+        {"group_order_id": "tok_TwoPass1", "goods_name": "两轮择优审核商品", "owner_uid": owner["uid"], "helper_uid": h_exact_later["uid"], "helper_pdd_nick": "手可摘星陈", "reward_cards": 1}
+    )
+    service.claim_repo.col.update_one({"claim_id": c_exact["claim_id"]}, {"$set": {"created_at": now - 100}})
+    service.claim_repo.col.update_one({"claim_id": c_fuzzy["claim_id"]}, {"$set": {"created_at": now - 200}})
+
+    # 再加 1 位漏写 Emoji 的与 1 位 11 位手机号（拼多多侧显示脱敏 `187****4039`）
+    c_emoji = service.claim_repo.create_claim(
+        {"group_order_id": "tok_TwoPass1", "goods_name": "两轮择优审核商品", "owner_uid": owner["uid"], "helper_uid": h_emoji["uid"], "helper_pdd_nick": "兔子橙女士", "reward_cards": 1}
+    )
+    c_phone = service.claim_repo.create_claim(
+        {"group_order_id": "tok_TwoPass1", "goods_name": "两轮择优审核商品", "owner_uid": owner["uid"], "helper_uid": h_phone["uid"], "helper_pdd_nick": "18712344039", "reward_cards": 1}
+    )
+
+    group_info = {
+        "groupOrderId": "3524276069153088888",
+        "groupUserList": [
+            {"nickName": "手可摘星陈", "isOwner": False, "payTime": int(now - 300)},
+            {"nickName": "兔子橙女士🍊", "isOwner": False, "payTime": int(now - 250)},
+            {"nickName": "187****4039", "isOwner": False, "payTime": int(now - 200)},
+        ],
+    }
+
+    rep = service.auto_verify_claims_from_pdd_members("tok_TwoPass1", group_info, now=now)
+    assert rep["verified"] == 3
+    assert rep["skipped"] == 1
+    assert service.claim_repo.get_by_claim_id(c_exact["claim_id"])["status"] == "confirmed"
+    assert service.claim_repo.get_by_claim_id(c_emoji["claim_id"])["status"] == "confirmed"
+    assert service.claim_repo.get_by_claim_id(c_phone["claim_id"])["status"] == "confirmed"
+    # 被精确抢占走槽位的错别字申请保留 pending，绝不重复消费同一真实拼多多成员
+    assert service.claim_repo.get_by_claim_id(c_fuzzy["claim_id"])["status"] == "pending"
+
+    # 若后续团长补充审核或再次运行自动审核，已核对槽位扣完，不可再次通过 c_fuzzy
+    rep_again = service.auto_verify_claims_from_pdd_members("tok_TwoPass1", group_info, now=now + 10)
+    assert rep_again["verified"] == 0
+    assert service.claim_repo.get_by_claim_id(c_fuzzy["claim_id"])["status"] == "pending"
+
+    # 如果单独有一个纯容错场景（无精确竞争者），轻度错别字「小木子」可自动通过「小林子」
+    h_solo = user_svc.register_or_login("13900009006", "pass1234", mode="register")["user"]
+    c_solo = service.claim_repo.create_claim(
+        {"group_order_id": "tok_TwoPass1", "goods_name": "两轮择优审核商品", "owner_uid": owner["uid"], "helper_uid": h_solo["uid"], "helper_pdd_nick": "小木子", "reward_cards": 1}
+    )
+    group_info["groupUserList"].append({"nickName": "小林子", "isOwner": False, "payTime": int(now + 20)})
+    rep_fuzzy = service.auto_verify_claims_from_pdd_members("tok_TwoPass1", group_info, now=now + 30)
+    assert rep_fuzzy["verified"] == 1
+    assert rep_fuzzy["details"][0]["match_tier"] == "fuzzy"
+    assert service.claim_repo.get_by_claim_id(c_solo["claim_id"])["status"] == "confirmed"
+    # 托管卡耗尽后必须将 reward_per_helper 归 0，避免锁死团长后续追加档位按钮
+    assert repo.get_by_group_order_id("tok_TwoPass1")["escrow_cards"] == 0
+    assert repo.get_by_group_order_id("tok_TwoPass1")["reward_per_helper"] == 0
+
+
 
 
 

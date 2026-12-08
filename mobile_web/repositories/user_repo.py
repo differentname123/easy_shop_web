@@ -205,7 +205,7 @@ class UserRepository(BaseRepository):
         pwd_hash = hash_password(password)
         new_uid = self.generate_uid()
         my_invite_code = self.generate_unique_invite_code()
-        final_nickname = nickname.strip() if (nickname and nickname.strip()) else f"推手_{phone[-4:]}"
+        final_nickname = nickname.strip() if (nickname and nickname.strip()) else f"好价买家_{phone[-4:]}"
 
         invited_by = None
         if invite_code and invite_code.strip():

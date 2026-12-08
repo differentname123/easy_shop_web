@@ -23,6 +23,7 @@ from infrastructure.ai_api.json_parser import parse_llm_json
 from infrastructure.logging_utils import format_exc_summary
 from infrastructure.runtime_io import load_prompt_cached
 from models.group_help import (
+    CLAIM_STATUS_CLOSED,
     CLAIM_STATUS_CONFIRMED,
     CLAIM_STATUS_PENDING,
     CLAIM_STATUS_REJECTED,
@@ -33,15 +34,23 @@ from models.group_help import (
     GROUP_STATUS_FULL,
     GROUP_STATUS_PENDING_CONFIRM,
     HELP_CARD_REWARD_TIERS,
+    HELPER_SOURCE_AUTO_SETTLE,
     HELPER_SOURCE_OWNER_CONFIRM,
+    MAX_CLAIM_RESUBMIT_COUNT,
     MAX_TAKEDOWNS_PER_WINDOW,
+    OFFICIAL_SUPPORT_WECHAT,
+    OWNER_AUTO_SETTLE_GRACE_SECONDS,
     PARSE_STATUS_PARSED,
     SOURCE_USER_TEXT,
     SOURCE_USER_UPLOAD,
     TAKEDOWN_RATE_WINDOW_SECONDS,
+    WEEKLY_HELPER_ACCOUNT_CLAIM_LIMIT,
+    WEEKLY_HELPER_REJECT_LIMIT,
+    WEEKLY_PDD_NICK_CLAIM_LIMIT,
     GroupHelpAuthRequiredError,
     GroupHelpInputError,
     GroupHelpPermissionError,
+    current_beijing_week_start_ts,
     format_group_doc,
     is_allowed_pdd_url,
     is_local_group_source,
@@ -49,12 +58,14 @@ from models.group_help import (
     is_relist_feedback,
     is_takedown_feedback,
     is_valid_group_order_id,
+    normalize_pdd_nick_for_match,
     parse_group_redirect_url,
     parse_pdd_group_share_fields,
     validate_and_normalize_parsed_poster,
     validate_optional_share_text,
     validate_pdd_nick,
 )
+from repositories.group_help_auto_verify import auto_verify_group_claims_from_pdd_members
 from repositories.group_help_repo import (
     GroupHelpClaimRepository,
     GroupHelpRepository,
@@ -358,9 +369,14 @@ class GroupHelpService:
         fallback = self.poster_dir / f"{gid}.jpg"
         return fallback if fallback.is_file() else None
 
-    def _format_with_matched_group(self, doc: Dict[str, Any], now: Optional[float] = None) -> Dict[str, Any]:
+    def _format_with_matched_group(
+        self,
+        doc: Dict[str, Any],
+        now: Optional[float] = None,
+        viewer_uid: str = "",
+    ) -> Dict[str, Any]:
         current_ts = float(now if now is not None else time.time())
-        formatted = format_group_doc(doc, now=current_ts)
+        formatted = format_group_doc(doc, now=current_ts, viewer_uid=viewer_uid)
         matched_gid = str(doc.get("matched_group_order_id") or "").strip()
         if formatted["group_status"] == "pending_confirm" and matched_gid:
             matched_doc = self.repo.get_by_group_order_id(matched_gid)
@@ -372,7 +388,9 @@ class GroupHelpService:
                 and float(matched_doc.get("expires_at") or 0) > current_ts
             )
             if is_match_still_active:
-                formatted["matched_group"] = format_group_doc(matched_doc, now=current_ts)
+                formatted["matched_group"] = format_group_doc(
+                    matched_doc, now=current_ts, viewer_uid=viewer_uid
+                )
             else:
                 # 若此前匹配到的在拼团已满或已过期，自动将该用户的团转正上架
                 promoted = self.repo.apply_user_feedback(
@@ -381,7 +399,7 @@ class GroupHelpService:
                     now=current_ts,
                 )
                 if promoted:
-                    formatted = format_group_doc(promoted, now=current_ts)
+                    formatted = format_group_doc(promoted, now=current_ts, viewer_uid=viewer_uid)
         return formatted
 
     def submit_poster_image(
@@ -416,10 +434,19 @@ class GroupHelpService:
         gid = link_meta["group_order_id"]
 
         now = time.time()
+        clean_uid = str(viewer_uid or "").strip()
+        if clean_uid:
+            pending_owner_cnt = self.claim_repo.count_pending_for_owner(clean_uid)
+            if pending_owner_cnt > 0:
+                raise GroupHelpPermissionError(
+                    f"互助讲究有来有往：您还有 {pending_owner_cnt} 位拼友的帮拼申请没核对，请先去【我的团】核对确认后再发新团",
+                    error_code="owner_has_pending_claims",
+                    status_code=403,
+                )
+
         existing = self.repo.get_by_group_order_id(gid)
         issued_owner_token = ""
         upgrading_external = False
-        clean_uid = str(viewer_uid or "").strip()
 
         if existing is not None:
             if float(existing.get("expires_at") or 0) <= now:
@@ -447,7 +474,7 @@ class GroupHelpService:
                         "status": "success",
                         "is_new": False,
                         "message": "该拼团已在互助大厅展示，无需重复上传",
-                        "data": self._format_with_matched_group(existing, now=now),
+                        "data": self._format_with_matched_group(existing, now=now, viewer_uid=clean_uid),
                     }
             elif not self._has_owner_binding(existing) and not is_local_group_source(existing.get("source")):
                 issued_owner_token = secrets.token_hex(12)
@@ -481,7 +508,7 @@ class GroupHelpService:
             except Exception:
                 pass
 
-        formatted = self._format_with_matched_group(doc, now=now)
+        formatted = self._format_with_matched_group(doc, now=now, viewer_uid=clean_uid)
         msg = "✅ 二维码核验通过，已加入【我的团】！正在自动审核并识别商品关键信息（约 10~20 秒），完成后立即反馈。"
 
         result: Dict[str, Any] = {
@@ -511,13 +538,22 @@ class GroupHelpService:
         """无图发团：支持直接提交拼多多 ⇥...⇤ 口令或官方拼团链接，走结构化核验、限频防刷与同款匹配。"""
         now = time.time()
         clean_uid = str(viewer_uid or "").strip()
+        if clean_uid:
+            pending_owner_cnt = self.claim_repo.count_pending_for_owner(clean_uid)
+            if pending_owner_cnt > 0:
+                raise GroupHelpPermissionError(
+                    f"互助讲究有来有往：您还有 {pending_owner_cnt} 位拼友的帮拼申请没核对，请先去【我的团】核对确认后再发新团",
+                    error_code="owner_has_pending_claims",
+                    status_code=403,
+                )
+
         rate_key = f"u:{clean_uid}" if clean_uid else f"ip:{str(client_ip or 'anon').strip() or 'anon'}"
         cutoff = now - _TEXT_SUBMIT_WINDOW_SECONDS
         recent_ts = [t for t in (self._text_submit_ts.get(rate_key) or []) if t >= cutoff]
         if len(recent_ts) >= _TEXT_SUBMIT_MAX_PER_WINDOW:
             self._text_submit_ts.set(rate_key, recent_ts)
             raise GroupHelpPermissionError(
-                "10 分钟内无图发布拼团次数已达上限，请稍后再试或使用海报上传",
+                "10 分钟内发布拼团次数已达上限，请稍后再试",
                 error_code="submit_rate_limited",
                 status_code=429,
             )
@@ -604,11 +640,11 @@ class GroupHelpService:
         )
         self._text_submit_ts.set(rate_key, recent_ts + [now])
 
-        formatted = self._format_with_matched_group(doc, now=now)
+        formatted = self._format_with_matched_group(doc, now=now, viewer_uid=clean_uid)
         if formatted.get("group_status") == GROUP_STATUS_PENDING_CONFIRM and matched_doc:
-            msg = "🔎 大厅已有同款同价拼团正在凑人！推荐优先参团，或点击「仍要发布我的团」"
+            msg = "🔎 大厅已有同款同价拼团正在凑人！推荐优先参团，或点击「仍发我的团」"
         else:
-            msg = "✅ 无图拼团已发布到大厅！其他拼友可直接复制口令或点击链接参团。"
+            msg = "✅ 拼团已发布到大厅！其他拼友可直接复制口令或点击链接参团。"
 
         result: Dict[str, Any] = {
             "status": "success",
@@ -712,9 +748,10 @@ class GroupHelpService:
         failed_count = 0
         try:
             now_ts = time.time()
+            expired_count = self.repo.expire_outdated_groups(now=now_ts)
             for outdated in self.repo.list_outdated_with_escrow(now=now_ts):
                 self._refund_group_escrow(str(outdated.get("group_order_id") or ""), now=now_ts)
-            expired_count = self.repo.expire_outdated_groups(now=now_ts)
+            self.auto_settle_overdue_claims(now=now_ts)
             self._cleanup_old_poster_files(now=now_ts)
         except Exception as exc:
             logger.warning("【多人团定时任务】自动下线过期团异常 | 异常<%s>", format_exc_summary(exc))
@@ -751,8 +788,9 @@ class GroupHelpService:
             limit=limit,
             now=now,
         )
+        clean_uid = str(viewer_uid or "").strip()
         return {
-            "items": [format_group_doc(item, now=now) for item in raw["items"]],
+            "items": [format_group_doc(item, now=now, viewer_uid=clean_uid) for item in raw["items"]],
             "total": raw["total"],
             "has_more": raw["has_more"],
             "pending_count": raw["pending_count"],
@@ -761,11 +799,15 @@ class GroupHelpService:
             ),
         }
 
-    def get_group_detail(self, group_order_id: str) -> Optional[Dict[str, Any]]:
+    def get_group_detail(
+        self,
+        group_order_id: str,
+        viewer_uid: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         doc = self.repo.get_by_group_order_id(group_order_id)
         if not doc:
             return None
-        return self._format_with_matched_group(doc)
+        return self._format_with_matched_group(doc, viewer_uid=str(viewer_uid or "").strip())
 
     def get_my_claim_for_group(
         self,
@@ -790,14 +832,101 @@ class GroupHelpService:
         clean_uid = str(viewer_uid or "").strip()
         if clean_uid:
             self._jump_click_ts.set(f"{clean_uid}:{doc['group_order_id']}", time.time())
-        return format_group_doc(doc)
+        return format_group_doc(doc, viewer_uid=clean_uid)
 
     def _refund_group_escrow(self, group_order_id: str, now: Optional[float] = None) -> int:
-        """退回团内剩余未发出的托管帮拼卡给团长。"""
-        released, owner_uid = self.repo.release_remaining_escrow(group_order_id, now=now)
+        """退回团内多余未发出的托管帮拼卡给团长（保留待核对申请占用的托管额度）。"""
+        gid = str(group_order_id or "").strip()
+        pending_claims = self.claim_repo.list_pending_by_group_ids([gid], limit=100)
+        keep_reserved = sum(max(1, int(c.get("reward_cards") or 1)) for c in pending_claims)
+        released, owner_uid = self.repo.release_remaining_escrow(
+            gid, keep_reserved=keep_reserved, now=now
+        )
         if released > 0 and owner_uid:
             self.user_repo.unfreeze_help_cards(owner_uid, released)
         return released
+
+    def auto_settle_overdue_claims(self, now: Optional[float] = None) -> Dict[str, int]:
+        """团结束满24小时团长仍未处理待核对申请时，按先到先得自动把保留托管卡发给帮拼人。"""
+        current_ts = float(now if now is not None else time.time())
+        settled = 0
+        closed = 0
+        pending_all = self.claim_repo.list_all_pending(limit=100)
+        touched_gids = set()
+        for cl in pending_all:
+            gid = str(cl.get("group_order_id") or "").strip()
+            cid = str(cl.get("claim_id") or "").strip()
+            if not gid or not cid:
+                continue
+            group_doc = self.repo.get_by_group_order_id(gid)
+            if not group_doc:
+                continue
+            expires_at = float(group_doc.get("expires_at") or 0)
+            g_status = str(group_doc.get("group_status") or GROUP_STATUS_ACTIVE)
+            is_closed = g_status in (GROUP_STATUS_FULL, GROUP_STATUS_EXPIRED) or expires_at <= current_ts
+            if not is_closed:
+                continue
+            closed_at = float(group_doc.get("closed_at") or 0)
+            if closed_at <= 0:
+                closed_at = expires_at if expires_at <= current_ts else float(group_doc.get("updated_at") or current_ts)
+            if current_ts - closed_at < OWNER_AUTO_SETTLE_GRACE_SECONDS:
+                continue
+
+            reward_cards = max(1, int(cl.get("reward_cards") or 1))
+            helper_uid = str(cl.get("helper_uid") or "").strip()
+            helper_nick = str(cl.get("helper_pdd_nick") or "").strip()
+            owner_uid = str(group_doc.get("owner_uid") or "").strip()
+
+            consumed = self.repo.consume_group_escrow(gid, reward_cards, now=current_ts)
+            if consumed is not None:
+                transitioned = self.claim_repo.transition_status(
+                    cid,
+                    from_status=CLAIM_STATUS_PENDING,
+                    to_status=CLAIM_STATUS_CONFIRMED,
+                    resolve_by_uid="system",
+                    resolve_source=HELPER_SOURCE_AUTO_SETTLE,
+                    now=current_ts,
+                )
+                if transitioned is not None:
+                    if owner_uid:
+                        self.user_repo.consume_frozen_help_cards(owner_uid, reward_cards)
+                    if helper_uid:
+                        self.user_repo.grant_help_cards(helper_uid, reward_cards)
+                    self.repo.record_confirmed_helper(
+                        gid,
+                        pdd_nick=helper_nick,
+                        helper_uid=helper_uid,
+                        source=HELPER_SOURCE_AUTO_SETTLE,
+                        decrement_remain=False,
+                        now=current_ts,
+                    )
+                    settled += 1
+                    touched_gids.add(gid)
+                else:
+                    self.repo.set_reward_escrow(
+                        gid,
+                        reward_per_helper=int(group_doc.get("reward_per_helper") or 0),
+                        add_escrow=reward_cards,
+                        now=current_ts,
+                    )
+            else:
+                closed_doc = self.claim_repo.transition_status(
+                    cid,
+                    from_status=CLAIM_STATUS_PENDING,
+                    to_status=CLAIM_STATUS_CLOSED,
+                    resolve_by_uid="system",
+                    resolve_source=HELPER_SOURCE_AUTO_SETTLE,
+                    now=current_ts,
+                )
+                if closed_doc is not None:
+                    closed += 1
+                    touched_gids.add(gid)
+
+        for gid in touched_gids:
+            pending_cnt = self.claim_repo.count_pending_by_group_ids([gid])
+            self.repo.set_pending_claim_count(gid, pending_cnt)
+            self._refund_group_escrow(gid, now=current_ts)
+        return {"settled": settled, "closed": closed}
 
     def update_user_pdd_nick(self, viewer_uid: Optional[str], pdd_nick: str) -> Dict[str, Any]:
         clean_uid = str(viewer_uid or "").strip()
@@ -876,7 +1005,7 @@ class GroupHelpService:
         self.claim_repo.bind_owner_uid_for_group(gid, clean_uid)
 
         return {
-            "data": format_group_doc(updated, now=now),
+            "data": format_group_doc(updated, now=now, viewer_uid=clean_uid),
             "frozen_delta": delta,
             "viewer_guard": self.get_viewer_guard(clean_uid),
         }
@@ -913,11 +1042,6 @@ class GroupHelpService:
         now = time.time()
         if not is_local_group_source(existing.get("source")):
             raise ValueError("该团暂不参与帮拼卡发放")
-        if float(existing.get("expires_at") or 0) <= now or existing.get("group_status") == GROUP_STATUS_EXPIRED:
-            raise ValueError("该拼团已结束，无法申请帮拼卡")
-        rem_people = int(existing.get("remain_people") if existing.get("remain_people") is not None else 0)
-        if existing.get("group_status") != GROUP_STATUS_ACTIVE or rem_people <= 0:
-            raise ValueError("该拼团已满员，无法再申请帮拼卡")
 
         owner_uid = str(existing.get("owner_uid") or "").strip()
         if owner_uid and owner_uid == clean_uid:
@@ -925,20 +1049,48 @@ class GroupHelpService:
 
         reward_per_helper = max(0, int(existing.get("reward_per_helper") or 0))
         escrow_cards = max(0, int(existing.get("escrow_cards") or 0))
+        rem_people = int(existing.get("remain_people") if existing.get("remain_people") is not None else 0)
+        is_group_open_for_claim = (
+            float(existing.get("expires_at") or 0) > now
+            and existing.get("group_status") == GROUP_STATUS_ACTIVE
+            and rem_people > 0
+            and reward_per_helper > 0
+            and escrow_cards >= reward_per_helper
+        )
+
+        prev_claim = self.claim_repo.get_by_group_and_helper(gid, clean_uid)
+        is_resubmit = False
+        if prev_claim is not None:
+            prev_status = str(prev_claim.get("status") or CLAIM_STATUS_PENDING)
+            if prev_status == CLAIM_STATUS_REJECTED:
+                if int(prev_claim.get("resubmit_count") or 0) >= MAX_CLAIM_RESUBMIT_COUNT:
+                    raise GroupHelpInputError(
+                        f"您对该团的申请已多次未被团长核对通过。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实主持公道",
+                        error_code="claim_needs_support",
+                    )
+                if not is_group_open_for_claim:
+                    raise GroupHelpInputError(
+                        f"该拼团已结束或托管卡已结算，无法在线重交。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实主持公道",
+                        error_code="claim_needs_support",
+                    )
+                is_resubmit = True
+            else:
+                raise GroupHelpInputError(
+                    "您已登记过该拼团，请等待团长核对确认",
+                    error_code="already_claimed",
+                )
+
+        if float(existing.get("expires_at") or 0) <= now or existing.get("group_status") == GROUP_STATUS_EXPIRED:
+            raise ValueError("该拼团已结束，无法申请帮拼卡")
+        if existing.get("group_status") != GROUP_STATUS_ACTIVE or rem_people <= 0:
+            raise ValueError("该拼团已满员，无法再申请帮拼卡")
         if reward_per_helper <= 0 or escrow_cards < reward_per_helper:
             raise ValueError("该拼团暂未设置帮拼卡")
         reward_cards = reward_per_helper
 
-        if self.claim_repo.get_by_group_and_helper(gid, clean_uid) is not None:
-            raise GroupHelpInputError(
-                "您已登记过该拼团，请等待团长核对确认",
-                error_code="already_claimed",
-            )
-
         raw_nick = str(pdd_nick or "").strip()
         if raw_nick:
             clean_nick = validate_pdd_nick(raw_nick)
-            self.user_repo.update_pdd_nick(clean_uid, clean_nick)
         else:
             clean_nick = str(guard.get("pdd_nick") or "").strip()
             if not clean_nick:
@@ -947,30 +1099,101 @@ class GroupHelpService:
                     error_code="missing_pdd_nick",
                 )
 
+        if is_resubmit and prev_claim is not None:
+            if normalize_pdd_nick_for_match(clean_nick) == normalize_pdd_nick_for_match(
+                prev_claim.get("helper_pdd_nick")
+            ):
+                raise GroupHelpInputError(
+                    "请修改为你真实的拼多多昵称后再重新提交（不能与上次被驳回的昵称相同）",
+                    error_code="same_pdd_nick_resubmit",
+                )
+
+        week_start = current_beijing_week_start_ts(now)
+        weekly_rejects = self.claim_repo.count_weekly_rejects(clean_uid, week_start)
+        if weekly_rejects >= WEEKLY_HELPER_REJECT_LIMIT and not is_resubmit:
+            raise GroupHelpPermissionError(
+                "您本周已有多次帮拼申请未被团长核对通过，为保障互助公平，本周暂停领卡（下周一 0 点自动恢复；请确保真实参团并填写一致的拼多多昵称）",
+                error_code="weekly_reject_limit",
+                status_code=429,
+            )
+
+        weekly_nick_cnt = self.claim_repo.count_weekly_nick_claims(clean_uid, clean_nick, week_start)
+        if weekly_nick_cnt >= WEEKLY_PDD_NICK_CLAIM_LIMIT:
+            raise GroupHelpPermissionError(
+                f"拼多多规则每个账号每周最多帮别人拼 4 次，昵称「{clean_nick}」本周已登记 {weekly_nick_cnt} 次（若无误，您本周已帮拼满 4 次）。如有其他拼多多账号，请先修改拼多多昵称后再试，或等下周一 0 点重置",
+                error_code="weekly_pdd_nick_limit",
+                status_code=429,
+            )
+        weekly_acct_cnt = self.claim_repo.count_weekly_account_claims(clean_uid, week_start)
+        if weekly_acct_cnt >= WEEKLY_HELPER_ACCOUNT_CLAIM_LIMIT:
+            raise GroupHelpPermissionError(
+                f"为保障互助公平，每个站内账号每周最多登记领卡 {WEEKLY_HELPER_ACCOUNT_CLAIM_LIMIT} 次，下周一 0 点自动重置",
+                error_code="weekly_account_claim_limit",
+                status_code=429,
+            )
+
+        if raw_nick:
+            self.user_repo.update_pdd_nick(clean_uid, clean_nick)
+
         recorded_click = self._jump_click_ts.get(f"{clean_uid}:{gid}")
         click_ts = float(recorded_click or clicked_at or now)
-        claim = self.claim_repo.create_claim(
-            {
-                "group_order_id": gid,
-                "goods_name": str(existing.get("goods_name") or ""),
-                "group_price": existing.get("group_price"),
-                "owner_uid": owner_uid,
-                "helper_uid": clean_uid,
-                "helper_pdd_nick": clean_nick,
-                "helper_ip": str(client_ip or "").strip(),
-                "reward_cards": reward_cards,
-                "clicked_at": click_ts,
-                "created_at": now,
-            }
-        )
+        if is_resubmit and prev_claim is not None:
+            claim = self.claim_repo.resubmit_rejected_claim(
+                str(prev_claim.get("claim_id") or ""),
+                new_pdd_nick=clean_nick,
+                helper_ip=str(client_ip or "").strip(),
+                clicked_at=click_ts,
+                now=now,
+            )
+            if claim is None:
+                raise GroupHelpInputError(
+                    f"您对该团的申请已无法继续重交，如有异议请联系官方客服微信 {OFFICIAL_SUPPORT_WECHAT}",
+                    error_code="claim_needs_support",
+                )
+        else:
+            claim = self.claim_repo.create_claim(
+                {
+                    "group_order_id": gid,
+                    "goods_name": str(existing.get("goods_name") or ""),
+                    "group_price": existing.get("group_price"),
+                    "owner_uid": owner_uid,
+                    "helper_uid": clean_uid,
+                    "helper_pdd_nick": clean_nick,
+                    "helper_ip": str(client_ip or "").strip(),
+                    "reward_cards": reward_cards,
+                    "clicked_at": click_ts,
+                    "created_at": now,
+                }
+            )
         pending_cnt = self.claim_repo.count_pending_by_group_ids([gid])
         updated_group = self.repo.set_pending_claim_count(gid, pending_cnt) or existing
 
         return {
             "claim": format_claim_doc(claim),
-            "data": format_group_doc(updated_group, now=now),
+            "data": format_group_doc(updated_group, now=now, viewer_uid=clean_uid),
             "viewer_guard": self.get_viewer_guard(clean_uid),
         }
+
+    def auto_verify_claims_from_pdd_members(
+        self,
+        group_order_id: str,
+        group_info: Dict[str, Any],
+        *,
+        now: Optional[float] = None,
+        dry_run: bool = False,
+        decrement_remain: bool = False,
+    ) -> Dict[str, Any]:
+        """复用独立 SSOT 自动审核模块，将拼多多实名成员列表与待核对申请执行正向匹配发卡。"""
+        return auto_verify_group_claims_from_pdd_members(
+            self.repo.col,
+            self.claim_repo.col,
+            self.user_repo.col,
+            group_order_id=group_order_id,
+            group_info=group_info,
+            now_ts=now,
+            dry_run=dry_run,
+            decrement_remain=decrement_remain,
+        )
 
     def resolve_help_claim(
         self,
@@ -1004,6 +1227,28 @@ class GroupHelpService:
             raise ValueError("不支持的核对操作")
 
         if clean_decision == "confirm":
+            if str(claim.get("status") or "") != CLAIM_STATUS_PENDING:
+                raise ValueError("该帮拼申请已处理，无需重复操作")
+
+            helper_uid = str(claim.get("helper_uid") or "").strip()
+            helper_nick = str(claim.get("helper_pdd_nick") or "").strip()
+            reward_cards = max(1, int(claim.get("reward_cards") or 1))
+            owner_uid = str(existing.get("owner_uid") or clean_uid or "").strip()
+
+            # 先锁定/扣减卡数再流转状态（Fail-Closed：无卡可扣绝不允许空确认发 0 张卡）
+            used_escrow = False
+            used_balance = False
+            escrow_consumed = self.repo.consume_group_escrow(gid, reward_cards, now=now)
+            if escrow_consumed is not None:
+                used_escrow = True
+            elif owner_uid and self.user_repo.freeze_help_cards(owner_uid, reward_cards):
+                used_balance = True
+            else:
+                raise GroupHelpInputError(
+                    "团内托管卡与可用余额均不足，无法确认发卡",
+                    error_code="insufficient_escrow_for_confirm",
+                )
+
             transitioned = self.claim_repo.transition_status(
                 claim_id,
                 from_status=CLAIM_STATUS_PENDING,
@@ -1013,11 +1258,21 @@ class GroupHelpService:
                 now=now,
             )
             if not transitioned:
+                if used_escrow:
+                    self.repo.set_reward_escrow(
+                        gid,
+                        reward_per_helper=int(existing.get("reward_per_helper") or 0),
+                        add_escrow=reward_cards,
+                        now=now,
+                    )
+                elif used_balance and owner_uid:
+                    self.user_repo.unfreeze_help_cards(owner_uid, reward_cards)
                 raise ValueError("该帮拼申请已处理，无需重复操作")
 
-            helper_uid = str(transitioned.get("helper_uid") or "").strip()
-            helper_nick = str(transitioned.get("helper_pdd_nick") or "").strip()
-            reward_cards = max(1, int(transitioned.get("reward_cards") or 1))
+            if owner_uid:
+                self.user_repo.consume_frozen_help_cards(owner_uid, reward_cards)
+            if helper_uid:
+                self.user_repo.grant_help_cards(helper_uid, reward_cards)
 
             updated_group = (
                 self.repo.record_confirmed_helper(
@@ -1028,37 +1283,23 @@ class GroupHelpService:
                     decrement_remain=True,
                     now=now,
                 )
+                or escrow_consumed
                 or existing
             )
-
-            owner_uid = str(existing.get("owner_uid") or clean_uid or "").strip()
-            granted_cards = 0
-            escrow_consumed = self.repo.consume_group_escrow(gid, reward_cards, now=now)
-            if escrow_consumed is not None:
-                updated_group = escrow_consumed
-                if owner_uid:
-                    self.user_repo.consume_frozen_help_cards(owner_uid, reward_cards)
-                if helper_uid:
-                    self.user_repo.grant_help_cards(helper_uid, reward_cards)
-                granted_cards = reward_cards
-            elif owner_uid and self.user_repo.freeze_help_cards(owner_uid, reward_cards):
-                self.user_repo.consume_frozen_help_cards(owner_uid, reward_cards)
-                if helper_uid:
-                    self.user_repo.grant_help_cards(helper_uid, reward_cards)
-                granted_cards = reward_cards
 
             if (
                 updated_group.get("group_status") in (GROUP_STATUS_FULL, GROUP_STATUS_EXPIRED)
                 or int(updated_group.get("remain_people") or 0) <= 0
             ):
                 self._refund_group_escrow(gid, now=now)
+                updated_group = self.repo.get_by_group_order_id(gid) or updated_group
 
             pending_cnt = self.claim_repo.count_pending_by_group_ids([gid])
             updated_group = self.repo.set_pending_claim_count(gid, pending_cnt) or updated_group
             return {
                 "claim": format_claim_doc(transitioned),
-                "granted_cards": granted_cards,
-                "data": format_group_doc(updated_group, now=now),
+                "granted_cards": reward_cards,
+                "data": format_group_doc(updated_group, now=now, viewer_uid=clean_uid),
                 "viewer_guard": self.get_viewer_guard(clean_uid),
             }
 
@@ -1073,12 +1314,19 @@ class GroupHelpService:
         if not transitioned:
             raise ValueError("该帮拼申请已处理，无需重复操作")
 
+        if (
+            existing.get("group_status") in (GROUP_STATUS_FULL, GROUP_STATUS_EXPIRED)
+            or int(existing.get("remain_people") or 0) <= 0
+            or float(existing.get("expires_at") or 0) <= now
+        ):
+            self._refund_group_escrow(gid, now=now)
+
         pending_cnt = self.claim_repo.count_pending_by_group_ids([gid])
         updated_group = self.repo.set_pending_claim_count(gid, pending_cnt) or existing
         return {
             "claim": format_claim_doc(transitioned),
             "granted_cards": 0,
-            "data": format_group_doc(updated_group, now=now),
+            "data": format_group_doc(updated_group, now=now, viewer_uid=clean_uid),
             "viewer_guard": self.get_viewer_guard(clean_uid),
         }
 
@@ -1136,7 +1384,7 @@ class GroupHelpService:
         guard["pending_owner_claims_count"] = len(pending_claims)
         return {
             "viewer_guard": guard,
-            "owner_groups": [format_group_doc(g, now=now) for g in owner_groups],
+            "owner_groups": [format_group_doc(g, now=now, viewer_uid=clean_uid) for g in owner_groups],
             "pending_claims_by_group": pending_by_group,
             "pending_total": len(pending_claims),
             "my_submitted_claims": my_submitted,
@@ -1174,7 +1422,7 @@ class GroupHelpService:
             if not expired_doc:
                 return None
             return {
-                "data": format_group_doc(expired_doc, now=now),
+                "data": format_group_doc(expired_doc, now=now, viewer_uid=str(viewer_uid or "").strip()),
                 "penalized_saboteur": False,
                 "viewer_guard": self.get_viewer_guard(viewer_uid),
             }
@@ -1183,6 +1431,19 @@ class GroupHelpService:
         verified_uid = guard["uid"] if guard["logged_in"] else ""
         is_owner = self._is_group_owner(existing, owner_token=owner_token, viewer_uid=verified_uid)
         has_owner = self._has_owner_binding(existing)
+
+        if act == "cancel_match":
+            if has_owner and not is_owner:
+                raise GroupHelpPermissionError(
+                    "仅发团团长本人可取消同款待确认草稿", error_code="owner_only", status_code=403
+                )
+            deleted = self.repo.delete_pending_confirm_draft(group_order_id)
+            return {
+                "data": format_group_doc(existing, now=now, viewer_uid=verified_uid),
+                "cancelled": deleted,
+                "penalized_saboteur": False,
+                "viewer_guard": guard,
+            }
 
         if act == "confirm_publish":
             if has_owner and not is_owner:
@@ -1199,7 +1460,7 @@ class GroupHelpService:
             )
             return (
                 {
-                    "data": format_group_doc(updated, now=now),
+                    "data": format_group_doc(updated, now=now, viewer_uid=verified_uid),
                     "penalized_saboteur": False,
                     "viewer_guard": guard,
                 }
@@ -1232,7 +1493,7 @@ class GroupHelpService:
                     penalized_saboteur = True
             return (
                 {
-                    "data": format_group_doc(updated, now=now),
+                    "data": format_group_doc(updated, now=now, viewer_uid=verified_uid),
                     "penalized_saboteur": penalized_saboteur,
                     "viewer_guard": self.get_viewer_guard(verified_uid),
                 }
@@ -1275,7 +1536,7 @@ class GroupHelpService:
                     updated = self.repo.get_by_group_order_id(group_order_id) or updated
             return (
                 {
-                    "data": format_group_doc(updated, now=now),
+                    "data": format_group_doc(updated, now=now, viewer_uid=verified_uid),
                     "penalized_saboteur": False,
                     "viewer_guard": self.get_viewer_guard(verified_uid),
                 }
@@ -1299,7 +1560,7 @@ class GroupHelpService:
         )
         return (
             {
-                "data": format_group_doc(updated, now=now),
+                "data": format_group_doc(updated, now=now, viewer_uid=verified_uid),
                 "penalized_saboteur": False,
                 "viewer_guard": guard,
             }

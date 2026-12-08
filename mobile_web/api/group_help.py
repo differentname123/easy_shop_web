@@ -227,7 +227,7 @@ def get_group_detail(
 ):
     """获取单个多人团完整详情（已登录时顺带返回个人帮拼领卡状态）。"""
     uid, _ = extract_viewer_auth_soft(request)
-    detail = group_help_service.get_group_detail(group_order_id)
+    detail = group_help_service.get_group_detail(group_order_id, viewer_uid=uid)
     if not detail:
         return JSONResponse(
             status_code=404,

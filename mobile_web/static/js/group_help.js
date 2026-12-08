@@ -13,7 +13,16 @@
   const HELP_CARD_INTRO_ACK_KEY = 'pdd_gh_card_intro_v1';
   const RETURN_GROUP_SESSION_KEY = 'pdd_gh_return_group_v1';
   const ECO_SHARE_STATE_KEY = 'pdd_gh_eco_share_v1';
+  const OFFICIAL_SUPPORT_WECHAT = 'easyeverything98';
   const ECO_SHARE_MIN_GAP_SEC = 3600;
+  const DEAL_FALLBACK_IMG =
+    'data:image/svg+xml;charset=UTF-8,' +
+    encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">' +
+        '<rect width="120" height="120" rx="10" fill="#f2f3f5"/>' +
+        '<text x="60" y="64" text-anchor="middle" font-size="13" fill="#8f959e" font-family="sans-serif">好价商品</text>' +
+      '</svg>'
+    );
   const RETURN_GROUP_TTL_MS = 10 * 60 * 1000;
   const APP_WAKE_FALLBACK_MS = 800;
   const DEFAULT_PAGE_TITLE = '拼多多多人团互助';
@@ -50,9 +59,14 @@
       return n > 0 && n <= nowSec + 300 ? n : 0;
     };
 
+    const getEcoKey = () => {
+      const sc = String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest').trim() || 'guest';
+      return sc === 'guest' ? ECO_SHARE_STATE_KEY : `${ECO_SHARE_STATE_KEY}::${sc}`;
+    };
+
     const readState = () => {
       try {
-        const raw = global.localStorage && global.localStorage.getItem(ECO_SHARE_STATE_KEY);
+        const raw = global.localStorage && global.localStorage.getItem(getEcoKey());
         if (!raw) return { firstAt: 0, firstGid: '', shown: false };
         const parsed = JSON.parse(raw);
         if (!parsed || typeof parsed !== 'object') {
@@ -72,7 +86,7 @@
       try {
         if (global.localStorage) {
           global.localStorage.setItem(
-            ECO_SHARE_STATE_KEY,
+            getEcoKey(),
             JSON.stringify({
               firstAt: Math.max(0, Math.floor(Number(state.firstAt) || 0)),
               firstGid: String(state.firstGid || '').trim(),
@@ -713,12 +727,26 @@
       const hasJoinedGroup = gid => Boolean(gid && joinedGroupIds.value[gid]);
       const hasClickedGroup = gid =>
         Boolean(gid && (clickedGroupIds.value[gid] || copiedGroupId.value === gid));
-      const hasClaimedGroup = gid =>
-        Boolean(
-          gid &&
-            (claimedGroupIds.value[gid] ||
-              mySubmittedClaims.value.some(c => c && c.group_order_id === gid))
-        );
+      const scopedStorageKey = baseKey => {
+        const sc = String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest').trim() || 'guest';
+        return sc === 'guest' ? baseKey : `${baseKey}::${sc}`;
+      };
+
+      const getClaimStatus = cl => String((cl && (cl.status || cl.claim_status)) || '').trim();
+
+      const myClaimForGroup = gid => {
+        if (!gid || !Array.isArray(mySubmittedClaims.value)) return null;
+        return mySubmittedClaims.value.find(c => c && c.group_order_id === gid) || null;
+      };
+
+      const hasClaimedGroup = gid => {
+        const cl = myClaimForGroup(gid);
+        if (cl) {
+          const st = getClaimStatus(cl);
+          return st === 'pending' || st === 'confirmed';
+        }
+        return Boolean(gid && claimedGroupIds.value[gid]);
+      };
 
       const persistKeyMap = (storageKey, mapObj, valSelector) => {
         try {
@@ -727,13 +755,13 @@
           keys.forEach(k => {
             if (mapObj[k]) compact[k] = valSelector ? valSelector(mapObj[k]) : 1;
           });
-          global.localStorage.setItem(storageKey, JSON.stringify(compact));
+          global.localStorage.setItem(scopedStorageKey(storageKey), JSON.stringify(compact));
         } catch (_) {}
       };
 
       const loadKeyMap = storageKey => {
         try {
-          const raw = global.localStorage.getItem(storageKey);
+          const raw = global.localStorage.getItem(scopedStorageKey(storageKey));
           if (!raw) return {};
           const parsed = JSON.parse(raw);
           return parsed && typeof parsed === 'object' ? parsed : {};
@@ -752,7 +780,7 @@
 
       const loadSavedPddNick = () => {
         try {
-          return String((global.localStorage && global.localStorage.getItem(PDD_NICK_STORAGE_KEY)) || '').trim();
+          return String((global.localStorage && global.localStorage.getItem(scopedStorageKey(PDD_NICK_STORAGE_KEY))) || '').trim();
         } catch (_) {
           return '';
         }
@@ -761,15 +789,38 @@
       const savePddNickToStorage = nick => {
         try {
           if (global.localStorage && nick) {
-            global.localStorage.setItem(PDD_NICK_STORAGE_KEY, String(nick).trim());
+            global.localStorage.setItem(scopedStorageKey(PDD_NICK_STORAGE_KEY), String(nick).trim());
           }
         } catch (_) {}
       };
 
       const currentToken = () => String(session.token() || '').trim();
 
+      let seenOwnerClaimIds = new Set();
+      let prevSubmittedClaimStates = new Map();
+      let centerHydrated = false;
+      let pendingGuestOwnerTokens = {};
+
+      const reloadScopedState = (resetCenter = true) => {
+        removedLocalGids.clear();
+        seenOwnerClaimIds = new Set();
+        prevSubmittedClaimStates = new Map();
+        centerHydrated = false;
+        joinedGroupIds.value = loadJoinedGroupsFromStorage();
+        clickedGroupIds.value = loadClickedGroupsFromStorage();
+        claimedGroupIds.value = loadClaimedGroupsFromStorage();
+        myGroups.value = loadMyGroupsFromStorage();
+        ecoShare.seedFromMyGroups(myGroups.value);
+        if (resetCenter) {
+          pendingClaimsByGroup.value = {};
+          mySubmittedClaims.value = [];
+          liveClaimBanner.value = null;
+        }
+      };
+
       const clearExpiredAuth = () => {
         session.clear();
+        reloadScopedState(true);
       };
 
       const applyViewerGuard = guard => {
@@ -831,10 +882,20 @@
         return '为防误标下架他人拼团，请先登录：';
       });
 
+      const authModalSubmitText = computed(() => {
+        if (authModal.value.submitting) return '提交中...';
+        const reason = authModal.value.pendingReason;
+        const reg = authModal.value.isRegister;
+        if (reason === 'center') return reg ? '注册并查看/领卡' : '登录并查看';
+        if (reason === 'claim') return reg ? '注册并去领卡' : '登录并去领卡';
+        return reg ? '注册并提交' : '登录并提交';
+      });
+
       const claimModal = ref({
         visible: false,
         group: null,
         pdd_nick: '',
+        isResubmit: false,
         submitting: false,
         errorMsg: '',
       });
@@ -853,6 +914,22 @@
         needCards: 1,
         submitting: false,
       });
+
+      const actionDialog = ref({
+        visible: false,
+        kind: '', // 'insufficient_cards' | 'claim_success' | 'takedown_confirm' | 'support_appeal' | 'pending_block'
+        title: '',
+        body: '',
+        note: '',
+        copyValue: '',
+        copied: false,
+        cancelText: '取消',
+        confirmText: '知道了',
+        submitting: false,
+        payload: null,
+      });
+
+      const liveClaimBanner = ref(null);
 
       const resolveClaimModal = ref({
         visible: false,
@@ -965,6 +1042,7 @@
       const pushModalHistory = (gid = '') => {
         try {
           if (global.history && typeof global.history.pushState === 'function') {
+            ignoreNextPopState = false;
             const nextUrl = gid ? `/group_help?gid=${encodeURIComponent(gid)}` : undefined;
             global.history.pushState({ ghModal: true, gid: gid || '' }, '', nextUrl);
             pushedHistoryCount += 1;
@@ -984,6 +1062,74 @@
         }
       };
 
+      const closeTopmostModal = () => {
+        if (fullPosterUrl.value) {
+          fullPosterUrl.value = '';
+          return 'history';
+        }
+        if (authModal.value.visible) {
+          authModal.value.visible = false;
+          return 'local';
+        }
+        if (actionDialog.value.visible && !actionDialog.value.submitting) {
+          actionDialog.value.visible = false;
+          return 'local';
+        }
+        if (resolveClaimModal.value.visible && !resolveClaimModal.value.submitting) {
+          resolveClaimModal.value.visible = false;
+          return 'local';
+        }
+        if (ecoShareModal.value.visible) {
+          ecoShare.close();
+          return 'local';
+        }
+        if (nickModal.value.visible && !nickModal.value.submitting) {
+          nickModal.value.visible = false;
+          return 'local';
+        }
+        if (rewardConfirmModal.value.visible && !rewardConfirmModal.value.submitting) {
+          rewardConfirmModal.value.visible = false;
+          return 'local';
+        }
+        if (claimModal.value.visible && !claimModal.value.submitting) {
+          claimModal.value.visible = false;
+          return 'local';
+        }
+        if (textSubmitModal.value.visible && !textSubmitModal.value.submitting) {
+          textSubmitModal.value.visible = false;
+          return 'history';
+        }
+        if (helpCardIntroModal.value.visible) {
+          helpCardIntroModal.value.visible = false;
+          return 'local';
+        }
+        if (uploadResultModal.value.visible) {
+          uploadResultModal.value.visible = false;
+          return 'local';
+        }
+        if (creditWarnModal.value.visible) {
+          creditWarnModal.value.visible = false;
+          return 'local';
+        }
+        if (helpModal.value.visible) {
+          helpModal.value.visible = false;
+          helpModal.value.failedItem = null;
+          return 'local';
+        }
+        if (publishChoiceVisible.value) {
+          publishChoiceVisible.value = false;
+          return 'local';
+        }
+        if (selectedGroup.value) {
+          selectedGroup.value = null;
+          copiedGroupId.value = '';
+          showRawToken.value = false;
+          syncGroupPageTitle(null);
+          return 'history';
+        }
+        return '';
+      };
+
       const onWindowPopState = () => {
         if (ignoreNextPopState) {
           ignoreNextPopState = false;
@@ -992,65 +1138,29 @@
         if (pushedHistoryCount > 0) {
           pushedHistoryCount -= 1;
         }
-        if (fullPosterUrl.value) {
-          fullPosterUrl.value = '';
-          return;
+        closeTopmostModal();
+      };
+
+      const onWindowKeyDown = ev => {
+        if (ev && ev.key === 'Escape') {
+          const closedKind = closeTopmostModal();
+          if (closedKind === 'history') {
+            popModalHistorySilently();
+          }
         }
-        if (authModal.value.visible) {
-          authModal.value.visible = false;
-          return;
-        }
-        if (resolveClaimModal.value.visible) {
-          resolveClaimModal.value.visible = false;
-          return;
-        }
-        if (ecoShareModal.value.visible) {
-          ecoShare.close();
-          return;
-        }
-        if (nickModal.value.visible) {
-          nickModal.value.visible = false;
-          return;
-        }
-        if (rewardConfirmModal.value.visible) {
-          rewardConfirmModal.value.visible = false;
-          return;
-        }
-        if (claimModal.value.visible) {
-          claimModal.value.visible = false;
-          return;
-        }
-        if (textSubmitModal.value.visible) {
-          textSubmitModal.value.visible = false;
-          return;
-        }
-        if (helpCardIntroModal.value.visible) {
-          helpCardIntroModal.value.visible = false;
-          return;
-        }
-        if (uploadResultModal.value.visible) {
-          uploadResultModal.value.visible = false;
-          return;
-        }
-        if (creditWarnModal.value.visible) {
-          creditWarnModal.value.visible = false;
-          return;
-        }
-        if (helpModal.value.visible) {
-          helpModal.value.visible = false;
-          helpModal.value.failedItem = null;
-          return;
-        }
-        if (publishChoiceVisible.value) {
-          publishChoiceVisible.value = false;
-          return;
-        }
-        if (selectedGroup.value) {
-          selectedGroup.value = null;
-          copiedGroupId.value = '';
-          showRawToken.value = false;
-          syncGroupPageTitle(null);
-        }
+      };
+
+      const clearDetailUrlIfNeeded = () => {
+        try {
+          if (
+            global.history &&
+            typeof global.history.replaceState === 'function' &&
+            global.location &&
+            String(global.location.search || '').includes('gid=')
+          ) {
+            global.history.replaceState(null, '', '/group_help');
+          }
+        } catch (_) {}
       };
 
       // ==================== 本地缓存“我的团” (含上传中、已收录、失败记录) ====================
@@ -1061,7 +1171,7 @@
 
       const loadMyGroupsFromStorage = () => {
         try {
-          const raw = global.localStorage.getItem(MY_GROUPS_STORAGE_KEY);
+          const raw = global.localStorage.getItem(scopedStorageKey(MY_GROUPS_STORAGE_KEY));
           if (!raw) return [];
           const parsed = JSON.parse(raw);
           if (!Array.isArray(parsed)) return [];
@@ -1104,7 +1214,7 @@
       const saveMyGroupsToStorage = list => {
         try {
           const trimmed = (list || []).slice(0, MAX_LOCAL_MY_GROUPS).map(sanitizeGroupForStorage);
-          global.localStorage.setItem(MY_GROUPS_STORAGE_KEY, JSON.stringify(trimmed));
+          global.localStorage.setItem(scopedStorageKey(MY_GROUPS_STORAGE_KEY), JSON.stringify(trimmed));
         } catch (_) {}
       };
 
@@ -1156,8 +1266,24 @@
         showToast('已删除该条本地记录');
       };
 
-      const isMyOwnGroup = gid => {
-        return Boolean(gid) && myGroups.value.some(it => it.group_order_id === gid);
+      const isMyOwnGroup = (gid, item = null) => {
+        if (item && item.is_owner === true) return true;
+        if (!gid) return false;
+        const loggedIn = Boolean(currentToken());
+        if (loggedIn) {
+          if (item && item.is_owner === false) return false;
+          if (selectedGroup.value && selectedGroup.value.group_order_id === gid) {
+            if (selectedGroup.value.is_owner === true) return true;
+            if (selectedGroup.value.is_owner === false) return false;
+          }
+          const listHit = items.value.find(it => it && it.group_order_id === gid);
+          if (listHit) {
+            if (listHit.is_owner === true) return true;
+            if (listHit.is_owner === false) return false;
+          }
+        }
+        const myHit = myGroups.value.find(it => it && it.group_order_id === gid);
+        return Boolean(myHit && (!loggedIn || myHit.is_owner !== false));
       };
 
       const getOwnerToken = gid => {
@@ -1251,7 +1377,7 @@
       };
 
       const buildOwnerTokensMap = () => {
-        const map = {};
+        const map = { ...pendingGuestOwnerTokens };
         myGroups.value.forEach(it => {
           if (it && it.group_order_id && it.owner_token) {
             map[String(it.group_order_id)] = String(it.owner_token);
@@ -1260,7 +1386,20 @@
         return map;
       };
 
-      const refreshMyCenter = async () => {
+      const clearMigratedGuestGroups = migratedGids => {
+        try {
+          if (!global.localStorage || !Array.isArray(migratedGids) || migratedGids.length === 0) return;
+          const raw = global.localStorage.getItem(MY_GROUPS_STORAGE_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return;
+          const dropSet = new Set(migratedGids.map(x => String(x || '')));
+          const kept = parsed.filter(it => !it || !dropSet.has(String(it.group_order_id || '')));
+          global.localStorage.setItem(MY_GROUPS_STORAGE_KEY, JSON.stringify(kept));
+        } catch (_) {}
+      };
+
+      const refreshMyCenter = async (fromPoll = false) => {
         const ownerTokens = buildOwnerTokensMap();
         const hasTokens = Object.keys(ownerTokens).length > 0;
         if (!currentToken() && !hasTokens) return;
@@ -1273,14 +1412,86 @@
           const json = res.data || {};
           if (res.ok && json.status === 'success' && json.data) {
             const d = json.data;
+            const snapshotGuestTokens = { ...pendingGuestOwnerTokens };
+            const guestKeys = Object.keys(snapshotGuestTokens);
             if (d.viewer_guard) {
               applyViewerGuard(d.viewer_guard);
               if (d.viewer_guard.pdd_nick) {
                 savePddNickToStorage(d.viewer_guard.pdd_nick);
               }
             }
-            pendingClaimsByGroup.value = d.pending_claims_by_group || {};
+            const nextPendingMap = d.pending_claims_by_group || {};
+            pendingClaimsByGroup.value = nextPendingMap;
+
+            const currentPendingClaims = [];
+            Object.keys(nextPendingMap).forEach(gid => {
+              const arr = nextPendingMap[gid];
+              if (!Array.isArray(arr)) return;
+              const gDoc = myGroups.value.find(g => g && g.group_order_id === gid) || null;
+              arr.forEach(cl => {
+                if (cl && cl.claim_id) {
+                  currentPendingClaims.push({
+                    ...cl,
+                    group_order_id: gid,
+                    goods_name: cl.goods_name || (gDoc && gDoc.goods_name) || '拼多多多人团商品',
+                    group: gDoc,
+                  });
+                }
+              });
+            });
+            if (centerHydrated && fromPoll) {
+              const brandNew = currentPendingClaims.find(cl => !seenOwnerClaimIds.has(cl.claim_id));
+              if (brandNew) {
+                liveClaimBanner.value = brandNew;
+              }
+            }
+            if (
+              liveClaimBanner.value &&
+              !currentPendingClaims.some(cl => cl.claim_id === liveClaimBanner.value.claim_id)
+            ) {
+              liveClaimBanner.value = null;
+            }
+            currentPendingClaims.forEach(cl => seenOwnerClaimIds.add(cl.claim_id));
+
             if (Array.isArray(d.my_submitted_claims)) {
+              if (centerHydrated) {
+                for (const cl of d.my_submitted_claims) {
+                  if (!cl || !cl.claim_id) continue;
+                  const prev = prevSubmittedClaimStates.get(cl.claim_id);
+                  const curSt = getClaimStatus(cl);
+                  if (prev && prev.status === 'pending' && curSt === 'confirmed') {
+                    const cards = Number(cl.reward_cards || 1);
+                    showToast(
+                      cl.auto_verified
+                        ? `✅ 已自动审核通过！+${cards} 张帮拼卡已到账`
+                        : cl.auto_settled
+                          ? `✅ 团长逾期未核对，系统已自动补发 +${cards} 张帮拼卡`
+                          : `✅ 团长已核对通过！+${cards} 张帮拼卡已到账`,
+                      3800
+                    );
+                    break;
+                  }
+                  if (prev && prev.status === 'pending' && curSt === 'rejected') {
+                    showToast(
+                      cl.can_resubmit
+                        ? '⚠️ 有团长未核对到你的参团，可在【我的团】点「改昵称重交」再提交 1 次'
+                        : `⚠️ 帮拼申请未通过，可在【我的团】联系客服 ${OFFICIAL_SUPPORT_WECHAT}`,
+                      4200
+                    );
+                    break;
+                  }
+                }
+              }
+              const nextStates = new Map();
+              d.my_submitted_claims.forEach(cl => {
+                if (cl && cl.claim_id) {
+                  nextStates.set(cl.claim_id, {
+                    status: getClaimStatus(cl),
+                    resubmit_count: Number(cl.resubmit_count || 0),
+                  });
+                }
+              });
+              prevSubmittedClaimStates = nextStates;
               mySubmittedClaims.value = d.my_submitted_claims;
               const nextClaimed = { ...claimedGroupIds.value };
               d.my_submitted_claims.forEach(cl => {
@@ -1293,19 +1504,27 @@
               const existingGids = new Set(myGroups.value.map(it => it && it.group_order_id).filter(Boolean));
               d.owner_groups.forEach(og => {
                 if (!og || !og.group_order_id) return;
+                const guestOw = snapshotGuestTokens[og.group_order_id];
+                const mergedOg = guestOw && !og.owner_token ? { ...og, owner_token: guestOw } : og;
                 if (existingGids.has(og.group_order_id)) {
-                  upsertMyGroup(og, false);
+                  upsertMyGroup(mergedOg, false);
                 } else if (
                   !removedLocalGids.has(og.group_order_id) &&
-                  ((og.group_status === 'active' && Number(og.remaining_seconds || 0) > 0) ||
-                    (d.pending_claims_by_group &&
-                      Array.isArray(d.pending_claims_by_group[og.group_order_id]) &&
-                      d.pending_claims_by_group[og.group_order_id].length > 0))
+                  (Number(og.remaining_seconds || 0) > 0 ||
+                    (nextPendingMap[og.group_order_id] &&
+                      Array.isArray(nextPendingMap[og.group_order_id]) &&
+                      nextPendingMap[og.group_order_id].length > 0))
                 ) {
-                  upsertMyGroup(og, false);
+                  upsertMyGroup(mergedOg, false);
                 }
               });
             }
+            if (guestKeys.length > 0 && currentToken()) {
+              clearMigratedGuestGroups(guestKeys);
+              pendingGuestOwnerTokens = {};
+            }
+            centerHydrated = true;
+            managePendingPoll();
           }
         } catch (_) {}
       };
@@ -1463,10 +1682,21 @@
           pollTimer = null;
         }
 
+        const hasOwnerWatch = myGroups.value.some(
+          it =>
+            it &&
+            it.group_order_id &&
+            ((it.group_status === 'active' &&
+              Number(it.remaining_seconds || 0) > 0 &&
+              Number(it.reward_per_helper || 0) > 0) ||
+              pendingClaimsForGroup(it.group_order_id).length > 0)
+        );
+        const hasHelperPendingWatch = mySubmittedClaims.value.some(
+          cl => cl && getClaimStatus(cl) === 'pending'
+        );
         const shouldPollCenter =
           !isHidden &&
-          (Boolean(currentToken()) ||
-            myGroups.value.some(it => it && it.group_status === 'active' && it.group_order_id));
+          (hasOwnerWatch || hasHelperPendingWatch || pendingOwnerClaimsCount.value > 0);
         if (shouldPollCenter && !centerPollTimer) {
           centerPollTimer = global.setInterval(() => {
             if (global.document && global.document.hidden) {
@@ -1474,8 +1704,8 @@
               centerPollTimer = null;
               return;
             }
-            refreshMyCenter();
-          }, 20000);
+            refreshMyCenter(true);
+          }, 12000);
         } else if (!shouldPollCenter && centerPollTimer) {
           global.clearInterval(centerPollTimer);
           centerPollTimer = null;
@@ -1507,8 +1737,10 @@
 
       const switchFilter = mode => {
         if (filterMode.value === mode) return;
+        clearDetailUrlIfNeeded();
         filterMode.value = mode;
         if (mode === 'mine') {
+          liveClaimBanner.value = null;
           recDeals.clear();
           refreshMyGroups(false, false);
           refreshMyCenter();
@@ -1624,6 +1856,11 @@
               if (filterMode.value !== 'mine') {
                 fetchGroups(true);
               }
+            } else if (res.status === 403 && json && json.error_code === 'owner_has_pending_claims') {
+              myGroups.value = myGroups.value.filter(it => getRecordKey(it) !== localId);
+              saveMyGroupsToStorage(myGroups.value);
+              openPendingBlockModal(json.pending_count || pendingOwnerClaimsCount.value, json.error_msg);
+              refreshMyCenter(false);
             } else {
               const errMsg =
                 (res.status === 413 ? '上传图片过大，请控制在 10MB 以内' : '') ||
@@ -1904,6 +2141,7 @@
       });
 
       const openTextSubmitModal = (expandGuide = false) => {
+        const wasVisible = textSubmitModal.value.visible;
         lastAutoFilled = emptyAutoFilled();
         textSubmitModal.value = {
           visible: true,
@@ -1926,11 +2164,14 @@
           showGuide: Boolean(expandGuide),
           autoFilledTip: '',
         };
+        if (!wasVisible) pushModalHistory('');
       };
 
       const closeTextSubmitModal = () => {
         if (textSubmitModal.value.submitting) return;
+        if (!textSubmitModal.value.visible) return;
         textSubmitModal.value.visible = false;
+        popModalHistorySilently();
       };
 
       const toggleTextGuide = () => {
@@ -2001,7 +2242,108 @@
         focusHallSearch();
       };
 
+      const openActionDialog = opts => {
+        actionDialog.value = {
+          visible: true,
+          kind: String((opts && opts.kind) || ''),
+          title: String((opts && opts.title) || ''),
+          body: String((opts && opts.body) || ''),
+          note: String((opts && opts.note) || ''),
+          copyValue: String((opts && opts.copyValue) || ''),
+          copied: false,
+          cancelText: String((opts && opts.cancelText) || '取消'),
+          confirmText: String((opts && opts.confirmText) || '知道了'),
+          submitting: false,
+          payload: (opts && opts.payload) || null,
+        };
+      };
+
+      const closeActionDialog = () => {
+        if (actionDialog.value.submitting || !actionDialog.value.visible) return;
+        actionDialog.value.visible = false;
+      };
+
+      const copyActionDialogValue = () => {
+        const val = String(actionDialog.value.copyValue || '').trim();
+        if (!val) return null;
+        actionDialog.value.copied = true;
+        return copyShareText(val, `已复制客服微信号 ${val}，去微信添加并发送参团截图即可`);
+      };
+
+      const confirmActionDialog = async () => {
+        const d = actionDialog.value;
+        if (d.submitting) return;
+        if (d.kind === 'support_appeal') {
+          copyActionDialogValue();
+          return;
+        }
+        if (d.kind === 'takedown_confirm' && d.payload) {
+          d.submitting = true;
+          try {
+            await quickMyGroupTakedown(d.payload);
+          } finally {
+            d.submitting = false;
+            d.visible = false;
+          }
+          return;
+        }
+        d.visible = false;
+        if (d.kind === 'insufficient_cards') {
+          goToHallForCards();
+          return;
+        }
+        if (d.kind === 'claim_success' || d.kind === 'pending_block') {
+          if (selectedGroup.value) {
+            selectedGroup.value = null;
+            copiedGroupId.value = '';
+            showRawToken.value = false;
+            syncGroupPageTitle(null);
+          }
+          clearDetailUrlIfNeeded();
+          switchFilter('mine');
+        }
+      };
+
+      const dismissLiveClaimBanner = () => {
+        liveClaimBanner.value = null;
+      };
+
+      const openMineFromLiveBanner = () => {
+        liveClaimBanner.value = null;
+        if (selectedGroup.value) {
+          selectedGroup.value = null;
+          copiedGroupId.value = '';
+          showRawToken.value = false;
+          syncGroupPageTitle(null);
+        }
+        clearDetailUrlIfNeeded();
+        if (filterMode.value !== 'mine') {
+          switchFilter('mine');
+        } else {
+          refreshMyCenter(false);
+        }
+      };
+
+      const openPendingBlockModal = (pendingCount = 0, msg = '') => {
+        const cnt = Math.max(1, Number(pendingCount || pendingOwnerClaimsCount.value || 1));
+        openActionDialog({
+          kind: 'pending_block',
+          title: '请先核对待确认申请',
+          body:
+            String(msg || '').trim() ||
+            `您还有 ${cnt} 条待核对的帮拼申请，请先核对确认或驳回后再发新团，公平互助才能更快成团`,
+          note: '你帮别人确认、别人才愿意继续帮你拼；核对完待确认记录即可立即发新团！',
+          cancelText: '知道了',
+          confirmText: '去我的团核对',
+          payload: { pendingCount: cnt },
+        });
+      };
+
       const openPublishEntry = () => {
+        if (pendingOwnerClaimsCount.value > 0) {
+          openPendingBlockModal(pendingOwnerClaimsCount.value);
+          return;
+        }
         if (posterUploadEnabled.value) {
           openPublishChoiceModal();
         } else {
@@ -2035,6 +2377,13 @@
       const goSearchFromPublishChoice = () => {
         publishChoiceVisible.value = false;
         focusHallSearch();
+      };
+
+      const isValidGoodsTitle = name => {
+        const clean = String(name || '').trim();
+        if (!clean || clean.length > 120) return false;
+        const meaningful = clean.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
+        return meaningful.length >= 3;
       };
 
       const applyParsedTextToForm = () => {
@@ -2085,7 +2434,7 @@
 
         const priceNum = Number(m.group_price);
         const hasValidNameAndPrice =
-          Boolean(m.goods_name && String(m.goods_name).trim().length >= 2) &&
+          isValidGoodsTitle(m.goods_name) &&
           Number.isFinite(priceNum) &&
           priceNum > 0;
         if (m.step === 'confirm' && !hasValidNameAndPrice) {
@@ -2143,7 +2492,7 @@
         f.showGuide = false;
         f.errorMsg = '';
         f.errorCode = '';
-        const hasName = Boolean(f.goods_name && String(f.goods_name).trim().length >= 2);
+        const hasName = isValidGoodsTitle(f.goods_name);
         const priceNum = Number(f.group_price);
         const hasPrice = Number.isFinite(priceNum) && priceNum > 0 && priceNum <= 50000;
         if (hasName && hasPrice) {
@@ -2151,11 +2500,12 @@
           f.editingFields = false;
           f.supplementTip = '';
         } else {
+          const hasLink = /https?:\/\//i.test(f.share_text);
           f.step = 'supplement';
           f.editingFields = true;
           f.supplementTip =
             !hasName && !hasPrice
-              ? '链接不含商品名和价格，补填即可发布：'
+              ? (hasLink ? '链接不含商品名和价格，补填即可发布：' : '这条口令没带全商品名和价格，补填即可发布：')
               : !hasName
                 ? '已识别价格，补填商品名称即可发布：'
                 : '已识别商品名，补填拼团价即可发布：';
@@ -2209,11 +2559,11 @@
           f.showGuide = true;
           return;
         }
-        if (!f.goods_name || f.goods_name.length < 2) {
+        if (!isValidGoodsTitle(f.goods_name)) {
           f.step = 'supplement';
           f.editingFields = true;
           f.errorCode = 'invalid_field';
-          f.errorMsg = '请填写商品名称（至少 2 个字）';
+          f.errorMsg = '商品名称至少需包含 3 个有效汉字/字母/数字，且不超过 120 字';
           return;
         }
         const priceNum = Number(f.group_price);
@@ -2221,7 +2571,7 @@
           f.step = 'supplement';
           f.editingFields = true;
           f.errorCode = 'invalid_field';
-          f.errorMsg = '请填写有效的拼团价（0 ~ 50000 元）';
+          f.errorMsg = '请填写大于 0 的拼团价（最高 50000 元）';
           return;
         }
         const remainNum = Number(f.remain_people);
@@ -2262,6 +2612,11 @@
               maybeShowHelpCardIntro();
             }
             managePendingPoll();
+          } else if (res.status === 403 && json && json.error_code === 'owner_has_pending_claims') {
+            f.visible = false;
+            popModalHistorySilently();
+            openPendingBlockModal(json.pending_count || pendingOwnerClaimsCount.value, json.error_msg);
+            refreshMyCenter(false);
           } else {
             f.errorCode = String((json && json.error_code) || 'invalid_group_text');
             f.errorMsg = (json && (json.error_msg || json.detail)) || '发布失败，请检查口令或链接内容';
@@ -2360,13 +2715,13 @@
       const chooseJoinMatchedGroup = () => {
         const matched = uploadResultModal.value.matchedGroup;
         const own = uploadResultModal.value.ownGroup;
-        closeUploadResultModal();
-        // 用户选择直接去拼已有同款团，将其待确认的重复团设为已结束并从“我的团”清理，随后一键直达该团
+        uploadResultModal.value = { visible: false, mode: '', ownGroup: null, matchedGroup: null };
+        // 用户选择直接去拼已有同款团，取消待确认草稿并从“我的团”清理，不触发违约计分，随后一键直达该团
         if (own && own.group_order_id) {
           try {
             api.post(
               `/api/group_help/feedback/${encodeURIComponent(own.group_order_id)}`,
-              buildFeedbackPayload(own.group_order_id, 'mark_expired'),
+              buildFeedbackPayload(own.group_order_id, 'cancel_match'),
               { token: currentToken(), keepalive: true }
             ).catch(() => {});
           } catch (_) {}
@@ -2533,7 +2888,7 @@
         try {
           if (global.sessionStorage) {
             global.sessionStorage.setItem(
-              RETURN_GROUP_SESSION_KEY,
+              scopedStorageKey(RETURN_GROUP_SESSION_KEY),
               JSON.stringify({
                 gid: String(item.group_order_id),
                 ts: Date.now(),
@@ -2547,9 +2902,10 @@
       const consumeReturnGroup = () => {
         try {
           if (!global.sessionStorage) return null;
-          const raw = global.sessionStorage.getItem(RETURN_GROUP_SESSION_KEY);
+          const key = scopedStorageKey(RETURN_GROUP_SESSION_KEY);
+          const raw = global.sessionStorage.getItem(key);
           if (!raw) return null;
-          global.sessionStorage.removeItem(RETURN_GROUP_SESSION_KEY);
+          global.sessionStorage.removeItem(key);
           const parsed = JSON.parse(raw);
           if (!parsed || !parsed.gid) return null;
           if (Date.now() - Number(parsed.ts || 0) > RETURN_GROUP_TTL_MS) return null;
@@ -2705,8 +3061,20 @@
           const json = res.data || {};
           if (res.ok && json.status === 'success' && json.user && json.user.auth_token) {
             const u = json.user;
+            if (!currentToken()) {
+              const guestMap = {};
+              myGroups.value.forEach(it => {
+                if (it && it.group_order_id && it.owner_token) {
+                  guestMap[String(it.group_order_id)] = String(it.owner_token);
+                }
+              });
+              if (Object.keys(guestMap).length > 0) {
+                pendingGuestOwnerTokens = { ...pendingGuestOwnerTokens, ...guestMap };
+              }
+            }
             session.saveUser(u);
             session.clearPendingInvite();
+            reloadScopedState(true);
             const nextAction = authModal.value.pendingAction;
             const nextRemain = authModal.value.pendingRemain;
             closeAuthModal();
@@ -2719,18 +3087,20 @@
             } catch (_) {}
             managePendingPoll();
             if (nextAction === 'claim_card') {
-              await refreshMyCenter();
+              await refreshMyCenter(false);
               if (selectedGroup.value) {
                 openClaimModal(selectedGroup.value);
               } else {
                 showToast('登录成功！');
               }
             } else if (nextAction === 'center') {
-              await refreshMyCenter();
+              await refreshMyCenter(false);
               showToast('登录成功！');
             } else if (nextAction) {
+              refreshMyCenter(false);
               requestFeedback(nextAction, nextRemain);
             } else {
+              await refreshMyCenter(false);
               showToast('登录成功！');
             }
           } else {
@@ -2747,12 +3117,13 @@
       // ==================== 帮拼卡互助闭环交互（申请领卡、改昵称、固定档位放卡、团长核对红点、初次引导） ====================
       const maybeShowHelpCardIntro = () => {
         if (ecoShareModal.value.visible || uploadResultModal.value.visible) return;
+        const introKey = scopedStorageKey(HELP_CARD_INTRO_ACK_KEY);
         try {
-          if (global.localStorage && global.localStorage.getItem(HELP_CARD_INTRO_ACK_KEY) === '1') {
+          if (global.localStorage && global.localStorage.getItem(introKey) === '1') {
             return;
           }
           if (global.localStorage) {
-            global.localStorage.setItem(HELP_CARD_INTRO_ACK_KEY, '1');
+            global.localStorage.setItem(introKey, '1');
           }
         } catch (_) {}
         helpCardIntroModal.value.visible = true;
@@ -2764,52 +3135,116 @@
 
       const goToHallForCards = () => {
         helpCardIntroModal.value.visible = false;
+        actionDialog.value.visible = false;
         if (selectedGroup.value) {
-          closeDetail();
+          selectedGroup.value = null;
+          copiedGroupId.value = '';
+          showRawToken.value = false;
+          syncGroupPageTitle(null);
         }
+        clearDetailUrlIfNeeded();
         if (filterMode.value !== 'active') {
           filterMode.value = 'active';
-          fetchGroups(true);
-        } else {
-          fetchGroups(true);
         }
+        fetchGroups(true);
       };
 
       const goToMineFromIntro = () => {
         helpCardIntroModal.value.visible = false;
         if (selectedGroup.value) {
-          closeDetail();
+          selectedGroup.value = null;
+          copiedGroupId.value = '';
+          showRawToken.value = false;
+          syncGroupPageTitle(null);
         }
+        clearDetailUrlIfNeeded();
         if (filterMode.value !== 'mine') {
           switchFilter('mine');
         } else {
-          refreshMyCenter();
+          refreshMyCenter(false);
         }
       };
 
       const goEarnHelpCardsFromIntro = goToMineFromIntro;
 
-      const openClaimModal = group => {
+      const openClaimModal = (group, existingClaim = null) => {
         if (!group) return;
-        const presetNick = String(viewerGuard.value.pdd_nick || loadSavedPddNick() || '').trim();
+        const fallbackNick = existingClaim && existingClaim.helper_pdd_nick
+          ? String(existingClaim.helper_pdd_nick).trim()
+          : '';
+        const presetNick = String(viewerGuard.value.pdd_nick || fallbackNick || loadSavedPddNick() || '').trim();
         claimModal.value = {
           visible: true,
           group: { ...group },
           pdd_nick: presetNick,
+          isResubmit: Boolean(existingClaim && getClaimStatus(existingClaim) === 'rejected'),
           submitting: false,
           errorMsg: '',
         };
       };
 
       const closeClaimModal = () => {
-        if (claimModal.value.submitting) return;
+        if (claimModal.value.submitting || !claimModal.value.visible) return;
         claimModal.value.visible = false;
+      };
+
+      const openSupportAppealModal = (claimOrGroup = null, reason = '') => {
+        openActionDialog({
+          kind: 'support_appeal',
+          title: '联系客服人工核实',
+          body:
+            String(reason || '').trim() ||
+            `您对该团的申请已多次未被团长核对通过。如确认已真实参团，请添加官方客服微信 ${OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实主持公道`,
+          copyValue: OFFICIAL_SUPPORT_WECHAT,
+          cancelText: '我知道了',
+          confirmText: '一键复制微信号',
+          payload: claimOrGroup || null,
+        });
+      };
+
+      const resubmitRejectedClaimFromCenter = cl => {
+        if (!cl || !cl.group_order_id) return;
+        if (!cl.can_resubmit) {
+          openSupportAppealModal(cl);
+          return;
+        }
+        const targetGroup =
+          items.value.find(it => it && it.group_order_id === cl.group_order_id) ||
+          myGroups.value.find(it => it && it.group_order_id === cl.group_order_id) ||
+          {
+            group_order_id: cl.group_order_id,
+            goods_name: cl.goods_name || '拼多多多人团商品',
+            help_reward_cards: cl.reward_cards || 1,
+          };
+        openClaimModal(targetGroup, cl);
       };
 
       const requestClaimHelpCard = group => {
         const target = group || selectedGroup.value;
         if (!target || submittingFeedback.value) return;
         const gid = target.group_order_id;
+        const existingClaim = myClaimForGroup(gid);
+        if (existingClaim) {
+          const exSt = getClaimStatus(existingClaim);
+          if (exSt === 'rejected') {
+            if (!currentToken()) {
+              openAuthModal('claim_card', null, 'claim');
+              return;
+            }
+            if (existingClaim.can_resubmit) {
+              openClaimModal(target, existingClaim);
+            } else {
+              openSupportAppealModal(existingClaim);
+            }
+            return;
+          }
+          if (exSt === 'confirmed') {
+            showToast(`该拼团已核对通过，+${Number(existingClaim.reward_cards || 1)} 张帮拼卡已到账`);
+            return;
+          }
+          showToast('您已提交过该拼团的帮拼申请，请等待团长核对确认');
+          return;
+        }
         if (hasClaimedGroup(gid)) {
           showToast('您已提交过该拼团的帮拼申请，请等待团长核对确认');
           return;
@@ -2850,6 +3285,11 @@
             openAuthModal('claim_card', null, 'claim');
             return;
           }
+          if (json && json.error_code === 'claim_needs_support') {
+            m.visible = false;
+            openSupportAppealModal(m.group, json.error_msg);
+            return;
+          }
           if (res.ok && json.status === 'success') {
             savePddNickToStorage(cleanNick);
             const nextClaimed = { ...claimedGroupIds.value, [gid]: 1 };
@@ -2861,6 +3301,11 @@
                 json.claim,
                 ...mySubmittedClaims.value.filter(c => c && c.claim_id !== json.claim.claim_id),
               ];
+              prevSubmittedClaimStates.set(json.claim.claim_id, {
+                status: getClaimStatus(json.claim) || 'pending',
+                resubmit_count: Number(json.claim.resubmit_count || 0),
+              });
+              centerHydrated = true;
             }
             if (json.data) {
               if (selectedGroup.value && selectedGroup.value.group_order_id === gid) {
@@ -2869,11 +3314,19 @@
               const idx = items.value.findIndex(it => it.group_order_id === gid);
               if (idx !== -1) items.value[idx] = json.data;
             }
-            m.visible = false;
-            showToast(
-              json.message || '已提交帮拼登记！请等待团长核对确认，确认后帮拼卡会自动到账',
-              3600
+            const rewardCards = Number(
+              (json.claim && json.claim.reward_cards) || m.group.help_reward_cards || 1
             );
+            m.visible = false;
+            openActionDialog({
+              kind: 'claim_success',
+              title: '✅ 已提交领卡申请',
+              body: `已使用拼多多昵称「${cleanNick}」登记领取 ${rewardCards} 张帮拼卡。`,
+              note: '团长核对确认后帮拼卡立即到账；若拼团结束超过 24 小时团长仍未处理，系统会按申请顺序自动结转补发。',
+              cancelText: '继续逛/发团',
+              confirmText: '查看申请状态',
+            });
+            managePendingPoll();
           } else {
             m.errorMsg = (json && (json.error_msg || json.detail)) || '提交失败，请稍后重试';
           }
@@ -2898,7 +3351,7 @@
       };
 
       const closeNickModal = () => {
-        if (nickModal.value.submitting) return;
+        if (nickModal.value.submitting || !nickModal.value.visible) return;
         nickModal.value.visible = false;
       };
 
@@ -2981,7 +3434,16 @@
         const needCards = needCardsForTier(item, targetTier);
         const bal = Number(viewerGuard.value.help_card_balance || 0);
         if (bal < needCards) {
-          showToast(`帮拼卡不够（需 ${needCards} 张，当前 ${bal} 张），快去大厅帮有卡的团拼单赚卡！`, 3600);
+          const shortCards = Math.max(1, needCards - bal);
+          openActionDialog({
+            kind: 'insufficient_cards',
+            title: `帮拼卡不够（还差 ${shortCards} 张）`,
+            body: `设为每人得 ${targetTier} 张需 ${needCards} 张卡，当前可用 ${bal} 张。`,
+            note: '你帮我拼，我才会帮你拼。去大厅帮有卡的拼友拼 1 单，拼完即可把卡赚回来置顶！',
+            cancelText: '取消',
+            confirmText: '去大厅帮别人拼',
+            payload: { tier: targetTier, needCards, currentBalance: bal, item },
+          });
           return;
         }
         rewardConfirmModal.value = {
@@ -2991,6 +3453,11 @@
           needCards,
           submitting: false,
         };
+      };
+
+      const closeRewardConfirmModal = () => {
+        if (rewardConfirmModal.value.submitting || !rewardConfirmModal.value.visible) return;
+        rewardConfirmModal.value.visible = false;
       };
 
       const openGroupInPddToVerify = target => {
@@ -3059,11 +3526,6 @@
         }
       };
 
-      const closeRewardConfirmModal = () => {
-        if (rewardConfirmModal.value.submitting) return;
-        rewardConfirmModal.value.visible = false;
-      };
-
       const confirmSetGroupReward = async () => {
         const m = rewardConfirmModal.value;
         if (m.submitting || !m.group) return;
@@ -3087,6 +3549,7 @@
               selectedGroup.value = json.data;
             }
             m.visible = false;
+            managePendingPoll();
             showToast(json.message || '已为该拼团放卡置顶！', 3200);
           } else {
             showToast((json && (json.error_msg || json.detail)) || '放卡失败，请稍后重试', 3400);
@@ -3118,9 +3581,28 @@
         }
       };
 
-      const claimStatusText = status => {
-        if (status === 'confirmed') return '已确认 · 已到账';
-        if (status === 'rejected') return '未核对到 · 未发卡';
+      const formatConfirmedHelperLabel = h => {
+        if (!h) return '';
+        const nick = String(h.pdd_nick || '').trim();
+        return h.source === 'pdd_auto_verify' ? `${nick}（已自动审核）` : nick;
+      };
+
+      const claimStatusText = claimOrStatus => {
+        if (claimOrStatus && typeof claimOrStatus === 'object') {
+          const st = getClaimStatus(claimOrStatus);
+          if (st === 'confirmed') {
+            if (claimOrStatus.auto_verified) return '已自动审核 · 已到账';
+            return claimOrStatus.auto_settled ? '逾期未核对 · 系统已自动补卡' : '已确认 · 已到账';
+          }
+          if (st === 'rejected') {
+            return claimOrStatus.can_resubmit ? '未核对到 · 可改昵称重交' : '未核对到 · 可联系客服';
+          }
+          if (st === 'closed') return '该团帮拼卡已领完';
+          return '待团长核对';
+        }
+        if (claimOrStatus === 'confirmed') return '已确认 · 已到账';
+        if (claimOrStatus === 'rejected') return '未核对到 · 未发卡';
+        if (claimOrStatus === 'closed') return '该团帮拼卡已领完';
         return '待团长核对';
       };
 
@@ -3135,7 +3617,7 @@
       };
 
       const closeResolveClaimModal = () => {
-        if (resolveClaimModal.value.submitting) return;
+        if (resolveClaimModal.value.submitting || !resolveClaimModal.value.visible) return;
         resolveClaimModal.value.visible = false;
       };
 
@@ -3179,7 +3661,11 @@
                 selectedGroup.value = json.data;
               }
             }
+            if (liveClaimBanner.value && liveClaimBanner.value.claim_id === cl.claim_id) {
+              liveClaimBanner.value = null;
+            }
             m.visible = false;
+            managePendingPoll();
             showToast(json.message || '处理成功！', 3200);
           } else {
             showToast((json && (json.error_msg || json.detail)) || '处理失败，请稍后重试', 3400);
@@ -3205,7 +3691,7 @@
           (action === 'set_remain' && remainPeople !== null && Number(remainPeople) <= 0) ||
           (action === 'joined_one' && Number(selectedGroup.value.remain_people) <= 1);
 
-        if (isTakedown && !isMyOwnGroup(gid)) {
+        if (isTakedown && !isMyOwnGroup(gid, selectedGroup.value)) {
           if (!currentToken()) {
             openAuthModal(action, remainPeople);
             return;
@@ -3217,7 +3703,7 @@
 
           let hasAcked = false;
           try {
-            hasAcked = global.localStorage.getItem(CREDIT_WARN_ACK_KEY) === '1';
+            hasAcked = global.localStorage.getItem(scopedStorageKey(CREDIT_WARN_ACK_KEY)) === '1';
           } catch (_) {}
 
           if (!hasAcked) {
@@ -3243,7 +3729,7 @@
       const confirmCreditWarnAndSubmit = () => {
         const { pendingAction, pendingRemain } = creditWarnModal.value;
         try {
-          global.localStorage.setItem(CREDIT_WARN_ACK_KEY, '1');
+          global.localStorage.setItem(scopedStorageKey(CREDIT_WARN_ACK_KEY), '1');
         } catch (_) {}
         cancelCreditWarn();
         if (pendingAction) {
@@ -3319,6 +3805,23 @@
         }
       };
 
+      const requestMyGroupTakedown = item => {
+        if (!item || !item.group_order_id) return;
+        if (item.group_status === 'expired' || item.remaining_seconds <= 0) {
+          showToast('该拼团已到期失效，无需下架');
+          refreshMyGroups(false, false);
+          return;
+        }
+        openActionDialog({
+          kind: 'takedown_confirm',
+          title: '确认将该团设为已满下架？',
+          body: '下架后大厅不再展示该团。未发出的帮拼卡会自动退回可用余额；若有待你核对的申请，会先为你保留对应卡数。',
+          cancelText: '先不下了',
+          confirmText: '确认已满下架',
+          payload: { ...item },
+        });
+      };
+
       const quickMyGroupTakedown = async item => {
         if (!item || !item.group_order_id) return;
         if (item.group_status === 'expired' || item.remaining_seconds <= 0) {
@@ -3359,7 +3862,10 @@
           refreshMyGroups(false, false);
           return;
         }
-        const targetRemain = item.remain_people > 0 ? item.remain_people : 1;
+        const targetRemain =
+          item.remain_people > 0
+            ? item.remain_people
+            : Math.max(1, Number(item.pre_takedown_remain || 1));
         try {
           const res = await api.post(
             `/api/group_help/feedback/${encodeURIComponent(item.group_order_id)}`,
@@ -3391,7 +3897,9 @@
       const refreshSingleGroupSilently = async gid => {
         if (!gid) return;
         try {
-          const res = await api.get(`/api/group_help/detail/${encodeURIComponent(gid)}`);
+          const res = await api.get(`/api/group_help/detail/${encodeURIComponent(gid)}`, {
+            token: currentToken(),
+          });
           if (!res.ok) return;
           const json = res.data || {};
           if (json && json.status === 'success' && json.data) {
@@ -3452,15 +3960,22 @@
           } catch (_) {}
         }
         try {
-          const res = await api.get(`/api/group_help/detail/${encodeURIComponent(gid)}`);
+          const res = await api.get(`/api/group_help/detail/${encodeURIComponent(gid)}`, {
+            token: currentToken(),
+          });
           const json = res.data || {};
           if (res.ok && json && json.status === 'success' && json.data) {
             const d = json.data;
+            if (json.my_claim && json.my_claim.group_order_id) {
+              const nextClaimed = { ...claimedGroupIds.value, [json.my_claim.group_order_id]: 1 };
+              claimedGroupIds.value = nextClaimed;
+              persistClaimedGroups(nextClaimed);
+            }
             if (
               d.parse_status === 'parsed' &&
-              d.group_status === 'active' &&
               Number(d.remaining_seconds) > 0 &&
-              Number(d.remain_people) > 0
+              ((d.group_status === 'active' && Number(d.remain_people) > 0) ||
+                isMyOwnGroup(d.group_order_id, d))
             ) {
               if (fromModalHistory) {
                 pushedHistoryCount = Math.max(pushedHistoryCount, 1);
@@ -3501,8 +4016,18 @@
         }
       };
 
+      const onDealImageError = ev => {
+        try {
+          const img = ev && ev.target;
+          if (!img || img.dataset.fallbackApplied === '1') return;
+          img.dataset.fallbackApplied = '1';
+          img.src = DEAL_FALLBACK_IMG;
+        } catch (_) {}
+      };
+
       onMounted(() => {
         global.addEventListener('popstate', onWindowPopState);
+        global.addEventListener('keydown', onWindowKeyDown);
         global.addEventListener('pagehide', clearAppFallbackTimer);
         global.addEventListener('pageshow', onWindowPageShow);
         if (global.document && typeof global.document.addEventListener === 'function') {
@@ -3520,11 +4045,7 @@
           fromModalHistory = Boolean(global.history && global.history.state && global.history.state.ghModal);
         } catch (_) {}
         currentToken();
-        joinedGroupIds.value = loadJoinedGroupsFromStorage();
-        clickedGroupIds.value = loadClickedGroupsFromStorage();
-        claimedGroupIds.value = loadClaimedGroupsFromStorage();
-        myGroups.value = loadMyGroupsFromStorage();
-        ecoShare.seedFromMyGroups(myGroups.value);
+        reloadScopedState(false);
         fetchGroups(true);
         if (deepGid) {
           openDeepLinkedGroup(deepGid, fromModalHistory);
@@ -3537,10 +4058,14 @@
         if (myGroups.value.length > 0) {
           refreshMyGroups(false, false);
         }
+        if (currentToken()) {
+          refreshMyCenter(false);
+        }
       });
 
       onUnmounted(() => {
         global.removeEventListener('popstate', onWindowPopState);
+        global.removeEventListener('keydown', onWindowKeyDown);
         global.removeEventListener('pagehide', clearAppFallbackTimer);
         global.removeEventListener('pageshow', onWindowPageShow);
         if (global.document && typeof global.document.removeEventListener === 'function') {
@@ -3591,18 +4116,31 @@
         authModal,
         authModalTitle,
         authModalDesc,
+        authModalSubmitText,
         openAuthModal,
         closeAuthModal,
         submitInlineAuth,
+        DEAL_FALLBACK_IMG,
         claimModal,
         nickModal,
         rewardConfirmModal,
+        actionDialog,
+        liveClaimBanner,
         resolveClaimModal,
         helpCardIntroModal,
+        openActionDialog,
+        closeActionDialog,
+        confirmActionDialog,
+        copyActionDialogValue,
+        dismissLiveClaimBanner,
+        openMineFromLiveBanner,
+        formatConfirmedHelperLabel,
         openClaimModal,
         closeClaimModal,
         requestClaimHelpCard,
         submitClaimHelpCard,
+        openSupportAppealModal,
+        resubmitRejectedClaimFromCenter,
         openNickModal,
         closeNickModal,
         submitNickModal,
@@ -3629,6 +4167,8 @@
         hasJoinedGroup,
         hasClickedGroup,
         hasClaimedGroup,
+        getClaimStatus,
+        myClaimForGroup,
         formatRemaining,
         statusBadgeText,
         isLocalUserGroup,
@@ -3637,8 +4177,10 @@
         fetchGroups,
         refreshMyGroups,
         removeMyGroup,
+        requestMyGroupTakedown,
         quickMyGroupTakedown,
         quickMyGroupRelist,
+        onDealImageError,
         onSearchKeydownEnter,
         onSearch,
         clearSearch,
