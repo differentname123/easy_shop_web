@@ -51,30 +51,35 @@ REPO_ROOT = MOBILE_WEB_DIR.parent
 INSPECTOR_SCRIPT = SCRIPTS_DIR / "group_help_pdd_inspector.py"
 PUBLISHER_SCRIPT = SCRIPTS_DIR / "group_help_wechat_publisher.py"
 SHANZHULI_SCRIPT = SCRIPTS_DIR / "group_help_shanzhuli_publisher.py"
+PEIQI_SCRIPT = SCRIPTS_DIR / "group_help_peiqi_publisher.py"
 POSTER_SCRIPT = SCRIPTS_DIR / "group_help_poster_generator.py"
 DEFAULT_DATA_DIR = MOBILE_WEB_DIR / "runtime" / "group_help_pdd"
 DEFAULT_DATA_DIR = MOBILE_WEB_DIR / "runtime" / "group_help_scheduler"
 
 SCHEDULER_CONFIG: Dict[str, Any] = {
     "verify_interval_sec": 8,          # 极速自动审核待审申请周期（默认 8 秒，有单才启动浏览器）
-    "inspector_interval_sec": 600,     # 拼多多核验更新周期（默认 10 分钟 = 600 秒）
-    "poster_interval_sec": 600,        # 本地海报补齐周期（默认 10 分钟 = 600 秒）
-    "publisher_interval_sec": 1200,    # 微信「拉我拉我拼团」自动发布周期（默认 20 分钟 = 1200 秒）
-    "shanzhuli_interval_sec": 1200,    # 微信「闪助力」自动发布周期（默认 20 分钟 = 1200 秒）
-    "poster_start_delay_sec": 30,      # 启动后海报补齐首次延后秒数（等巡检先拉一轮 records）
-    "publisher_start_delay_sec": 60,   # 启动后「拉我拉我拼团」首次延后秒数（先让巡检下架已满团）
-    "shanzhuli_start_delay_sec": 60,   # 启动后「闪助力」首次延后秒数（与拉我拼团同属 wechat_ui 互斥组，自动串行）
+    "inspector_interval_sec": 60,      # 拼多多核验更新周期（默认 1 分钟，无新团 0 请求拼多多）
+    "poster_interval_sec": 30,         # 本地海报补齐周期（默认 30 秒，无新团纯扫本地 0 消耗）
+    "publisher_interval_sec": 120,     # 微信「拉我拉我拼团」自动发布周期（默认 2 分钟，无新团不抢焦点）
+    "shanzhuli_interval_sec": 120,     # 微信「闪助力」自动发布周期（默认 2 分钟，无新团不抢焦点）
+    "peiqi_interval_sec": 60,          # 佩奇拼团（网页端 HTTP）自动发布周期（默认 1 分钟，免焦点独立并行）
+    "poster_start_delay_sec": 10,      # 启动后海报补齐首次延后秒数（等巡检先拉一轮 records）
+    "publisher_start_delay_sec": 15,   # 启动后「拉我拉我拼团」首次延后秒数（先让巡检下架已满团）
+    "shanzhuli_start_delay_sec": 15,   # 启动后「闪助力」首次延后秒数（与拉我拼团同属 wechat_ui 互斥组，自动串行）
+    "peiqi_start_delay_sec": 15,       # 启动后「佩奇拼团」首次延后秒数（免桌面焦点，独立并行）
     "verify_timeout_sec": 120,         # 极速自动审核单轮超时上限（秒）
     "inspector_timeout_sec": 240,      # 拼多多核验单轮超时上限（秒）
     "poster_timeout_sec": 180,         # 本地海报补齐单轮超时上限（秒）
     "publisher_timeout_sec": 300,      # 微信「拉我拉我拼团」单轮超时上限（秒）
     "shanzhuli_timeout_sec": 300,      # 微信「闪助力」单轮超时上限（秒）
+    "peiqi_timeout_sec": 180,          # 佩奇拼团单轮超时上限（秒）
     "max_consecutive_errors": 3,       # 单任务连续意外异常达 N 次仅暂停该任务
     "enable_verify": True,
     "enable_inspector": True,
     "enable_poster": True,
     "enable_publisher": True,
     "enable_shanzhuli": True,
+    "enable_peiqi": True,
     "data_dir": str(DEFAULT_DATA_DIR),
 }
 
@@ -243,30 +248,36 @@ def build_default_tasks(
     enable_poster: bool = True,
     enable_publisher: bool = True,
     enable_shanzhuli: bool = True,
+    enable_peiqi: bool = True,
     verify_interval_sec: int = 8,
-    inspector_interval_sec: int = 600,
-    poster_interval_sec: int = 600,
-    publisher_interval_sec: int = 1200,
-    shanzhuli_interval_sec: int = 1200,
-    poster_start_delay_sec: int = 30,
-    publisher_start_delay_sec: int = 60,
-    shanzhuli_start_delay_sec: int = 60,
+    inspector_interval_sec: int = 60,
+    poster_interval_sec: int = 30,
+    publisher_interval_sec: int = 120,
+    shanzhuli_interval_sec: int = 120,
+    peiqi_interval_sec: int = 60,
+    poster_start_delay_sec: int = 10,
+    publisher_start_delay_sec: int = 15,
+    shanzhuli_start_delay_sec: int = 15,
+    peiqi_start_delay_sec: int = 15,
     verify_timeout_sec: int = 120,
     inspector_timeout_sec: int = 240,
     poster_timeout_sec: int = 180,
     publisher_timeout_sec: int = 300,
     shanzhuli_timeout_sec: int = 300,
+    peiqi_timeout_sec: int = 180,
     max_consecutive_errors: int = 3,
     dry_run: bool = False,
     inspector_python: str = "",
     publisher_python: str = "",
     shanzhuli_python: str = "",
+    peiqi_python: str = "",
 ) -> List[TaskSpec]:
-    """构建互不耦合的四条独立子任务规格：极速审卡 + 巡检下架 + 拉我拼团 + 闪助力（两个小程序强制串行）。"""
+    """构建互不耦合的独立子任务规格：审卡 + 巡检 + 海报 + 拉我拼团 + 闪助力 + 佩奇拼团。"""
     tasks: List[TaskSpec] = []
     insp_py = str(inspector_python or sys.executable).strip()
     pub_py = str(publisher_python or sys.executable).strip()
     szl_py = str(shanzhuli_python or publisher_python or sys.executable).strip()
+    pq_py = str(peiqi_python or publisher_python or sys.executable).strip()
     pdd_fatal_codes = {
         2: "拼多多账号未登录或已掉线，请先运行 `group_help_pdd_inspector.py --login` 重新扫码",
         3: "触发拼多多安全验证或风控拦截，已立即暂停拼多多侧任务以保护账号",
@@ -370,6 +381,27 @@ def build_default_tasks(
                 soft_skip_exit_codes={
                     3: "「闪助力」小程序窗口暂不可用（可能未打开或已锁屏），跳过本轮，下周期自动重试",
                     4: "已有另一个闪助力发布进程正在运行，跳过本轮避免抢占窗口",
+                },
+            )
+        )
+
+    if enable_peiqi:
+        pq_cmd = [pq_py, str(PEIQI_SCRIPT)]
+        if dry_run:
+            pq_cmd.append("--dry-run")
+        tasks.append(
+            TaskSpec(
+                name="peiqi_publisher",
+                label="佩奇拼团自动发布",
+                command=pq_cmd,
+                interval_sec=max(10, int(peiqi_interval_sec)),
+                start_delay_sec=max(0, int(peiqi_start_delay_sec)),
+                timeout_sec=max(15, int(peiqi_timeout_sec)),
+                max_consecutive_errors=max(1, int(max_consecutive_errors)),
+                mutex_group="",
+                fatal_exit_codes={},
+                soft_skip_exit_codes={
+                    3: "佩奇拼团触发今日上限或限频，跳过本轮，下周期自动重试",
                 },
             )
         )
@@ -922,7 +954,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--poster-min",
         type=float,
         default=None,
-        help=f"本地海报补齐周期（分钟，默认 {int(SCHEDULER_CONFIG['poster_interval_sec']) // 60} 分钟）",
+        help=f"本地海报补齐周期（分钟，默认 {SCHEDULER_CONFIG['poster_interval_sec']} 秒）",
     )
     parser.add_argument(
         "--poster-every",
@@ -930,16 +962,42 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="本地海报补齐周期（秒，优先于 --poster-min）",
     )
+    parser.add_argument(
+        "--peiqi-min",
+        type=float,
+        default=None,
+        help=f"佩奇拼团自动发布周期（分钟，默认 {int(SCHEDULER_CONFIG['peiqi_interval_sec']) // 60} 分钟）",
+    )
+    parser.add_argument(
+        "--peiqi-every",
+        type=int,
+        default=None,
+        help="佩奇拼团自动发布周期（秒，优先于 --peiqi-min）",
+    )
+    parser.add_argument(
+        "--peiqi-delay",
+        type=int,
+        default=None,
+        help=f"守护启动后佩奇拼团首次延后秒数（默认 {SCHEDULER_CONFIG['peiqi_start_delay_sec']}s；--once 默认 0s）",
+    )
+    parser.add_argument(
+        "--peiqi-timeout",
+        type=int,
+        default=int(SCHEDULER_CONFIG["peiqi_timeout_sec"]),
+        help=f"佩奇拼团单轮超时秒数（默认 {SCHEDULER_CONFIG['peiqi_timeout_sec']}）",
+    )
     parser.add_argument("--no-inspect", action="store_true", help="暂不调度拼多多核验更新")
     parser.add_argument("--no-poster", action="store_true", help="暂不调度本地海报补齐")
     parser.add_argument("--no-publish", action="store_true", help="暂不调度微信「拉我拉我拼团」自动发布")
     parser.add_argument("--no-shanzhuli", action="store_true", help="暂不调度微信「闪助力」自动发布")
+    parser.add_argument("--no-peiqi", action="store_true", help="暂不调度佩奇拼团自动发布")
     parser.add_argument("--once", action="store_true", help="所有已启用任务各执行一轮后立即退出")
     parser.add_argument("--dry-run", action="store_true", help="演练模式（向子任务传 --dry-run，不写云端也不操作微信）")
     parser.add_argument("--status", action="store_true", help="仅查看当前调度状态与最近各任务结果")
     parser.add_argument("--inspector-python", type=str, default="", help="可选指定运行拼多多巡检的 Python 路径")
     parser.add_argument("--publisher-python", type=str, default="", help="可选指定运行微信发布的 Python 路径")
     parser.add_argument("--shanzhuli-python", type=str, default="", help="可选指定运行闪助力发布的 Python 路径（默认复用 --publisher-python）")
+    parser.add_argument("--peiqi-python", type=str, default="", help="可选指定运行佩奇发布的 Python 路径（默认复用 --publisher-python）")
     parser.add_argument(
         "--data-dir",
         type=str,
@@ -978,6 +1036,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.shanzhuli_min,
         int(SCHEDULER_CONFIG["shanzhuli_interval_sec"]),
     )
+    peiqi_sec = _resolve_interval_seconds(
+        args.peiqi_every,
+        args.peiqi_min,
+        int(SCHEDULER_CONFIG["peiqi_interval_sec"]),
+    )
     if args.publish_delay is not None:
         pub_delay = max(0, int(args.publish_delay))
     elif args.once:
@@ -992,6 +1055,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         szl_delay = 0
     else:
         szl_delay = int(SCHEDULER_CONFIG["shanzhuli_start_delay_sec"])
+    if args.peiqi_delay is not None:
+        pq_delay = max(0, int(args.peiqi_delay))
+    elif args.once:
+        pq_delay = 0
+    else:
+        pq_delay = int(SCHEDULER_CONFIG["peiqi_start_delay_sec"])
 
     tasks = build_default_tasks(
         enable_verify=bool(SCHEDULER_CONFIG["enable_verify"] and not args.no_verify),
@@ -999,24 +1068,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         enable_poster=bool(SCHEDULER_CONFIG["enable_poster"] and not args.no_poster),
         enable_publisher=bool(SCHEDULER_CONFIG["enable_publisher"] and not args.no_publish),
         enable_shanzhuli=bool(SCHEDULER_CONFIG["enable_shanzhuli"] and not args.no_shanzhuli),
+        enable_peiqi=bool(SCHEDULER_CONFIG["enable_peiqi"] and not args.no_peiqi),
         verify_interval_sec=verify_sec,
         inspector_interval_sec=insp_sec,
         poster_interval_sec=poster_sec,
         publisher_interval_sec=pub_sec,
         shanzhuli_interval_sec=szl_sec,
+        peiqi_interval_sec=peiqi_sec,
         poster_start_delay_sec=poster_delay,
         publisher_start_delay_sec=pub_delay,
         shanzhuli_start_delay_sec=szl_delay,
+        peiqi_start_delay_sec=pq_delay,
         verify_timeout_sec=args.verify_timeout,
         inspector_timeout_sec=args.inspect_timeout,
         poster_timeout_sec=int(SCHEDULER_CONFIG["poster_timeout_sec"]),
         publisher_timeout_sec=args.publish_timeout,
         shanzhuli_timeout_sec=args.shanzhuli_timeout,
+        peiqi_timeout_sec=args.peiqi_timeout,
         max_consecutive_errors=int(SCHEDULER_CONFIG["max_consecutive_errors"]),
         dry_run=bool(args.dry_run),
         inspector_python=args.inspector_python,
         publisher_python=args.publisher_python,
         shanzhuli_python=args.shanzhuli_python,
+        peiqi_python=args.peiqi_python,
     )
 
     log = setup_logger(data_dir / "scheduler.log")

@@ -39,6 +39,7 @@ except ImportError:
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "runtime" / "group_help_pdd"
 DEFAULT_API_BASE = "https://www.shop.easyeverything.cn"
 _GROUP_ID_RE = re.compile(r"^\d{15,24}$")
+_SHORT_PDD_URL_RE = re.compile(r"https://(?:file-link|p)\.pinduoduo\.com/[A-Za-z0-9_-]{6,32}(?=$|[\s'\"<>）】])", flags=re.IGNORECASE)
 _POSTER_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 _BAD_NAMES = {"正在识别商品名称...", "商品信息识别未成功", "未知商品", "商品名称", "商品完整名称", "无", "null", "none"}
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36"
@@ -90,18 +91,30 @@ def atomic_write_bytes(path: Path | str, data: bytes) -> None:
                 pass
 
 
-def make_qr_data_uri(payload: str) -> str:
+def make_qr_image_spec(payload: str, *, target_px: int = 520) -> Tuple[str, int]:
+    """生成 1:1 整数像素倍率的纯黑白二维码，返回 `(data_uri, css_px)`（适配 2x 渲染）。"""
     text = str(payload or "").strip()
     if not text:
         raise ValueError("二维码内容不能为空")
     import qrcode  # type: ignore[import-not-found]
 
-    qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=4)
+    probe = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=1, border=4)
+    probe.add_data(text)
+    probe.make(fit=True)
+    n_mod = max(1, len(probe.get_matrix()))
+    box_size = max(8, 2 * int(round((float(target_px) / float(n_mod)) / 2.0)))
+
+    qr = qrcode.QRCode(version=probe.version, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=box_size, border=4)
     qr.add_data(text)
-    qr.make(fit=True)
+    qr.make(fit=False)
     buf = io.BytesIO()
     qr.make_image(fill_color="#000000", back_color="#FFFFFF").convert("RGB").save(buf, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    data_uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    return data_uri, (n_mod * box_size) // 2
+
+
+def make_qr_data_uri(payload: str) -> str:
+    return make_qr_image_spec(payload)[0]
 
 
 def _fetch_image(sess: requests.Session, url: str, *, min_bytes: int = 100) -> Tuple[bytes, str, str]:
@@ -136,6 +149,29 @@ def _int_or_none(val: Any) -> Optional[int]:
         return None
 
 
+def _extract_canonical_qr_url(rec: Dict[str, Any], pdd_gid: str) -> str:
+    """在已有 15-24 位数字团号实证的前提下，优先选用官方短链并剥离冗余追踪参数以降低二维码密度。"""
+    for raw in (rec.get("short_url"), rec.get("share_text")):
+        m = _SHORT_PDD_URL_RE.search(str(raw or "").strip())
+        if m:
+            url = m.group(0)
+            scheme, rest = url.split("://", 1)
+            host, _, path = rest.partition("/")
+            return f"{scheme.lower()}://{host.lower()}/{path}"
+
+    h5 = str(rec.get("h5_join_url") or "").strip()
+    if h5:
+        try:
+            sp = urllib.parse.urlsplit(h5)
+            host = (sp.hostname or "").lower()
+            if host in ("mobile.yangkeduo.com", "yangkeduo.com") or host.endswith((".yangkeduo.com", ".pinduoduo.com")):
+                if (sp.path or "").lower().endswith("/group7.html"):
+                    return f"https://mobile.yangkeduo.com/group7.html?group_order_id={pdd_gid}"
+        except ValueError:
+            pass
+    return f"https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id={pdd_gid}"
+
+
 def extract_spec(rec: Optional[Dict[str, Any]], *, now_ts: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """Fail-Closed 提取海报字段；非活跃、过期或缺少团单号/商品名/价格/主图返回 None。"""
     if not isinstance(rec, dict) or rec.get("ok") is not True or rec.get("status") != "active":
@@ -160,13 +196,9 @@ def extract_spec(rec: Optional[Dict[str, Any]], *, now_ts: Optional[float] = Non
         (str(c).strip() for c in (rec.get("pdd_group_order_id"), group_info.get("groupOrderId"), db_gid) if _GROUP_ID_RE.fullmatch(str(c or "").strip())),
         "",
     )
-    h5 = str(rec.get("h5_join_url") or "").strip()
-    if h5.startswith("https://mobile.yangkeduo.com/") and "group_order_id=" in h5:
-        qr_url = h5
-    elif pdd_gid:
-        qr_url = f"https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id={pdd_gid}"
-    else:
+    if not pdd_gid:
         return None
+    qr_url = _extract_canonical_qr_url(rec, pdd_gid)
 
     goods_name = re.sub(r"\s+", " ", str(rec.get("goods_name") or goods_info.get("goodsName") or "")).strip()
     if len(goods_name) < 2 or goods_name.lower() in _BAD_NAMES:
@@ -200,7 +232,14 @@ def _fmt_price(val: float) -> str:
     return str(int(val)) if float(val).is_integer() else f"{float(val):.2f}".rstrip("0").rstrip(".")
 
 
-def build_poster_html(spec: Dict[str, Any], qr_data_uri: str, thumb_data_uri: str, *, now_ts: Optional[float] = None) -> str:
+def build_poster_html(
+    spec: Dict[str, Any],
+    qr_data_uri: str,
+    thumb_data_uri: str,
+    *,
+    qr_css_px: int = 260,
+    now_ts: Optional[float] = None,
+) -> str:
     now = int(now_ts if now_ts is not None else time.time())
     exp = int(spec.get("expire_time") or 0)
     if exp <= 0:
@@ -218,48 +257,56 @@ def build_poster_html(spec: Dict[str, Any], qr_data_uri: str, thumb_data_uri: st
     tags_html = "".join(f'<span class="tag">{html.escape(t)}</span>' for t in spec.get("tags") or [])
     sales_html = f'<div class="sales">{html.escape(spec["sales_tip"])}</div>' if spec.get("sales_tip") else ""
     orig_html = f'<span class="orig">¥{html.escape(_fmt_price(spec["origin_price"]))}</span>' if spec.get("origin_price") else ""
+    qr_size = max(200, int(qr_css_px or 260))
 
     return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"/><style>
 *{{box-sizing:border-box;margin:0;padding:0}}html,body{{width:613px;background:transparent;font-family:"Microsoft YaHei","PingFang SC",sans-serif}}
-#poster{{width:613px;padding:24px 24px 26px;background:linear-gradient(180deg,#FF3B30 0%,#FF6B4A 16%,#FFF1EC 38%,#FFF4EF 100%)}}
-.hdr{{display:flex;align-items:center;justify-content:center;gap:12px;margin-bottom:18px}}
-.hdr-m{{font-size:40px;font-weight:900;color:#FFF7CC;letter-spacing:2px;text-shadow:0 3px 0 #C81D16,0 6px 14px rgba(145,16,10,.35);line-height:1.05}}
-.hdr-p{{background:linear-gradient(180deg,#FFE885,#FFC94A);color:#9A2208;font-size:20px;font-weight:800;padding:6px 16px;border-radius:999px;box-shadow:0 3px 8px rgba(145,16,10,.25)}}
-.card{{background:#FFF;border-radius:22px;padding:18px 20px 24px;box-shadow:0 10px 28px rgba(212,56,13,.12)}}
-.trust{{display:flex;justify-content:center;margin-bottom:14px}}.trust span{{background:#FFF6E0;color:#9B5A08;font-size:16px;font-weight:700;padding:5px 16px;border-radius:999px;border:1px solid #F6E2B3}}
-.photo{{position:relative;width:100%;height:490px;border-radius:14px;overflow:hidden;background:#F8F8F8}}.photo img{{width:100%;height:100%;object-fit:cover;display:block}}
-.sales{{position:absolute;left:14px;bottom:14px;background:rgba(24,24,24,.68);color:#FFF;font-size:16px;font-weight:600;padding:5px 14px;border-radius:999px}}
-.bar{{margin:14px -20px 0;padding:12px 20px;background:linear-gradient(90deg,#F61A58,#EC1A49);display:flex;align-items:center;justify-content:space-between;gap:14px;color:#FFF}}
-.pl{{display:flex;flex-direction:column;gap:6px;flex:1;min-width:0}}.pt{{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px}}
+#poster{{width:613px;padding:22px 24px 24px;background:linear-gradient(180deg,#FF3B30 0%,#FF6B4A 16%,#FFF1EC 38%,#FFF4EF 100%)}}
+.hdr{{display:flex;align-items:center;justify-content:center;gap:12px;margin-bottom:16px}}
+.hdr-m{{font-size:38px;font-weight:900;color:#FFF7CC;letter-spacing:2px;text-shadow:0 3px 0 #C81D16,0 6px 14px rgba(145,16,10,.35);line-height:1.05}}
+.hdr-p{{background:linear-gradient(180deg,#FFE885,#FFC94A);color:#9A2208;font-size:19px;font-weight:800;padding:6px 16px;border-radius:999px;box-shadow:0 3px 8px rgba(145,16,10,.25)}}
+.card{{background:#FFF;border-radius:22px;padding:16px 20px 20px;box-shadow:0 10px 28px rgba(212,56,13,.12)}}
+.trust{{display:flex;justify-content:center;margin-bottom:12px}}.trust span{{background:#FFF6E0;color:#9B5A08;font-size:15px;font-weight:700;padding:4px 16px;border-radius:999px;border:1px solid #F6E2B3}}
+.photo{{position:relative;width:100%;height:420px;border-radius:14px;overflow:hidden;background:#F8F8F8}}.photo img{{width:100%;height:100%;object-fit:cover;display:block}}
+.sales{{position:absolute;left:14px;bottom:14px;background:rgba(24,24,24,.68);color:#FFF;font-size:15px;font-weight:600;padding:5px 14px;border-radius:999px}}
+.bar{{margin:14px -20px 0;padding:12px 22px;background:linear-gradient(90deg,#F61A58,#EC1A49);display:flex;align-items:center;justify-content:space-between;gap:14px;color:#FFF}}
+.pt{{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px}}
 .plbl{{font-size:22px;font-weight:800}}.py{{font-size:26px;font-weight:800;margin-left:2px}}.pn{{font-size:48px;font-weight:900;line-height:1}}
-.ps{{display:flex;align-items:center;gap:10px}}.orig{{font-size:17px;color:rgba(255,255,255,.85);text-decoration:line-through}}
-.tsize{{background:rgba(255,255,255,.22);border:1px solid rgba(255,255,255,.45);font-size:14px;font-weight:700;padding:2px 10px;border-radius:999px}}
-.qr-r{{display:flex;align-items:center;gap:10px;flex-shrink:0}}.qr-vt{{writing-mode:vertical-rl;text-orientation:upright;font-size:16px;font-weight:800;letter-spacing:3px;line-height:1.1}}
-.qr-box{{background:#FFF;padding:10px;border-radius:10px;width:172px;height:172px;display:flex;align-items:center;justify-content:center;box-shadow:0 4px 12px rgba(0,0,0,.16)}}
-.qr-box img{{width:152px;height:152px;display:block;image-rendering:pixelated}}
-.title{{margin-top:18px;font-size:24px;font-weight:800;color:#1A1A1A;line-height:1.45;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}}
+.ps{{display:flex;align-items:center;gap:10px;flex-shrink:0}}.orig{{font-size:18px;color:rgba(255,255,255,.88);text-decoration:line-through}}
+.tsize{{background:rgba(255,255,255,.22);border:1px solid rgba(255,255,255,.48);font-size:15px;font-weight:800;padding:4px 12px;border-radius:999px}}
+.title{{margin-top:16px;font-size:23px;font-weight:800;color:#1A1A1A;line-height:1.42;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}}
 .tbadge{{display:inline-block;background:#E02E24;color:#FFF;font-size:15px;font-weight:800;padding:2px 8px;border-radius:5px;vertical-align:2px;margin-right:6px}}
-.tags{{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}}.tag{{background:#F1FAF4;color:#18864B;border:1px solid #CBEAD7;font-size:15px;font-weight:700;padding:3px 10px;border-radius:6px}}
-.avs{{display:flex;align-items:center;justify-content:center;gap:18px;margin-top:22px}}
-.av,.av-e{{position:relative;width:66px;height:66px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:800}}
-.av{{border:2.5px solid #FFAA2B;background:#FFF7E6;font-size:24px;color:#D46B08}}
+.tags{{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}}.tag{{background:#F1FAF4;color:#18864B;border:1px solid #CBEAD7;font-size:14.5px;font-weight:700;padding:3px 10px;border-radius:6px}}
+.avs{{display:flex;align-items:center;justify-content:center;gap:18px;margin-top:18px}}
+.av,.av-e{{position:relative;width:62px;height:62px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:800}}
+.av{{border:2.5px solid #FFAA2B;background:#FFF7E6;font-size:23px;color:#D46B08}}
 .own{{position:absolute;left:50%;bottom:-8px;transform:translateX(-50%);background:#FF8800;color:#FFF;font-size:12px;font-weight:800;padding:1px 8px;border-radius:999px;border:2px solid #FFF;white-space:nowrap}}
-.av-e{{border:2.5px dashed #C7CCD4;background:#FAFBFD;color:#9AA2AE;font-size:28px}}
-.st{{margin-top:20px;text-align:center;font-size:24px;font-weight:800;color:#222}}.st em{{font-style:normal;color:#E02E24}}.st span{{color:#555962;font-weight:700;margin-left:8px;font-size:22px}}
-.btm{{margin-top:16px;background:#FFF;border-radius:16px;padding:16px 20px;box-shadow:0 6px 18px rgba(212,56,13,.08);display:flex;align-items:center;gap:12px}}
-.pdd{{background:#E02E24;color:#FFF;font-size:17px;font-weight:900;padding:6px 12px;border-radius:10px;white-space:nowrap}}
-.bm{{font-size:20px;font-weight:800;color:#1F2329}}.bs{{font-size:14.5px;color:#6E747E;margin-top:3px;font-weight:600}}
+.av-e{{border:2.5px dashed #C7CCD4;background:#FAFBFD;color:#9AA2AE;font-size:26px}}
+.st{{margin-top:18px;text-align:center;font-size:23px;font-weight:800;color:#222}}.st em{{font-style:normal;color:#E02E24}}.st span{{color:#555962;font-weight:700;margin-left:8px;font-size:20px}}
+.btm{{margin-top:16px;background:#FFF;border-radius:18px;padding:18px 20px;box-shadow:0 8px 22px rgba(212,56,13,.10);display:flex;align-items:center;justify-content:space-between;gap:16px}}
+.btm-l{{flex:1;min-width:0;display:flex;flex-direction:column;gap:8px}}
+.pdd-row{{display:flex;align-items:center;gap:10px}}
+.pdd{{background:#E02E24;color:#FFF;font-size:16px;font-weight:900;padding:5px 12px;border-radius:8px;white-space:nowrap}}
+.pdd-tip{{font-size:15px;font-weight:800;color:#E02E24}}
+.bm{{font-size:22px;font-weight:900;color:#111;line-height:1.3}}
+.bs{{font-size:15px;color:#4E545F;line-height:1.5;font-weight:600}}
+.bsub{{font-size:13.5px;color:#7D8491;font-weight:600}}
+.qr-wrap{{background:#FFF;padding:4px;flex-shrink:0;display:flex;align-items:center;justify-content:center}}
+.qr-wrap img{{width:{qr_size}px;height:{qr_size}px;display:block;image-rendering:pixelated}}
 </style></head><body><div id="poster">
 <div class="hdr"><span class="hdr-m">多人团</span><span class="hdr-p">一起拼 更便宜</span></div>
 <div class="card"><div class="trust"><span>✓ 不成团自动退款</span></div>
 <div class="photo"><img src="{thumb_data_uri}" alt="商品主图"/>{sales_html}</div>
-<div class="bar"><div class="pl"><div class="pt"><span class="plbl">⚡ 多人团价</span><span class="py">¥</span><span class="pn">{html.escape(_fmt_price(spec["group_price"]))}</span></div>
+<div class="bar"><div class="pt"><span class="plbl">⚡ 多人团价</span><span class="py">¥</span><span class="pn">{html.escape(_fmt_price(spec["group_price"]))}</span></div>
 <div class="ps">{orig_html}<span class="tsize">{int(spec["total_people"])}人成团</span></div></div>
-<div class="qr-r"><div class="qr-vt">扫码参团</div><div class="qr-box"><img src="{qr_data_uri}" alt="参团二维码"/></div></div></div>
 <div class="title"><span class="tbadge">多人团</span>{html.escape(spec["goods_name"])}</div>
 <div class="tags">{tags_html}</div><div class="avs">{avatars}</div>
 <div class="st">还差 <em>{int(spec["remain_people"])}人</em>，成团发货 <span>{html.escape(time_txt)}</span></div></div>
-<div class="btm"><div class="pdd">拼多多</div><div><div class="bm">App 首页「扫一扫」直接参团</div><div class="bs">保存图片 · 打开拼多多扫一扫 · 立即低价参团</div></div></div>
+<div class="btm"><div class="btm-l"><div class="pdd-row"><span class="pdd">拼多多</span><span class="pdd-tip">官方参团码</span></div>
+<div class="bm">App「扫一扫」直接参团</div>
+<div class="bs">1. 保存或长按识别右侧二维码<br/>2. 打开拼多多直接低价进团</div>
+<div class="bsub">微信 / 手机浏览器扫码同样直达</div></div>
+<div class="qr-wrap"><img src="{qr_data_uri}" alt="参团二维码"/></div></div>
 </div></body></html>"""
 
 
@@ -377,8 +424,8 @@ def generate_posters(
                 continue
 
             thumb_uri = f"data:{thumb_mime};base64,{base64.b64encode(thumb_raw).decode('ascii')}"
-            qr_uri = make_qr_data_uri(spec["qr_url"])
-            jobs.append((out_dir / f"{safe_stem(gid)}.png", build_poster_html(spec, qr_uri, thumb_uri, now_ts=now_ts)))
+            qr_uri, qr_css_px = make_qr_image_spec(spec["qr_url"])
+            jobs.append((out_dir / f"{safe_stem(gid)}.png", build_poster_html(spec, qr_uri, thumb_uri, qr_css_px=qr_css_px, now_ts=now_ts)))
 
         if jobs:
             renderer = render_fn or (lambda j: render_posters(j, channel=channel))

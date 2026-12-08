@@ -3,7 +3,7 @@
 拼多多多人团互助外部桥接与采集同步服务 (`services.group_help_sync`)。
 ================================================================================
 - `GroupHelpExporter` / `MiaozhuliPublisher`: 本平台 `source="user_upload"` 海报外发队列打包、done.flag 归档与秒助力口令同步；
-- `GroupHelpImporter`: 闪助力 (`acdog.cn`) 与秒助力 (`5138zhuan.com`) 定时采集入库与两站皆无自动下架同步；
+- `GroupHelpImporter`: 闪助力 (`acdog.cn`)、秒助力 (`5138zhuan.com`) 与佩奇拼团 (`zz.peiqixianbao.cn`) 定时采集入库与按故障域隔离的缺失自动下架同步；
 - 统一复用 `infrastructure.runtime_io.atomic_write_json` 与 `infrastructure.logging_utils.configure_named_logger`
   （严格遵守 `WEB_LOG_DIR="-"` 禁磁盘日志策略）。
 ================================================================================
@@ -13,6 +13,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,7 @@ import shutil
 import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+import urllib.parse
 
 import requests
 
@@ -28,15 +30,24 @@ from infrastructure.runtime_io import atomic_write_json
 from models.group_help import (
     DEFAULT_GROUP_TTL_SECONDS,
     DEFAULT_SYNC_INTERVAL_SECONDS,
+    ENTRY_TYPE_LINK,
     EXPORT_TARGET_MIAOZHULI,
     GROUP_STATUS_ACTIVE,
     GROUP_STATUS_EXPIRED,
     GROUP_STATUS_FULL,
     PARSE_STATUS_PARSED,
     SOURCE_USER_UPLOAD,
+    GroupHelpInputError,
+    build_group_jump_urls,
+    contains_forbidden_group_spam,
+    extract_keywords_from_title,
     extract_pdd_share_token,
     extract_smart_fields_from_pdd_share_text,
     format_group_doc,
+    is_allowed_pdd_url,
+    is_numeric_group_order_id,
+    is_pdd_product_link_url,
+    parse_group_redirect_url,
     parse_pdd_group_share_fields,
 )
 from repositories.group_help_repo import GroupHelpRepository
@@ -47,13 +58,21 @@ DEFAULT_POSTER_DIR = MOBILE_WEB_DIR / "runtime" / "group_posters"
 
 ACDOG_API_URL = "https://acdog.cn/api/pin/deals"
 MIAOZHULI_API_URL = "http://bz.5138zhuan.com/zd/api/list.php"
+PEIQI_API_URL = "https://zz.peiqixianbao.cn/api/mobile/teams"
 
 _DEFAULT_SYNC_INTERVAL_SECONDS = DEFAULT_SYNC_INTERVAL_SECONDS
 _DEFAULT_EXTERNAL_TTL_SECONDS = DEFAULT_GROUP_TTL_SECONDS
+_PEIQI_DEFAULT_MAX_AGE_HOURS = 12.0
+_PEIQI_LINK_CACHE_MAX = 1000
+_PEIQI_MAX_REDIRECT_HOPS = 3
 _TERMINAL_STATES = ("done", "failed", "withdrawn")
 _STATE_RETENTION_SECONDS = 7 * 86400
 _CST_TZ = timezone(timedelta(hours=8))
 _CORE_CODE_RE = re.compile(r"^[A-Za-z0-9]{6,28}$")
+_PEIQI_OCR_GARBAGE_RE = re.compile(
+    r"任买\d+件|参与拼单|专营店|旗舰店|官方店|带你找回|^\(面饼|微信|扫码|拼多多|^\W+$",
+    flags=re.IGNORECASE,
+)
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -559,26 +578,116 @@ class GroupHelpImporter:
         *,
         http_get: Optional[Callable[..., Any]] = None,
         external_ttl_seconds: int = _DEFAULT_EXTERNAL_TTL_SECONDS,
+        peiqi_max_age_hours: float = _PEIQI_DEFAULT_MAX_AGE_HOURS,
         pages: int = 0,
         dry_run: bool = False,
         logger: Optional[logging.Logger] = None,
     ):
         self.repo = repo if repo is not None else GroupHelpRepository()
         self._http_get = http_get
+        self._session: Optional[requests.Session] = None
         self.external_ttl_seconds = max(1800, min(int(external_ttl_seconds), DEFAULT_GROUP_TTL_SECONDS))
+        self.peiqi_max_age_hours = max(0.0, float(peiqi_max_age_hours))
         self.pages = max(0, int(pages))
         self.dry_run = bool(dry_run)
         self.log = logger or _setup_bridge_logger("group_help_importer", DEFAULT_BRIDGE_DIR, "importer.log")
+        self._peiqi_link_cache: Dict[str, Optional[Dict[str, str]]] = {}
+
+    def _get_session(self) -> requests.Session:
+        if self._session is None:
+            self._session = requests.Session()
+            self._session.trust_env = False
+        return self._session
+
+    def close(self) -> None:
+        if self._session is not None:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+            self._session = None
 
     def _fetch_json(self, url: str, params: Dict[str, Any]) -> Any:
         headers = {"User-Agent": _USER_AGENT, "Accept": "application/json"}
         if self._http_get is not None:
             resp = self._http_get(url, params=params, headers=headers, timeout=12)
         else:
-            resp = requests.get(url, params=params, headers=headers, timeout=12)
+            resp = self._get_session().get(url, params=params, headers=headers, timeout=12)
         if getattr(resp, "status_code", 200) != 200:
             raise RuntimeError(f"HTTP {getattr(resp, 'status_code', '?')} from {url}")
         return resp.json()
+
+    @staticmethod
+    def _parse_iso_timestamp(val: Any) -> Optional[float]:
+        text = str(val or "").strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+
+    def _resolve_peiqi_link(self, raw_url: str) -> Optional[Dict[str, str]]:
+        """免登录追踪拼多多白名单链接最多 3 跳 307 提取数字型 `group_order_id`（拒绝 goods.html 普通商品页）。"""
+        clean_url = str(raw_url or "").strip()
+        if not clean_url or not is_allowed_pdd_url(clean_url) or is_pdd_product_link_url(clean_url):
+            return None
+        if clean_url in self._peiqi_link_cache:
+            return self._peiqi_link_cache[clean_url]
+
+        resolved: Optional[Dict[str, str]] = None
+        is_transient_err = False
+        try:
+            direct = parse_group_redirect_url(clean_url)
+            if is_numeric_group_order_id(direct.get("group_order_id")):
+                resolved = {**direct, "short_url": ""}
+        except GroupHelpInputError:
+            pass
+
+        if resolved is None:
+            getter = self._http_get or self._get_session().get
+            current_url = clean_url
+            visited: Set[str] = {clean_url}
+            for _ in range(_PEIQI_MAX_REDIRECT_HOPS):
+                try:
+                    resp = getter(
+                        current_url,
+                        headers={"User-Agent": _USER_AGENT},
+                        allow_redirects=False,
+                        timeout=8,
+                    )
+                except Exception:
+                    is_transient_err = True
+                    break
+                headers = getattr(resp, "headers", None) or {}
+                loc = headers.get("Location") or headers.get("location") or ""
+                code = int(getattr(resp, "status_code", 0) or 0)
+                if code not in (301, 302, 303, 307, 308) or not loc:
+                    break
+                next_url = urllib.parse.urljoin(current_url, str(loc).strip())
+                if not is_allowed_pdd_url(next_url) or is_pdd_product_link_url(next_url):
+                    break
+                try:
+                    parsed = parse_group_redirect_url(next_url)
+                    if is_numeric_group_order_id(parsed.get("group_order_id")):
+                        is_short = "file-link.pinduoduo.com" in clean_url or "p.pinduoduo.com" in clean_url
+                        resolved = {**parsed, "short_url": clean_url if is_short else ""}
+                        break
+                except GroupHelpInputError:
+                    pass
+                if next_url in visited:
+                    break
+                visited.add(next_url)
+                current_url = next_url
+
+        if not is_transient_err:
+            if len(self._peiqi_link_cache) >= _PEIQI_LINK_CACHE_MAX:
+                self._peiqi_link_cache.clear()
+            self._peiqi_link_cache[clean_url] = resolved
+        return resolved
 
     def _upsert_external_candidate(
         self,
@@ -835,6 +944,143 @@ class GroupHelpImporter:
 
         return stats, active_keys
 
+    def _sync_peiqi(self, now: float) -> Tuple[Dict[str, int], Set[str]]:
+        """采集佩奇拼团 (`zz.peiqixianbao.cn`) 高置信在拼多人团（纯 HTTP 307 实证，零重依赖）。"""
+        stats = {
+            "fetched": 0, "upserted": 0, "unchanged": 0, "synced_inactive": 0,
+            "skipped_invalid": 0, "skipped_expired": 0, "skipped_unresolved": 0,
+            "skipped_user_takedown": 0, "dry_run_ok": 0,
+        }
+        payload = self._fetch_json(PEIQI_API_URL, {"kind": "pdd", "sort": "latest"})
+        data = payload.get("data") if isinstance(payload, dict) else None
+        raw_teams = data.get("teams") if isinstance(data, dict) else None
+        if not isinstance(raw_teams, list):
+            return stats, set()
+
+        teams = [t for t in raw_teams if isinstance(t, dict)]
+        stats["fetched"] = len(teams)
+        active_keys: Set[str] = set()
+        candidates: Dict[str, Dict[str, Any]] = {}
+
+        for team in teams:
+            if str(team.get("status") or "").strip().lower() != "open" or bool(team.get("isFull")):
+                stats["skipped_expired"] += 1
+                continue
+            try:
+                group_size = int(team.get("groupSize") or 0)
+                remaining = int(team.get("remaining") or 0)
+                report_count = int(team.get("reportCount") or 0)
+            except (TypeError, ValueError):
+                stats["skipped_invalid"] += 1
+                continue
+            if group_size < 3 or remaining < 1 or report_count > 0:
+                stats["skipped_invalid"] += 1
+                continue
+
+            created_at = self._parse_iso_timestamp(team.get("createdAt"))
+            if created_at is None:
+                stats["skipped_invalid"] += 1
+                continue
+            age_sec = max(0.0, now - created_at)
+            if self.peiqi_max_age_hours > 0 and age_sec > self.peiqi_max_age_hours * 3600.0:
+                stats["skipped_expired"] += 1
+                continue
+
+            try:
+                price = float(team.get("price") or 0)
+            except (TypeError, ValueError):
+                price = 0.0
+            if not math.isfinite(price) or price <= 0 or price > 5000:
+                stats["skipped_invalid"] += 1
+                continue
+            if not str(team.get("goodsImage") or "").strip():
+                stats["skipped_invalid"] += 1
+                continue
+
+            name = re.sub(r"\s+", " ", str(team.get("productName") or "")).strip()
+            if len(name) < 6 or _PEIQI_OCR_GARBAGE_RE.search(name) or contains_forbidden_group_spam(name):
+                stats["skipped_invalid"] += 1
+                continue
+
+            join_link = str(team.get("joinLink") or "").strip()
+            if not join_link:
+                stats["skipped_unresolved"] += 1
+                continue
+
+            parsed = self._resolve_peiqi_link(join_link)
+            if not parsed:
+                stats["skipped_unresolved"] += 1
+                continue
+
+            gid = parsed["group_order_id"]
+            expires_at = min(now + self.external_ttl_seconds, created_at + DEFAULT_GROUP_TTL_SECONDS)
+            if expires_at <= now:
+                stats["skipped_expired"] += 1
+                continue
+
+            prev = candidates.get(gid)
+            if prev is None or (created_at, -remaining) > (prev["created_at"], -prev["remain_people"]):
+                jumps = build_group_jump_urls(
+                    gid,
+                    refer_share_channel=parsed.get("refer_share_channel", ""),
+                    refer_share_uin=parsed.get("refer_share_uin", ""),
+                    refer_share_id=parsed.get("refer_share_id", ""),
+                )
+                candidates[gid] = {
+                    "group_order_id": gid,
+                    "entry_type": ENTRY_TYPE_LINK,
+                    "needs_url_resolve": False,
+                    "source": "peiqi",
+                    "short_url": parsed.get("short_url") or "",
+                    "redirect_url": parsed.get("redirect_url") or "",
+                    "refer_share_uin": parsed.get("refer_share_uin", ""),
+                    "refer_share_channel": parsed.get("refer_share_channel", ""),
+                    "refer_share_id": parsed.get("refer_share_id", ""),
+                    "app_wake_url": jumps["app_wake_url"],
+                    "h5_join_url": jumps["h5_join_url"],
+                    "brand_card_url": jumps["brand_card_url"],
+                    "poster_path": "",
+                    "share_text": join_link,
+                    "share_code": "",
+                    "goods_name": name,
+                    "keywords": extract_keywords_from_title(name),
+                    "group_price": round(price, 2),
+                    "original_price": None,
+                    "total_people": group_size,
+                    "remain_people": remaining,
+                    "publisher_nick": str(team.get("ownerMasked") or "")[:40],
+                    "created_at": min(created_at, now),
+                    "expires_at": expires_at,
+                }
+
+        for gid, doc_input in candidates.items():
+            existing = self.repo.get_by_group_order_id(gid)
+            if existing is not None and bool(existing.get("user_takedown")):
+                stats["skipped_user_takedown"] += 1
+                active_keys.add(gid)
+                continue
+            if self.dry_run:
+                stats["dry_run_ok"] += 1
+                active_keys.add(gid)
+                continue
+            try:
+                _, is_new, _ = self.repo.upsert_parsed_group(
+                    doc_input,
+                    ttl_seconds=DEFAULT_GROUP_TTL_SECONDS,
+                    now=now,
+                    preserve_local_takedown=True,
+                    check_similar=False,
+                )
+                if is_new:
+                    stats["upserted"] += 1
+                else:
+                    stats["unchanged"] += 1
+                active_keys.add(gid)
+            except ValueError:
+                stats["skipped_invalid"] += 1
+
+        return stats, active_keys
+
     def run_once(self, now: Optional[float] = None) -> Dict[str, Any]:
         loop_t0 = time.perf_counter()
         current_ts = float(now if now is not None else time.time())
@@ -850,30 +1096,48 @@ class GroupHelpImporter:
             except Exception as exc:
                 self.log.warning("[IMPORTER-WARN] 清理站内过期拼团异常: %s", exc)
 
-        seen_active_keys: Set[str] = set()
-        has_source_error = False
-
+        token_active_keys: Set[str] = set()
+        token_source_error = False
         for source_name, handler in (("acdog", self._sync_acdog), ("miaozhuli", self._sync_miaozhuli)):
             try:
                 st, source_keys = handler(current_ts)
                 summary["sources"][source_name] = st
-                seen_active_keys.update(source_keys)
+                token_active_keys.update(source_keys)
             except Exception as exc:
-                has_source_error = True
+                token_source_error = True
                 self.log.warning("[IMPORTER-WARN] 采集源 [%s] 本轮失败 (跳过不中断): %s", source_name, exc)
                 summary["sources"][source_name] = {"error": str(exc)}
 
-        if not self.dry_run and not has_source_error:
-            try:
-                summary["offline_synced"] = self.repo.mark_missing_external_groups_offline(
-                    seen_active_keys, now=current_ts,
-                )
-            except Exception as exc:
-                self.log.warning("[IMPORTER-WARN] 两站皆无自动下架同步异常: %s", exc)
+        peiqi_active_keys: Set[str] = set()
+        peiqi_source_error = False
+        try:
+            pq_st, peiqi_active_keys = self._sync_peiqi(current_ts)
+            summary["sources"]["peiqi"] = pq_st
+        except Exception as exc:
+            peiqi_source_error = True
+            self.log.warning("[IMPORTER-WARN] 采集源 [peiqi] 本轮失败 (跳过不中断): %s", exc)
+            summary["sources"]["peiqi"] = {"error": str(exc)}
+
+        if not self.dry_run:
+            if not token_source_error:
+                try:
+                    summary["offline_synced"] += self.repo.mark_missing_external_groups_offline(
+                        token_active_keys, now=current_ts, sources=("acdog", "miaozhuli"),
+                    )
+                except Exception as exc:
+                    self.log.warning("[IMPORTER-WARN] 两站皆无自动下架同步异常: %s", exc)
+            if not peiqi_source_error:
+                try:
+                    summary["offline_synced"] += self.repo.mark_missing_external_groups_offline(
+                        peiqi_active_keys, now=current_ts, sources=("peiqi",),
+                    )
+                except Exception as exc:
+                    self.log.warning("[IMPORTER-WARN] 佩奇缺失自动下架同步异常: %s", exc)
 
         total_time_ms = int((time.perf_counter() - loop_t0) * 1000)
         acdog_st = summary["sources"].get("acdog", {})
         miao_st = summary["sources"].get("miaozhuli", {})
+        peiqi_st = summary["sources"].get("peiqi", {})
 
         def _fmt_src(st: Any) -> str:
             if not isinstance(st, dict) or "error" in st:
@@ -882,18 +1146,18 @@ class GroupHelpImporter:
                 f"抓取 {st.get('fetched', 0):3d} | 新增 {st.get('upserted', 0):2d} | "
                 f"刷新 {st.get('unchanged', 0):2d} | 满员/下架同步 {st.get('synced_inactive', 0):2d} | "
                 f"用户下架跳过 {st.get('skipped_user_takedown', 0):2d} | "
-                f"过滤垃圾/过期 {st.get('skipped_invalid', 0) + st.get('skipped_expired', 0):2d}"
+                f"过滤垃圾/过期 {st.get('skipped_invalid', 0) + st.get('skipped_expired', 0) + st.get('skipped_unresolved', 0):2d}"
             )
 
         def _sum_key(k: str) -> int:
-            return (
-                (acdog_st.get(k, 0) if isinstance(acdog_st, dict) else 0)
-                + (miao_st.get(k, 0) if isinstance(miao_st, dict) else 0)
+            return sum(
+                int(st.get(k, 0)) if isinstance(st, dict) else 0
+                for st in (acdog_st, miao_st, peiqi_st)
             )
 
         total_fetched = _sum_key("fetched")
         offline_count = int(summary.get("offline_synced") or 0)
-        if total_fetched == 0 and offline_count == 0 and not has_source_error:
+        if total_fetched == 0 and offline_count == 0 and not token_source_error and not peiqi_source_error:
             self.log.debug("[PDD-IMPORTER] 空闲轮询 | 耗时=%sms | 无新增或变更", total_time_ms)
             return summary
 
@@ -914,12 +1178,14 @@ class GroupHelpImporter:
             "[PDD-IMPORTER] 采集轮询完成 | 总耗时: %sms | 翻页模式: %s\n"
             "  ├─ 闪助力 [acdog]   : %s\n"
             "  ├─ 秒助力 [miaozhuli]: %s\n"
-            "  └─ 全局汇总: 扫描 %d 款 | 实际新增 %d 款 | 状态刷新 %d 款 | 同步下架 %d 款 | 两站皆无自动下架 %d 款 | 用户下架保持拦截 %d 款 | 大厅在售: %s\n"
+            "  ├─ 佩奇拼团 [peiqi]  : %s\n"
+            "  └─ 全局汇总: 扫描 %d 款 | 实际新增 %d 款 | 状态刷新 %d 款 | 同步下架 %d 款 | 外部缺失下架 %d 款 | 用户下架保持拦截 %d 款 | 大厅在售: %s\n"
             "========================================================================================",
             total_time_ms,
             page_mode_str,
             _fmt_src(acdog_st),
             _fmt_src(miao_st),
+            _fmt_src(peiqi_st),
             total_fetched,
             _sum_key("upserted"),
             _sum_key("unchanged"),

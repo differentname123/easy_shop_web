@@ -26,7 +26,7 @@ SOURCE_USER_UPLOAD = "user_upload"
 SOURCE_USER_TEXT = "user_text"
 LOCAL_GROUP_SOURCES = (SOURCE_USER_UPLOAD, SOURCE_USER_TEXT)
 LOCAL_GROUP_QUERY_SOURCES = (SOURCE_USER_UPLOAD, SOURCE_USER_TEXT, None, "")
-EXTERNAL_GROUP_SOURCES = ("acdog", "miaozhuli")
+EXTERNAL_GROUP_SOURCES = ("acdog", "miaozhuli", "peiqi")
 
 
 def is_local_group_source(source: Any) -> bool:

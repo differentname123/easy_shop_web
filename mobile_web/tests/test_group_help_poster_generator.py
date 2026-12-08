@@ -32,18 +32,49 @@ def _fake_png() -> bytes:
 
 def test_qr_data_uri_roundtrip_decode() -> None:
     url_std = "https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id=3524290109593540042"
-    url_long = url_std + "&refer_share_channel=group_qrcode&refer_share_uin=ABCDEFGHIJKLMNOPQRS"
+    url_short = "https://file-link.pinduoduo.com/pFOuTxKrCT"
     det = cv2.QRCodeDetector()
-    for payload in (url_std, url_long):
-        uri = mod.make_qr_data_uri(payload)
+    for payload in (url_short, url_std):
+        uri, css_px = mod.make_qr_image_spec(payload)
+        assert css_px >= 240
         raw = base64.b64decode(uri.split(",", 1)[1])
         img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
         assert img is not None
+        assert img.shape[0] == img.shape[1] == css_px * 2
         decoded, _, _ = det.detectAndDecode(img)
         assert decoded == payload
+        assert mod.make_qr_data_uri(payload) == uri
 
     with pytest.raises(ValueError):
         mod.make_qr_data_uri("")
+
+
+def test_extract_spec_canonical_qr_url_and_html_layout() -> None:
+    now_ts = 1_800_000_000.0
+    rec_short = {
+        "ok": True,
+        "status": "active",
+        "group_order_id": "3525684479019302652",
+        "pdd_group_order_id": "3525684479019302652",
+        "share_text": "U:/⇥EuMQEyNdwuEdq⇤ 拼团\nhttps://file-link.pinduoduo.com/pFOuTxKrCT",
+        "h5_join_url": "https://mobile.yangkeduo.com/group7.html?group_order_id=3525684479019302652&refer_share_uin=EXTRA",
+        "goods_name": "正宗贝贝南瓜",
+        "group_price": 4.72,
+        "hd_thumb_url": "https://img.pddpic.com/pumpkin.jpg",
+        "remain_people": 2,
+        "total_people": 3,
+        "expire_time": int(now_ts) + 3600,
+    }
+    sp_short = mod.extract_spec(rec_short, now_ts=now_ts)
+    assert sp_short is not None and sp_short["qr_url"] == "https://file-link.pinduoduo.com/pFOuTxKrCT"
+
+    rec_group7 = dict(rec_short, share_text="1:/⇥jP1ayNcVGYN7f⇤ 拼团")
+    sp_g7 = mod.extract_spec(rec_group7, now_ts=now_ts)
+    assert sp_g7 is not None and sp_g7["qr_url"] == "https://mobile.yangkeduo.com/group7.html?group_order_id=3525684479019302652"
+
+    html_doc = mod.build_poster_html(sp_short, "data:image/png;base64,AA==", "data:image/png;base64,BB==", qr_css_px=259, now_ts=now_ts)
+    assert 'alt="参团二维码"' in html_doc
+    assert "width:259px;height:259px" in html_doc
 
 
 def test_extract_spec_fail_closed_and_subject_group() -> None:
@@ -159,3 +190,14 @@ def test_generate_posters_download_synthesize_skip_abandon_and_prune(tmp_path: P
 
     st3 = mod.generate_posters(data_dir=data_dir, force=True, render_fn=_fake_render, session=_FakeSess(), now_ts=now_ts)  # type: ignore[arg-type]
     assert st3["downloaded"] == 1 and st3["generated"] == 1 and render_calls == [1]
+
+    # 没有验证过的数字团号时 Fail-Closed，绝不直接使用无团号的短链出图
+    assert mod.extract_spec({
+        "ok": True,
+        "status": "active",
+        "group_order_id": "tok_NOGID",
+        "short_url": "https://file-link.pinduoduo.com/pFOuTxKrCT",
+        "goods_name": "测试商品",
+        "group_price": 9.9,
+        "hd_thumb_url": "https://img.pddpic.com/a.jpg",
+    }) is None

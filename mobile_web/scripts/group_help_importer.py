@@ -38,6 +38,7 @@ IMPORTER_CONFIG: Dict[str, Any] = {
     "interval_seconds": _DEFAULT_SYNC_INTERVAL_SECONDS,  # 默认轮询间隔 600s（10分钟）
     "pages": 0,                                          # 0=全量获取，>0 限制每次最多抓取页数
     "ttl_hours": 24.0,                                   # 外部团最多在站内保留小时数
+    "peiqi_max_age_hours": 12.0,                         # 佩奇拼团仅采集最近 N 小时内发出的新团
     "dry_run": False,                                    # True 时仅校验不写库
 }
 
@@ -48,6 +49,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--interval", type=int, default=int(IMPORTER_CONFIG["interval_seconds"]), help="后台轮询间隔秒数（默认 600）")
     parser.add_argument("--pages", type=int, default=int(IMPORTER_CONFIG["pages"]), help="每次每个源抓取前 N 页（0 表示全量）")
     parser.add_argument("--ttl-hours", type=float, default=float(IMPORTER_CONFIG["ttl_hours"]), help="外部团最多在站内保留小时数")
+    parser.add_argument("--peiqi-max-age-hours", type=float, default=float(IMPORTER_CONFIG["peiqi_max_age_hours"]), help="佩奇拼团最大发布小时数（默认 12，0=不限）")
     parser.add_argument("--dry-run", action="store_true", help="仅抓取校验并打印统计，不写入数据库")
     args = parser.parse_args(argv)
 
@@ -61,6 +63,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     importer = GroupHelpImporter(
         external_ttl_seconds=int(max(0.5, args.ttl_hours) * 3600),
+        peiqi_max_age_hours=args.peiqi_max_age_hours,
         pages=args.pages,
         dry_run=bool(args.dry_run or IMPORTER_CONFIG["dry_run"]),
         logger=log,
@@ -84,6 +87,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 break
         return 0
     finally:
+        importer.close()
         close_shared_db()
 
 
