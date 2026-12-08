@@ -4450,15 +4450,15 @@ test('group_help simplified buyer UX focuses detail on copying token and opening
   assert.ok(groupHelpHtml.includes('多人团怎么用？'));
   assert.ok(groupHelpHtml.includes('gh-search-first-banner'));
   assert.ok(groupHelpHtml.includes('互助更快'));
-  assert.ok(groupHelpHtml.includes('先拼别人现成团，你帮我我也帮你'));
-  assert.ok(groupHelpHtml.includes('去搜同款'));
-  assert.ok(groupHelpHtml.includes('focusHallSearch'));
+  assert.ok(groupHelpHtml.includes('帮别人拼领「帮拼卡」，自己发团放卡排最前'));
+  assert.ok(groupHelpHtml.includes('怎么用'));
+  assert.ok(groupHelpHtml.includes('openHelpGuide(null)'));
   assert.ok(groupHelpHtml.includes('gh-token-box'));
   assert.ok(groupHelpHtml.includes('复制口令，打开拼多多'));
   assert.ok(groupHelpHtml.includes('复制拼团口令'));
   assert.ok(groupHelpHtml.includes('复制链接喊人凑团'));
   assert.ok(groupHelpHtml.includes('查看口令'));
-  assert.ok(groupHelpHtml.includes('搜商品，先拼别人现成团'));
+  assert.ok(groupHelpHtml.includes('搜商品找现成团'));
   assert.equal(groupHelpHtml.includes('实际还差2人?'), false);
   assert.equal(groupHelpHtml.includes('gh-text-search-foot'), false);
   assert.equal(groupHelpHtml.includes('goods.html'), false);
@@ -6465,14 +6465,23 @@ test('group_help round-2 overhaul: scoped isolation, 4-state claim & appeal, 5s 
   assert.ok(h.requests[0].url.startsWith('/api/group_help/list'), 'initial unauth request stays /list');
   await h.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false, viewer_guard: { logged_in: false } } });
 
-  // 动态 authModalSubmitText
+  // 动态 authModalSubmitText（领卡/置顶默认停在「新用户注册」）
   h.page.openAuthModal('center', null, 'center');
-  assert.equal(h.page.authModalSubmitText.value, '登录并查看');
-  h.page.authModal.value.isRegister = true;
-  assert.equal(h.page.authModalSubmitText.value, '注册并查看/领卡');
+  assert.equal(h.page.authModal.value.isRegister, true);
+  assert.equal(h.page.authModalSubmitText.value, '注册并领 4 张卡');
+  h.page.authModal.value.isRegister = false;
+  assert.equal(h.page.authModalSubmitText.value, '登录并领卡');
+  h.page.closeAuthModal();
+  h.page.openAuthModal('boost_group', null, 'boost');
+  assert.equal(h.page.authModal.value.isRegister, true);
+  assert.equal(h.page.authModal.value.pendingReason, 'boost');
+  assert.equal(h.page.authModalSubmitText.value, '注册并领 4 张卡');
   h.page.closeAuthModal();
   h.page.openAuthModal('claim_card', null, 'claim');
+  assert.equal(h.page.authModal.value.isRegister, false);
   assert.equal(h.page.authModalSubmitText.value, '登录并去领卡');
+  h.page.authModal.value.isRegister = true;
+  assert.equal(h.page.authModalSubmitText.value, '注册并去领卡');
   h.page.closeAuthModal();
 
   // cancel_match 提交待确认草稿取消
@@ -6731,6 +6740,175 @@ test('group_help fixes guest publish->login transfer, guest owner view, full-sta
   });
   await fastPollP;
   assert.ok(hToast.page.toastMsg.value.includes('已自动审核通过') && hToast.page.toastMsg.value.includes('+2'));
+});
+
+test('group_help boost imprint, inline owner boost flow, contextual takedown/claim copy, and user_repo redline', async () => {
+  const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const js = fs.readFileSync(path.join(root, 'static', 'js', 'group_help.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+  const userRepoPy = fs.readFileSync(path.join(root, 'repositories', 'user_repo.py'), 'utf8');
+
+  // 1. 静态契约：大厅置顶印记、发布第2步提示、详情原地放卡卡片、游客领卡条、我的团精简、全端无敏感词
+  assert.ok(html.includes('gh-pin-badge') && html.includes('is-boosted') && html.includes('置顶'));
+  assert.ok(html.includes('gh-submit-card-teaser') && html.includes('gh-detail-boost-card'));
+  assert.ok(html.includes('gh-guest-boost-bar') && html.includes('(已放'));
+  assert.equal(html.includes('已超'), false);
+  assert.equal(html.includes('团中{{'), false);
+  assert.equal(html.includes('自动结转补发'), false);
+  assert.equal(js.includes('自动结转补发'), false);
+  assert.equal(html.includes('差额自动 -1'), false);
+  assert.ok(css.includes('.gh-card.is-boosted') && css.includes('.gh-detail-boost-card') && css.includes('.gh-pin-badge'));
+  assert.equal(/@media\s*\(\s*min-width:/i.test(css), false);
+  const mineSection = html.slice(html.indexOf('视图 A：我的团'), html.indexOf('视图 B：大厅拼团列表'));
+  assert.equal(mineSection.includes('清空搜索，看全部拼团'), false, 'mine empty state removes invalid clearSearch button');
+  assert.ok(html.slice(html.indexOf('视图 B：大厅拼团列表')).includes('清空搜索，看全部拼团'), 'hall empty state keeps clearSearch button');
+  const forbiddenRe = /返利|返现|打钱|提现红包|购物补贴|折合到手|自动存入钱包|随时提现|采集|本地源|本站团友|真人|下架权限|佣金|推手/;
+  assert.equal(forbiddenRe.test(html), false);
+  assert.equal(forbiddenRe.test(js), false);
+  const userRepoGuardPy = userRepoPy.slice(userRepoPy.indexOf('def _format_group_help_guard'), userRepoPy.indexOf('def _ensure_help_card_initialized'));
+  assert.equal(forbiddenRe.test(userRepoGuardPy), false);
+  assert.equal(userRepoGuardPy.includes('多人差额拼团'), false);
+
+  // 2. 游客发团 -> 引导弹窗主按钮一键领4张卡并停留详情原地放卡 -> 大厅自动刷新置顶
+  const h = harness({ url: 'https://shop.test/group_help' });
+  h.load('session', 'format', 'group_help');
+  h.mounted[0]();
+  await flush();
+  await h.finish(0, {
+    status: 'success',
+    data: {
+      items: [
+        { group_order_id: 'tok_OtherBoost1', goods_name: '别人置顶商品', group_status: 'active', remain_people: 1, remaining_seconds: 50000, help_reward_cards: 2 },
+        { group_order_id: 'tok_OtherPlain1', goods_name: '别人普通商品', group_status: 'active', remain_people: 1, remaining_seconds: 50000, help_reward_cards: 0 },
+      ],
+      total: 2,
+      has_more: false,
+      viewer_guard: { logged_in: false, help_card_balance: 0 },
+    },
+  });
+  assert.equal(h.page.boostedHallCount.value, 1);
+
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = 'H:/⇥GuestBoost01⇤ 19.9元拼团购买维达抽纸24包，仅剩1个名额';
+  h.page.confirmTextShareStep();
+  const pubIdx = h.requests.length;
+  const pubP = h.page.submitTextGroupForm();
+  await flush();
+  const guestOwnGroup = {
+    group_order_id: 'tok_GuestBoost01',
+    goods_name: '维达抽纸24包',
+    group_price: 19.9,
+    remain_people: 1,
+    total_people: 2,
+    remaining_seconds: 86400,
+    group_status: 'active',
+    parse_status: 'parsed',
+    share_code: 'GuestBoost01',
+    share_text: 'H:/⇥GuestBoost01⇤ 19.9元拼团购买维达抽纸24包',
+    reward_per_helper: 0,
+    escrow_cards: 0,
+    help_reward_cards: 0,
+    has_custom_reward: false,
+  };
+  await h.finish(pubIdx, { status: 'success', owner_token: 'ot_gb1', data: guestOwnGroup });
+  const hallRefIdx = h.requests.findIndex((r, i) => i > pubIdx && r.url.startsWith('/api/group_help/list'));
+  if (hallRefIdx >= 0) {
+    await h.finish(hallRefIdx, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  }
+  await pubP;
+  assert.equal(h.page.helpCardIntroModal.value.visible, true);
+  assert.equal(h.page.selectedGroup.value.group_order_id, 'tok_GuestBoost01');
+
+  // 点击引导窗主按钮 -> 游客直达注册领卡弹窗
+  h.page.handleHelpCardIntroPrimary();
+  assert.equal(h.page.helpCardIntroModal.value.visible, false);
+  assert.equal(h.page.authModal.value.visible, true);
+  assert.equal(h.page.authModal.value.pendingAction, 'boost_group');
+  assert.equal(h.page.authModal.value.pendingReason, 'boost');
+  assert.equal(h.page.authModal.value.isRegister, true);
+  assert.equal(h.page.authModalSubmitText.value, '注册并领 4 张卡');
+
+  // 完成注册 -> 迁移游客团并保留在当前详情页（4张卡可用），提醒直接点下方档位放卡
+  h.page.authModal.value.phone = '13900112233';
+  h.page.authModal.value.password = 'pass1234';
+  const authIdx = h.requests.length;
+  const authP = h.page.submitInlineAuth();
+  await flush();
+  await h.finish(authIdx, { status: 'success', user: { uid: 'u_gb1', phone: '139****2233', auth_token: 'tok_gb1' } });
+  await flush();
+  await h.finish(h.requests.length - 1, {
+    status: 'success',
+    data: { items: [], viewer_guard: { logged_in: true, uid: 'u_gb1', help_card_balance: 4, help_card_frozen: 0, pdd_nick: '' } },
+  });
+  await flush();
+  const mcIdx = h.requests.length - 1;
+  assert.equal(JSON.parse(h.requests[mcIdx].options.body).owner_tokens.tok_GuestBoost01, 'ot_gb1');
+  await h.finish(mcIdx, {
+    status: 'success',
+    data: {
+      viewer_guard: { logged_in: true, uid: 'u_gb1', help_card_balance: 4, help_card_frozen: 0, pdd_nick: '' },
+      owner_groups: [{ ...guestOwnGroup, is_owner: true }],
+      pending_claims_by_group: {},
+      my_submitted_claims: [],
+    },
+  });
+  await authP;
+  assert.equal(h.page.authModal.value.visible, false);
+  assert.equal(h.page.selectedGroup.value.group_order_id, 'tok_GuestBoost01');
+  assert.ok(h.page.toastMsg.value.includes('4 张帮拼卡'));
+
+  // 在详情原地点击「每人1张」 -> 确认放卡 -> 详情变成已置顶且触发大厅列表刷新排到最前
+  h.page.requestSetGroupReward(h.page.selectedGroup.value, 1);
+  assert.equal(h.page.rewardConfirmModal.value.visible, true);
+  const rewIdx = h.requests.length;
+  const rewP = h.page.confirmSetGroupReward();
+  await flush();
+  await h.finish(rewIdx, {
+    status: 'success',
+    message: '已放卡排到最前！每人拼成得 1 张卡',
+    data: { ...guestOwnGroup, is_owner: true, reward_per_helper: 1, escrow_cards: 1, help_reward_cards: 1, has_custom_reward: true },
+    viewer_guard: { logged_in: true, uid: 'u_gb1', help_card_balance: 3, help_card_frozen: 1 },
+  });
+  await flush();
+  const hallBoostRefreshIdx = h.requests.findIndex((r, i) => i > rewIdx && r.url.startsWith('/api/group_help/list'));
+  assert.ok(hallBoostRefreshIdx >= 0, 'refreshes hall list after inline boost so group jumps to top');
+  await h.finish(hallBoostRefreshIdx, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  await rewP;
+  assert.equal(h.page.selectedGroup.value.has_custom_reward, true);
+  assert.equal(h.page.viewerGuard.value.help_card_balance, 3);
+
+  // 3. handleHelpCardIntroPrimary：已登录有卡停在详情原地放卡；已登录0卡切大厅去帮别人拼
+  h.page.helpCardIntroModal.value.visible = true;
+  h.page.handleHelpCardIntroPrimary();
+  assert.equal(h.page.helpCardIntroModal.value.visible, false);
+  assert.equal(h.page.selectedGroup.value.group_order_id, 'tok_GuestBoost01');
+
+  h.page.viewerGuard.value = { ...h.page.viewerGuard.value, help_card_balance: 0 };
+  h.page.helpCardIntroModal.value.visible = true;
+  const zeroBefore = h.requests.length;
+  h.page.handleHelpCardIntroPrimary();
+  assert.equal(h.page.selectedGroup.value, null);
+  assert.equal(h.page.filterMode.value, 'active');
+  assert.ok(h.requests.slice(zeroBefore).some(r => r.url.startsWith('/api/group_help/list')));
+  await h.finish(h.requests.length - 1, { status: 'success', data: { items: [], total: 0, has_more: false } });
+
+  // 4. 上下文精准下架弹窗：无卡团不提退卡；有卡团提示退回；在详情页确认下架自动关闭详情
+  h.page.requestMyGroupTakedown({ group_order_id: 'tok_NoCard', escrow_cards: 0, remaining_seconds: 1000 });
+  assert.equal(h.page.actionDialog.value.body.includes('退回'), false);
+  h.page.closeActionDialog();
+
+  h.page.openDetail({ ...guestOwnGroup, is_owner: true, escrow_cards: 1 });
+  h.page.requestMyGroupTakedown({ ...guestOwnGroup, is_owner: true, escrow_cards: 1 });
+  assert.equal(h.page.actionDialog.value.body.includes('退回'), true);
+  const tdP = h.page.confirmActionDialog();
+  await flush();
+  await h.finish(h.requests.length - 1, {
+    status: 'success',
+    data: { ...guestOwnGroup, is_owner: true, group_status: 'full', remain_people: 0, escrow_cards: 0 },
+    viewer_guard: { logged_in: true, uid: 'u_gb1', help_card_balance: 4, help_card_frozen: 0 },
+  });
+  await tdP;
+  assert.equal(h.page.selectedGroup.value, null, 'takedown from detail drawer closes detail drawer cleanly');
 });
 
 

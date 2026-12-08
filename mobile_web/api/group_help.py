@@ -318,7 +318,7 @@ def set_group_reward(
         )
     return {
         "status": "success",
-        "message": f"已设为每人得 {res['data']['reward_per_helper']} 张卡（已锁 {res['frozen_delta']} 张）",
+        "message": f"已放卡排到最前！每人拼成得 {res['data']['reward_per_helper']} 张卡",
         "frozen_delta": res["frozen_delta"],
         "viewer_guard": res["viewer_guard"],
         "data": res["data"],
@@ -462,9 +462,9 @@ def submit_group_feedback(
             content={"status": "error", "error_code": "not_found", "error_msg": "未找到该拼团记录"},
         )
     msg = (
-        "已恢复上架大厅展示！已自动对错误下架该团的账号执行违规限制"
+        "已恢复上架大厅！系统已记录对方的误标行为"
         if res.get("penalized_saboteur")
-        else "感谢您的共创反馈，拼团状态已实时更新！"
+        else "状态已更新，谢谢提醒大家！"
     )
     return {
         "status": "success",

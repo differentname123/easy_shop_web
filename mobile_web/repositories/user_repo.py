@@ -356,8 +356,7 @@ class UserRepository(BaseRepository):
             "pdd_nick": str(user.get("pdd_nick") or "").strip(),
             "can_claim_help_card": not bool(user.get("gh_help_card_banned")),
             "reason": (
-                "因多次错误下架他人仍在凑团的商品，您的「人已满 / 已失效」下架权限已停用"
-                "（仍可正常浏览、参团、发团及为多人差额拼团点「我已参团」）"
+                "因多次误标他人拼团下架，暂不可再点「人已满 / 已失效」（浏览、参团、发团都照常使用）"
                 if banned
                 else ""
             ),

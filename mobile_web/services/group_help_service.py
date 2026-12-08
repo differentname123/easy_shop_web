@@ -439,7 +439,7 @@ class GroupHelpService:
             pending_owner_cnt = self.claim_repo.count_pending_for_owner(clean_uid)
             if pending_owner_cnt > 0:
                 raise GroupHelpPermissionError(
-                    f"互助讲究有来有往：您还有 {pending_owner_cnt} 位拼友的帮拼申请没核对，请先去【我的团】核对确认后再发新团",
+                    f"还有 {pending_owner_cnt} 位拼友帮你拼完在等发卡，先去【我的团】核对完就能马上发新团",
                     error_code="owner_has_pending_claims",
                     status_code=403,
                 )
@@ -542,7 +542,7 @@ class GroupHelpService:
             pending_owner_cnt = self.claim_repo.count_pending_for_owner(clean_uid)
             if pending_owner_cnt > 0:
                 raise GroupHelpPermissionError(
-                    f"互助讲究有来有往：您还有 {pending_owner_cnt} 位拼友的帮拼申请没核对，请先去【我的团】核对确认后再发新团",
+                    f"还有 {pending_owner_cnt} 位拼友帮你拼完在等发卡，先去【我的团】核对完就能马上发新团",
                     error_code="owner_has_pending_claims",
                     status_code=403,
                 )
@@ -644,7 +644,7 @@ class GroupHelpService:
         if formatted.get("group_status") == GROUP_STATUS_PENDING_CONFIRM and matched_doc:
             msg = "🔎 大厅已有同款同价拼团正在凑人！推荐优先参团，或点击「仍发我的团」"
         else:
-            msg = "✅ 拼团已发布到大厅！其他拼友可直接复制口令或点击链接参团。"
+            msg = "发布成功！"
 
         result: Dict[str, Any] = {
             "status": "success",
@@ -983,7 +983,7 @@ class GroupHelpService:
         needed_total = rem_people * tier
         delta = max(0, needed_total - cur_escrow)
         if delta <= 0:
-            raise ValueError("当前团内已托管卡数已满足该档位")
+            raise ValueError("当前团里的帮拼卡已满足该档位")
 
         frozen_guard = self.user_repo.freeze_help_cards(clean_uid, delta)
         if not frozen_guard:
@@ -1065,12 +1065,12 @@ class GroupHelpService:
             if prev_status == CLAIM_STATUS_REJECTED:
                 if int(prev_claim.get("resubmit_count") or 0) >= MAX_CLAIM_RESUBMIT_COUNT:
                     raise GroupHelpInputError(
-                        f"您对该团的申请已多次未被团长核对通过。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实主持公道",
+                        f"您对该团的申请已多次未被核对通过。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实处理",
                         error_code="claim_needs_support",
                     )
                 if not is_group_open_for_claim:
                     raise GroupHelpInputError(
-                        f"该拼团已结束或托管卡已结算，无法在线重交。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实主持公道",
+                        f"该拼团已结束或帮拼卡已结算，无法在线重交。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实处理",
                         error_code="claim_needs_support",
                     )
                 is_resubmit = True
@@ -1112,7 +1112,7 @@ class GroupHelpService:
         weekly_rejects = self.claim_repo.count_weekly_rejects(clean_uid, week_start)
         if weekly_rejects >= WEEKLY_HELPER_REJECT_LIMIT and not is_resubmit:
             raise GroupHelpPermissionError(
-                "您本周已有多次帮拼申请未被团长核对通过，为保障互助公平，本周暂停领卡（下周一 0 点自动恢复；请确保真实参团并填写一致的拼多多昵称）",
+                "本周已有多次未核对到你的参团，为保互助公平本周暂停领卡，下周一自动恢复（请确保真实参团且昵称一致）",
                 error_code="weekly_reject_limit",
                 status_code=429,
             )
@@ -1120,7 +1120,7 @@ class GroupHelpService:
         weekly_nick_cnt = self.claim_repo.count_weekly_nick_claims(clean_uid, clean_nick, week_start)
         if weekly_nick_cnt >= WEEKLY_PDD_NICK_CLAIM_LIMIT:
             raise GroupHelpPermissionError(
-                f"拼多多规则每个账号每周最多帮别人拼 4 次，昵称「{clean_nick}」本周已登记 {weekly_nick_cnt} 次（若无误，您本周已帮拼满 4 次）。如有其他拼多多账号，请先修改拼多多昵称后再试，或等下周一 0 点重置",
+                f"拼多多每个号每周最多帮拼 4 次，昵称「{clean_nick}」本周已满。如有其他拼多多号，换填对应昵称再试，或下周一再来",
                 error_code="weekly_pdd_nick_limit",
                 status_code=429,
             )
@@ -1245,7 +1245,7 @@ class GroupHelpService:
                 used_balance = True
             else:
                 raise GroupHelpInputError(
-                    "团内托管卡与可用余额均不足，无法确认发卡",
+                    "团里的帮拼卡和可用余额都不足，无法确认发卡",
                     error_code="insufficient_escrow_for_confirm",
                 )
 
@@ -1506,7 +1506,7 @@ class GroupHelpService:
             if not is_owner:
                 if not guard["logged_in"]:
                     raise GroupHelpAuthRequiredError(
-                        "为防止恶意乱标下架他人拼团，执行下架类反馈请先登录账号（10秒即可完成，参团与发团无需登录）"
+                        "为防误标下架他人拼团，请先登录（10秒搞定，参团和发团不用登录）"
                     )
                 if not guard["can_takedown"]:
                     raise GroupHelpPermissionError(

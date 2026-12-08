@@ -3005,6 +3005,164 @@ body {
   color: #8c8c8c;
 }
 
+/* ==================== 帮拼卡价值烙印与原地置顶引导样式 ==================== */
+.gh-card.is-boosted {
+  border: 1.5px solid #ffd591;
+  background: linear-gradient(180deg, #fffdf9 0%, #ffffff 42%);
+  box-shadow: 0 2px 10px rgba(250, 140, 22, 0.12);
+}
+
+.gh-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 800;
+  color: #fff;
+  background: linear-gradient(135deg, #ff4d4f 0%, #fa8c16 100%);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.gh-rb-label.is-highlight {
+  color: #d4380d;
+}
+
+.gh-guest-boost-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid #ffa940;
+  background: linear-gradient(90deg, #fff2e8 0%, #ffe7ba 100%);
+  color: #ad4e00;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.gh-guest-boost-arrow {
+  font-size: 11.5px;
+  color: #d4380d;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.gh-submit-card-teaser {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #fff7e6;
+  border: 1px solid #ffe58f;
+  color: #8c4a00;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.gh-detail-boost-card {
+  margin-bottom: 12px;
+  padding: 10px 11px;
+  border-radius: 12px;
+  background: linear-gradient(180deg, #fff7e8 0%, #fffdf8 100%);
+  border: 1.5px solid #ffd591;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.gh-detail-boost-card.is-boosted {
+  background: #f6ffed;
+  border-color: #b7eb8f;
+  padding: 9px 11px;
+}
+
+.gh-detail-boost-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gh-detail-boost-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #f0f2f5;
+  color: #606266;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.gh-detail-boost-truth {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #ad4e00;
+}
+
+.gh-detail-boost-hook {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--gh-text-main);
+  line-height: 1.35;
+}
+
+.gh-detail-boost-cta {
+  width: 100%;
+  border: none;
+  border-radius: 9px;
+  padding: 9px 12px;
+  background: linear-gradient(90deg, #ff7a18 0%, #e02e24 100%);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(224, 46, 36, 0.22);
+}
+
+.gh-detail-boost-cta.is-outline {
+  background: #fff;
+  color: #d4380d;
+  border: 1px solid #ffa940;
+  box-shadow: none;
+}
+
+.gh-detail-boost-foot {
+  font-size: 11px;
+  color: #8c6d46;
+  line-height: 1.35;
+}
+
+.gh-detail-boost-done-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gh-detail-boost-done-text {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #237804;
+}
+
+.gh-detail-boost-upgrade {
+  border: none;
+  background: transparent;
+  color: #d46b08;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 
 
 
