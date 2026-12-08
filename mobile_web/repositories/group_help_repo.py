@@ -1268,6 +1268,7 @@ def format_claim_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
         "group_price": doc.get("group_price"),
         "helper_pdd_nick": str(doc.get("helper_pdd_nick") or ""),
         "reward_cards": max(1, int(doc.get("reward_cards") or 1)),
+        "is_starter_bonus": bool(doc.get("is_starter_bonus")),
         "status": status,
         "resubmit_count": resubmit_count,
         "resolve_source": resolve_source,
@@ -1339,6 +1340,7 @@ class GroupHelpClaimRepository(BaseRepository):
             "helper_pdd_nick": str(data.get("helper_pdd_nick") or "").strip(),
             "helper_ip": str(data.get("helper_ip") or "").strip(),
             "reward_cards": max(1, int(data.get("reward_cards") or 1)),
+            "is_starter_bonus": bool(data.get("is_starter_bonus")),
             "status": CLAIM_STATUS_PENDING,
             "resubmit_count": 0,
             "clicked_at": float(data.get("clicked_at") or 0.0),
@@ -1483,11 +1485,7 @@ class GroupHelpClaimRepository(BaseRepository):
             return 0
         return int(
             self.col.count_documents(
-                {
-                    "helper_uid": clean_uid,
-                    "status": CLAIM_STATUS_REJECTED,
-                    "resolved_at": {"$gte": float(week_start_ts)},
-                }
+                {"helper_uid": clean_uid, "status": CLAIM_STATUS_REJECTED, "resolved_at": {"$gte": float(week_start_ts)}}
             )
         )
 

@@ -680,6 +680,7 @@
         strikes: 0,
         help_card_balance: 0,
         help_card_frozen: 0,
+        has_used_help_card: false,
         pdd_nick: '',
         can_claim_help_card: true,
         pending_owner_claims_count: 0,
@@ -721,18 +722,6 @@
         () =>
           myGroups.value.filter(
             it => it && (it.parse_status === 'uploading' || it.parse_status === 'pending')
-          ).length
-      );
-
-      const boostedHallCount = computed(
-        () =>
-          items.value.filter(
-            it =>
-              it &&
-              it.group_status === 'active' &&
-              Number(it.remaining_seconds || 0) > 0 &&
-              Number(it.remain_people || 0) > 0 &&
-              Number(it.help_reward_cards || 0) > 0
           ).length
       );
 
@@ -878,18 +867,18 @@
 
       const authModalTitle = computed(() => {
         const reason = authModal.value.pendingReason;
-        if (reason === 'boost' || reason === 'center') return '登录 / 注册领 4 张帮拼卡';
-        if (reason === 'claim') return '登录 / 注册后领帮拼卡';
+        if (reason === 'claim') return '登录 / 注册后领必成卡';
+        if (reason === 'boost' || reason === 'center') return '登录 / 注册账号';
         return '登录后提交状态';
       });
 
       const authModalDesc = computed(() => {
         const reason = authModal.value.pendingReason;
         if (reason === 'claim') {
-          return '登录后保存帮拼卡（换手机不丢），以后自己发团也能放卡排最前：';
+          return '登录后保存必成卡（换手机不丢），以后自己发团用上大家抢着帮你拼：';
         }
         if (reason === 'boost' || reason === 'center') {
-          return '10秒完成，新用户即送 4 张帮拼卡，让自己的团排最前（换手机不丢）：';
+          return '登录后可保存必成卡，发团与帮拼记录换手机不丢：';
         }
         return '为防误标下架他人拼团，请先登录：';
       });
@@ -898,8 +887,8 @@
         if (authModal.value.submitting) return '提交中...';
         const reason = authModal.value.pendingReason;
         const reg = authModal.value.isRegister;
-        if (reason === 'boost' || reason === 'center') return reg ? '注册并领 4 张卡' : '登录并领卡';
         if (reason === 'claim') return reg ? '注册并去领卡' : '登录并去领卡';
+        if (reason === 'boost' || reason === 'center') return reg ? '新用户注册' : '立即登录';
         return reg ? '注册并提交' : '登录并提交';
       });
 
@@ -1475,10 +1464,10 @@
                     const cards = Number(cl.reward_cards || 1);
                     showToast(
                       cl.auto_verified
-                        ? `✅ 已自动审核通过！+${cards} 张帮拼卡已到账`
+                        ? `✅ 已自动审核通过！+${cards} 张必成卡已到账，快去【我的团】用上置顶`
                         : cl.auto_settled
-                          ? `✅ 团长逾期未核对，系统已自动补发 +${cards} 张帮拼卡`
-                          : `✅ 团长已核对通过！+${cards} 张帮拼卡已到账`,
+                          ? `✅ 团长逾期未核对，系统已自动补发 +${cards} 张必成卡`
+                          : `✅ 团长已核对通过！+${cards} 张必成卡已到账，快去【我的团】用上置顶`,
                       3800
                     );
                     break;
@@ -3024,7 +3013,7 @@
         }
         authModal.value = {
           visible: true,
-          isRegister: resolvedReason === 'boost' || resolvedReason === 'center',
+          isRegister: resolvedReason === 'claim' || resolvedReason === 'center' || resolvedReason === 'boost',
           phone: '',
           password: '',
           submitting: false,
@@ -3102,7 +3091,26 @@
             if (nextAction === 'claim_card') {
               await refreshMyCenter(false);
               if (selectedGroup.value) {
-                openClaimModal(selectedGroup.value);
+                const gid = selectedGroup.value.group_order_id;
+                if (
+                  gid &&
+                  selectedGroup.value.is_starter_reward &&
+                  !selectedGroup.value.has_custom_reward &&
+                  viewerGuard.value.has_used_help_card
+                ) {
+                  try {
+                    const dRes = await api.get(`/api/group_help/detail/${encodeURIComponent(gid)}`, {
+                      token: currentToken(),
+                    });
+                    if (dRes && dRes.ok && dRes.data && dRes.data.data) {
+                      selectedGroup.value = dRes.data.data;
+                      syncGroupPageTitle(selectedGroup.value);
+                    }
+                  } catch (_) {}
+                  showToast('你已用过必成卡，请认准带「必成卡」置顶标志的团帮拼领卡', 3600);
+                } else {
+                  openClaimModal(selectedGroup.value);
+                }
               } else {
                 showToast('登录成功！');
               }
@@ -3119,14 +3127,14 @@
                 const bal = Number(viewerGuard.value.help_card_balance || 0);
                 showToast(
                   bal > 0
-                    ? `🎉 已有 ${bal} 张帮拼卡！点下方档位立刻排最前`
-                    : '登录成功！先去大厅帮别人拼 1 单即可领卡置顶',
+                    ? `🎉 已有 ${bal} 张必成卡！点下方档位立刻置顶`
+                    : '先去大厅帮带「必成卡」的团拼 1 单即可领卡置顶',
                   3400
                 );
               } else {
                 const bal = Number(viewerGuard.value.help_card_balance || 0);
                 showToast(
-                  bal > 0 ? `🎉 已有 ${bal} 张帮拼卡！快给你的团放卡置顶` : '登录成功！',
+                  bal > 0 ? `🎉 已有 ${bal} 张必成卡！快去给你的团置顶` : '登录成功！',
                   3200
                 );
               }
@@ -3151,7 +3159,7 @@
         }
       };
 
-      // ==================== 帮拼卡互助闭环交互（申请领卡、改昵称、固定档位放卡、团长核对红点、初次引导） ====================
+      // ==================== 必成卡互助闭环交互（申请领卡、改昵称、固定档位放卡、团长核对红点、初次引导） ====================
       const maybeShowHelpCardIntro = () => {
         if (ecoShareModal.value.visible || uploadResultModal.value.visible) return;
         const introKey = scopedStorageKey(HELP_CARD_INTRO_ACK_KEY);
@@ -3206,11 +3214,7 @@
 
       const handleHelpCardIntroPrimary = () => {
         helpCardIntroModal.value.visible = false;
-        if (!viewerGuard.value.logged_in) {
-          openAuthModal('boost_group', null, 'boost');
-          return;
-        }
-        if (Number(viewerGuard.value.help_card_balance || 0) <= 0) {
+        if (!viewerGuard.value.logged_in || Number(viewerGuard.value.help_card_balance || 0) <= 0) {
           goToHallForCards();
           return;
         }
@@ -3306,7 +3310,7 @@
             return;
           }
           if (exSt === 'confirmed') {
-            showToast(`该拼团已核对通过，+${Number(existingClaim.reward_cards || 1)} 张帮拼卡已到账`);
+            showToast(`该拼团已核对通过，+${Number(existingClaim.reward_cards || 1)} 张必成卡已到账`);
             return;
           }
           showToast('您已提交过该拼团的帮拼申请，请等待团长核对确认');
@@ -3317,7 +3321,7 @@
           return;
         }
         if (!hasClickedGroup(gid)) {
-          showToast('请先点击上方按钮去拼多多参团，拼完回来即可领帮拼卡', 3200);
+          showToast('请先点击上方按钮去拼多多参团，拼完回来即可领必成卡', 3200);
           return;
         }
         if (!currentToken()) {
@@ -3388,8 +3392,8 @@
             openActionDialog({
               kind: 'claim_success',
               title: '✅ 已登记，等发卡',
-              body: `已用拼多多昵称「${cleanNick}」登记领取 ${rewardCards} 张帮拼卡。`,
-              note: '核对通过后卡立刻到账，以后自己发团放卡能排最前；万一团长忘了处理，团结束 24 小时后系统也会自动补发给你。',
+              body: `已用拼多多昵称「${cleanNick}」登记领取 ${rewardCards} 张必成卡。`,
+              note: '核对通过后必成卡立刻到账，以后自己发团用上大家抢着帮你拼；万一团长忘了处理，团结束 24 小时后系统也会自动补发给你。',
               cancelText: '继续逛/发团',
               confirmText: '查看申请状态',
             });
@@ -3503,9 +3507,9 @@
           const shortCards = Math.max(1, needCards - bal);
           openActionDialog({
             kind: 'insufficient_cards',
-            title: `帮拼卡不够（还差 ${shortCards} 张）`,
-            body: `设为每人得 ${targetTier} 张需 ${needCards} 张卡，当前可用 ${bal} 张。`,
-            note: '你帮我拼，我才会帮你拼。先去大厅帮别人拼 1 单领卡，回来给自己的团放上就能排最前！',
+            title: `必成卡不够（还差 ${shortCards} 张）`,
+            body: `设为每人得 ${targetTier} 张需 ${needCards} 张必成卡，当前可用 ${bal} 张。`,
+            note: '你帮我拼，我才会帮你拼。先去大厅帮别人拼 1 单领必成卡，回来给自己的团用上就能快速拼成！',
             cancelText: '取消',
             confirmText: '去大厅帮别人拼',
             payload: { tier: targetTier, needCards, currentBalance: bal, item },
@@ -3670,12 +3674,12 @@
           if (st === 'rejected') {
             return claimOrStatus.can_resubmit ? '未核对到 · 可改昵称重交' : '未核对到 · 可联系客服';
           }
-          if (st === 'closed') return '该团帮拼卡已领完';
+          if (st === 'closed') return '该团必成卡已领完';
           return '待团长核对';
         }
         if (claimOrStatus === 'confirmed') return '已确认 · 已到账';
         if (claimOrStatus === 'rejected') return '未核对到 · 未发卡';
-        if (claimOrStatus === 'closed') return '该团帮拼卡已领完';
+        if (claimOrStatus === 'closed') return '该团必成卡已领完';
         return '待团长核对';
       };
 
@@ -3891,7 +3895,7 @@
           kind: 'takedown_confirm',
           title: '确认将该团设为已满下架？',
           body: hasCardsOrPending
-            ? '下架后大厅不再展示，没发完的帮拼卡会自动退回（待核对的会先帮你留着）。'
+            ? '下架后大厅不再展示，没发完的必成卡会自动退回（待核对的会先帮你留着）。'
             : '下架后大厅不再展示，如未拼满 24 小时内可随时恢复。',
           cancelText: '先不下了',
           confirmText: '确认已满下架',
@@ -3922,7 +3926,7 @@
               closeDetail();
             }
             if (Number(item.escrow_cards || 0) > 0 && Number(json.data.escrow_cards || 0) === 0) {
-              showToast('已将该团下架，未发出的帮拼卡已自动退回');
+              showToast('已将该团下架，未发出的必成卡已自动退回');
             } else {
               showToast('已将该团下架');
             }
@@ -4244,7 +4248,6 @@
         goEarnHelpCardsFromIntro,
         handleHelpCardIntroPrimary,
         goToMineFromDetailBoost,
-        boostedHallCount,
         refreshMyCenter,
         uploadResultModal,
         hasJoinedGroup,

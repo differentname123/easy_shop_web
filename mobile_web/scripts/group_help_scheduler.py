@@ -3,18 +3,17 @@
 拼多多多人团互助独立多任务定时调度器 (`group_help_scheduler.py`)。
 ================================================================================
 - 零业务耦合 + 严格故障域隔离：
-  1. 本调度器绝不 import `group_help_pdd_inspector` 或 `group_help_wechat_publisher`；
+  1. 本调度器绝不 import `group_help_pdd_inspector`、`group_help_wechat_publisher` 或 `group_help_shanzhuli_publisher`；
      每轮任务都在独立 OS 子进程中运行 `--once` / 单轮命令，彼此状态文件、浏览器目录、
      日志目录完全隔离，唯一衔接媒介是云端数据库。
-  2. 每个任务可独立配置执行周期（默认：极速自动审核 8 秒、拼多多核验更新 10 分钟、微信发布 20 分钟）。
-  3. 同享拼多多浏览器目录的「极速自动审核」与「拼多多核验更新」通过 `mutex_group="pdd_browser"` 严格互斥，绝不并发抢占浏览器锁；
-     任一任务触发拼多多掉线/风控或崩溃超时，绝不连累微信自动发布：
-     - 拼多多掉线(退出码 2) / 风控(退出码 3)：仅联动暂停拼多多侧互斥任务以保护账号，微信发布继续跑；
-     - 微信窗口未打开/锁屏(退出码 3) / 冲突(退出码 4)：跳过本轮不计连错，下周期自动重试；
-     - 任一任务意外崩溃或超时累计达阈值：仅暂停该异常任务，另一正常任务继续稳定运行。
+  2. 每个任务可独立配置执行周期（默认：极速自动审核 8 秒、拼多多核验更新 10 分钟、拉我拼团发布 20 分钟、闪助力发布 20 分钟）。
+  3. 两套互斥组严格避免本地资源争抢，且跨组完全独立、互不连累：
+     - `mutex_group="pdd_browser"`：「极速自动审核」与「拼多多核验更新」串行复用浏览器目录，拼多多掉线(2)/风控(3) 仅暂停拼多多侧任务；
+     - `mutex_group="wechat_ui"`：「拉我拉我拼团」与「闪助力」串行占用桌面焦点/鼠标/剪贴板，绝不并行抢焦点；
+       且一方报错、超时或窗口未开(退出码 3/4)，绝不暂停另一方小程序或拼多多侧任务。
 - 常用命令：
     python mobile_web/scripts/group_help_scheduler.py
-    python mobile_web/scripts/group_help_scheduler.py --verify-every 5 --inspect-min 10 --publish-min 20
+    python mobile_web/scripts/group_help_scheduler.py --verify-every 5 --inspect-min 10 --publish-min 20 --shanzhuli-min 20
     python mobile_web/scripts/group_help_scheduler.py --once --dry-run
     python mobile_web/scripts/group_help_scheduler.py --status
 ================================================================================
@@ -51,20 +50,25 @@ MOBILE_WEB_DIR = SCRIPTS_DIR.parent
 REPO_ROOT = MOBILE_WEB_DIR.parent
 INSPECTOR_SCRIPT = SCRIPTS_DIR / "group_help_pdd_inspector.py"
 PUBLISHER_SCRIPT = SCRIPTS_DIR / "group_help_wechat_publisher.py"
+SHANZHULI_SCRIPT = SCRIPTS_DIR / "group_help_shanzhuli_publisher.py"
 DEFAULT_DATA_DIR = MOBILE_WEB_DIR / "runtime" / "group_help_scheduler"
 
 SCHEDULER_CONFIG: Dict[str, Any] = {
     "verify_interval_sec": 8,          # 极速自动审核待审申请周期（默认 8 秒，有单才启动浏览器）
     "inspector_interval_sec": 600,     # 拼多多核验更新周期（默认 10 分钟 = 600 秒）
-    "publisher_interval_sec": 1200,    # 微信自动发布周期（默认 20 分钟 = 1200 秒）
-    "publisher_start_delay_sec": 60,   # 启动后微信发布延后秒数（先让巡检下架已满团）
+    "publisher_interval_sec": 1200,    # 微信「拉我拉我拼团」自动发布周期（默认 20 分钟 = 1200 秒）
+    "shanzhuli_interval_sec": 1200,    # 微信「闪助力」自动发布周期（默认 20 分钟 = 1200 秒）
+    "publisher_start_delay_sec": 60,   # 启动后「拉我拉我拼团」首次延后秒数（先让巡检下架已满团）
+    "shanzhuli_start_delay_sec": 60,   # 启动后「闪助力」首次延后秒数（与拉我拼团同属 wechat_ui 互斥组，自动串行）
     "verify_timeout_sec": 120,         # 极速自动审核单轮超时上限（秒）
     "inspector_timeout_sec": 240,      # 拼多多核验单轮超时上限（秒）
-    "publisher_timeout_sec": 300,      # 微信发布单轮超时上限（秒）
+    "publisher_timeout_sec": 300,      # 微信「拉我拉我拼团」单轮超时上限（秒）
+    "shanzhuli_timeout_sec": 300,      # 微信「闪助力」单轮超时上限（秒）
     "max_consecutive_errors": 3,       # 单任务连续意外异常达 N 次仅暂停该任务
     "enable_verify": True,
     "enable_inspector": True,
     "enable_publisher": True,
+    "enable_shanzhuli": True,
     "data_dir": str(DEFAULT_DATA_DIR),
 }
 
@@ -231,22 +235,28 @@ def build_default_tasks(
     enable_verify: bool = True,
     enable_inspector: bool = True,
     enable_publisher: bool = True,
+    enable_shanzhuli: bool = True,
     verify_interval_sec: int = 8,
     inspector_interval_sec: int = 600,
     publisher_interval_sec: int = 1200,
+    shanzhuli_interval_sec: int = 1200,
     publisher_start_delay_sec: int = 60,
+    shanzhuli_start_delay_sec: int = 60,
     verify_timeout_sec: int = 120,
     inspector_timeout_sec: int = 240,
     publisher_timeout_sec: int = 300,
+    shanzhuli_timeout_sec: int = 300,
     max_consecutive_errors: int = 3,
     dry_run: bool = False,
     inspector_python: str = "",
     publisher_python: str = "",
+    shanzhuli_python: str = "",
 ) -> List[TaskSpec]:
-    """构建互不耦合的三条独立子任务规格：极速审卡 + 巡检下架 + 微信发布。"""
+    """构建互不耦合的四条独立子任务规格：极速审卡 + 巡检下架 + 拉我拼团 + 闪助力（两个小程序强制串行）。"""
     tasks: List[TaskSpec] = []
     insp_py = str(inspector_python or sys.executable).strip()
     pub_py = str(publisher_python or sys.executable).strip()
+    szl_py = str(shanzhuli_python or publisher_python or sys.executable).strip()
     pdd_fatal_codes = {
         2: "拼多多账号未登录或已掉线，请先运行 `group_help_pdd_inspector.py --login` 重新扫码",
         3: "触发拼多多安全验证或风控拦截，已立即暂停拼多多侧任务以保护账号",
@@ -298,17 +308,39 @@ def build_default_tasks(
         tasks.append(
             TaskSpec(
                 name="wechat_publisher",
-                label="微信自动发布",
+                label="微信自动发布(拉我拼团)",
                 command=pub_cmd,
                 interval_sec=max(10, int(publisher_interval_sec)),
                 start_delay_sec=max(0, int(publisher_start_delay_sec)),
                 timeout_sec=max(15, int(publisher_timeout_sec)),
                 max_consecutive_errors=max(1, int(max_consecutive_errors)),
-                mutex_group="",
+                mutex_group="wechat_ui",
                 fatal_exit_codes={},
                 soft_skip_exit_codes={
                     3: "微信/小程序窗口暂不可用（可能未打开或已锁屏），跳过本轮，下周期自动重试",
                     4: "已有另一个微信发布进程正在运行，跳过本轮避免抢占窗口",
+                },
+            )
+        )
+
+    if enable_shanzhuli:
+        szl_cmd = [szl_py, str(SHANZHULI_SCRIPT)]
+        if dry_run:
+            szl_cmd.append("--dry-run")
+        tasks.append(
+            TaskSpec(
+                name="shanzhuli_publisher",
+                label="微信自动发布(闪助力)",
+                command=szl_cmd,
+                interval_sec=max(10, int(shanzhuli_interval_sec)),
+                start_delay_sec=max(0, int(shanzhuli_start_delay_sec)),
+                timeout_sec=max(15, int(shanzhuli_timeout_sec)),
+                max_consecutive_errors=max(1, int(max_consecutive_errors)),
+                mutex_group="wechat_ui",
+                fatal_exit_codes={},
+                soft_skip_exit_codes={
+                    3: "「闪助力」小程序窗口暂不可用（可能未打开或已锁屏），跳过本轮，下周期自动重试",
+                    4: "已有另一个闪助力发布进程正在运行，跳过本轮避免抢占窗口",
                 },
             )
         )
@@ -410,6 +442,7 @@ class IsolatedTaskScheduler:
             "tasks": {
                 rt.spec.name: {
                     "label": rt.spec.label,
+                    "mutex_group": rt.spec.mutex_group,
                     "interval_sec": rt.spec.interval_sec,
                     "running": rt.proc is not None,
                     "paused": rt.paused,
@@ -595,11 +628,16 @@ class IsolatedTaskScheduler:
                             peer.paused = True
                             peer.last_exit_code = int(rc)
                             peer.paused_reason = f"同账号任务 [{rt.spec.label}] 联动暂停: {reason}"
+                scope_note = (
+                    f"已仅暂停同组任务({rt.spec.mutex_group})"
+                    if rt.spec.mutex_group
+                    else "已仅暂停该任务"
+                )
                 self._emit(
                     "error",
                     "\n"
                     + "!" * 68
-                    + f"\n【关键告警停机】[{rt.spec.label}] 退出码={rc}，已仅暂停拼多多侧任务（其它任务不受影响继续运行）！\n"
+                    + f"\n【关键告警停机】[{rt.spec.label}] 退出码={rc}，{scope_note}（其它任务不受影响继续运行）！\n"
                     + f"原因: {reason}\n"
                     + (f"日志: {rt.log_file}\n" if rt.log_file else "")
                     + "!" * 68,
@@ -770,7 +808,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     _configure_console_utf8()
 
     parser = argparse.ArgumentParser(
-        description="极速自动审核 + 拼多多核验更新 + 微信自动发布 零耦合独立三任务定时调度器"
+        description="极速自动审核 + 拼多多核验更新 + 微信(拉我拼团 / 闪助力)发布 零耦合独立四任务定时调度器"
     )
     parser.add_argument(
         "--verify-every",
@@ -825,15 +863,41 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--publish-timeout",
         type=int,
         default=int(SCHEDULER_CONFIG["publisher_timeout_sec"]),
-        help=f"微信发布单轮超时秒数（默认 {SCHEDULER_CONFIG['publisher_timeout_sec']}）",
+        help=f"微信「拉我拉我拼团」单轮超时秒数（默认 {SCHEDULER_CONFIG['publisher_timeout_sec']}）",
+    )
+    parser.add_argument(
+        "--shanzhuli-min",
+        type=float,
+        default=None,
+        help=f"微信「闪助力」自动发布周期（分钟，默认 {int(SCHEDULER_CONFIG['shanzhuli_interval_sec']) // 60} 分钟）",
+    )
+    parser.add_argument(
+        "--shanzhuli-every",
+        type=int,
+        default=None,
+        help="微信「闪助力」自动发布周期（秒，优先于 --shanzhuli-min）",
+    )
+    parser.add_argument(
+        "--shanzhuli-delay",
+        type=int,
+        default=None,
+        help=f"守护启动后「闪助力」首次延后秒数（默认 {SCHEDULER_CONFIG['shanzhuli_start_delay_sec']}s；--once 默认 0s）",
+    )
+    parser.add_argument(
+        "--shanzhuli-timeout",
+        type=int,
+        default=int(SCHEDULER_CONFIG["shanzhuli_timeout_sec"]),
+        help=f"微信「闪助力」单轮超时秒数（默认 {SCHEDULER_CONFIG['shanzhuli_timeout_sec']}）",
     )
     parser.add_argument("--no-inspect", action="store_true", help="暂不调度拼多多核验更新")
-    parser.add_argument("--no-publish", action="store_true", help="暂不调度微信自动发布")
-    parser.add_argument("--once", action="store_true", help="两个任务各执行一轮后立即退出")
+    parser.add_argument("--no-publish", action="store_true", help="暂不调度微信「拉我拉我拼团」自动发布")
+    parser.add_argument("--no-shanzhuli", action="store_true", help="暂不调度微信「闪助力」自动发布")
+    parser.add_argument("--once", action="store_true", help="所有已启用任务各执行一轮后立即退出")
     parser.add_argument("--dry-run", action="store_true", help="演练模式（向子任务传 --dry-run，不写云端也不操作微信）")
     parser.add_argument("--status", action="store_true", help="仅查看当前调度状态与最近各任务结果")
     parser.add_argument("--inspector-python", type=str, default="", help="可选指定运行拼多多巡检的 Python 路径")
     parser.add_argument("--publisher-python", type=str, default="", help="可选指定运行微信发布的 Python 路径")
+    parser.add_argument("--shanzhuli-python", type=str, default="", help="可选指定运行闪助力发布的 Python 路径（默认复用 --publisher-python）")
     parser.add_argument(
         "--data-dir",
         type=str,
@@ -862,6 +926,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.publish_min,
         int(SCHEDULER_CONFIG["publisher_interval_sec"]),
     )
+    szl_sec = _resolve_interval_seconds(
+        args.shanzhuli_every,
+        args.shanzhuli_min,
+        int(SCHEDULER_CONFIG["shanzhuli_interval_sec"]),
+    )
     if args.publish_delay is not None:
         pub_delay = max(0, int(args.publish_delay))
     elif args.once:
@@ -869,21 +938,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         pub_delay = int(SCHEDULER_CONFIG["publisher_start_delay_sec"])
 
+    if args.shanzhuli_delay is not None:
+        szl_delay = max(0, int(args.shanzhuli_delay))
+    elif args.once:
+        szl_delay = 0
+    else:
+        szl_delay = int(SCHEDULER_CONFIG["shanzhuli_start_delay_sec"])
+
     tasks = build_default_tasks(
         enable_verify=bool(SCHEDULER_CONFIG["enable_verify"] and not args.no_verify),
         enable_inspector=bool(SCHEDULER_CONFIG["enable_inspector"] and not args.no_inspect),
         enable_publisher=bool(SCHEDULER_CONFIG["enable_publisher"] and not args.no_publish),
+        enable_shanzhuli=bool(SCHEDULER_CONFIG["enable_shanzhuli"] and not args.no_shanzuli),
         verify_interval_sec=verify_sec,
         inspector_interval_sec=insp_sec,
         publisher_interval_sec=pub_sec,
+        shanzhuli_interval_sec=szl_sec,
         publisher_start_delay_sec=pub_delay,
+        shanzhuli_start_delay_sec=szl_delay,
         verify_timeout_sec=args.verify_timeout,
         inspector_timeout_sec=args.inspect_timeout,
         publisher_timeout_sec=args.publish_timeout,
+        shanzhuli_timeout_sec=args.shanzhuli_timeout,
         max_consecutive_errors=int(SCHEDULER_CONFIG["max_consecutive_errors"]),
         dry_run=bool(args.dry_run),
         inspector_python=args.inspector_python,
         publisher_python=args.publisher_python,
+        shanzhuli_python=args.shanzhuli_python,
     )
 
     log = setup_logger(data_dir / "scheduler.log")

@@ -47,6 +47,7 @@ def test_scheduler_does_not_import_business_scripts() -> None:
     src = (_SCRIPTS_DIR / "group_help_scheduler.py").read_text(encoding="utf-8")
     assert "import group_help_pdd_inspector" not in src
     assert "import group_help_wechat_publisher" not in src
+    assert "import group_help_shanzhuli_publisher" not in src
     assert "import group_help_cloud_pull" not in src
 
 
@@ -382,15 +383,17 @@ def test_scheduler_cli_once_dry_run_status_and_lock(
         "--verify-every", "5",
         "--inspect-min", "10",
         "--publish-min", "20",
+        "--shanzhuli-min", "15",
         "--once",
         "--dry-run",
     ])
     assert rc == 0
     assert logging.getLogger().handlers == before_root
-    assert len(recorded_cmds) == 3
+    assert len(recorded_cmds) == 4
     assert any("group_help_pdd_inspector.py" in c[1] and "--fast-only" in c and "--once" in c and "--dry-run" in c for c in recorded_cmds)
     assert any("group_help_pdd_inspector.py" in c[1] and "--fast-only" not in c and "--once" in c and "--dry-run" in c for c in recorded_cmds)
     assert any("group_help_wechat_publisher.py" in c[1] and "--dry-run" in c for c in recorded_cmds)
+    assert any("group_help_shanzhuli_publisher.py" in c[1] and "--dry-run" in c for c in recorded_cmds)
 
     status_rc = sched_mod.main(["--data-dir", str(data_dir), "--status"])
     assert status_rc == 0
@@ -398,19 +401,23 @@ def test_scheduler_cli_once_dry_run_status_and_lock(
     assert "极速自动审核" in out
     assert "5s" in out
     assert "拼多多核验更新" in out
-    assert "微信自动发布" in out
+    assert "微信自动发布(拉我拼团)" in out
     assert "1200s" in out
+    assert "微信自动发布(闪助力)" in out
+    assert "900s" in out
 
-    # --no-verify 仅跑 2 个任务
+    # --no-verify --no-shanzhuli 仅跑 2 个任务
     recorded_cmds.clear()
     assert sched_mod.main([
         "--data-dir", str(data_dir),
         "--no-verify",
+        "--no-shanzhuli",
         "--once",
         "--dry-run",
     ]) == 0
     assert len(recorded_cmds) == 2
     assert not any("--fast-only" in c for c in recorded_cmds)
+    assert not any("group_help_shanzhuli_publisher.py" in c[1] for c in recorded_cmds)
 
     # 单实例锁验证：已被占用时返回 4
     with sched_mod.acquire_scheduler_lock(data_dir) as locked1:
@@ -489,3 +496,117 @@ def test_scheduler_mutex_group_prevents_overlap_and_propagates_pdd_fatal_only(tm
     assert "联动暂停" in sched.runtimes[1].paused_reason
     assert sched.runtimes[2].paused is False
     assert pub_calls["n"] >= 2
+
+
+def test_scheduler_wechat_ui_mutex_serializes_two_miniprograms_with_fault_isolation(tmp_path: Path) -> None:
+    """验证两个微信小程序发布任务严格串行(wechat_ui 互斥)、与拼多多任务可并行、且任一崩溃绝不连累对方。"""
+    clock = _VirtualClock()
+    stop_evt = threading.Event()
+    active = {"wechat_ui": 0, "max_wechat_ui": 0, "pdd_browser": 0}
+    saw_pdd_parallel_with_wechat = False
+    timeline: List[str] = []
+    calls = {"wechat": 0, "shanzhuli": 0, "inspect": 0}
+
+    class _TrackedUiProc(_FakeSubprocess):
+        def __init__(self, group: str, label: str, *args: Any, **kwargs: Any) -> None:
+            nonlocal saw_pdd_parallel_with_wechat
+            super().__init__(*args, **kwargs)
+            self._group = group
+            self._label = label
+            self._released = False
+            active[group] += 1
+            timeline.append(f"start:{label}@{int(clock.now)}")
+            if group == "wechat_ui":
+                active["max_wechat_ui"] = max(active["max_wechat_ui"], active["wechat_ui"])
+            if active["wechat_ui"] > 0 and active["pdd_browser"] > 0:
+                saw_pdd_parallel_with_wechat = True
+
+        def poll(self) -> Optional[int]:
+            rc = super().poll()
+            if rc is not None and not self._released:
+                self._released = True
+                active[self._group] -= 1
+                timeline.append(f"end:{self._label}:{rc}@{int(clock.now)}")
+            return rc
+
+    def _popen(cmd: List[str], *, stdout: Any, **_kw: Any) -> _FakeSubprocess:
+        tag = cmd[0]
+        if tag == "inspect":
+            calls["inspect"] += 1
+            return _TrackedUiProc("pdd_browser", "inspect", clock, duration_sec=6.0, exit_code=0, log_fp=stdout, output_text="inspect ok")
+        if tag == "wechat":
+            calls["wechat"] += 1
+            return _TrackedUiProc("wechat_ui", "wechat", clock, duration_sec=10.0, exit_code=1, log_fp=stdout, output_text="wechat crashed")
+        calls["shanzhuli"] += 1
+        rc = 3 if calls["shanzhuli"] == 1 else 0
+        return _TrackedUiProc("wechat_ui", "shanzhuli", clock, duration_sec=10.0, exit_code=rc, log_fp=stdout, output_text=f"szl rc={rc}")
+
+    def _sleep(dt: float) -> None:
+        clock.advance(dt)
+        if clock.now >= 1000.0 + 180.0:
+            stop_evt.set()
+
+    tasks = [
+        sched_mod.TaskSpec(
+            name="pdd_inspector",
+            label="拼多多核验更新",
+            command=["inspect"],
+            interval_sec=40,
+            start_delay_sec=0,
+            mutex_group="pdd_browser",
+        ),
+        sched_mod.TaskSpec(
+            name="wechat_publisher",
+            label="微信自动发布(拉我拼团)",
+            command=["wechat"],
+            interval_sec=30,
+            start_delay_sec=0,
+            max_consecutive_errors=3,
+            mutex_group="wechat_ui",
+            soft_skip_exit_codes={3: "窗口未开", 4: "锁冲突"},
+        ),
+        sched_mod.TaskSpec(
+            name="shanzhuli_publisher",
+            label="微信自动发布(闪助力)",
+            command=["shanzhuli"],
+            interval_sec=30,
+            start_delay_sec=0,
+            max_consecutive_errors=3,
+            mutex_group="wechat_ui",
+            soft_skip_exit_codes={3: "窗口未开", 4: "锁冲突"},
+        ),
+    ]
+    sched = sched_mod.IsolatedTaskScheduler(
+        tasks,
+        data_dir=tmp_path / "sched_wechat_mutex",
+        poll_interval_sec=2.0,
+        popen_factory=_popen,
+        clock_fn=clock.mono,
+        wall_fn=clock.epoch,
+        sleep_fn=_sleep,
+    )
+    rc = sched.run(stop_event=stop_evt)
+    assert rc == 0
+
+    # 1. 两个小程序绝不并行（wechat_ui 并发峰值恒为 1），且第1轮 wechat 结束后才启动 shanzhuli
+    assert active["max_wechat_ui"] == 1
+    first_wechat_end = timeline.index("end:wechat:1@1010")
+    first_szl_start = next(i for i, item in enumerate(timeline) if item.startswith("start:shanzhuli@"))
+    assert first_szl_start >= first_wechat_end
+
+    # 2. 拼多多巡检与微信发布互不阻塞，可同时运行
+    assert saw_pdd_parallel_with_wechat is True
+    assert calls["inspect"] >= 3
+
+    # 3. 拉我拼团连续崩溃 3 次仅暂停自身；闪助力第1轮窗口未开(3)后未暂停，后续全部正常成功(0)
+    assert calls["wechat"] == 3
+    assert sched.runtimes[1].paused is True
+    assert sched.runtimes[2].paused is False
+    assert sched.runtimes[2].consecutive_errors == 0
+    assert sched.runtimes[2].last_exit_code == 0
+    assert calls["shanzhuli"] >= 3
+
+    status = json.loads((tmp_path / "sched_wechat_mutex" / "status.json").read_text(encoding="utf-8"))
+    assert status["tasks"]["wechat_publisher"]["mutex_group"] == "wechat_ui"
+    assert status["tasks"]["shanzhuli_publisher"]["mutex_group"] == "wechat_ui"
+    assert status["tasks"]["shanzhuli_publisher"]["paused"] is False

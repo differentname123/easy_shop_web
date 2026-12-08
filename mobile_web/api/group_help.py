@@ -318,7 +318,7 @@ def set_group_reward(
         )
     return {
         "status": "success",
-        "message": f"已放卡排到最前！每人拼成得 {res['data']['reward_per_helper']} 张卡",
+        "message": f"已放必成卡置顶！每人拼成得 {res['data']['reward_per_helper']} 张必成卡",
         "frozen_delta": res["frozen_delta"],
         "viewer_guard": res["viewer_guard"],
         "data": res["data"],
@@ -380,11 +380,13 @@ def resolve_help_claim(
             status_code=404,
             content={"status": "error", "error_code": "not_found", "error_msg": "未找到该帮拼登记记录"},
         )
-    msg = (
-        f"已确认拼成，已向「{res['claim']['helper_pdd_nick']}」发卡"
-        if payload.decision == "confirm"
-        else "已标记未核对到，本次未发卡"
-    )
+    if payload.decision == "confirm":
+        if res["claim"].get("is_starter_bonus"):
+            msg = f"已确认拼成，平台已向「{res['claim']['helper_pdd_nick']}」送出 1 张必成卡（不扣你的卡）"
+        else:
+            msg = f"已确认拼成，已向「{res['claim']['helper_pdd_nick']}」发放必成卡"
+    else:
+        msg = "已标记未核对到，本次未发卡"
     return {
         "status": "success",
         "message": msg,

@@ -50,9 +50,10 @@ TAKEDOWN_RATE_WINDOW_SECONDS = 600
 MAX_TAKEDOWNS_PER_WINDOW = 3
 PERMANENT_BAN_STRIKES = 2
 
-# 帮拼卡互助闭环常量
+# 必成卡互助闭环常量
 HELP_CARD_REWARD_TIERS = (1, 2, 3)
-INITIAL_HELP_CARD_BALANCE = 4
+INITIAL_HELP_CARD_BALANCE = 0
+STARTER_HELP_CARD_BONUS = 1
 MAX_HELP_CARD_BALANCE = 50
 WEEKLY_PDD_NICK_CLAIM_LIMIT = 4
 WEEKLY_HELPER_ACCOUNT_CLAIM_LIMIT = 12
@@ -688,6 +689,7 @@ def format_group_doc(
     doc: Dict[str, Any],
     now: Optional[float] = None,
     viewer_uid: str = "",
+    viewer_starter_eligible: bool = False,
 ) -> Dict[str, Any]:
     """将数据库文档清洗为前端可直接渲染的字典。"""
     current_ts = float(now if now is not None else time.time())
@@ -733,6 +735,7 @@ def format_group_doc(
 
     remain_people_val = int(doc.get("remain_people") if doc.get("remain_people") is not None else 1)
     is_local = is_local_group_source(source)
+    is_owner = bool(viewer_uid and str(doc.get("owner_uid") or "").strip() == str(viewer_uid).strip())
     reward_per_helper = max(0, int(doc.get("reward_per_helper") or 0))
     escrow_cards = max(0, int(doc.get("escrow_cards") or 0))
     has_custom_reward = bool(
@@ -742,7 +745,20 @@ def format_group_doc(
         and reward_per_helper > 0
         and escrow_cards >= reward_per_helper
     )
-    help_reward_cards = reward_per_helper if has_custom_reward else 0
+    is_starter_reward = bool(
+        viewer_starter_eligible
+        and is_local
+        and not is_owner
+        and not has_custom_reward
+        and effective_status == GROUP_STATUS_ACTIVE
+        and remain_people_val > 0
+        and remaining_seconds > 0
+    )
+    help_reward_cards = (
+        reward_per_helper
+        if has_custom_reward
+        else (STARTER_HELP_CARD_BONUS if is_starter_reward else 0)
+    )
 
     raw_helpers = doc.get("confirmed_helpers") or []
     confirmed_helpers: List[Dict[str, Any]] = []
@@ -772,7 +788,7 @@ def format_group_doc(
         "entry_type": entry_type,
         "source": source,
         "is_local_user": is_local,
-        "is_owner": bool(viewer_uid and str(doc.get("owner_uid") or "").strip() == str(viewer_uid).strip()),
+        "is_owner": is_owner,
         "has_poster": has_poster,
         "goods_name": str(doc.get("goods_name") or "").strip() or fallback_name,
         "keywords": keywords,
@@ -795,6 +811,7 @@ def format_group_doc(
         "escrow_cards": escrow_cards,
         "help_reward_cards": help_reward_cards,
         "has_custom_reward": has_custom_reward,
+        "is_starter_reward": is_starter_reward,
         "pending_claim_count": max(0, int(doc.get("pending_claim_count") or 0)),
         "confirmed_helpers": confirmed_helpers,
         "created_at": int(created_at),

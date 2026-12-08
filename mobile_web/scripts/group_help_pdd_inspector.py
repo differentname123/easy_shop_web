@@ -2470,7 +2470,8 @@ class FastClaimAutoVerifier:
                     continue
                 if str(gdoc.get("group_status") or "") not in ("active", "full"):
                     continue
-                if int(gdoc.get("escrow_cards") or 0) <= 0:
+                has_starter_pending = any(bool(c.get("is_starter_bonus")) for c in arr)
+                if int(gdoc.get("escrow_cards") or 0) <= 0 and not has_starter_pending:
                     continue
 
                 task = _build_task_from_cloud_group_doc(gdoc, now_ts=now)

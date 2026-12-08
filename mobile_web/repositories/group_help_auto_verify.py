@@ -273,6 +273,8 @@ def auto_verify_group_claims_from_pdd_members(
         helper_uid = str(cl.get("helper_uid") or "").strip()
         helper_nick = str(cl.get("helper_pdd_nick") or "").strip()
         reward_cards = max(1, int(cl.get("reward_cards") or 1))
+        is_starter_bonus = bool(cl.get("is_starter_bonus"))
+        needs_owner_escrow = not is_starter_bonus
         assigned = assignments.get(cid)
         if not cid or assigned is None:
             report["skipped"] += 1
@@ -282,10 +284,11 @@ def auto_verify_group_claims_from_pdd_members(
         match_tier = _match_tier_label(match_score)
 
         if dry_run:
-            if sim_escrow < reward_cards:
-                report["skipped"] += 1
-                continue
-            sim_escrow -= reward_cards
+            if needs_owner_escrow:
+                if sim_escrow < reward_cards:
+                    report["skipped"] += 1
+                    continue
+                sim_escrow -= reward_cards
             report["would_verify"] += 1
             report["details"].append(
                 {
@@ -295,20 +298,23 @@ def auto_verify_group_claims_from_pdd_members(
                     "matched_pdd_nick": matched_nick,
                     "match_tier": match_tier,
                     "reward_cards": reward_cards,
+                    "is_starter_bonus": is_starter_bonus,
                     "action": "would_verify",
                 }
             )
             continue
 
-        escrow_after = groups_col.find_one_and_update(
-            {"group_order_id": gid, "escrow_cards": {"$gte": reward_cards}},
-            {"$inc": {"escrow_cards": -reward_cards}, "$set": {"updated_at": now}},
-            projection={"_id": 0},
-            return_document=ReturnDocument.AFTER,
-        )
-        if escrow_after is None:
-            report["skipped"] += 1
-            continue
+        escrow_after = None
+        if needs_owner_escrow:
+            escrow_after = groups_col.find_one_and_update(
+                {"group_order_id": gid, "escrow_cards": {"$gte": reward_cards}},
+                {"$inc": {"escrow_cards": -reward_cards}, "$set": {"updated_at": now}},
+                projection={"_id": 0},
+                return_document=ReturnDocument.AFTER,
+            )
+            if escrow_after is None:
+                report["skipped"] += 1
+                continue
 
         transitioned = claims_col.find_one_and_update(
             {"claim_id": cid, "status": CLAIM_STATUS_PENDING},
@@ -324,29 +330,31 @@ def auto_verify_group_claims_from_pdd_members(
             return_document=ReturnDocument.AFTER,
         )
         if transitioned is None:
-            groups_col.update_one(
-                {"group_order_id": gid},
-                {"$inc": {"escrow_cards": reward_cards}, "$set": {"updated_at": now}},
-            )
+            if needs_owner_escrow:
+                groups_col.update_one(
+                    {"group_order_id": gid},
+                    {"$inc": {"escrow_cards": reward_cards}, "$set": {"updated_at": now}},
+                )
             report["skipped"] += 1
             continue
 
-        rem_escrow = max(0, int(escrow_after.get("escrow_cards") or 0))
-        rph = max(0, int(escrow_after.get("reward_per_helper") or 0))
-        rem_people = int(
-            escrow_after.get("remain_people") if escrow_after.get("remain_people") is not None else 1
-        )
-        if rph > 0 and (rem_escrow < rph or rem_people <= 0):
-            groups_col.update_one(
-                {"group_order_id": gid},
-                {"$set": {"reward_per_helper": 0, "updated_at": now}},
+        if needs_owner_escrow and escrow_after is not None:
+            rem_escrow = max(0, int(escrow_after.get("escrow_cards") or 0))
+            rph = max(0, int(escrow_after.get("reward_per_helper") or 0))
+            rem_people = int(
+                escrow_after.get("remain_people") if escrow_after.get("remain_people") is not None else 1
             )
+            if rph > 0 and (rem_escrow < rph or rem_people <= 0):
+                groups_col.update_one(
+                    {"group_order_id": gid},
+                    {"$set": {"reward_per_helper": 0, "updated_at": now}},
+                )
+            eff_owner_uid = str(escrow_after.get("owner_uid") or owner_uid or "").strip()
+            if eff_owner_uid:
+                _unfreeze_or_consume_owner_cards(
+                    users_col, eff_owner_uid, reward_cards, refund_to_balance=False
+                )
 
-        eff_owner_uid = str(escrow_after.get("owner_uid") or owner_uid or "").strip()
-        if eff_owner_uid:
-            _unfreeze_or_consume_owner_cards(
-                users_col, eff_owner_uid, reward_cards, refund_to_balance=False
-            )
         if helper_uid:
             _grant_helper_cards(users_col, helper_uid, reward_cards)
 
@@ -367,6 +375,7 @@ def auto_verify_group_claims_from_pdd_members(
                 "matched_pdd_nick": matched_nick,
                 "match_tier": match_tier,
                 "reward_cards": reward_cards,
+                "is_starter_bonus": is_starter_bonus,
                 "action": "verified",
             }
         )
@@ -409,7 +418,11 @@ def refund_unreserved_escrow_on_close(
         return 0
 
     pending_claims = _collect_pending_claims(claims_col, gid)
-    keep_reserved = sum(max(1, int(c.get("reward_cards") or 1)) for c in pending_claims)
+    keep_reserved = sum(
+        max(1, int(c.get("reward_cards") or 1))
+        for c in pending_claims
+        if not c.get("is_starter_bonus")
+    )
     keep_cards = min(cur_escrow, max(0, int(keep_reserved)))
     release = max(0, cur_escrow - keep_cards)
     if release <= 0:

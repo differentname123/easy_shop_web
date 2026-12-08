@@ -97,7 +97,7 @@
   <!-- 顶部轻提醒横幅：有新待核对申请时不弹窗打断，随时点去核对 -->
   <div v-if="liveClaimBanner && filterMode !== 'mine'" class="gh-live-banner">
     <div class="gh-lb-body">
-      🔔 拼友<b>「{{ liveClaimBanner.helper_pdd_nick }}」</b>申请领 <b>{{ liveClaimBanner.reward_cards || 1 }} 张</b>帮拼卡
+      🔔 拼友<b>「{{ liveClaimBanner.helper_pdd_nick }}」</b>申请领 <b>{{ liveClaimBanner.reward_cards || 1 }} 张</b>必成卡
     </div>
     <div class="gh-lb-actions">
       <button type="button" class="gh-lb-go" @click="openMineFromLiveBanner">去核对</button>
@@ -112,7 +112,7 @@
       <template v-if="viewerGuard.logged_in">
         <div class="gh-mp-top">
           <div class="gh-mp-stat">
-            <span class="gh-mp-label">帮拼卡</span>
+            <span class="gh-mp-label">必成卡</span>
             <strong class="gh-mp-val">{{ viewerGuard.help_card_balance || 0 }} 张</strong>
             <span class="gh-mp-frozen" v-if="viewerGuard.help_card_frozen > 0">(已放{{ viewerGuard.help_card_frozen }}张)</span>
           </div>
@@ -123,11 +123,20 @@
             </button>
           </div>
         </div>
+        <button
+          v-if="(viewerGuard.help_card_balance || 0) === 0"
+          type="button"
+          class="gh-starter-unlock-bar"
+          @click="goToHallForCards"
+        >
+          <span>🎁 认准大厅带「必成卡」标志的团帮拼即可领卡</span>
+          <span class="gh-guest-boost-arrow">去帮拼 ›</span>
+        </button>
       </template>
       <template v-else>
         <div class="gh-mp-guest">
-          <span class="gh-mp-guest-text">新用户领 4 张免费帮拼卡，发团置顶排最前</span>
-          <button type="button" class="gh-mp-login-btn" @click="openAuthModal('boost_group', null, 'boost')">免费领卡</button>
+          <span class="gh-mp-guest-text">去大厅认准带「必成卡」标志的团帮拼领卡，自己发团用上更快拼成</span>
+          <button type="button" class="gh-mp-login-btn" @click="openAuthModal('center', null, 'center')">登录 / 注册</button>
         </div>
       </template>
     </section>
@@ -141,7 +150,7 @@
       <div v-for="cl in pendingOwnerClaimsList" :key="cl.claim_id" class="gh-pi-item">
         <div class="gh-pi-goods">{{ cl.goods_name }}</div>
         <div class="gh-pi-who">
-          <strong>「{{ cl.helper_pdd_nick }}」</strong> · {{ formatClockTime(cl.created_at) }} · 领 {{ cl.reward_cards }} 张卡
+          <strong>「{{ cl.helper_pdd_nick }}」</strong> · {{ formatClockTime(cl.created_at) }} · {{ cl.is_starter_bonus ? '平台送 1 张必成卡（不扣你的卡）' : ('领 ' + cl.reward_cards + ' 张必成卡') }}
         </div>
         <div class="gh-pi-actions">
           <button type="button" class="gh-oc-btn is-pdd" @click="openGroupInPddToVerify(cl)">
@@ -219,7 +228,7 @@
                     <span class="gh-my-status-badge" :class="myGroupStatusClass(item)">
                       {{ myGroupStatusText(item) }}
                     </span>
-                    <span v-if="item.has_custom_reward" class="gh-my-reward-pill">🔥 已置顶 · 送{{ item.reward_per_helper }}张/人</span>
+                    <span v-if="item.has_custom_reward" class="gh-my-reward-pill">🔥 必成置顶 · 送{{ item.reward_per_helper }}张/人</span>
                     <span v-if="pendingClaimsForGroup(item.group_order_id).length > 0" class="gh-my-pending-pill">
                       待核对{{ pendingClaimsForGroup(item.group_order_id).length }}
                     </span>
@@ -281,19 +290,19 @@
           @click.stop
         >
           <button
-            v-if="item.group_status === 'active' && item.remaining_seconds > 0 && item.remain_people > 0 && !viewerGuard.logged_in"
+            v-if="item.group_status === 'active' && item.remaining_seconds > 0 && item.remain_people > 0 && (!viewerGuard.logged_in || ((viewerGuard.help_card_balance || 0) <= 0 && !item.has_custom_reward))"
             type="button"
             class="gh-guest-boost-bar"
-            @click="openAuthModal('boost_group', null, 'boost')"
+            @click="goToHallForCards"
           >
-            <span>🔥 免费领 4 张卡置顶 · 排最前别人抢着拼</span>
-            <span class="gh-guest-boost-arrow">去领卡 ›</span>
+            <span>⚡ 先帮别人拼 1 单领「必成卡」，回来给这团置顶</span>
+            <span class="gh-guest-boost-arrow">去帮拼 ›</span>
           </button>
           <div
             v-else-if="item.group_status === 'active' && item.remaining_seconds > 0 && item.remain_people > 0"
             class="gh-reward-bar"
           >
-            <span class="gh-rb-label" :class="{ 'is-highlight': !item.has_custom_reward }">{{ item.has_custom_reward ? '追加卡' : '⚡ 放卡排最前' }}</span>
+            <span class="gh-rb-label" :class="{ 'is-highlight': !item.has_custom_reward }">{{ item.has_custom_reward ? '追加卡' : '用必成卡' }}</span>
             <div class="gh-rb-tiers">
               <button
                 v-for="tier in [1, 2, 3]"
@@ -319,7 +328,7 @@
             class="gh-rb-earn-link"
             @click="goToHallForCards"
           >
-            卡不够？先去大厅帮别人拼 1 单领卡 ›
+            必成卡不够？去大厅帮别人拼 1 单领卡 ›
           </button>
 
           <div class="gh-confirmed-helpers-row" v-if="item.confirmed_helpers && item.confirmed_helpers.length > 0">
@@ -365,7 +374,7 @@
         >
           <div class="gh-mc-left">
             <div class="gh-mc-goods">{{ mc.goods_name || '拼多多多人团商品' }}</div>
-            <div class="gh-mc-sub">昵称「{{ mc.helper_pdd_nick }}」· {{ mc.reward_cards }} 张卡</div>
+            <div class="gh-mc-sub">昵称「{{ mc.helper_pdd_nick }}」· {{ mc.reward_cards }} 张必成卡</div>
           </div>
           <div class="gh-mc-right">
             <span class="gh-mc-status" :class="'is-' + mc.status">
@@ -395,11 +404,11 @@
 
   <!-- ==================== 视图 B：大厅拼团列表 ==================== -->
   <template v-else>
-    <!-- 顶部极简互助提示条（单行高密度，向新老用户一眼讲清帮拼卡价值） -->
+    <!-- 顶部极简互助提示条（单行高密度，讲清先帮人拿必成卡的正向循环） -->
     <div v-if="!activeKeyword" class="gh-search-first-banner" @click="openHelpGuide(null)">
       <div class="gh-sfb-main">
         <span class="gh-sfb-badge">互助更快</span>
-        <span class="gh-sfb-title">帮别人拼领「帮拼卡」，自己发团放卡排最前</span>
+        <span class="gh-sfb-title">先帮带「必成卡」标志的团拼单领卡，你的团用上也能快速拼成</span>
       </div>
       <span class="gh-sfb-cta">怎么用 ›</span>
     </div>
@@ -422,7 +431,7 @@
         v-for="item in items"
         :key="item.group_order_id"
         class="gh-card"
-        :class="{ 'is-boosted': item.help_reward_cards > 0 }"
+        :class="{ 'is-boosted': item.has_custom_reward }"
         @click="openDetail(item)"
       >
         <div class="gh-thumb-box" v-if="item.poster_url">
@@ -434,9 +443,12 @@
             <div class="gh-status-row">
               <div class="gh-status-left">
                 <span class="gh-remain-badge">{{ statusBadgeText(item) }}</span>
-                <span v-if="item.help_reward_cards > 0" class="gh-pin-badge">置顶</span>
-                <span v-if="item.help_reward_cards > 0" class="gh-reward-badge is-custom">
-                  拼成得 {{ item.help_reward_cards }} 张卡
+                <span v-if="item.has_custom_reward" class="gh-pin-badge">置顶</span>
+                <span
+                  v-if="item.help_reward_cards > 0 && !(item.is_starter_reward && isMyOwnGroup(item.group_order_id, item))"
+                  class="gh-reward-badge is-custom"
+                >
+                  拼成得 {{ item.help_reward_cards }} 张必成卡
                 </span>
                 <span class="gh-mark-dot" v-if="isLocalUserGroup(item)" aria-hidden="true"></span>
               </div>
@@ -573,8 +585,11 @@
                   ¥{{ selectedGroup.original_price }}
                 </span>
                 <span class="gh-remain-badge">{{ statusBadgeText(selectedGroup) }}</span>
-                <span v-if="selectedGroup.help_reward_cards > 0" class="gh-reward-badge is-custom">
-                  拼成得 {{ selectedGroup.help_reward_cards }} 张卡
+                <span
+                  v-if="selectedGroup.help_reward_cards > 0 && !(selectedGroup.is_starter_reward && isMyOwnGroup(selectedGroup.group_order_id, selectedGroup))"
+                  class="gh-reward-badge is-custom"
+                >
+                  拼成得 {{ selectedGroup.help_reward_cards }} 张必成卡
                 </span>
                 <span class="gh-mark-dot" v-if="isLocalUserGroup(selectedGroup)" aria-hidden="true"></span>
               </div>
@@ -589,59 +604,49 @@
           class="gh-jump-section"
           v-if="selectedGroup.group_status === 'active' && selectedGroup.remaining_seconds > 0 && selectedGroup.remain_people > 0"
         >
-          <!-- 团主视角：原地放卡排最前 + 喊人凑齐更快 -->
+          <!-- 团主视角：有卡极简用卡 / 0卡引导先帮1单 / 喊人凑齐更快 -->
           <template v-if="isMyOwnGroup(selectedGroup.group_order_id)">
-            <div class="gh-detail-boost-card" v-if="!selectedGroup.has_custom_reward">
+            <div
+              class="gh-detail-boost-card is-compact"
+              v-if="!selectedGroup.has_custom_reward && viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) > 0"
+            >
               <div class="gh-detail-boost-head">
-                <span class="gh-detail-boost-tag">当前普通排序</span>
-                <span class="gh-detail-boost-truth">
-                  {{ boostedHallCount > 0 ? ('前面有 ' + boostedHallCount + ' 个置顶团，容易沉底') : '放卡直接排大厅第 1' }}
-                </span>
+                <span class="gh-rb-label is-highlight">用必成卡置顶</span>
+                <span class="gh-detail-boost-foot">可用 {{ viewerGuard.help_card_balance }} 张 · 没成全退</span>
               </div>
-              <div class="gh-detail-boost-hook">放帮拼卡 = 排最前 + 别人专门挑你的团拼</div>
-              <template v-if="!viewerGuard.logged_in">
-                <button type="button" class="gh-detail-boost-cta" @click="openAuthModal('boost_group', null, 'boost')">
-                  🔥 免费领 4 张卡 · 立刻排最前
+              <div class="gh-rb-tiers">
+                <button
+                  v-for="tier in [1, 2, 3]"
+                  :key="'det_' + tier"
+                  type="button"
+                  class="gh-rb-tier-btn"
+                  :class="{ 'is-disabled': isRewardTierDisabled(selectedGroup, tier) }"
+                  :aria-disabled="isRewardTierDisabled(selectedGroup, tier) ? 'true' : 'false'"
+                  :disabled="submittingReward"
+                  @click="requestSetGroupReward(selectedGroup, tier)"
+                >
+                  <span class="gh-rb-tier-main">每人{{ tier }}张</span>
+                  <span class="gh-rb-tier-need">需{{ needCardsForTier(selectedGroup, tier) }}</span>
                 </button>
-                <div class="gh-detail-boost-foot">10秒注册就送，没发完自动退回</div>
-              </template>
-              <template v-else-if="(viewerGuard.help_card_balance || 0) > 0">
-                <div class="gh-rb-tiers">
-                  <button
-                    v-for="tier in [1, 2, 3]"
-                    :key="'det_' + tier"
-                    type="button"
-                    class="gh-rb-tier-btn"
-                    :class="{ 'is-disabled': isRewardTierDisabled(selectedGroup, tier) }"
-                    :aria-disabled="isRewardTierDisabled(selectedGroup, tier) ? 'true' : 'false'"
-                    :disabled="submittingReward"
-                    @click="requestSetGroupReward(selectedGroup, tier)"
-                  >
-                    <span class="gh-rb-tier-main">每人{{ tier }}张</span>
-                    <span class="gh-rb-tier-need">需{{ needCardsForTier(selectedGroup, tier) }}</span>
-                  </button>
-                </div>
-                <div class="gh-detail-boost-foot">
-                  当前可用 {{ viewerGuard.help_card_balance }} 张 · 确认拼成才发，没发完自动退
-                </div>
-              </template>
-              <template v-else>
-                <button type="button" class="gh-detail-boost-cta is-outline" @click="goToHallForCards">
-                  去大厅帮别人拼 1 单领卡，回来排最前 ›
-                </button>
-                <div class="gh-detail-boost-foot">你帮我拼、我也帮你，帮拼 1 单即可领卡置顶</div>
-              </template>
+              </div>
+            </div>
+            <div class="gh-detail-boost-card" v-else-if="!selectedGroup.has_custom_reward">
+              <div class="gh-detail-boost-hook">先帮带「必成卡」标志的团拼单领卡，你的团用上也能快速拼成</div>
+              <button type="button" class="gh-detail-boost-cta" @click="goToHallForCards">
+                去帮带卡的团拼单 · 领必成卡 ›
+              </button>
+              <div class="gh-detail-boost-foot">只有带「必成卡」标志的团拼了才发卡；用上卡没拼成自动全退</div>
             </div>
             <div class="gh-detail-boost-card is-boosted" v-else>
               <div class="gh-detail-boost-done-row">
-                <span class="gh-detail-boost-done-text">🔥 已置顶排最前 · 每人拼成得 {{ selectedGroup.reward_per_helper }} 张卡</span>
+                <span class="gh-detail-boost-done-text">🔥 已用必成卡置顶 · 每人拼成得 {{ selectedGroup.reward_per_helper }} 张</span>
                 <button
                   v-if="(selectedGroup.reward_per_helper || 0) < 3"
                   type="button"
                   class="gh-detail-boost-upgrade"
                   @click="goToMineFromDetailBoost"
                 >
-                  追加更多卡 ›
+                  追加 ›
                 </button>
               </div>
             </div>
@@ -782,7 +787,7 @@
           </div>
           <template v-else>
             <div class="gh-feedback-head">
-              <span class="gh-feedback-label">{{ selectedGroup.help_reward_cards > 0 ? '拼完回来登记领卡：' : '参团或失效请顺手反馈，互助省时间：' }}</span>
+              <span class="gh-feedback-label">{{ selectedGroup.help_reward_cards > 0 ? '拼完回来登记领卡：' : '该团无「必成卡」标志（可正常参团，领卡请选带标志的团）：' }}</span>
             </div>
             <div class="gh-feedback-grid">
               <template v-if="selectedGroup.help_reward_cards > 0">
@@ -793,7 +798,7 @@
                   :disabled="submittingFeedback"
                   @click="requestClaimHelpCard(selectedGroup)"
                 >
-                  {{ '我已拼单 · 领 ' + selectedGroup.help_reward_cards + ' 张卡' }}
+                  {{ '我已拼单 · 领 ' + selectedGroup.help_reward_cards + ' 张必成卡' }}
                 </button>
                 <button
                   v-else-if="getClaimStatus(myClaimForGroup(selectedGroup.group_order_id)) === 'confirmed'"
@@ -801,7 +806,7 @@
                   class="gh-fb-btn fb-joined"
                   disabled
                 >
-                  ✓ {{ myClaimForGroup(selectedGroup.group_order_id).auto_verified ? '已自动审核到账' : '已核对到账' }} +{{ myClaimForGroup(selectedGroup.group_order_id).reward_cards || selectedGroup.help_reward_cards }} 张卡
+                  ✓ {{ myClaimForGroup(selectedGroup.group_order_id).auto_verified ? '已自动审核到账' : '已核对到账' }} +{{ myClaimForGroup(selectedGroup.group_order_id).reward_cards || selectedGroup.help_reward_cards }} 张必成卡
                 </button>
                 <button
                   v-else-if="getClaimStatus(myClaimForGroup(selectedGroup.group_order_id)) === 'rejected' && myClaimForGroup(selectedGroup.group_order_id).can_resubmit"
@@ -958,7 +963,7 @@
         </div>
 
         <div class="gh-publish-foot-note">
-          发团后在「我的团」放上帮拼卡，就能排到大厅最前面，凑齐更快
+          发团后在「我的团」用上必成卡，排在大厅最前面大家抢着帮你拼
         </div>
       </div>
     </div>
@@ -1036,13 +1041,13 @@
         <div class="gh-dialog-body" style="margin-bottom:12px">
           <div class="gh-guide-steps">
             <div class="gh-guide-step-item">
-              <b>1. 先搜现成团：</b>有想买的先搜大厅直接拼；帮带「置顶」卡的团拼成，就能领「帮拼卡」。
+              <b>1. 先帮带卡的团拼单：</b>在大厅认准带「必成卡」标志的团帮拼（没带标志的团不发卡），核对通过立刻得卡。
             </div>
             <div class="gh-guide-step-item">
-              <b>2. 自己发团放卡排最前：</b>给自己的团放上帮拼卡，直接置顶大厅最前面，别人专门挑你拼（没发完自动退）。
+              <b>2. 自己发团用上必成卡：</b>在【我的团】给自己的团用上必成卡，排到大厅最前，大家为了拿卡专门挑你拼（没拼成自动全退）。
             </div>
             <div class="gh-guide-step-item">
-              <b>3. 你帮我、我也帮你：</b>帮拼后填一次拼多多昵称，核对通过卡立刻到账；有来有往，大家凑人都快。
+              <b>3. 你帮我、我也帮你：</b>帮拼后填一次拼多多昵称，核对通过卡立刻到账；人人都先帮别人，大家的团都能快速拼成。
             </div>
           </div>
         </div>
@@ -1436,18 +1441,6 @@
           </div>
         </div>
 
-        <div class="gh-submit-card-teaser" v-if="textSubmitModal.step !== 'input'">
-          <template v-if="!viewerGuard.logged_in">
-            🔥 普通发团排在后面；发布后可免费领 4 张帮拼卡，立刻置顶
-          </template>
-          <template v-else-if="(viewerGuard.help_card_balance || 0) > 0">
-            🔥 你有 {{ viewerGuard.help_card_balance }} 张帮拼卡，发布后放上立刻置顶排最前
-          </template>
-          <template v-else>
-            💡 放帮拼卡排最前；你帮我拼、我也帮你，帮拼 1 单就能领卡
-          </template>
-        </div>
-
         <!-- 第 2 步 B：仅在链接缺少商品名/价格，或用户主动点「修改」时才展开补充区 -->
         <div
           class="gh-supplement-box"
@@ -1644,7 +1637,7 @@
   >
     <div class="gh-dialog">
       <div class="gh-dialog-title">
-        {{ claimModal.isResubmit ? '修改拼多多昵称重新提交' : ('拼单领 ' + (claimModal.group ? claimModal.group.help_reward_cards : 1) + ' 张帮拼卡') }}
+        {{ claimModal.isResubmit ? '修改拼多多昵称重新提交' : ('拼单领 ' + (claimModal.group ? claimModal.group.help_reward_cards : 1) + ' 张必成卡') }}
       </div>
       <div class="gh-dialog-body" style="margin-bottom:12px">
         <div class="gh-form-field">
@@ -1716,10 +1709,10 @@
     @click.self="closeRewardConfirmModal"
   >
     <div class="gh-dialog">
-      <div class="gh-dialog-title">放 {{ rewardConfirmModal.needCards }} 张卡排到最前？</div>
+      <div class="gh-dialog-title">用 {{ rewardConfirmModal.needCards }} 张必成卡置顶？</div>
       <div class="gh-dialog-body" style="margin-bottom:12px">
         <p style="font-size:13px;color:#1f2329;line-height:1.55">
-          设为<b>每人拼成送 {{ rewardConfirmModal.tier }} 张卡</b>；先暂存 {{ rewardConfirmModal.needCards }} 张，没发完自动退回。
+          设为<b>每人拼成得 {{ rewardConfirmModal.tier }} 张必成卡</b>；先暂存 {{ rewardConfirmModal.needCards }} 张，没拼成自动全退。
         </p>
         <p style="font-size:12px;color:#646a73;margin-top:6px;line-height:1.5">
           有人帮拼后请及时核对发卡（团结束 24 小时未核对会自动发给对方）。
@@ -1728,7 +1721,7 @@
       <div class="gh-dialog-actions">
         <button class="gh-btn-secondary" :disabled="rewardConfirmModal.submitting" @click="closeRewardConfirmModal">取消</button>
         <button class="gh-btn-app-jump" style="padding:10px;font-size:13.5px" :disabled="rewardConfirmModal.submitting" @click="confirmSetGroupReward">
-          {{ rewardConfirmModal.submitting ? '设置中...' : '确认放卡' }}
+          {{ rewardConfirmModal.submitting ? '设置中...' : '确认置顶' }}
         </button>
       </div>
     </div>
@@ -1746,7 +1739,9 @@
         <div class="gh-dialog-title">确认「{{ resolveClaimModal.claim?.helper_pdd_nick }}」帮你拼了？</div>
         <div class="gh-dialog-body" style="margin-bottom:12px">
           <p style="font-size:13px;color:#d4380d;line-height:1.55">
-            确认后立刻发 {{ resolveClaimModal.claim?.reward_cards || 1 }} 张卡给对方。
+            {{ resolveClaimModal.claim?.is_starter_bonus
+              ? '确认后由平台送对方 1 张必成卡，不扣你的卡。'
+              : ('确认后立刻发 ' + (resolveClaimModal.claim?.reward_cards || 1) + ' 张必成卡给对方。') }}
           </p>
           <button
             type="button"
@@ -1790,7 +1785,7 @@
     </div>
   </div>
 
-  <!-- ==================== 弹窗 12：初次发团帮拼卡免费互助引导 ==================== -->
+  <!-- ==================== 弹窗 12：初次发团必成卡互助引导 ==================== -->
   <div
     class="gh-modal-mask"
     style="align-items:center;padding:20px;z-index:275"
@@ -1798,33 +1793,29 @@
     @click.self="closeHelpCardIntroModal"
   >
     <div class="gh-dialog">
-      <div class="gh-dialog-title">🎉 已发到大厅！放卡立刻排最前</div>
+      <div class="gh-dialog-title">
+        {{ (viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) > 0) ? '🎉 已发布！快用「必成卡」加速' : '🎉 已发布！想让这团更快拼成？' }}
+      </div>
       <div class="gh-dialog-body" style="margin-bottom:12px">
-        <template v-if="!viewerGuard.logged_in">
-          <div class="gh-free-pill">新用户免费送 4 张帮拼卡</div>
+        <template v-if="viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) > 0">
+          <div class="gh-free-pill">当前可用 {{ viewerGuard.help_card_balance }} 张必成卡</div>
           <p style="font-size:13px;color:#1f2329;line-height:1.58;margin-top:8px">
-            普通发团容易沉底；放上帮拼卡直接置顶，别人专门挑你的团拼，没发完自动退！
-          </p>
-        </template>
-        <template v-else-if="(viewerGuard.help_card_balance || 0) > 0">
-          <div class="gh-free-pill">当前可用 {{ viewerGuard.help_card_balance }} 张帮拼卡</div>
-          <p style="font-size:13px;color:#1f2329;line-height:1.58;margin-top:8px">
-            普通发团容易沉底；给刚发的团放上帮拼卡立刻排最前，别人抢着帮你拼，没发完自动退！
+            给刚发的团用上必成卡，排到大厅最前，大家为了拿卡专门挑你的团拼（没拼成自动全退）！
           </p>
         </template>
         <template v-else>
-          <div class="gh-free-pill">当前可用 0 张帮拼卡</div>
+          <div class="gh-free-pill">先帮带卡的团拼单 → 领「必成卡」</div>
           <p style="font-size:13px;color:#1f2329;line-height:1.58;margin-top:8px">
-            给团放卡就能排最前、别人抢着帮你拼；你帮我拼、我也帮你，先去帮别人拼 1 单就能领卡！
+            去大厅认准带「必成卡」标志的团帮拼（没有标志的团不发卡），核对通过立刻得卡；回到【我的团】用上后，大家为了拿卡抢着帮你拼（没拼成自动全退）！
           </p>
         </template>
       </div>
       <div class="gh-dialog-actions">
         <button class="gh-btn-secondary" @click="closeHelpCardIntroModal">
-          {{ (viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) <= 0) ? '知道了' : '先不放' }}
+          {{ (viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) > 0) ? '先不用' : '先等等' }}
         </button>
         <button class="gh-btn-app-jump" style="padding:10px;font-size:13.5px" @click="handleHelpCardIntroPrimary">
-          {{ !viewerGuard.logged_in ? '免费领 4 张卡置顶' : ((viewerGuard.help_card_balance || 0) > 0 ? '立即放卡排最前' : '去大厅帮别人拼') }}
+          {{ (viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) > 0) ? '立即用卡置顶' : '去帮别人拼 1 单' }}
         </button>
       </div>
     </div>

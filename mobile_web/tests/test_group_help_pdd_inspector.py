@@ -1656,6 +1656,17 @@ def test_fast_claim_auto_verifier_triggers_backoff_resubmit_budget_and_full_grou
     assert users_col.find_one({"uid": "u_f_own"})["help_card_frozen"] == 0
     assert groups_col.find_one({"group_order_id": "tok_F_REF"})["escrow_cards"] == 0
 
+    # 7. 新人首单待审申请(is_starter_bonus=True)即使团单 escrow_cards=0 也要进入快车道；普通 0 卡申请继续跳过
+    groups_col.insert_one({"group_order_id": "tok_F_ST0", "group_status": "active", "parse_status": "parsed", "escrow_cards": 0, "share_code": "FST001", "share_text": "1:/⇥FST001⇤ 新人首单团"})
+    groups_col.insert_one({"group_order_id": "tok_F_NO0", "group_status": "active", "parse_status": "parsed", "escrow_cards": 0, "share_code": "FNO001", "share_text": "1:/⇥FNO001⇤ 普通无卡团"})
+    claims_col.insert_one({"claim_id": "cf_st0", "group_order_id": "tok_F_ST0", "status": "pending", "resubmit_count": 0, "is_starter_bonus": True, "created_at": 1796699950.0})
+    claims_col.insert_one({"claim_id": "cf_no0", "group_order_id": "tok_F_NO0", "status": "pending", "resubmit_count": 0, "is_starter_bonus": False, "created_at": 1796699955.0})
+    now_box[0] += 3605
+    res_st = verifier.poll_once()
+    assert res_st is not None
+    assert "tok_F_ST0" in inspected_batches[-1]
+    assert "tok_F_NO0" not in inspected_batches[-1]
+
 
 def test_run_daemon_loop_dual_cadence_fast_poll_and_risk_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

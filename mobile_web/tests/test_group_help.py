@@ -2953,8 +2953,8 @@ def test_combined_token_plus_link_submit_and_cloud_pull_filter(tmp_path, monkeyp
     assert pull_mod.skip_reason(bare_link_item, now_ts) == "not_token"
 
 
-def test_help_card_initial_4_cards_zero_card_guard_confirm_and_script_sync(tmp_path, monkeypatch):
-    """验证新老用户初始 4 张卡、未放卡团不虚发卡(help_reward_cards=0/拒领)、实卡托管、红点核对确认/驳回及与后台脚本共维护。"""
+def test_help_card_initial_0_cards_zero_card_guard_confirm_and_script_sync(tmp_path, monkeypatch):
+    """验证新老用户初始 0 张卡、无新人首单资格对未放卡团拒领、实卡托管、红点核对确认/驳回及与后台脚本共维护。"""
     import time
     from dataclasses import replace
     import config
@@ -2981,9 +2981,11 @@ def test_help_card_initial_4_cards_zero_card_guard_confirm_and_script_sync(tmp_p
         replace(config.settings, warmup_enabled=False, detail_prefetch_enabled=False),
     )
 
-    # 历史老用户首次访问也自动补齐初始 4 张帮拼卡
+    # 历史老用户首次访问保持 0 张初始必成卡（从未使用过必成卡时 has_used_help_card=False）
     service.user_repo.col.insert_one({"uid": "u_legacy_seed", "phone": "13900001099"})
-    assert service.get_viewer_guard("u_legacy_seed")["help_card_balance"] == INITIAL_HELP_CARD_BALANCE
+    legacy_guard = service.get_viewer_guard("u_legacy_seed")
+    assert legacy_guard["help_card_balance"] == INITIAL_HELP_CARD_BALANCE
+    assert legacy_guard["has_used_help_card"] is False
 
     app = create_app()
     with TestClient(app) as client:
@@ -2999,17 +3001,23 @@ def test_help_card_initial_4_cards_zero_card_guard_confirm_and_script_sync(tmp_p
             "/api/user/register_or_login",
             json={"phone": "13900001003", "password": "password123", "mode": "register"},
         ).json()["user"]
+        helper_used = client.post(
+            "/api/user/register_or_login",
+            json={"phone": "13900001004", "password": "password123", "mode": "register"},
+        ).json()["user"]
+        service.user_repo.col.update_one({"uid": helper_used["uid"]}, {"$set": {"has_used_help_card": True}})
 
         owner_h = {"Authorization": f"Bearer {owner['auth_token']}"}
         helper_h = {"Authorization": f"Bearer {helper['auth_token']}"}
         helper2_h = {"Authorization": f"Bearer {helper2['auth_token']}"}
+        helper_used_h = {"Authorization": f"Bearer {helper_used['auth_token']}"}
 
-        # 新注册用户初始即送 4 张帮拼卡
-        assert INITIAL_HELP_CARD_BALANCE == 4
-        assert service.get_viewer_guard(owner["uid"])["help_card_balance"] == 4
-        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 4
+        # 新注册用户初始为 0 张必成卡（需先帮人拼 1 单激活）
+        assert INITIAL_HELP_CARD_BALANCE == 0
+        assert service.get_viewer_guard(owner["uid"])["help_card_balance"] == 0
+        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 0
 
-        # 团长先免费发 1 个差 2 人的团，此时未放卡 -> help_reward_cards=0 且拒绝领卡申请
+        # 团长先免费发 1 个差 2 人的团：团长视角 help_reward_cards=0，已失首单资格的老用户对未放卡团拒绝领卡
         r_pub = client.post(
             "/api/group_help/submit_text",
             headers=owner_h,
@@ -3025,9 +3033,10 @@ def test_help_card_initial_4_cards_zero_card_guard_confirm_and_script_sync(tmp_p
         gid = r_pub.json()["data"]["group_order_id"]
         assert r_pub.json()["data"]["help_reward_cards"] == 0
         assert r_pub.json()["data"]["has_custom_reward"] is False
-        assert client.post(f"/api/group_help/claims/{gid}", headers=helper_h, json={"pdd_nick": "未放卡禁领"}).status_code == 400
+        assert client.post(f"/api/group_help/claims/{gid}", headers=helper_used_h, json={"pdd_nick": "未放卡禁领"}).status_code == 400
 
-        # 团长使用初始卡设置每人 1 张（差 2 人需锁 2 张，剩余 2 张）-> 大厅/详情显示 1 张真卡
+        # 团长靠互助攒到 4 张卡后设置每人 1 张（差 2 人需锁 2 张，剩余 2 张）-> 大厅/详情显示 1 张真卡
+        service.user_repo.grant_help_cards(owner["uid"], 4)
         r_set = client.post(f"/api/group_help/reward/{gid}", headers=owner_h, json={"reward_per_helper": 1})
         assert r_set.status_code == 200
         assert r_set.json()["data"]["help_reward_cards"] == 1
@@ -3054,7 +3063,7 @@ def test_help_card_initial_4_cards_zero_card_guard_confirm_and_script_sync(tmp_p
         assert c1["reward_cards"] == 1
         assert r_claim1.json()["data"]["remain_people"] == 2
         assert r_claim1.json()["viewer_guard"]["pdd_nick"] == "阳光张姐"
-        assert r_claim1.json()["viewer_guard"]["help_card_balance"] == 4
+        assert r_claim1.json()["viewer_guard"]["help_card_balance"] == 0
 
         # 重复提交同团被拦截
         r_dup = client.post(f"/api/group_help/claims/{gid}", headers=helper_h, json={"pdd_nick": "阳光张姐"})
@@ -3094,9 +3103,9 @@ def test_help_card_initial_4_cards_zero_card_guard_confirm_and_script_sync(tmp_p
         assert r_rej.status_code == 200
         assert r_rej.json()["granted_cards"] == 0
         assert r_rej.json()["data"]["remain_people"] == 2
-        assert service.get_viewer_guard(helper2["uid"])["help_card_balance"] == 4
+        assert service.get_viewer_guard(helper2["uid"])["help_card_balance"] == 0
 
-        # 团长确认 c1：写入 confirmed_helpers + 人数减 1 + 帮拼人余额 4+1=5 + 冻结 2->1；二次重复确认报错防双发
+        # 团长确认 c1：写入 confirmed_helpers + 人数减 1 + 帮拼人余额 0+1=1 + 冻结 2->1；二次重复确认报错防双发
         r_conf = client.post(
             f"/api/group_help/claims/{c1['claim_id']}/resolve",
             headers=owner_h,
@@ -3107,7 +3116,7 @@ def test_help_card_initial_4_cards_zero_card_guard_confirm_and_script_sync(tmp_p
         assert conf_data["granted_cards"] == 1
         assert conf_data["data"]["remain_people"] == 1
         assert [h["pdd_nick"] for h in conf_data["data"]["confirmed_helpers"]] == ["阳光张姐"]
-        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 5
+        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 1
         assert service.get_viewer_guard(owner["uid"])["help_card_frozen"] == 1
 
         r_conf_again = client.post(
@@ -3116,7 +3125,7 @@ def test_help_card_initial_4_cards_zero_card_guard_confirm_and_script_sync(tmp_p
             json={"decision": "confirm"},
         )
         assert r_conf_again.status_code == 400
-        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 5
+        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 1
 
         # 独立后台脚本直接写入 confirmed_helpers (pdd_sync) 并去重，不冲突
         synced_doc = repo.record_confirmed_helper(
@@ -3181,8 +3190,8 @@ def test_help_card_reward_tiers_sorting_and_escrow_refund_lifecycle(tmp_path, mo
         owner_h = {"Authorization": f"Bearer {u_owner['auth_token']}"}
         helper_h = {"Authorization": f"Bearer {u_helper['auth_token']}"}
 
-        # 初始 4 张 + 额外补 3 张 -> 团长共 7 张帮拼卡
-        service.user_repo.grant_help_cards(u_owner["uid"], 3)
+        # 团长共获赠 7 张必成卡
+        service.user_repo.grant_help_cards(u_owner["uid"], 7)
         assert service.get_viewer_guard(u_owner["uid"])["help_card_balance"] == 7
 
         # 插入 1 个外部来源对照（应永远排在本地团后面）
@@ -3259,21 +3268,22 @@ def test_help_card_reward_tiers_sorting_and_escrow_refund_lifecycle(tmp_path, mo
         )
         assert r_lack.status_code == 400 and r_lack.json()["error_code"] == "insufficient_help_cards"
 
-        # 校验大厅排序：放3张卡的 g_reward 第1 > 0卡的 g_free 第2 > 外部团第3；且未放卡团 help_reward_cards=0
-        r_list = client.get("/api/group_help/list").json()["data"]["items"]
+        # 校验大厅排序：放3张卡的 g_reward 第1 > 0卡的 g_free 第2 > 外部团第3；且未放卡团对已用过必成卡的老用户不显示奖励
+        service.user_repo.col.update_one({"uid": u_helper["uid"]}, {"$set": {"has_used_help_card": True}})
+        r_list = client.get("/api/group_help/list", headers=helper_h).json()["data"]["items"]
         assert [it["group_order_id"] for it in r_list] == [g_reward, g_free, "tok_ExtSort01"]
         assert r_list[0]["help_reward_cards"] == 3
         assert r_list[1]["help_reward_cards"] == 0
         assert r_list[2]["help_reward_cards"] == 0
 
-        # 帮拼人(初始4张)申请 g_reward，团长确认 -> 划转 3 张给帮拼人(4+3=7)，团长冻结从 6 变 3，团还差 1 人
+        # 帮拼人(0张)申请 g_reward，团长确认 -> 划转 3 张给帮拼人(0+3=3)，团长冻结从 6 变 3，团还差 1 人
         r_cl = client.post(f"/api/group_help/claims/{g_reward}", headers=helper_h, json={"pdd_nick": "帮拼小能手"})
         assert r_cl.status_code == 200
         cid = r_cl.json()["claim"]["claim_id"]
         r_ok = client.post(f"/api/group_help/claims/{cid}/resolve", headers=owner_h, json={"decision": "confirm"})
         assert r_ok.status_code == 200
         assert r_ok.json()["granted_cards"] == 3
-        assert service.get_viewer_guard(u_helper["uid"])["help_card_balance"] == 7
+        assert service.get_viewer_guard(u_helper["uid"])["help_card_balance"] == 3
         assert service.get_viewer_guard(u_owner["uid"])["help_card_frozen"] == 3
         assert r_ok.json()["data"]["remain_people"] == 1
         assert r_ok.json()["data"]["escrow_cards"] == 3
@@ -3361,13 +3371,15 @@ def test_help_card_anonymous_bind_repeat_help_and_post_takedown_confirm(tmp_path
             assert r.status_code == 200, r.text
             return r.json()
 
-        # 1. 匿名发团（未登录，无 owner_uid）：初始无卡可发（help_reward_cards=0 且拒绝领卡）；
-        #    团长登录后凭 owner_token + 初始 4 张卡给匿名团放卡并绑定身份 -> 红点与 owner_token 确认均可顺畅使用
+        # 1. 匿名发团（未登录，无 owner_uid）：未放卡团对已失首单用户不发卡（400）；
+        #    团长登录后凭 owner_token + 持卡 4 张给匿名团放卡并绑定身份 -> 红点与 owner_token 确认均可顺畅使用
+        service.user_repo.grant_help_cards(owner["uid"], 4)
+        service.user_repo.col.update_one({"uid": helper["uid"]}, {"$set": {"has_used_help_card": True}})
         pub_anon = _pub_group("AnonOwn201", headers=None, price=16.6, name="匿名发团香皂")
         anon_gid = pub_anon["data"]["group_order_id"]
         anon_tok = pub_anon["owner_token"]
         assert anon_tok
-        assert pub_anon["data"]["help_reward_cards"] == 0
+        assert client.get(f"/api/group_help/detail/{anon_gid}", headers=helper_h).json()["data"]["help_reward_cards"] == 0
         assert client.post(f"/api/group_help/claims/{anon_gid}", headers=helper_h, json={"pdd_nick": "拼友X"}).status_code == 400
 
         r_bind_rew = client.post(
@@ -3390,7 +3402,7 @@ def test_help_card_anonymous_bind_repeat_help_and_post_takedown_confirm(tmp_path
         assert r_anon_conf.status_code == 200
         assert r_anon_conf.json()["granted_cards"] == 1
         assert [h["pdd_nick"] for h in r_anon_conf.json()["data"]["confirmed_helpers"]] == ["拼友X"]
-        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 5
+        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 1
 
         # 2. 同账号+同一拼多多昵称一周最多 4 次，第 5 次返回 429 并提示更换拼多多号+改昵称
         service.user_repo.grant_help_cards(owner["uid"], 5)  # 余额 3+5=8
@@ -3399,7 +3411,7 @@ def test_help_card_anonymous_bind_repeat_help_and_post_takedown_confirm(tmp_path
             assert client.post(f"/api/group_help/reward/{gi}", headers=owner_h, json={"reward_per_helper": 1}).status_code == 200
             ci = client.post(f"/api/group_help/claims/{gi}", headers=helper_h, json={"pdd_nick": "拼友X"}).json()["claim"]["claim_id"]
             assert client.post(f"/api/group_help/claims/{ci}/resolve", headers=owner_h, json={"decision": "confirm"}).status_code == 200
-        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 8
+        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 4
 
         gi_5th = _pub_group("RealRep104", headers=owner_h, price=15.0, name="复购日用品5号")["data"]["group_order_id"]
         assert client.post(f"/api/group_help/reward/{gi_5th}", headers=owner_h, json={"reward_per_helper": 1}).status_code == 200
@@ -3412,7 +3424,7 @@ def test_help_card_anonymous_bind_repeat_help_and_post_takedown_confirm(tmp_path
         assert r_switch_nick.status_code == 200
         ci_5th = r_switch_nick.json()["claim"]["claim_id"]
         assert client.post(f"/api/group_help/claims/{ci_5th}/resolve", headers=owner_h, json={"decision": "confirm"}).status_code == 200
-        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 9
+        assert service.get_viewer_guard(helper["uid"])["help_card_balance"] == 5
 
         # 3. 团长放 2 张卡并收到申请后，团长先点「已满」-> 保留待核对所需的 2 张托管卡不误退；确认已拼后直接从保留托管卡结算
         g_post_td = _pub_group("PostTd202", headers=owner_h, price=33.3, name="先下架后确认商品")["data"]["group_order_id"]
@@ -3554,7 +3566,8 @@ def test_help_card_round2_guards_resubmit_and_cancel_match(tmp_path, monkeypatch
 
         # 2. 放卡并有待核对申请时：拦截发新团（submit_text + upload 均 403 owner_has_pending_claims）
         assert client.post(f"/api/group_help/feedback/{g_own1}", headers=owner_h, json={"action": "set_remain", "remain_people": 2}).status_code == 200
-        # 给 g_own1 上 1 张卡/人（需2张）
+        # 团长攒到 5 张卡后给 g_own1 上 1 张卡/人（需2张）
+        service.user_repo.grant_help_cards(owner["uid"], 5)
         assert client.post(f"/api/group_help/reward/{g_own1}", headers=owner_h, json={"reward_per_helper": 1}).status_code == 200
 
         r_cl = client.post(f"/api/group_help/claims/{g_own1}", headers=helper_h, json={"pdd_nick": "错昵称A"})
@@ -3724,8 +3737,8 @@ def test_help_card_auto_settle_overdue_after_24h(tmp_path):
     stats = service.auto_settle_overdue_claims()
     assert stats["settled"] == 1
     assert stats["closed"] == 1
-    assert service.get_viewer_guard(h1["uid"])["help_card_balance"] == 5  # 初始4 + 自动补偿1
-    assert service.get_viewer_guard(h2["uid"])["help_card_balance"] == 4  # 托管耗尽仅收尾不超发
+    assert service.get_viewer_guard(h1["uid"])["help_card_balance"] == 1  # 初始0 + 自动补偿1
+    assert service.get_viewer_guard(h2["uid"])["help_card_balance"] == 0  # 托管耗尽仅收尾不超发
     assert repo.get_by_group_order_id("tok_AutoSettle1")["escrow_cards"] == 0
     fresh_claim = service.claim_repo.col.find_one({"claim_id": c_fresh["claim_id"]})
     assert fresh_claim["status"] == "pending"
@@ -3869,6 +3882,7 @@ def test_auto_verify_claims_from_pdd_members_fail_closed_and_idempotent(tmp_path
 
     # 模拟老账号无 help_card_balance 字段，检验自动发卡前置初始化保护
     user_repo.col.update_one({"uid": h_real["uid"]}, {"$set": {"help_card_balance": None}})
+    user_repo.grant_help_cards(owner["uid"], 3)
     user_repo.freeze_help_cards(owner["uid"], 3)
 
     now = time.time()
@@ -3924,7 +3938,7 @@ def test_auto_verify_claims_from_pdd_members_fail_closed_and_idempotent(tmp_path
     assert d_real["status"] == "confirmed"
     assert d_real["resolve_source"] == "pdd_auto_verify"
     assert format_claim_doc(d_real)["auto_verified"] is True
-    assert service.get_viewer_guard(h_real["uid"])["help_card_balance"] == 5  # 补齐初始4 + 自动发卡1
+    assert service.get_viewer_guard(h_real["uid"])["help_card_balance"] == 1  # 补齐初始0 + 自动发卡1
     assert service.get_viewer_guard(owner["uid"])["help_card_frozen"] == 2
 
     # 第二位同名「微信用户」、促销占位、发团前记录、未匹配马甲：绝不超发、绝不自动驳回（均保留 pending）
@@ -3934,7 +3948,7 @@ def test_auto_verify_claims_from_pdd_members_fail_closed_and_idempotent(tmp_path
     # 幂等重跑不可重复发卡，也不可消耗第2笔
     rep2 = service.auto_verify_claims_from_pdd_members("tok_AutoVerify1", group_info, now=now + 5)
     assert rep2["verified"] == 0
-    assert service.get_viewer_guard(h_real["uid"])["help_card_balance"] == 5
+    assert service.get_viewer_guard(h_real["uid"])["help_card_balance"] == 1
 
     # 当拼多多新增第2位真实同名「微信用户」时，应通过 helper_uid 区分并顺利核过第2位
     group_info["groupUserList"].append({"nickName": "微信用户", "isOwner": False, "payTime": int(now - 10)})
@@ -3993,6 +4007,7 @@ def test_auto_verify_two_pass_exact_before_fuzzy_and_emoji_match(tmp_path):
     h_exact_later = user_svc.register_or_login("13900009003", "pass1234", mode="register")["user"]
     h_emoji = user_svc.register_or_login("13900009004", "pass1234", mode="register")["user"]
     h_phone = user_svc.register_or_login("13900009005", "pass1234", mode="register")["user"]
+    user_repo.grant_help_cards(owner["uid"], 4)
     user_repo.freeze_help_cards(owner["uid"], 4)
 
     now = time.time()
@@ -4068,6 +4083,213 @@ def test_auto_verify_two_pass_exact_before_fuzzy_and_emoji_match(tmp_path):
     # 托管卡耗尽后必须将 reward_per_helper 归 0，避免锁死团长后续追加档位按钮
     assert repo.get_by_group_order_id("tok_TwoPass1")["escrow_cards"] == 0
     assert repo.get_by_group_order_id("tok_TwoPass1")["reward_per_helper"] == 0
+
+
+def test_starter_bicheng_card_new_user_view_zero_escrow_confirm_and_auto_verify(tmp_path, monkeypatch):
+    """验证未用过必成卡用户的极简冷启动闭环：用卡前可帮拼多单攒卡(真实未放卡团见1张/放卡团见原数/外部团见0)、0卡团长直通确认+8s自动审+24h结算、一旦自用必成卡立即收紧规则。"""
+    import time
+    from dataclasses import replace
+    import config
+    import main as main_module
+    from api import user as user_api
+    from models.group_help import STARTER_HELP_CARD_BONUS
+    from services.user_service import UserService
+
+    def _fake_get(url, headers=None, allow_redirects=False, timeout=8):
+        return SimpleNamespace(
+            status_code=307,
+            headers={"Location": "https://mobile.yangkeduo.com/group7.html?group_order_id=3495229659187999999"},
+            text="",
+        )
+
+    mem_db = _MemoryDB()
+    repo = GroupHelpRepository(db_instance=mem_db)
+    service = GroupHelpService(repo=repo, poster_dir=tmp_path, http_get=_fake_get)
+    monkeypatch.setattr(group_help_api, "group_help_service", service)
+    monkeypatch.setattr(user_api, "user_service", UserService(user_repo=service.user_repo))
+    monkeypatch.setattr(
+        main_module,
+        "settings",
+        replace(config.settings, warmup_enabled=False, detail_prefetch_enabled=False),
+    )
+
+    assert STARTER_HELP_CARD_BONUS == 1
+    app = create_app()
+    with TestClient(app) as client:
+        owner = client.post(
+            "/api/user/register_or_login",
+            json={"phone": "13900010001", "password": "password123", "mode": "register"},
+        ).json()["user"]
+        u_new = client.post(
+            "/api/user/register_or_login",
+            json={"phone": "13900010002", "password": "password123", "mode": "register"},
+        ).json()["user"]
+        u_24h = client.post(
+            "/api/user/register_or_login",
+            json={"phone": "13900010004", "password": "password123", "mode": "register"},
+        ).json()["user"]
+        u_old = client.post(
+            "/api/user/register_or_login",
+            json={"phone": "13900010005", "password": "password123", "mode": "register"},
+        ).json()["user"]
+        service.user_repo.col.update_one({"uid": u_old["uid"]}, {"$set": {"has_used_help_card": True}})
+
+        owner_h = {"Authorization": f"Bearer {owner['auth_token']}"}
+        new_h = {"Authorization": f"Bearer {u_new['auth_token']}"}
+        old_h = {"Authorization": f"Bearer {u_old['auth_token']}"}
+
+        # 新用户初始余额=0、尚未使用过必成卡
+        g_new_guard = service.get_viewer_guard(u_new["uid"])
+        assert g_new_guard["help_card_balance"] == 0
+        assert g_new_guard["has_used_help_card"] is False
+
+        # 团长 0 卡免费发布三个本地普通团，另种一个外部爬取团对照 + 一个真放卡团对比排序
+        def _pub(tok: str, name: str, rem: int = 2, tot: int = 3, headers: dict = owner_h):
+            return client.post(
+                "/api/group_help/submit_text",
+                headers=headers,
+                json={
+                    "share_text": f"H:/⇥{tok}⇤ 19.9元拼团购买{name}，仅剩{rem}个名额",
+                    "goods_name": name,
+                    "group_price": 19.9,
+                    "remain_people": rem,
+                    "total_people": tot,
+                },
+            ).json()["data"]["group_order_id"]
+
+        g_plain1 = _pub("StPlain01", "维达抽取式面巾纸")
+        g_plain2 = _pub("StPlain02", "洁柔整箱抽纸")
+        g_plain3 = _pub("StPlain03", "心相印家庭装抽纸")
+
+        owner_boosted = client.post(
+            "/api/user/register_or_login",
+            json={"phone": "13900010006", "password": "password123", "mode": "register"},
+        ).json()["user"]
+        service.user_repo.grant_help_cards(owner_boosted["uid"], 4)
+        ob_h = {"Authorization": f"Bearer {owner_boosted['auth_token']}"}
+        g_real = _pub("StBoost01", "清风抽纸整箱", rem=2, tot=3, headers=ob_h)
+        assert client.post(f"/api/group_help/reward/{g_real}", headers=ob_h, json={"reward_per_helper": 2}).status_code == 200
+
+        repo.upsert_parsed_group(
+            {
+                "group_order_id": "tok_StExt01",
+                "source": "acdog",
+                "goods_name": "外部爬取对照纸巾",
+                "group_price": 9.9,
+                "remain_people": 1,
+                "share_text": "⇥StExt01⇤",
+                "share_code": "StExt01",
+            }
+        )
+
+        # 1. 游客与未使用过卡的用户视角：放卡团显示原数 2 张、他人本地普通团统一显示 1 张、外部团/自己团为 0；已用过卡的用户对普通团见 0 且拒领
+        for hdr in ({}, new_h):
+            r_lst = client.get("/api/group_help/list", headers=hdr).json()["data"]["items"]
+            by_id = {x["group_order_id"]: x for x in r_lst}
+            assert [x["group_order_id"] for x in r_lst][0] == g_real
+            assert by_id[g_real]["has_custom_reward"] is True
+            assert by_id[g_real]["is_starter_reward"] is False
+            assert by_id[g_real]["help_reward_cards"] == 2
+            assert by_id[g_plain1]["is_starter_reward"] is True
+            assert by_id[g_plain1]["help_reward_cards"] == 1
+            assert by_id[g_plain1]["has_custom_reward"] is False
+            assert by_id["tok_StExt01"]["is_starter_reward"] is False
+            assert by_id["tok_StExt01"]["help_reward_cards"] == 0
+
+        d_owner_self = client.get(f"/api/group_help/detail/{g_plain1}", headers=owner_h).json()["data"]
+        assert d_owner_self["is_owner"] is True
+        assert d_owner_self["is_starter_reward"] is False
+        assert d_owner_self["help_reward_cards"] == 0
+
+        d_old = client.get(f"/api/group_help/detail/{g_plain1}", headers=old_h).json()["data"]
+        assert d_old["is_starter_reward"] is False
+        assert d_old["help_reward_cards"] == 0
+        assert client.post(f"/api/group_help/claims/{g_plain1}", headers=old_h, json={"pdd_nick": "老用户"}).status_code == 400
+        assert client.post(f"/api/group_help/claims/tok_StExt01", headers=new_h, json={"pdd_nick": "新人拼外部"}).status_code == 400
+
+        # 2. 用卡前允许帮拼多单攒卡（即使多人团需 2+ 张也能先多帮别人拼）：
+        #    先并发登记 g_plain1(团长0卡人工确认) 与 g_plain2(8秒PDD自动审核)，两单均不扣 0 卡团长、均顺利到账 -> 余额累计 2 张
+        r_st1 = client.post(f"/api/group_help/claims/{g_plain1}", headers=new_h, json={"pdd_nick": "新人帮拼A"})
+        assert r_st1.status_code == 200, r_st1.text
+        c_st1 = r_st1.json()["claim"]
+        assert c_st1["is_starter_bonus"] is True
+        assert c_st1["reward_cards"] == 1
+
+        r_st2 = client.post(f"/api/group_help/claims/{g_plain2}", headers=new_h, json={"pdd_nick": "新人帮拼A"})
+        assert r_st2.status_code == 200, r_st2.text
+        assert r_st2.json()["claim"]["is_starter_bonus"] is True
+
+        r_st_conf = client.post(f"/api/group_help/claims/{c_st1['claim_id']}/resolve", headers=owner_h, json={"decision": "confirm"})
+        assert r_st_conf.status_code == 200, r_st_conf.text
+        assert "不扣你的卡" in r_st_conf.json()["message"]
+        assert r_st_conf.json()["granted_cards"] == 1
+        assert service.get_viewer_guard(owner["uid"])["help_card_balance"] == 0
+        assert service.get_viewer_guard(u_new["uid"])["help_card_balance"] == 1
+        assert service.get_viewer_guard(u_new["uid"])["has_used_help_card"] is False
+
+        now = time.time()
+        rep_auto = service.auto_verify_claims_from_pdd_members(
+            g_plain2,
+            {
+                "groupOrderId": "3495229659187999999",
+                "groupUserList": [{"nickName": "新人帮拼A", "isOwner": False, "payTime": int(now + 10)}],
+            },
+            now=now + 20,
+        )
+        assert rep_auto["verified"] == 1
+        assert service.get_viewer_guard(u_new["uid"])["help_card_balance"] == 2
+        assert service.get_viewer_guard(u_new["uid"])["has_used_help_card"] is False
+        assert service.get_viewer_guard(owner["uid"])["help_card_balance"] == 0
+
+        # 3. u_new 发 1 个差 2 人的多人团并使用这 2 张卡置顶 -> has_used_help_card 立刻变 True，
+        #    此后普通未放卡团 g_plain3 显示 0 张且不可再领，但真放卡团 g_real 仍正常显示 2 张并可领卡
+        g_new_own = _pub("StNewOwn1", "立白洗洁精2瓶", rem=2, tot=3, headers=new_h)
+        r_boost_new = client.post(f"/api/group_help/reward/{g_new_own}", headers=new_h, json={"reward_per_helper": 1})
+        assert r_boost_new.status_code == 200
+        assert r_boost_new.json()["viewer_guard"]["help_card_balance"] == 0
+        assert r_boost_new.json()["viewer_guard"]["help_card_frozen"] == 2
+        assert r_boost_new.json()["viewer_guard"]["has_used_help_card"] is True
+
+        assert client.get(f"/api/group_help/detail/{g_plain3}", headers=new_h).json()["data"]["help_reward_cards"] == 0
+        assert client.post(f"/api/group_help/claims/{g_plain3}", headers=new_h, json={"pdd_nick": "新人帮拼A"}).status_code == 400
+        assert client.get(f"/api/group_help/detail/{g_real}", headers=new_h).json()["data"]["help_reward_cards"] == 2
+        assert client.post(f"/api/group_help/claims/{g_real}", headers=new_h, json={"pdd_nick": "新人帮拼A"}).status_code == 200
+
+        # 4. 24h 超时自动结算也支持 0 托管卡普通团的新人首单补偿，不扣 0 卡团长
+        repo.col.insert_one(
+            {
+                "group_order_id": "tok_St24h1",
+                "goods_name": "新人24h超时补发商品",
+                "group_price": 18.8,
+                "remain_people": 0,
+                "group_status": "full",
+                "parse_status": "parsed",
+                "source": "user_text",
+                "owner_uid": owner["uid"],
+                "escrow_cards": 0,
+                "reward_per_helper": 0,
+                "closed_at": now - 90000.0,
+                "created_at": now - 100000.0,
+                "expires_at": now - 90000.0,
+                "confirmed_helpers": [],
+            }
+        )
+        service.claim_repo.create_claim(
+            {
+                "group_order_id": "tok_St24h1",
+                "goods_name": "新人24h超时补发商品",
+                "owner_uid": owner["uid"],
+                "helper_uid": u_24h["uid"],
+                "helper_pdd_nick": "超时新人号",
+                "reward_cards": 1,
+                "is_starter_bonus": True,
+            }
+        )
+        stats_24h = service.auto_settle_overdue_claims(now=now)
+        assert stats_24h["settled"] == 1
+        assert service.get_viewer_guard(u_24h["uid"])["help_card_balance"] == 1
+        assert service.get_viewer_guard(u_24h["uid"])["has_used_help_card"] is False
+        assert service.get_viewer_guard(owner["uid"])["help_card_balance"] == 0
 
 
 

@@ -228,6 +228,7 @@ class UserRepository(BaseRepository):
             "reliability_score": DEFAULT_RELIABLE_SCORE,
             "help_card_balance": INITIAL_HELP_CARD_BALANCE,
             "help_card_frozen": 0,
+            "has_used_help_card": False,
             "pdd_nick": "",
             "auth_status": {
                 "pdd": {"is_authorized": False, "bind": 0, "updated_at": None},
@@ -345,6 +346,8 @@ class UserRepository(BaseRepository):
         banned = strikes >= PERMANENT_BAN_STRIKES
         raw_bal = user.get("help_card_balance")
         balance = INITIAL_HELP_CARD_BALANCE if raw_bal is None else max(0, int(raw_bal))
+        frozen = max(0, int(user.get("help_card_frozen") or 0))
+        has_used_help_card = bool(user.get("has_used_help_card") or frozen > 0)
         return {
             "logged_in": True,
             "uid": str(user["uid"]),
@@ -352,7 +355,8 @@ class UserRepository(BaseRepository):
             "can_takedown": not banned,
             "strikes": strikes,
             "help_card_balance": balance,
-            "help_card_frozen": max(0, int(user.get("help_card_frozen") or 0)),
+            "help_card_frozen": frozen,
+            "has_used_help_card": has_used_help_card,
             "pdd_nick": str(user.get("pdd_nick") or "").strip(),
             "can_claim_help_card": not bool(user.get("gh_help_card_banned")),
             "reason": (
@@ -363,7 +367,7 @@ class UserRepository(BaseRepository):
         }
 
     def _ensure_help_card_initialized(self, user: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        """为首次接入帮拼卡的老账号补齐初始 4 张卡，已扣减到 0 的账号不重复补发。"""
+        """为首次接入必成卡的账号初始化可用卡与冻结字段。"""
         if not user or user.get("help_card_balance") is not None:
             return user
         clean_uid = str(user.get("uid") or "").strip()
@@ -414,7 +418,10 @@ class UserRepository(BaseRepository):
             return self.get_group_help_guard(clean_uid)
         updated = self.col.find_one_and_update(
             {"uid": clean_uid, "help_card_balance": {"$gte": amt}},
-            {"$inc": {"help_card_balance": -amt, "help_card_frozen": amt}},
+            {
+                "$inc": {"help_card_balance": -amt, "help_card_frozen": amt},
+                "$set": {"has_used_help_card": True},
+            },
             projection={"_id": 0},
             return_document=ReturnDocument.AFTER,
         )

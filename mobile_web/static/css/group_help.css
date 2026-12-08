@@ -3052,16 +3052,21 @@ body {
   flex-shrink: 0;
 }
 
-.gh-submit-card-teaser {
+.gh-starter-unlock-bar {
+  width: 100%;
   margin-top: 8px;
-  padding: 7px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
   border-radius: 8px;
-  background: #fff7e6;
-  border: 1px solid #ffe58f;
-  color: #8c4a00;
-  font-size: 11.5px;
+  border: 1px solid #ffd591;
+  background: #fff9f0;
+  color: #ad4e00;
+  font-size: 12px;
   font-weight: 700;
-  line-height: 1.4;
+  cursor: pointer;
 }
 
 .gh-detail-boost-card {
@@ -3073,6 +3078,12 @@ body {
   display: flex;
   flex-direction: column;
   gap: 7px;
+}
+
+.gh-detail-boost-card.is-compact {
+  background: #fffdf9;
+  border: 1px solid #ffd591;
+  padding: 9px 10px;
 }
 
 .gh-detail-boost-card.is-boosted {
@@ -3087,23 +3098,6 @@ body {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px;
-}
-
-.gh-detail-boost-tag {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #f0f2f5;
-  color: #606266;
-  font-size: 10.5px;
-  font-weight: 700;
-}
-
-.gh-detail-boost-truth {
-  font-size: 11.5px;
-  font-weight: 700;
-  color: #ad4e00;
 }
 
 .gh-detail-boost-hook {
