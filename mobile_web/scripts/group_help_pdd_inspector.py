@@ -3,11 +3,11 @@
 拼多多多人团云端巡检与信息/截图采集单脚本 (`group_help_pdd_inspector.py`)。
 ================================================================================
 - 单脚本一体化（默认每 10 分钟自动巡检维护云端多人团，覆盖口令 / 链接 / 海报全部类型）：
-  1. 默认直接运行：每隔 10 分钟（600 秒）从云端拉取「真实用户尚未下架且仍有效」的
-     拼多多多人团（口令、链接、海报），复用已登录浏览器目录直跳拼多多落地页，按原数据库主键
-     `group_order_id` 保存截图 PNG 与完整 JSON；对「100% 实锤已满/过期」的记录同步下架云端
-     `pdd_multi_groups`，并对实测仍在拼的记录精确同步剩余人数（无把握绝不误杀；账号掉线/风控立即告警停机）。
-  2. 附带 `--once`（单轮退出）、`--dry-run`（演练不写库）、`--no-takedown`（仅采集不下架）、
+  1. 默认直接运行：云端活跃多人团采用「事件驱动 + 缓存直连 + 夜间低频保号」策略按需巡检：
+     - 同一纯口令首次查出官方 19 位 `pdd_group_order_id` 后即永久缓存，后续全走直连详情页，不再反复打 `search_result.html`；
+     - 仅在发现新团、有新领卡/点击/反馈变动、跨过拼团到期点或达到兜底复查间隔（默认 3 小时，北京时间 01:00-07:00 对无新动态旧团静默）时才启动浏览器，否则 0 请求直接跳过（可加 `--force` 强制全量立即巡检）；
+     - 复用已登录浏览器目录直跳拼多多落地页，按原数据库主键 `group_order_id` 保存截图 PNG 与完整 JSON；对「100% 实锤已满/过期」的记录同步下架云端 `pdd_multi_groups`，并对实测仍在拼的记录精确同步剩余人数（无把握绝不误杀；账号掉线/风控立即告警停机）。
+  2. 附带 `--once`（单轮退出）、`--force`（忽略低频冷却强制全查）、`--dry-run`（演练不写库）、`--no-takedown`（仅采集不下架）、
      `--login`（打开浏览器扫码登录）与 `--check`（校验登录态）。
 - 产物目录（默认 `mobile_web/runtime/group_help_pdd/`）：
   - `screenshots/<group_order_id>.png` ：拼多多多人团页面截图（自动保留 7 天）
@@ -28,7 +28,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -114,6 +114,11 @@ INSPECTOR_CONFIG: Dict[str, Any] = {
     "fast_claim_poll_seconds": 8,  # 快车道：每隔 N 秒轻查云端是否有待审申请，命中立即拉团页核对
     "fast_claim_max_per_hour": 60,  # 快车道单小时最大触发拉团页次数，防风控限流
     "fast_claim_retry_delays": (45, 180),  # 同团未变动申请的重试退避秒数（首次即时 -> 45s -> 180s 后退回 10 分钟常规巡检）
+    "idle_recheck_sec": 10800,          # 无新动态的活跃团常规兜底复查间隔（默认 3 小时 = 10800 秒）
+    "pending_claim_recheck_sec": 1800,  # 仍有未结待审申请的活跃团常规兜底复查间隔（默认 30 分钟；快车道负责秒级首查）
+    "activity_cooldown_sec": 60,        # 检测到点击/反馈/新申请等变动时的最小防抖间隔（秒）
+    "quiet_hours_start": 1,             # 夜间低频静默时段开始小时（北京时间 0~23，默认 01:00）
+    "quiet_hours_end": 7,               # 夜间低频静默时段结束小时（北京时间 0~23，默认 07:00；与 start 相等则关闭静默）
     "window_width": DEFAULT_WINDOW_WIDTH,
     "window_height": DEFAULT_WINDOW_HEIGHT,
 }
@@ -130,6 +135,7 @@ _DISPOSABLE_CACHE_DIRS = (
 _ALLOWED_PDD_DOMAINS = ("yangkeduo.com", "pinduoduo.com")
 _RISK_URL_KEYWORDS = (
     "verify",
+    "verification",
     "captcha",
     "baxia",
     "punish",
@@ -139,6 +145,7 @@ _RISK_URL_KEYWORDS = (
     "security_verify",
 )
 _EXPIRE_CLOCK_SKEW_SEC = 60
+_BEIJING_TZ = timezone(timedelta(hours=8))
 _TOKEN_CODE_RE = re.compile(r"⇥\s*([A-Za-z0-9]{6,28})\s*⇤")
 _GROUP_ID_RE = re.compile(r"^\d{15,24}$")
 _RAW_DATA_ASSIGN_RE = re.compile(r"window\.rawData\s*=\s*")
@@ -741,16 +748,23 @@ def _build_task_from_cloud_group_doc(
         inspect_mode = "direct_gid"
         db_group_id = raw_gid
         eff_entry_type = entry_type or "link"
+        cached_pdd_gid = ""
     elif share_text or share_code:
         if not share_text and share_code:
             share_text = f"⇥{share_code}⇤"
-        inspect_mode = "token"
         db_group_id = derive_db_group_id(share_code, share_text, raw_gid)
         eff_entry_type = entry_type or "token"
+        raw_pdd_gid = str(raw.get("pdd_group_order_id") or "").strip()
+        if _GROUP_ID_RE.fullmatch(raw_pdd_gid):
+            inspect_mode = "direct_gid"
+            cached_pdd_gid = raw_pdd_gid
+        else:
+            inspect_mode = "token"
+            cached_pdd_gid = ""
     else:
         return None
 
-    return {
+    task_doc: Dict[str, Any] = {
         "group_order_id": db_group_id,
         "entry_type": eff_entry_type,
         "inspect_mode": inspect_mode,
@@ -765,15 +779,22 @@ def _build_task_from_cloud_group_doc(
             "group_price": raw.get("group_price"),
             "total_people": raw.get("total_people"),
             "remain_people": raw.get("remain_people"),
+            "click_count": int(raw.get("click_count") or 0),
+            "feedback_count": int(raw.get("feedback_count") or 0),
             "pending_claim_count": int(raw.get("pending_claim_count") or 0),
             "group_status": str(raw.get("group_status") or ""),
             "user_takedown": bool(raw.get("user_takedown")),
             "created_at": raw.get("created_at"),
+            "updated_at": raw.get("updated_at"),
             "expires_at": raw.get("expires_at"),
             "remaining_seconds": raw.get("remaining_seconds"),
             "checked_at": now_ts if now_ts is not None else time.time(),
         },
     }
+    if cached_pdd_gid:
+        task_doc["pdd_group_order_id"] = cached_pdd_gid
+        task_doc["cached_pdd_group_order_id"] = cached_pdd_gid
+    return task_doc
 
 
 def fetch_cloud_active_tokens(
@@ -958,6 +979,16 @@ def _resolve_task_target(task: Dict[str, Any]) -> Tuple[str, str, str]:
     share_code = str(task.get("share_code") or "").strip() or extract_share_code(share_text)
     if _GROUP_ID_RE.fullmatch(raw_gid):
         return "direct_gid", build_direct_group_url(raw_gid), raw_gid
+    cached_pdd_gid = str(
+        task.get("pdd_group_order_id") or task.get("cached_pdd_group_order_id") or ""
+    ).strip()
+    if _GROUP_ID_RE.fullmatch(cached_pdd_gid):
+        db_gid = (
+            derive_db_group_id(share_code, share_text, raw_gid)
+            if (share_code or share_text or raw_gid)
+            else cached_pdd_gid
+        )
+        return "direct_gid", build_direct_group_url(cached_pdd_gid), db_gid
     if share_text:
         db_gid = derive_db_group_id(share_code, share_text, raw_gid)
         return "token", build_token_search_url(share_text), db_gid
@@ -1239,6 +1270,85 @@ def _safe_file_stem(group_order_id: str) -> str:
     return clean or f"tok_{hashlib.sha1(str(group_order_id).encode('utf-8')).hexdigest()[:10]}"
 
 
+def _load_local_record(
+    records_dir: Optional[Path],
+    db_group_id: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Path]]:
+    """安全读取单条拼团的历史采集 JSON；主键不一致或损坏时 Fail-Closed 返回 None。"""
+    if records_dir is None or not str(db_group_id or "").strip():
+        return None, None
+    rec_path = Path(records_dir) / f"{_safe_file_stem(db_group_id)}.json"
+    if not rec_path.is_file():
+        return None, None
+    try:
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None, None
+    if not isinstance(rec, dict):
+        return None, None
+    if str(rec.get("group_order_id") or "").strip() != str(db_group_id).strip():
+        return None, None
+    return rec, rec_path
+
+
+def _extract_cached_pdd_group_id(
+    rec: Optional[Dict[str, Any]],
+    *,
+    share_code: str = "",
+) -> str:
+    """从历史采集记录提取已实锤的 15-24 位拼多多数字团单号；口令码冲突时绝不复用。"""
+    if not isinstance(rec, dict):
+        return ""
+    clean_sc = str(share_code or "").strip()
+    if clean_sc:
+        rec_sc = str(rec.get("share_code") or "").strip()
+        if rec_sc and rec_sc != clean_sc:
+            return ""
+    if rec.get("ok") is True:
+        gid = str(rec.get("pdd_group_order_id") or "").strip()
+        if _GROUP_ID_RE.fullmatch(gid):
+            return gid
+    cached = str(rec.get("cached_pdd_group_order_id") or "").strip()
+    if _GROUP_ID_RE.fullmatch(cached):
+        return cached
+    return ""
+
+
+def _enrich_task_with_cached_pdd_gid(
+    task: Dict[str, Any],
+    records_dir: Optional[Path],
+) -> Dict[str, Any]:
+    """若纯口令任务已缓存官方拼多多数字团单号，则无感升级为 `direct_gid` 直连查卡（保留原 DB 主键）。"""
+    if not isinstance(task, dict):
+        return {}
+    enriched = dict(task)
+    raw_gid = str(enriched.get("group_order_id") or "").strip()
+    if _GROUP_ID_RE.fullmatch(raw_gid):
+        return enriched
+
+    existing_pdd_gid = str(
+        enriched.get("pdd_group_order_id") or enriched.get("cached_pdd_group_order_id") or ""
+    ).strip()
+    if _GROUP_ID_RE.fullmatch(existing_pdd_gid):
+        enriched["pdd_group_order_id"] = existing_pdd_gid
+        enriched["cached_pdd_group_order_id"] = existing_pdd_gid
+        enriched["inspect_mode"] = "direct_gid"
+        return enriched
+
+    share_text = str(enriched.get("share_text") or "").strip()
+    share_code = str(enriched.get("share_code") or "").strip() or extract_share_code(share_text)
+    if not (share_code or share_text or raw_gid):
+        return enriched
+    db_gid = derive_db_group_id(share_code, share_text, raw_gid)
+    prev_rec, _ = _load_local_record(records_dir, db_gid)
+    cached_gid = _extract_cached_pdd_group_id(prev_rec, share_code=share_code)
+    if cached_gid:
+        enriched["pdd_group_order_id"] = cached_gid
+        enriched["cached_pdd_group_order_id"] = cached_gid
+        enriched["inspect_mode"] = "direct_gid"
+    return enriched
+
+
 def inspect_single_token_on_page(
     page: Any,
     task: Dict[str, Any],
@@ -1251,6 +1361,8 @@ def inspect_single_token_on_page(
     raw_wait_ms: int = 4_000,
 ) -> Dict[str, Any]:
     """巡检单条多人团（口令搜索跳转或数字团单号直达）：提取结构化+原始数据、按原 DB 主键保存截图与 JSON。"""
+    if records_dir is not None:
+        task = _enrich_task_with_cached_pdd_gid(task, records_dir)
     share_text = str(task.get("share_text") or "").strip()
     share_code = str(task.get("share_code") or "").strip() or extract_share_code(share_text)
     inspect_mode, target_url, db_group_id = _resolve_task_target(task)
@@ -1260,9 +1372,14 @@ def inspect_single_token_on_page(
             share_text,
             str(task.get("group_order_id") or ""),
         )
-    eff_entry_type = str(
-        task.get("entry_type") or ("link" if inspect_mode == "direct_gid" else "token")
-    ).strip()
+    raw_cached_gid = str(task.get("cached_pdd_group_order_id") or "").strip()
+    cached_pdd_gid = raw_cached_gid if _GROUP_ID_RE.fullmatch(raw_cached_gid) else ""
+    default_entry_type = (
+        "token"
+        if str(db_group_id).startswith("tok_")
+        else ("link" if inspect_mode == "direct_gid" else "token")
+    )
+    eff_entry_type = str(task.get("entry_type") or default_entry_type).strip()
     stem = _safe_file_stem(db_group_id)
     cloud_meta = dict(task.get("cloud_meta") or {})
     captured_raw: List[Dict[str, Any]] = []
@@ -1286,6 +1403,12 @@ def inspect_single_token_on_page(
             pass
 
     def _persist_record(record: Dict[str, Any]) -> Dict[str, Any]:
+        if cached_pdd_gid:
+            record["cached_pdd_group_order_id"] = cached_pdd_gid
+        if record.get("ok") is True:
+            resolved_gid = str(record.get("pdd_group_order_id") or "").strip()
+            if _GROUP_ID_RE.fullmatch(resolved_gid):
+                record["cached_pdd_group_order_id"] = resolved_gid
         if records_dir is not None:
             record_path = records_dir / f"{stem}.json"
             record["record_file"] = str(record_path)
@@ -1609,6 +1732,10 @@ def _has_verified_pdd_proof(record: Dict[str, Any]) -> bool:
             return False
         if url_gid and url_gid != gid:
             return False
+
+    expected_cached_gid = str(record.get("cached_pdd_group_order_id") or "").strip()
+    if _GROUP_ID_RE.fullmatch(expected_cached_gid) and pdd_gid != expected_cached_gid:
+        return False
 
     share_code = str(record.get("share_code") or "").strip()
     url_pcode = str(record.get("url_pcode") or "").strip()
@@ -2007,6 +2134,164 @@ def sync_cloud_takedowns(
     return report
 
 
+def _parse_record_checked_ts(
+    rec: Dict[str, Any],
+    rec_path: Optional[Path] = None,
+) -> Optional[float]:
+    raw_iso = str(rec.get("checked_at") or "").strip()
+    if raw_iso:
+        try:
+            norm_iso = raw_iso[:-1] + "+00:00" if raw_iso.endswith("Z") else raw_iso
+            dt = datetime.fromisoformat(norm_iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            pass
+    meta = rec.get("cloud_meta")
+    if isinstance(meta, dict):
+        meta_ts = _to_float_or_none(meta.get("checked_at"))
+        if meta_ts is not None and meta_ts > 0:
+            return meta_ts
+    if rec_path is not None and rec_path.is_file():
+        try:
+            return float(rec_path.stat().st_mtime)
+        except OSError:
+            pass
+    return None
+
+
+def _is_in_quiet_hours(now_ts: float, start_hour: int, end_hour: int) -> bool:
+    """判断给定时间戳（北京时间）是否处于夜间低频静默窗口 `[start, end)`。"""
+    s_hr = int(start_hour) % 24
+    e_hr = int(end_hour) % 24
+    if s_hr == e_hr:
+        return False
+    cur_hr = datetime.fromtimestamp(float(now_ts), tz=_BEIJING_TZ).hour
+    if s_hr < e_hr:
+        return s_hr <= cur_hr < e_hr
+    return cur_hr >= s_hr or cur_hr < e_hr
+
+
+def evaluate_cloud_task_due(
+    task: Dict[str, Any],
+    *,
+    records_dir: Optional[Path],
+    now_ts: Optional[float] = None,
+    idle_recheck_sec: int = int(INSPECTOR_CONFIG["idle_recheck_sec"]),
+    pending_claim_recheck_sec: int = int(INSPECTOR_CONFIG["pending_claim_recheck_sec"]),
+    activity_cooldown_sec: int = int(INSPECTOR_CONFIG["activity_cooldown_sec"]),
+    quiet_hours_start: int = int(INSPECTOR_CONFIG["quiet_hours_start"]),
+    quiet_hours_end: int = int(INSPECTOR_CONFIG["quiet_hours_end"]),
+) -> Tuple[bool, str]:
+    """
+    极低频事件驱动保号门禁：判断单个云端活跃团在本轮常规巡检中是否值得请求拼多多。
+    仅在发现新团、前次掉线/风控恢复后首轮、有新增点击/反馈/待审领卡申请、刚跨过拼多多真实过期线，
+    或非夜间静默时段达到兜底复查阈值时放行；其余一律跳过且绝不启动浏览器。
+    """
+    _, _, db_group_id = _resolve_task_target(task)
+    if not db_group_id:
+        db_group_id = str(task.get("group_order_id") or "").strip()
+
+    prev_rec, prev_path = _load_local_record(records_dir, db_group_id)
+    if prev_rec is None:
+        return True, "new_group"
+
+    prev_err = str(prev_rec.get("error_code") or "").strip()
+    if prev_err in ("ACCOUNT_OFFLINE", "RISK_BLOCKED"):
+        return True, "retry_after_abort"
+
+    last_ts = _parse_record_checked_ts(prev_rec, prev_path)
+    if last_ts is None:
+        return True, "no_checked_ts"
+
+    now = float(now_ts if now_ts is not None else time.time())
+    age_sec = max(0.0, now - last_ts)
+
+    cur_meta = task.get("cloud_meta") if isinstance(task.get("cloud_meta"), dict) else {}
+    prev_meta = prev_rec.get("cloud_meta") if isinstance(prev_rec.get("cloud_meta"), dict) else {}
+
+    cur_clicks = int(cur_meta.get("click_count") or 0)
+    clicks_increased = ("click_count" in prev_meta) and (
+        cur_clicks > int(prev_meta.get("click_count") or 0)
+    )
+    cur_feedback = int(cur_meta.get("feedback_count") or 0)
+    feedback_increased = ("feedback_count" in prev_meta) and (
+        cur_feedback > int(prev_meta.get("feedback_count") or 0)
+    )
+    cur_pending = int(cur_meta.get("pending_claim_count") or 0)
+    pending_increased = ("pending_claim_count" in prev_meta) and (
+        cur_pending > int(prev_meta.get("pending_claim_count") or 0)
+    )
+
+    prev_exp = _to_int_or_none(prev_rec.get("expire_time")) if prev_rec.get("ok") is True else None
+    expiry_crossed = bool(
+        prev_exp is not None and last_ts < float(prev_exp + _EXPIRE_CLOCK_SKEW_SEC) <= now
+    )
+
+    if age_sec < max(0, int(activity_cooldown_sec)):
+        return False, "cooldown_debounce"
+    if pending_increased:
+        return True, "new_claim"
+    if clicks_increased or feedback_increased:
+        return True, "user_activity"
+    if expiry_crossed:
+        return True, "expiry_crossed"
+    if _is_in_quiet_hours(now, quiet_hours_start, quiet_hours_end):
+        return False, "quiet_hours"
+    if cur_pending > 0:
+        if age_sec >= max(60, int(pending_claim_recheck_sec)):
+            return True, "pending_claim_recheck"
+        return False, "pending_cooldown"
+    if age_sec >= max(60, int(idle_recheck_sec)):
+        return True, "idle_recheck"
+    return False, "idle_cooldown"
+
+
+def filter_due_cloud_tasks(
+    tasks: Sequence[Dict[str, Any]],
+    *,
+    data_dir: Optional[Path | str],
+    force: bool = False,
+    now_ts: Optional[float] = None,
+    idle_recheck_sec: int = int(INSPECTOR_CONFIG["idle_recheck_sec"]),
+    pending_claim_recheck_sec: int = int(INSPECTOR_CONFIG["pending_claim_recheck_sec"]),
+    activity_cooldown_sec: int = int(INSPECTOR_CONFIG["activity_cooldown_sec"]),
+    quiet_hours_start: int = int(INSPECTOR_CONFIG["quiet_hours_start"]),
+    quiet_hours_end: int = int(INSPECTOR_CONFIG["quiet_hours_end"]),
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+    """过滤本轮常规巡检任务列表：返回 `(due_tasks, skipped_list)`。`force=True` 时全量放行。"""
+    if force or data_dir is None:
+        return [dict(t) for t in tasks], []
+
+    records_dir = Path(data_dir).expanduser().resolve() / "records"
+    now = float(now_ts if now_ts is not None else time.time())
+    due_tasks: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, str]] = []
+
+    for raw_t in tasks:
+        task = dict(raw_t)
+        is_due, reason = evaluate_cloud_task_due(
+            task,
+            records_dir=records_dir,
+            now_ts=now,
+            idle_recheck_sec=idle_recheck_sec,
+            pending_claim_recheck_sec=pending_claim_recheck_sec,
+            activity_cooldown_sec=activity_cooldown_sec,
+            quiet_hours_start=quiet_hours_start,
+            quiet_hours_end=quiet_hours_end,
+        )
+        if is_due:
+            task["due_reason"] = reason
+            due_tasks.append(task)
+        else:
+            skipped.append({
+                "group_order_id": str(task.get("group_order_id") or ""),
+                "reason": reason,
+            })
+    return due_tasks, skipped
+
+
 def run_inspection(
     tasks: Sequence[Dict[str, Any]],
     *,
@@ -2081,7 +2366,24 @@ def run_inspection(
             "items": [],
         }
 
-    task_list = [dict(t) for t in tasks if _resolve_task_target(t)[0]]
+    screenshots_dir = (out_dir / "screenshots") if (out_dir is not None and save_screenshot) else None
+    records_dir = (out_dir / "records") if out_dir is not None else None
+
+    task_list: List[Dict[str, Any]] = []
+    cached_direct_count = 0
+    for raw_t in tasks:
+        t = _enrich_task_with_cached_pdd_gid(raw_t, records_dir)
+        mode, _, _ = _resolve_task_target(t)
+        if not mode:
+            continue
+        if (
+            mode == "direct_gid"
+            and not _GROUP_ID_RE.fullmatch(str(t.get("group_order_id") or "").strip())
+            and _GROUP_ID_RE.fullmatch(str(t.get("cached_pdd_group_order_id") or ""))
+        ):
+            cached_direct_count += 1
+        task_list.append(t)
+
     if not task_list:
         return _finalize_summary({
             "ok": True,
@@ -2102,8 +2404,9 @@ def run_inspection(
             "items": [],
         })
 
-    screenshots_dir = (out_dir / "screenshots") if (out_dir is not None and save_screenshot) else None
-    records_dir = (out_dir / "records") if out_dir is not None else None
+    if cached_direct_count > 0:
+        emit_info(f"命中本地缓存团单号直连 {cached_direct_count}/{len(task_list)} 条（免走搜索页）")
+
     results: List[Dict[str, Any]] = []
     aborted_offline = False
     aborted_risk = False
@@ -2538,6 +2841,11 @@ class FastClaimAutoVerifier:
                 task = _build_task_from_cloud_group_doc(gdoc, now_ts=now)
                 if task is None:
                     continue
+                if isinstance(task.get("cloud_meta"), dict):
+                    task["cloud_meta"]["pending_claim_count"] = max(
+                        int(task["cloud_meta"].get("pending_claim_count") or 0),
+                        len(arr),
+                    )
                 tasks_to_run.append(task)
                 picked_sigs[gid] = sig
         finally:
@@ -2854,6 +3162,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="演练模式：只读对比云端将被下架的记录，不实际写入修改",
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="忽略低频保号冷却与夜间静默策略，强制立即巡检本轮全部云端活跃团",
+    )
+    parser.add_argument(
         "--no-auto-verify",
         action="store_true",
         help="关闭顺手并行自动核对帮拼领卡申请，仅做状态巡检与下架同步",
@@ -3027,8 +3340,55 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"命中真实用户未下架拼团={len(cloud_tasks)} "
                 f"(口令 {pull_stats.get('matched_token', 0)} / 链接海报 {pull_stats.get('matched_direct', 0)}, source={args.source})"
             )
-            return run_inspection(
+            due_tasks, skipped_tasks = filter_due_cloud_tasks(
                 cloud_tasks,
+                data_dir=data_dir,
+                force=bool(args.force),
+            )
+            reason_counts: Dict[str, int] = {}
+            for sk in skipped_tasks:
+                r = str(sk.get("reason") or "skipped")
+                reason_counts[r] = reason_counts.get(r, 0) + 1
+            reason_summary = ", ".join(f"{k}:{v}" for k, v in sorted(reason_counts.items()))
+
+            if cloud_tasks and not due_tasks:
+                msg = (
+                    f"本轮 {len(cloud_tasks)} 条活跃团均未到复查时机 ({reason_summary})，"
+                    "已跳过启动浏览器（0 次请求拼多多）"
+                )
+                log.info(f"[第 {cycle_num} 轮] {msg}")
+                return {
+                    "ok": True,
+                    "error_code": "",
+                    "message": msg,
+                    "profile_dir": str(target_profile),
+                    "data_dir": str(data_dir),
+                    "summary_file": "",
+                    "pull_stats": dict(pull_stats or {}),
+                    "total": 0,
+                    "resolved": 0,
+                    "active": 0,
+                    "full": 0,
+                    "expired": 0,
+                    "unresolved": 0,
+                    "skipped_idle": len(skipped_tasks),
+                    "skipped_reasons": reason_counts,
+                    "offline": False,
+                    "risk_blocked": False,
+                    "generated_at": _now_iso(),
+                    "items": [],
+                }
+            if skipped_tasks:
+                due_reasons = ", ".join(
+                    str(t.get("due_reason") or "due") for t in due_tasks[:6]
+                )
+                log.info(
+                    f"[第 {cycle_num} 轮] 事件驱动过滤: 需巡检 {len(due_tasks)} 条 [{due_reasons}] | "
+                    f"保号跳过 {len(skipped_tasks)} 条 ({reason_summary})"
+                )
+
+            return run_inspection(
+                due_tasks,
                 profile_dir=target_profile,
                 data_dir=data_dir,
                 headless=not bool(args.headed),

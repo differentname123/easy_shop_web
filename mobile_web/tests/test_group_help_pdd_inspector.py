@@ -2026,5 +2026,271 @@ def test_inspect_single_token_waits_for_group_info_and_fast_verifier_retries_unk
     assert len(unk_runs) == 4
 
 
+def test_psnl_verification_detected_as_risk_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert mod.is_risk_or_block_url("https://mobile.yangkeduo.com/psnl_verification.html?VerifyAuthToken=abc") is True
+    assert mod.is_risk_or_block_url("https://mobile.yangkeduo.com/search_result.html?search_key=verification") is False
+
+    prof = tmp_path / "prof_psnl"
+    prof.mkdir()
+    (prof / "Local State").write_text("{}", encoding="utf-8")
+
+    def _to_psnl(_u: str, pg: _FakePage, _ls: List[Callable[..., None]]) -> None:
+        pg.url = "https://mobile.yangkeduo.com/psnl_verification.html?VerifyAuthToken=xyz123"
+
+    page = _FakePage(route_handler=_to_psnl)
+    ctx = _FakeContext(
+        initial_cookies=[{"name": "PDDAccessToken", "value": "ok", "domain": ".yangkeduo.com"}],
+        page=page,
+    )
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx))
+
+    summary = mod.run_inspection(
+        [
+            {"group_order_id": "tok_PSNL1", "share_code": "PSNL1", "share_text": "1:/⇥PSNL1⇤"},
+            {"group_order_id": "tok_PSNL2", "share_code": "PSNL2", "share_text": "2:/⇥PSNL2⇤"},
+        ],
+        profile_dir=prof,
+        data_dir=tmp_path / "data_psnl",
+        save_screenshot=False,
+        interval_sec=0.0,
+    )
+    assert summary["ok"] is False
+    assert summary["risk_blocked"] is True
+    assert summary["error_code"] == "RISK_BLOCKED"
+    assert len(page.goto_calls) == 1
+
+
+def test_pure_token_reuses_cached_pdd_gid_as_direct_gid_and_survives_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prof = tmp_path / "prof_cache"
+    prof.mkdir()
+    (prof / "Local State").write_text("{}", encoding="utf-8")
+    data_dir = tmp_path / "data_cache"
+    pdd_gid = "3524204472391644011"
+    state_box = {"mode": "active"}
+
+    def _route(url: str, pg: _FakePage, ls: List[Callable[..., None]]) -> None:
+        if state_box["mode"] == "unresolved":
+            pg.url = "https://mobile.yangkeduo.com/index.html"
+            return
+        dest = f"https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id={pdd_gid}"
+        pg.url = dest
+        g_status = 1 if state_box["mode"] == "full" else 0
+        rem_cnt = 0 if state_box["mode"] == "full" else 1
+        html = (
+            "<html><script>window.rawData="
+            + json.dumps({
+                "store": {
+                    "goodsInfo": {"goodsId": 666, "goodsName": "缓存直连测试商品", "activityPrice": "15.8"},
+                    "groupInfo": {
+                        "groupOrderId": pdd_gid,
+                        "customerNum": 3,
+                        "memberNumWithoutPromote": 3 if g_status == 1 else 2,
+                        "groupRemainCount": rem_cnt,
+                        "groupStatus": g_status,
+                        "expireTime": 2000000000,
+                    },
+                }
+            }, ensure_ascii=False)
+            + ";</script></html>"
+        )
+        for cb in ls:
+            cb(_FakeResp(dest, html))
+
+    task = {
+        "group_order_id": "tok_CACHE1",
+        "entry_type": "token",
+        "share_code": "CACHE1",
+        "share_text": "7:/⇥CACHE1⇤ 缓存测试",
+    }
+
+    # 1. 首次巡检走 search_result.html 解出 19 位 pdd_group_order_id 并缓存
+    page1 = _FakePage(route_handler=_route)
+    ctx1 = _FakeContext(initial_cookies=[{"name": "PDDAccessToken", "value": "ok", "domain": ".yangkeduo.com"}], page=page1)
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx1))
+    s1 = mod.run_inspection([task], profile_dir=prof, data_dir=data_dir, save_screenshot=False, interval_sec=0.0)
+    assert s1["ok"] is True
+    assert s1["resolved"] == 1
+    assert "search_result.html" in page1.goto_calls[0]
+    rec1 = json.loads((data_dir / "records" / "tok_CACHE1.json").read_text(encoding="utf-8"))
+    assert rec1["cached_pdd_group_order_id"] == pdd_gid
+
+    # 2. 第二次巡检自动升级为 direct_gid 直连 pincard_ask.html（0 次 search_result.html）且保持主键与可下架证据
+    state_box["mode"] = "full"
+    page2 = _FakePage(route_handler=_route)
+    ctx2 = _FakeContext(initial_cookies=[{"name": "PDDAccessToken", "value": "ok", "domain": ".yangkeduo.com"}], page=page2)
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx2))
+    s2 = mod.run_inspection([task], profile_dir=prof, data_dir=data_dir, save_screenshot=False, interval_sec=0.0)
+    assert s2["ok"] is True
+    assert s2["full"] == 1
+    assert page2.goto_calls == [
+        f"https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id={pdd_gid}"
+    ]
+    rec2 = json.loads((data_dir / "records" / "tok_CACHE1.json").read_text(encoding="utf-8"))
+    assert rec2["group_order_id"] == "tok_CACHE1"
+    assert rec2["entry_type"] == "token"
+    assert rec2["inspect_mode"] == "direct_gid"
+    assert rec2["cached_pdd_group_order_id"] == pdd_gid
+    assert mod._has_verified_pdd_proof(rec2) is True
+    assert mod.is_verified_takedown_candidate(rec2) == (True, "full", "pdd_verified_full")
+
+    # 3. 即使第 3 次遭遇瞬态失败（NOT_JUMPED_TO_GROUP），也不得抹除 cached_pdd_group_order_id，第 4 次仍直连
+    state_box["mode"] = "unresolved"
+    page3 = _FakePage(route_handler=_route)
+    ctx3 = _FakeContext(initial_cookies=[{"name": "PDDAccessToken", "value": "ok", "domain": ".yangkeduo.com"}], page=page3)
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx3))
+    s3 = mod.run_inspection([task], profile_dir=prof, data_dir=data_dir, save_screenshot=False, interval_sec=0.0)
+    assert s3["unresolved"] == 1
+    rec3 = json.loads((data_dir / "records" / "tok_CACHE1.json").read_text(encoding="utf-8"))
+    assert rec3["ok"] is False
+    assert rec3["cached_pdd_group_order_id"] == pdd_gid
+
+    state_box["mode"] = "active"
+    page4 = _FakePage(route_handler=_route)
+    ctx4 = _FakeContext(initial_cookies=[{"name": "PDDAccessToken", "value": "ok", "domain": ".yangkeduo.com"}], page=page4)
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _FakePlaywrightCM(ctx4))
+    s4 = mod.run_inspection([task], profile_dir=prof, data_dir=data_dir, save_screenshot=False, interval_sec=0.0)
+    assert s4["active"] == 1
+    assert "pincard_ask.html" in page4.goto_calls[0]
+    assert "search_result.html" not in page4.goto_calls[0]
+
+    # 4. Fail-Closed：缓存单号与真实页面团单号不一致必须拒认；不同口令码不得复用缓存单号
+    mismatch_rec = dict(rec2, pdd_group_order_id="3524999999999999999")
+    assert mod._has_verified_pdd_proof(mismatch_rec) is False
+    assert mod._extract_cached_pdd_group_id(rec2, share_code="OTHER999") == ""
+
+
+def test_filter_due_cloud_tasks_event_driven_quiet_hours_and_zero_chrome_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from datetime import datetime
+
+    data_dir = tmp_path / "throttle_data"
+    records_dir = data_dir / "records"
+    records_dir.mkdir(parents=True)
+
+    day_now = datetime(2026, 12, 8, 14, 0, 0, tzinfo=mod._BEIJING_TZ).timestamp()
+    quiet_now = datetime(2026, 12, 9, 3, 0, 0, tzinfo=mod._BEIJING_TZ).timestamp()
+
+    def _write_rec(gid: str, *, checked_ts: float, clicks: Optional[int] = 0, feedback: Optional[int] = 0, pending: Optional[int] = 0, expire_time: Optional[int] = None, error_code: str = "", ok: bool = True) -> None:
+        meta: Dict[str, Any] = {"group_order_id": gid}
+        if clicks is not None:
+            meta["click_count"] = clicks
+        if feedback is not None:
+            meta["feedback_count"] = feedback
+        if pending is not None:
+            meta["pending_claim_count"] = pending
+        iso_checked = datetime.fromtimestamp(checked_ts, tz=mod.timezone.utc).isoformat().replace("+00:00", "Z")
+        rec: Dict[str, Any] = {
+            "ok": ok,
+            "error_code": error_code,
+            "group_order_id": gid,
+            "checked_at": iso_checked,
+            "cloud_meta": meta,
+        }
+        if expire_time is not None:
+            rec["expire_time"] = expire_time
+        mod.atomic_write_json(records_dir / f"{gid}.json", rec)
+
+    def _task(gid: str, *, clicks: int = 0, feedback: int = 0, pending: int = 0) -> Dict[str, Any]:
+        return {
+            "group_order_id": gid,
+            "entry_type": "link",
+            "inspect_mode": "direct_gid",
+            "cloud_meta": {
+                "group_order_id": gid,
+                "click_count": clicks,
+                "feedback_count": feedback,
+                "pending_claim_count": pending,
+            },
+        }
+
+    # 1. 新团即使凌晨 3 点也立即查
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000001"), records_dir=records_dir, now_ts=quiet_now) == (True, "new_group")
+
+    # 2. 闲置团 20 分钟内跳过，超过 3 小时(10800s)白天兜底放行，凌晨 3 点静默跳过
+    _write_rec("3524000000000000002", checked_ts=day_now - 1200)
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000002"), records_dir=records_dir, now_ts=day_now) == (False, "idle_cooldown")
+    _write_rec("3524000000000000003", checked_ts=day_now - 10801)
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000003"), records_dir=records_dir, now_ts=day_now) == (True, "idle_recheck")
+    _write_rec("3524000000000000004", checked_ts=quiet_now - 5 * 3600)
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000004"), records_dir=records_dir, now_ts=quiet_now) == (False, "quiet_hours")
+
+    # 3. 点击/反馈变动：30s 防抖跳过，60s 后即使凌晨也立即触发 user_activity
+    _write_rec("3524000000000000005", checked_ts=quiet_now - 30, clicks=1, feedback=0)
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000005", clicks=2), records_dir=records_dir, now_ts=quiet_now) == (False, "cooldown_debounce")
+    _write_rec("3524000000000000006", checked_ts=quiet_now - 90, clicks=1, feedback=0)
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000006", clicks=2), records_dir=records_dir, now_ts=quiet_now) == (True, "user_activity")
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000006", clicks=1, feedback=1), records_dir=records_dir, now_ts=quiet_now) == (True, "user_activity")
+
+    # 4. 待审申请变动立即触发 new_claim；无变动 10 分钟跳过，31 分钟白天兜底放行，凌晨静默
+    _write_rec("3524000000000000007", checked_ts=quiet_now - 120, pending=0)
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000007", pending=1), records_dir=records_dir, now_ts=quiet_now) == (True, "new_claim")
+    _write_rec("3524000000000000008", checked_ts=day_now - 600, pending=1)
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000008", pending=1), records_dir=records_dir, now_ts=day_now) == (False, "pending_cooldown")
+    _write_rec("3524000000000000009", checked_ts=day_now - 1860, pending=1)
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000009", pending=1), records_dir=records_dir, now_ts=day_now) == (True, "pending_claim_recheck")
+    _write_rec("3524000000000000010", checked_ts=quiet_now - 1860, pending=1)
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000010", pending=1), records_dir=records_dir, now_ts=quiet_now) == (False, "quiet_hours")
+
+    # 5. 跨过真实过期时间(expire_time + 60)仅触发一次 expiry_crossed，过后不再重复触发
+    _write_rec("3524000000000000011", checked_ts=quiet_now - 900, expire_time=int(quiet_now - 100))
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000011"), records_dir=records_dir, now_ts=quiet_now) == (True, "expiry_crossed")
+    _write_rec("3524000000000000012", checked_ts=quiet_now - 300, expire_time=int(quiet_now - 500))
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000012"), records_dir=records_dir, now_ts=quiet_now) == (False, "quiet_hours")
+
+    # 6. 老版本无统计键记录不得误触发变动；掉线/风控恢复后立刻重查；force=True 全部放行
+    _write_rec("3524000000000000013", checked_ts=day_now - 600, clicks=None, feedback=None, pending=None)
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000013", clicks=5, feedback=1, pending=1), records_dir=records_dir, now_ts=day_now) == (False, "pending_cooldown")
+    _write_rec("3524000000000000014", checked_ts=day_now - 10, error_code="ACCOUNT_OFFLINE", ok=False)
+    assert mod.evaluate_cloud_task_due(_task("3524000000000000014"), records_dir=records_dir, now_ts=day_now) == (True, "retry_after_abort")
+
+    due_forced, skipped_forced = mod.filter_due_cloud_tasks([_task("3524000000000000002")], data_dir=data_dir, force=True, now_ts=day_now)
+    assert len(due_forced) == 1 and skipped_forced == []
+
+    # 7. CLI --once 集成验证：全部被保号冷却跳过时，0 次调用 sync_playwright，exit=0；加 --force 则放行
+    prof = tmp_path / "cli_prof_throttle"
+    prof.mkdir()
+    (prof / "Local State").write_text("{}", encoding="utf-8")
+    gid_cool = "3524000000000000099"
+    _write_rec(gid_cool, checked_ts=mod.time.time() - 600)
+
+    monkeypatch.setattr(
+        mod,
+        "fetch_cloud_active_tokens",
+        lambda **_kw: ([_task(gid_cool)], {"scanned": 1, "pages": 1, "matched": 1}),
+    )
+    pw_calls = {"n": 0}
+
+    def _count_pw() -> _FakePlaywrightCM:
+        pw_calls["n"] += 1
+        dest = f"https://mobile.yangkeduo.com/pincard_ask.html?group_order_id={gid_cool}"
+        html = f'<html><script>window.rawData={{"store":{{"goodsInfo":{{"goodsId":9,"goodsName":"强制巡检商品"}},"groupInfo":{{"groupOrderId":"{gid_cool}","customerNum":2,"groupRemainCount":1,"groupStatus":0,"expireTime":2000000000}}}}}};</script></html>'
+        return _FakePlaywrightCM(
+            _FakeContext(
+                initial_cookies=[{"name": "PDDAccessToken", "value": "ok", "domain": ".yangkeduo.com"}],
+                page=_FakePage(route_handler=lambda _u, pg, ls: (setattr(pg, "url", dest), [cb(_FakeResp(dest, html)) for cb in ls])),
+            )
+        )
+
+    monkeypatch.setattr(mod, "sync_playwright", _count_pw)
+    rc_skip = mod.main(["--dir", str(prof), "--data-dir", str(data_dir), "--once", "--no-takedown", "--json"])
+    assert rc_skip == 0
+    out_skip = json.loads(capsys.readouterr().out)
+    assert out_skip["total"] == 0
+    assert out_skip["skipped_idle"] == 1
+    assert pw_calls["n"] == 0
+
+    rc_force = mod.main(["--dir", str(prof), "--data-dir", str(data_dir), "--once", "--no-takedown", "--force", "--no-screenshot", "--interval", "0", "--json"])
+    assert rc_force == 0
+    out_force = json.loads(capsys.readouterr().out)
+    assert out_force["resolved"] == 1
+    assert pw_calls["n"] == 1
+
+
+
 
 
