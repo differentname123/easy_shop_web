@@ -71,6 +71,7 @@ HELPER_SOURCE_OWNER_CONFIRM = "owner_confirm"
 HELPER_SOURCE_SCRIPT_SYNC = "pdd_sync"
 HELPER_SOURCE_AUTO_SETTLE = "auto_settle"
 HELPER_SOURCE_PDD_AUTO_VERIFY = "pdd_auto_verify"
+HELPER_SOURCE_PDD_AUTO_REJECT = "pdd_auto_reject"
 
 _BEIJING_TZ = timezone(timedelta(hours=8))
 

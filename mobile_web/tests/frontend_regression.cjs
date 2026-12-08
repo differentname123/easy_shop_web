@@ -6940,6 +6940,121 @@ test('group_help bicheng card cold-start, inline owner boost flow, contextual ta
   assert.equal(h.page.selectedGroup.value, null, 'takedown from detail drawer closes detail drawer cleanly');
 });
 
+test('group_help mandatory 3-card onboarding teaches mutual-help, bicheng card recognition, and boosted priority without skip-bypass', async () => {
+  const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+
+  // 1. 静态文案与样式契约：动态分步角标、奖励互助循环心智（去白嫖腔/去卖卡感）、重点突出、无未定义 CSS 变量、移动端优先样式
+  for (const phrase of [
+    '① 互助原理 · 先帮后得',
+    '② 用卡加速 · 抢着帮你拼',
+    '③ 平时攒卡 · 认准标志',
+    '你帮别人拼，别人才抢着帮你',
+    '帮别人赚奖励 → 用奖励吸引人',
+    '放上「必成卡」，不用苦等求人',
+    '没卡也能发',
+    '有空顺手帮拼，把卡提前存好',
+    '下一页：必成卡怎么吸引人',
+    '下一页：平时怎么攒卡',
+    '我明白了，进入大厅',
+    '先普通挂着',
+    'gh-ob-progress',
+    'gh-ob-compare',
+    'gh-ob-demo-card',
+    'gh-ob-hl',
+    'gh-ob-points',
+    'gh-ob-safe-pill',
+  ]) {
+    assert.ok(html.includes(phrase), `HTML contains onboarding phrase/class: ${phrase}`);
+  }
+  for (const bannedTone of ['发多人团需要几张卡', '免费领', '有多爽', '全额退', '零风险']) {
+    assert.equal(html.includes(bannedTone), false, `HTML avoids misleading/salesy phrase: ${bannedTone}`);
+  }
+  assert.ok(css.includes('.gh-ob-progress') && css.includes('.gh-ob-compare') && css.includes('.gh-ob-hl') && css.includes('.gh-ob-safe-pill'));
+  assert.equal(/@media\s*\(\s*min-width:/i.test(css), false);
+
+  // 1.1 自动化防回归守卫：group_help.css 中引用的所有 CSS 变量必须在 :root 中真实定义，禁止白底白字等静默失效
+  const rootMatch = css.match(/:root\s*\{([\s\S]*?)\}/);
+  assert.ok(rootMatch, ':root block exists in group_help.css');
+  const definedVars = new Set([...rootMatch[1].matchAll(/(--[a-z0-9-]+)\s*:/gi)].map(m => m[1]));
+  const usedVars = [...css.matchAll(/var\(\s*(--[a-z0-9-]+)/gi)].map(m => m[1]);
+  const undefinedVars = [...new Set(usedVars.filter(v => !definedVars.has(v)))];
+  assert.deepEqual(undefinedVars, [], `all var(--*) in group_help.css are defined in :root: ${undefinedVars.join(', ')}`);
+
+  // 2. 首次访问 /group_help（空 localStorage）：自动弹出强制 3 页教程且不可跳过/ESC/返回关闭
+  const h = harness({ url: 'https://shop.test/group_help' });
+  h.load('session', 'format', 'group_help');
+  h.mounted[0]();
+  await flush();
+  await h.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false, viewer_guard: { logged_in: false, help_card_balance: 0 } } });
+
+  assert.equal(h.page.helpModal.value.visible, true);
+  assert.equal(h.page.helpModal.value.mandatory, true);
+  assert.equal(h.page.helpModal.value.step, 0);
+  assert.equal(h.page.ONBOARDING_TOTAL_STEPS, 3);
+
+  h.page.closeHelpGuide();
+  h.fire('keydown', { key: 'Escape' });
+  h.fire('popstate', {});
+  h.page.goOnboardingStep(2);
+  h.page.completeOnboardingGuide();
+  assert.equal(h.page.helpModal.value.visible, true);
+  assert.equal(h.page.helpModal.value.step, 0);
+
+  // 逐页翻看：0 -> 1 -> 0 -> 1 -> 2，再点「我明白了，进入大厅」写入永久已读标记
+  h.page.nextOnboardingStep();
+  assert.equal(h.page.helpModal.value.step, 1);
+  h.page.completeOnboardingGuide();
+  assert.equal(h.page.helpModal.value.visible, true);
+  h.page.prevOnboardingStep();
+  assert.equal(h.page.helpModal.value.step, 0);
+  h.page.nextOnboardingStep();
+  h.page.nextOnboardingStep();
+  assert.equal(h.page.helpModal.value.step, 2);
+  h.page.goOnboardingStep(0);
+  assert.equal(h.page.helpModal.value.step, 0, 'mandatory mode allows reviewing earlier card');
+  h.page.goOnboardingStep(2);
+  assert.equal(h.page.helpModal.value.step, 0, 'cannot skip ahead after jumping back to step 0');
+  h.page.nextOnboardingStep();
+  h.page.nextOnboardingStep();
+  assert.equal(h.page.helpModal.value.step, 2);
+
+  h.page.completeOnboardingGuide();
+  assert.equal(h.page.helpModal.value.visible, false);
+  assert.equal(h.page.helpModal.value.mandatory, false);
+  assert.equal(h.context.localStorage.getItem('pdd_gh_onboarding_v1'), '1');
+
+  // 3. 已完成引导的二次访问不强弹；手动点「怎么用」可自由跳页、ESC/点关闭退出
+  const h2 = harness({ url: 'https://shop.test/group_help' });
+  h2.context.localStorage.setItem('pdd_gh_onboarding_v1', '1');
+  h2.load('session', 'format', 'group_help');
+  h2.mounted[0]();
+  await flush();
+  await h2.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  assert.equal(h2.page.helpModal.value.visible, false);
+
+  h2.page.openHelpGuide(null);
+  assert.equal(h2.page.helpModal.value.visible, true);
+  assert.equal(h2.page.helpModal.value.mandatory, false);
+  h2.page.goOnboardingStep(2);
+  assert.equal(h2.page.helpModal.value.step, 2);
+  h2.fire('keydown', { key: 'Escape' });
+  assert.equal(h2.page.helpModal.value.visible, false);
+
+  // 4. 分享深链 ?gid= 首次直达不强抢目标团详情
+  const hDeep = harness({ url: 'https://shop.test/group_help?gid=tok_ShareDeep1' });
+  hDeep.load('session', 'format', 'group_help');
+  hDeep.mounted[0]();
+  await flush();
+  await hDeep.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  await hDeep.finish(1, {
+    status: 'success',
+    data: { group_order_id: 'tok_ShareDeep1', parse_status: 'parsed', group_status: 'active', remain_people: 1, remaining_seconds: 50000, goods_name: '分享直达测试商品' },
+  });
+  assert.equal(hDeep.page.helpModal.value.visible, false);
+  assert.equal(hDeep.page.selectedGroup.value.group_order_id, 'tok_ShareDeep1');
+});
+
 
 
 

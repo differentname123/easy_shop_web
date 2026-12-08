@@ -3157,6 +3157,248 @@ body {
   flex-shrink: 0;
 }
 
+/* ==================== 新手必看 3 页交互引导卡片 ==================== */
+.gh-ob-dialog {
+  padding: 16px 16px 15px;
+}
+
+.gh-ob-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.gh-ob-eyebrow {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--gh-primary);
+  background: #fff1f0;
+  border: 1px solid #ffd8d6;
+  padding: 3px 9px;
+  border-radius: 99px;
+}
+
+.gh-ob-top-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gh-ob-step-num {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--gh-text-sub);
+  font-variant-numeric: tabular-nums;
+}
+
+.gh-ob-progress {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.gh-ob-seg {
+  height: 5px;
+  border-radius: 99px;
+  border: none;
+  padding: 0;
+  background: #eceef2;
+  cursor: pointer;
+}
+
+.gh-ob-seg.is-done {
+  background: #ffaca8;
+}
+
+.gh-ob-seg.is-active {
+  background: var(--gh-primary);
+}
+
+.gh-ob-stage {
+  margin-bottom: 14px;
+}
+
+.gh-ob-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gh-ob-card-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 900;
+  color: var(--gh-text-main);
+  line-height: 1.3;
+  letter-spacing: -0.2px;
+}
+
+.gh-ob-card-desc {
+  margin: 0;
+  font-size: 13.5px;
+  color: #363b42;
+  line-height: 1.6;
+}
+
+.gh-ob-compare {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px;
+  border-radius: 12px;
+  background: #f7f8fa;
+  border: 1px solid #eceef2;
+}
+
+.gh-ob-cmp-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.gh-ob-cmp-row.is-bad {
+  background: #fff;
+  color: #646a73;
+  border: 1px dashed #d9dce2;
+}
+
+.gh-ob-cmp-row.is-good {
+  background: #fff6f2;
+  color: #1f2329;
+  font-weight: 700;
+  border: 1px solid #ffccc7;
+}
+
+.gh-ob-cmp-tag {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.gh-ob-cmp-row.is-bad .gh-ob-cmp-tag {
+  background: #e8ebf0;
+  color: #4e5969;
+}
+
+.gh-ob-cmp-row.is-good .gh-ob-cmp-tag {
+  background: var(--gh-primary);
+  color: #ffffff;
+}
+
+.gh-ob-cmp-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.gh-ob-demo-card {
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: #f9fafc;
+  border: 1px solid #e5e7eb;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.gh-ob-demo-card.is-boost {
+  background: linear-gradient(135deg, #fff8eb 0%, #fff2eb 100%);
+  border: 1.5px solid #ffd591;
+}
+
+.gh-ob-demo-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gh-ob-demo-foot {
+  font-size: 12px;
+  font-weight: 700;
+  color: #ad4e00;
+}
+
+.gh-ob-actions {
+  display: flex;
+  flex-direction: column;
+}
+
+.gh-dialog-actions.gh-ob-actions-2 {
+  grid-template-columns: 0.72fr 1.28fr;
+}
+
+.gh-ob-hl {
+  display: inline-block;
+  padding: 0 5px;
+  margin: 0 2px;
+  border-radius: 5px;
+  background: #fff1f0;
+  border: 1px solid #ffccc7;
+  color: #cf1322;
+  font-weight: 800;
+}
+
+.gh-ob-em {
+  color: #1f2329;
+  font-weight: 800;
+}
+
+.gh-ob-points {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gh-ob-point {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #363b42;
+}
+
+.gh-ob-point-ico {
+  flex-shrink: 0;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.gh-ob-demo-tip {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--gh-primary);
+}
+
+.gh-ob-boost-pos {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #ad4e00;
+}
+
+.gh-ob-safe-pill {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 3px 9px;
+  border-radius: 99px;
+  background: #f6ffed;
+  border: 1px solid #b7eb8f;
+  color: #237804;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+
+
 
 
 

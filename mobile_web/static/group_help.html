@@ -631,11 +631,11 @@
               </div>
             </div>
             <div class="gh-detail-boost-card" v-else-if="!selectedGroup.has_custom_reward">
-              <div class="gh-detail-boost-hook">先帮带「必成卡」标志的团拼单领卡，你的团用上也能快速拼成</div>
+              <div class="gh-detail-boost-hook">放上「必成卡」排到大厅最前，大家抢着帮你拼</div>
               <button type="button" class="gh-detail-boost-cta" @click="goToHallForCards">
-                去帮带卡的团拼单 · 领必成卡 ›
+                去顺手帮拼 · 拿必成卡置顶 ›
               </button>
-              <div class="gh-detail-boost-foot">只有带「必成卡」标志的团拼了才发卡；用上卡没拼成自动全退</div>
+              <div class="gh-detail-boost-foot">不放卡为普通排队；认准带卡标志的团帮拼才得卡，没成卡自动退回</div>
             </div>
             <div class="gh-detail-boost-card is-boosted" v-else>
               <div class="gh-detail-boost-done-row">
@@ -969,16 +969,21 @@
     </div>
   </div>
 
-  <!-- ==================== 弹窗 2：怎么用 / 海报失败原因引导弹窗 ==================== -->
-  <div class="gh-modal-mask" style="align-items:center;padding:20px;z-index:250" v-if="helpModal.visible" @click.self="closeHelpGuide">
-    <div class="gh-dialog">
-      <div class="gh-dialog-title" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-        <span>{{ helpModal.failedItem ? '⚠️ 为什么这张图上传未成功？' : '多人团怎么用？' }}</span>
-        <button type="button" class="gh-sheet-close" @click="closeHelpGuide" aria-label="关闭">×</button>
-      </div>
-
-      <!-- 若是从海报失败点进来的，展示具体失败原因与海报正误对比 -->
+  <!-- ==================== 弹窗 2：怎么用（3页渐进引导）/ 海报失败原因弹窗 ==================== -->
+  <div
+    class="gh-modal-mask"
+    :style="{ alignItems: 'center', padding: '20px', zIndex: helpModal.mandatory ? 298 : 250 }"
+    v-if="helpModal.visible"
+    @click.self="closeHelpGuide"
+  >
+    <div class="gh-dialog gh-ob-dialog">
+      <!-- 海报失败排查或传海报开启时的说明分支 -->
       <template v-if="helpModal.failedItem || posterUploadEnabled">
+        <div class="gh-dialog-title" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <span>{{ helpModal.failedItem ? '⚠️ 为什么这张图上传未成功？' : '多人团怎么用？' }}</span>
+          <button type="button" class="gh-sheet-close" @click="closeHelpGuide" aria-label="关闭">×</button>
+        </div>
+
         <div class="gh-failed-reason-box" v-if="helpModal.failedItem">
           原因：{{ helpModal.failedItem.parse_error || '未在图片中识别到完整的拼多多多人团商品与二维码信息' }}
         </div>
@@ -1036,25 +1041,123 @@
         </div>
       </template>
 
-      <!-- 默认精简 3 步互助指南 -->
+      <!-- 默认核心 3 页互助卡片引导（首次必看、逐页了解理念与必成卡玩法） -->
       <template v-else>
-        <div class="gh-dialog-body" style="margin-bottom:12px">
-          <div class="gh-guide-steps">
-            <div class="gh-guide-step-item">
-              <b>1. 先帮带卡的团拼单：</b>在大厅认准带「必成卡」标志的团帮拼（没带标志的团不发卡），核对通过立刻得卡。
+        <div class="gh-ob-top">
+          <span class="gh-ob-eyebrow">{{ (helpModal.step || 0) === 0 ? '① 互助原理 · 先帮后得' : ((helpModal.step || 0) === 1 ? '② 用卡加速 · 抢着帮你拼' : '③ 平时攒卡 · 认准标志') }}</span>
+          <div class="gh-ob-top-right">
+            <span class="gh-ob-step-num">{{ (helpModal.step || 0) + 1 }} / {{ ONBOARDING_TOTAL_STEPS }}</span>
+            <button
+              v-if="!helpModal.mandatory"
+              type="button"
+              class="gh-sheet-close"
+              @click="closeHelpGuide"
+              aria-label="关闭"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+
+        <div class="gh-ob-progress" role="progressbar" :aria-valuenow="(helpModal.step || 0) + 1" :aria-valuemax="ONBOARDING_TOTAL_STEPS">
+          <button
+            v-for="idx in [0, 1, 2]"
+            :key="'ob_seg_' + idx"
+            type="button"
+            class="gh-ob-seg"
+            :class="{ 'is-active': (helpModal.step || 0) === idx, 'is-done': (helpModal.step || 0) > idx }"
+            @click="goOnboardingStep(idx)"
+            :aria-label="'第' + (idx + 1) + '页'"
+          ></button>
+        </div>
+
+        <div class="gh-ob-stage">
+          <!-- 第 1 页：帮别人赚奖励 → 用奖励吸引人 -->
+          <div v-if="(helpModal.step || 0) === 0" class="gh-ob-card">
+            <h3 class="gh-ob-card-title">你帮别人拼，别人才抢着帮你</h3>
+            <div class="gh-ob-compare">
+              <div class="gh-ob-cmp-row is-bad">
+                <span class="gh-ob-cmp-tag">单干等拼</span>
+                <span class="gh-ob-cmp-text">只发自己的团没人理 · 找人互拼费时，等到超时白忙活</span>
+              </div>
+              <div class="gh-ob-cmp-row is-good">
+                <span class="gh-ob-cmp-tag">互助用卡</span>
+                <span class="gh-ob-cmp-text">帮别人拼赚「必成卡」→ 发团放卡吸引大家抢着帮你拼</span>
+              </div>
             </div>
-            <div class="gh-guide-step-item">
-              <b>2. 自己发团用上必成卡：</b>在【我的团】给自己的团用上必成卡，排到大厅最前，大家为了拿卡专门挑你拼（没拼成自动全退）。
+            <p class="gh-ob-card-desc">
+              这里靠<strong class="gh-ob-em">「帮别人赚奖励 → 用奖励吸引人」</strong>运转：<span class="gh-ob-hl">必成卡</span>只靠帮拼获得（不卖不充），帮得越多、自己成团越快。
+            </p>
+          </div>
+
+          <!-- 第 2 页：放卡吸引大家抢拼 + 没卡也可发 -->
+          <div v-else-if="(helpModal.step || 0) === 1" class="gh-ob-card">
+            <h3 class="gh-ob-card-title">放上「必成卡」，不用苦等求人</h3>
+            <div class="gh-ob-demo-card is-boost">
+              <div class="gh-ob-demo-row">
+                <span class="gh-pin-badge">置顶</span>
+                <span class="gh-reward-badge is-custom">拼成得 1 张必成卡</span>
+                <span class="gh-ob-boost-pos">排大厅最前</span>
+              </div>
+              <div class="gh-ob-safe-pill">✓ 没拼成卡自动退回账号，不浪费</div>
             </div>
-            <div class="gh-guide-step-item">
-              <b>3. 你帮我、我也帮你：</b>帮拼后填一次拼多多昵称，核对通过卡立刻到账；人人都先帮别人，大家的团都能快速拼成。
+            <div class="gh-ob-points">
+              <div class="gh-ob-point">
+                <span class="gh-ob-point-ico" aria-hidden="true">🚀</span>
+                <span><strong class="gh-ob-em">放卡排最前：</strong>自己发团时放上<span class="gh-ob-hl">必成卡</span>，别人想拿这张卡，就会<strong class="gh-ob-em">主动抢着帮你凑齐</strong>，不用到处求人。</span>
+              </div>
+              <div class="gh-ob-point">
+                <span class="gh-ob-point-ico" aria-hidden="true">📌</span>
+                <span><strong class="gh-ob-em">没卡也能发：</strong>不放卡同样可以发团普通排队；放上卡后优先曝光、拼成快得多。</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 第 3 页：平时顺手存卡 + 认准带卡标志 -->
+          <div v-else class="gh-ob-card">
+            <h3 class="gh-ob-card-title">有空顺手帮拼，把卡提前存好</h3>
+            <div class="gh-ob-demo-card">
+              <div class="gh-ob-demo-row">
+                <span class="gh-remain-badge">还差1人</span>
+                <span class="gh-reward-badge is-custom">拼成得 1 张必成卡</span>
+                <span class="gh-ob-demo-tip">← 认准标志</span>
+              </div>
+              <div class="gh-ob-demo-foot">只有带这个标志的团，帮拼成功才会发卡</div>
+            </div>
+            <div class="gh-ob-points">
+              <div class="gh-ob-point">
+                <span class="gh-ob-point-ico" aria-hidden="true">🕒</span>
+                <span><strong class="gh-ob-em">闲暇顺手存卡：</strong>平时刷到合适商品，顺手帮带<span class="gh-ob-hl">必成卡</span>标志的团拼 1 单，卡存在账号里，<strong class="gh-ob-em">多帮多存、随时备用</strong>。</span>
+              </div>
+              <div class="gh-ob-point">
+                <span class="gh-ob-point-ico" aria-hidden="true">🎯</span>
+                <span><strong class="gh-ob-em">要用直接放出：</strong>等自己真要开 2 人团或多人团时，把存好的卡放上去，<strong class="gh-ob-em">马上有人抢着帮你拼</strong>！</span>
+              </div>
             </div>
           </div>
         </div>
-        <div class="gh-dialog-actions">
-          <button class="gh-btn-secondary" @click="closeHelpGuide">我知道了</button>
-          <button class="gh-btn-app-jump" style="padding:10px;font-size:13.5px" @click="switchHelpModalToText">
-            去贴口令发团
+
+        <div class="gh-ob-actions" v-if="(helpModal.step || 0) === 0">
+          <button type="button" class="gh-btn-app-jump" style="padding:11px;font-size:14px" @click="nextOnboardingStep">
+            下一页：必成卡怎么吸引人 ›
+          </button>
+        </div>
+        <div class="gh-dialog-actions gh-ob-actions-2" v-else-if="(helpModal.step || 0) === 1">
+          <button type="button" class="gh-btn-secondary" @click="prevOnboardingStep">上一页</button>
+          <button type="button" class="gh-btn-app-jump" style="padding:10px 8px;font-size:13.5px;white-space:nowrap" @click="nextOnboardingStep">
+            下一页：平时怎么攒卡 ›
+          </button>
+        </div>
+        <div class="gh-dialog-actions gh-ob-actions-2" v-else>
+          <button type="button" class="gh-btn-secondary" @click="prevOnboardingStep">上一页</button>
+          <button type="button" class="gh-btn-app-jump" style="padding:10px 8px;font-size:13.5px;white-space:nowrap" @click="completeOnboardingGuide">
+            我明白了，进入大厅
+          </button>
+        </div>
+
+        <div class="gh-help-alt-row" v-if="!helpModal.mandatory && (helpModal.step || 0) === 2">
+          <button type="button" class="gh-help-alt-link" @click="switchHelpModalToText">
+            已有卡 / 直接发团？去贴口令 ›
           </button>
         </div>
       </template>
@@ -1804,15 +1907,15 @@
           </p>
         </template>
         <template v-else>
-          <div class="gh-free-pill">先帮带卡的团拼单 → 领「必成卡」</div>
+          <div class="gh-free-pill">已上架大厅 · 放「必成卡」大家抢着帮你拼</div>
           <p style="font-size:13px;color:#1f2329;line-height:1.58;margin-top:8px">
-            去大厅认准带「必成卡」标志的团帮拼（没有标志的团不发卡），核对通过立刻得卡；回到【我的团】用上后，大家为了拿卡抢着帮你拼（没拼成自动全退）！
+            你的团已上架。放上「必成卡」即可排到大厅最前，大家为了拿卡会主动抢着帮你拼；去大厅认准带「必成卡」标志的团顺手帮拼 1 单就能拿到（没拼成卡自动退回）。
           </p>
         </template>
       </div>
       <div class="gh-dialog-actions">
         <button class="gh-btn-secondary" @click="closeHelpCardIntroModal">
-          {{ (viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) > 0) ? '先不用' : '先等等' }}
+          {{ (viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) > 0) ? '先不用' : '先普通挂着' }}
         </button>
         <button class="gh-btn-app-jump" style="padding:10px;font-size:13.5px" @click="handleHelpCardIntroPrimary">
           {{ (viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) > 0) ? '立即用卡置顶' : '去帮别人拼 1 单' }}

@@ -11,6 +11,8 @@
   const CLAIMED_GROUPS_KEY = 'pdd_gh_claimed_gids_v1';
   const PDD_NICK_STORAGE_KEY = 'pdd_gh_pdd_nick_v1';
   const HELP_CARD_INTRO_ACK_KEY = 'pdd_gh_card_intro_v1';
+  const ONBOARDING_ACK_KEY = 'pdd_gh_onboarding_v1';
+  const ONBOARDING_TOTAL_STEPS = 3;
   const RETURN_GROUP_SESSION_KEY = 'pdd_gh_return_group_v1';
   const ECO_SHARE_STATE_KEY = 'pdd_gh_eco_share_v1';
   const OFFICIAL_SUPPORT_WECHAT = 'easyeverything98';
@@ -843,6 +845,8 @@
       const helpModal = ref({
         visible: false,
         failedItem: null,
+        step: 0,
+        mandatory: false,
       });
 
       // 首次下架他人拼团时的诚信提醒弹窗（仅首次触发）
@@ -1112,9 +1116,10 @@
           creditWarnModal.value.visible = false;
           return 'local';
         }
-        if (helpModal.value.visible) {
+        if (helpModal.value.visible && !helpModal.value.mandatory) {
           helpModal.value.visible = false;
           helpModal.value.failedItem = null;
+          helpModal.value.step = 0;
           return 'local';
         }
         if (publishChoiceVisible.value) {
@@ -2635,15 +2640,86 @@
         }
       };
 
+      const hasAckedOnboarding = () => {
+        try {
+          return Boolean(global.localStorage && global.localStorage.getItem(ONBOARDING_ACK_KEY) === '1');
+        } catch (_) {
+          return false;
+        }
+      };
+
       const openHelpGuide = (failedItem = null) => {
         helpModal.value = {
           visible: true,
           failedItem: failedItem || null,
+          step: 0,
+          mandatory: false,
+        };
+      };
+
+      const openMandatoryOnboarding = () => {
+        helpModal.value = {
+          visible: true,
+          failedItem: null,
+          step: 0,
+          mandatory: true,
         };
       };
 
       const closeHelpGuide = () => {
-        helpModal.value = { visible: false, failedItem: null };
+        if (helpModal.value.mandatory) return;
+        helpModal.value = {
+          visible: false,
+          failedItem: null,
+          step: 0,
+          mandatory: false,
+        };
+      };
+
+      const nextOnboardingStep = () => {
+        const cur = Number(helpModal.value.step || 0);
+        if (cur < ONBOARDING_TOTAL_STEPS - 1) {
+          helpModal.value.step = cur + 1;
+        }
+      };
+
+      const prevOnboardingStep = () => {
+        const cur = Number(helpModal.value.step || 0);
+        if (cur > 0) {
+          helpModal.value.step = cur - 1;
+        }
+      };
+
+      const goOnboardingStep = idx => {
+        const target = Math.max(0, Math.min(ONBOARDING_TOTAL_STEPS - 1, Number(idx) || 0));
+        if (helpModal.value.mandatory && target > Number(helpModal.value.step || 0)) {
+          return;
+        }
+        helpModal.value.step = target;
+      };
+
+      const completeOnboardingGuide = () => {
+        if (
+          helpModal.value.mandatory &&
+          Number(helpModal.value.step || 0) < ONBOARDING_TOTAL_STEPS - 1
+        ) {
+          return;
+        }
+        try {
+          if (global.localStorage) {
+            global.localStorage.setItem(ONBOARDING_ACK_KEY, '1');
+          }
+        } catch (_) {}
+        helpModal.value = {
+          visible: false,
+          failedItem: null,
+          step: 0,
+          mandatory: false,
+        };
+        if (filterMode.value !== 'active') {
+          filterMode.value = 'active';
+          fetchGroups(true);
+        }
       };
 
       const firstPosterExampleUrl = computed(() => {
@@ -4137,6 +4213,8 @@
           const returned = consumeReturnGroup();
           if (returned && returned.gid) {
             restoreReturnedGroupDetail(returned);
+          } else if (!hasAckedOnboarding()) {
+            openMandatoryOnboarding();
           }
         }
         if (myGroups.value.length > 0) {
@@ -4280,6 +4358,11 @@
         openPosterAndRecord,
         openHelpGuide,
         closeHelpGuide,
+        ONBOARDING_TOTAL_STEPS,
+        nextOnboardingStep,
+        prevOnboardingStep,
+        goOnboardingStep,
+        completeOnboardingGuide,
         firstPosterExampleUrl,
         goSeeOthersExample,
         reuploadFromHelp,
