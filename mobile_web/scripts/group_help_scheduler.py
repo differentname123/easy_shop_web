@@ -51,22 +51,28 @@ REPO_ROOT = MOBILE_WEB_DIR.parent
 INSPECTOR_SCRIPT = SCRIPTS_DIR / "group_help_pdd_inspector.py"
 PUBLISHER_SCRIPT = SCRIPTS_DIR / "group_help_wechat_publisher.py"
 SHANZHULI_SCRIPT = SCRIPTS_DIR / "group_help_shanzhuli_publisher.py"
+POSTER_SCRIPT = SCRIPTS_DIR / "group_help_poster_generator.py"
+DEFAULT_DATA_DIR = MOBILE_WEB_DIR / "runtime" / "group_help_pdd"
 DEFAULT_DATA_DIR = MOBILE_WEB_DIR / "runtime" / "group_help_scheduler"
 
 SCHEDULER_CONFIG: Dict[str, Any] = {
     "verify_interval_sec": 8,          # 极速自动审核待审申请周期（默认 8 秒，有单才启动浏览器）
     "inspector_interval_sec": 600,     # 拼多多核验更新周期（默认 10 分钟 = 600 秒）
+    "poster_interval_sec": 600,        # 本地海报补齐周期（默认 10 分钟 = 600 秒）
     "publisher_interval_sec": 1200,    # 微信「拉我拉我拼团」自动发布周期（默认 20 分钟 = 1200 秒）
     "shanzhuli_interval_sec": 1200,    # 微信「闪助力」自动发布周期（默认 20 分钟 = 1200 秒）
+    "poster_start_delay_sec": 30,      # 启动后海报补齐首次延后秒数（等巡检先拉一轮 records）
     "publisher_start_delay_sec": 60,   # 启动后「拉我拉我拼团」首次延后秒数（先让巡检下架已满团）
     "shanzhuli_start_delay_sec": 60,   # 启动后「闪助力」首次延后秒数（与拉我拼团同属 wechat_ui 互斥组，自动串行）
     "verify_timeout_sec": 120,         # 极速自动审核单轮超时上限（秒）
     "inspector_timeout_sec": 240,      # 拼多多核验单轮超时上限（秒）
+    "poster_timeout_sec": 180,         # 本地海报补齐单轮超时上限（秒）
     "publisher_timeout_sec": 300,      # 微信「拉我拉我拼团」单轮超时上限（秒）
     "shanzhuli_timeout_sec": 300,      # 微信「闪助力」单轮超时上限（秒）
     "max_consecutive_errors": 3,       # 单任务连续意外异常达 N 次仅暂停该任务
     "enable_verify": True,
     "enable_inspector": True,
+    "enable_poster": True,
     "enable_publisher": True,
     "enable_shanzhuli": True,
     "data_dir": str(DEFAULT_DATA_DIR),
@@ -234,16 +240,20 @@ def build_default_tasks(
     *,
     enable_verify: bool = True,
     enable_inspector: bool = True,
+    enable_poster: bool = True,
     enable_publisher: bool = True,
     enable_shanzhuli: bool = True,
     verify_interval_sec: int = 8,
     inspector_interval_sec: int = 600,
+    poster_interval_sec: int = 600,
     publisher_interval_sec: int = 1200,
     shanzhuli_interval_sec: int = 1200,
+    poster_start_delay_sec: int = 30,
     publisher_start_delay_sec: int = 60,
     shanzhuli_start_delay_sec: int = 60,
     verify_timeout_sec: int = 120,
     inspector_timeout_sec: int = 240,
+    poster_timeout_sec: int = 180,
     publisher_timeout_sec: int = 300,
     shanzhuli_timeout_sec: int = 300,
     max_consecutive_errors: int = 3,
@@ -297,6 +307,25 @@ def build_default_tasks(
                 max_consecutive_errors=max(1, int(max_consecutive_errors)),
                 mutex_group="pdd_browser",
                 fatal_exit_codes=dict(pdd_fatal_codes),
+                soft_skip_exit_codes={},
+            )
+        )
+
+    if enable_poster:
+        poster_cmd = [insp_py, str(POSTER_SCRIPT)]
+        if dry_run:
+            poster_cmd.append("--dry-run")
+        tasks.append(
+            TaskSpec(
+                name="poster_generator",
+                label="本地海报补齐",
+                command=poster_cmd,
+                interval_sec=max(10, int(poster_interval_sec)),
+                start_delay_sec=max(0, int(poster_start_delay_sec)),
+                timeout_sec=max(15, int(poster_timeout_sec)),
+                max_consecutive_errors=max(1, int(max_consecutive_errors)),
+                mutex_group="",
+                fatal_exit_codes={},
                 soft_skip_exit_codes={},
             )
         )
@@ -889,7 +918,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=int(SCHEDULER_CONFIG["shanzhuli_timeout_sec"]),
         help=f"微信「闪助力」单轮超时秒数（默认 {SCHEDULER_CONFIG['shanzhuli_timeout_sec']}）",
     )
+    parser.add_argument(
+        "--poster-min",
+        type=float,
+        default=None,
+        help=f"本地海报补齐周期（分钟，默认 {int(SCHEDULER_CONFIG['poster_interval_sec']) // 60} 分钟）",
+    )
+    parser.add_argument(
+        "--poster-every",
+        type=int,
+        default=None,
+        help="本地海报补齐周期（秒，优先于 --poster-min）",
+    )
     parser.add_argument("--no-inspect", action="store_true", help="暂不调度拼多多核验更新")
+    parser.add_argument("--no-poster", action="store_true", help="暂不调度本地海报补齐")
     parser.add_argument("--no-publish", action="store_true", help="暂不调度微信「拉我拉我拼团」自动发布")
     parser.add_argument("--no-shanzhuli", action="store_true", help="暂不调度微信「闪助力」自动发布")
     parser.add_argument("--once", action="store_true", help="所有已启用任务各执行一轮后立即退出")
@@ -921,6 +963,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.inspect_min,
         int(SCHEDULER_CONFIG["inspector_interval_sec"]),
     )
+    poster_sec = _resolve_interval_seconds(
+        args.poster_every,
+        args.poster_min,
+        int(SCHEDULER_CONFIG["poster_interval_sec"]),
+    )
     pub_sec = _resolve_interval_seconds(
         args.publish_every,
         args.publish_min,
@@ -938,6 +985,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         pub_delay = int(SCHEDULER_CONFIG["publisher_start_delay_sec"])
 
+    poster_delay = 0 if args.once else int(SCHEDULER_CONFIG["poster_start_delay_sec"])
     if args.shanzhuli_delay is not None:
         szl_delay = max(0, int(args.shanzhuli_delay))
     elif args.once:
@@ -948,16 +996,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     tasks = build_default_tasks(
         enable_verify=bool(SCHEDULER_CONFIG["enable_verify"] and not args.no_verify),
         enable_inspector=bool(SCHEDULER_CONFIG["enable_inspector"] and not args.no_inspect),
+        enable_poster=bool(SCHEDULER_CONFIG["enable_poster"] and not args.no_poster),
         enable_publisher=bool(SCHEDULER_CONFIG["enable_publisher"] and not args.no_publish),
         enable_shanzhuli=bool(SCHEDULER_CONFIG["enable_shanzhuli"] and not args.no_shanzhuli),
         verify_interval_sec=verify_sec,
         inspector_interval_sec=insp_sec,
+        poster_interval_sec=poster_sec,
         publisher_interval_sec=pub_sec,
         shanzhuli_interval_sec=szl_sec,
+        poster_start_delay_sec=poster_delay,
         publisher_start_delay_sec=pub_delay,
         shanzhuli_start_delay_sec=szl_delay,
         verify_timeout_sec=args.verify_timeout,
         inspector_timeout_sec=args.inspect_timeout,
+        poster_timeout_sec=int(SCHEDULER_CONFIG["poster_timeout_sec"]),
         publisher_timeout_sec=args.publish_timeout,
         shanzhuli_timeout_sec=args.shanzhuli_timeout,
         max_consecutive_errors=int(SCHEDULER_CONFIG["max_consecutive_errors"]),
