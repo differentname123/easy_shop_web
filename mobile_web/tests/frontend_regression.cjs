@@ -4449,8 +4449,8 @@ test('group_help simplified buyer UX focuses detail on copying token and opening
   assert.ok(groupHelpHtml.includes('传分享海报图发团'));
   assert.ok(groupHelpHtml.includes('多人团怎么用？'));
   assert.ok(groupHelpHtml.includes('gh-search-first-banner'));
-  assert.ok(groupHelpHtml.includes('互助更快'));
-  assert.ok(groupHelpHtml.includes('先帮拼领必成卡，自己发团更快成'));
+  assert.ok(groupHelpHtml.includes('公平互助'));
+  assert.ok(groupHelpHtml.includes('你帮别人拼 1 单存 1 张卡，自己发团必有人帮你拼成'));
   assert.ok(groupHelpHtml.includes('怎么用'));
   assert.ok(groupHelpHtml.includes('openHelpGuide(null)'));
   assert.ok(groupHelpHtml.includes('gh-token-box'));
@@ -6075,7 +6075,7 @@ test('group_help help-card closed loop: badges, claim-auth-nick flow, my-center 
 
   // 1. HTML / CSS / JS 静态契约与红线检查：纯正参团主按钮文案 + 置顶待核对收件箱 + 去拼多多核对快捷入口
   assert.ok(html.includes('gh-red-dot-badge') && html.includes('pendingOwnerClaimsCount'));
-  assert.ok(html.includes('gh-my-profile-card') && html.includes('gh-pending-inbox') && html.includes('gh-reward-bar'));
+  assert.ok(html.includes('gh-my-profile-card') && html.includes('gh-pending-inbox') && html.includes('gh-ho-boost-btn'));
   assert.ok(html.includes('openGroupInPddToVerify') && html.includes('去拼多多核对 ↗'));
   assert.ok(html.includes('helpCardIntroModal.visible') && html.includes('claimModal.visible') && html.includes('nickModal.visible'));
   assert.ok(html.includes('rewardConfirmModal.visible') && html.includes('resolveClaimModal.visible'));
@@ -6300,8 +6300,11 @@ test('group_help help-card closed loop: badges, claim-auth-nick flow, my-center 
   assert.equal(h.page.isRewardTierDisabled(myOwnGroup, 3), true);
   assert.equal(h.page.canSuggestEarnMoreCards(myOwnGroup), false); // 下一档1张仅需2张 <= 余额3
 
-  // 点击置灰的「每人2张」按钮 -> 弹出统一 actionDialog（insufficient_cards）双按钮公平引导，不静默失效！
+  // 点击每人 2 张按钮 -> 先弹确认弹窗许诺 100% 成团，点确认后因余额 3 < 需 4 张再弹 actionDialog（insufficient_cards）
   h.page.requestSetGroupReward(myOwnGroup, 2);
+  assert.equal(h.page.rewardConfirmModal.value.visible, true);
+  assert.equal(h.page.rewardConfirmModal.value.needCards, 4);
+  await h.page.confirmSetGroupReward();
   assert.equal(h.page.rewardConfirmModal.value.visible, false);
   assert.equal(h.page.actionDialog.value.visible, true);
   assert.equal(h.page.actionDialog.value.kind, 'insufficient_cards');
@@ -6750,8 +6753,7 @@ test('group_help bicheng card cold-start, inline owner boost flow, contextual ta
 
   // 1. 静态契约：真置顶印记仅绑定 has_custom_reward、新人首单条、精简放卡区、删掉旧大看板与「帮拼卡」旧词、全端无敏感词
   assert.ok(html.includes(":class=\"{ 'is-boosted': item.has_custom_reward }\""));
-  assert.ok(html.includes('<span v-if="item.has_custom_reward" class="gh-pin-badge">置顶</span>'));
-  assert.ok(html.includes('gh-starter-unlock-bar') && html.includes('gh-detail-boost-card is-compact') && html.includes('gh-guest-boost-bar'));
+  assert.ok(html.includes('gh-starter-unlock-bar') && html.includes('gh-detail-boost-card is-compact') && html.includes('gh-ho-boost-btn'));
   assert.ok(html.includes('该团无「必成卡」标志'));
   assert.equal(html.includes('starter_card_claimed'), false);
   assert.equal(html.includes('starter_card_eligible'), false);
@@ -6940,39 +6942,38 @@ test('group_help bicheng card cold-start, inline owner boost flow, contextual ta
   assert.equal(h.page.selectedGroup.value, null, 'takedown from detail drawer closes detail drawer cleanly');
 });
 
-test('group_help mandatory 3-card onboarding teaches mutual-help, bicheng card recognition, and boosted priority without skip-bypass', async () => {
+test('group_help mandatory 1-page concept onboarding teaches mutual-help and bicheng card loop without skip-bypass', async () => {
   const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
   const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
 
-  // 1. 静态文案与样式契约：动态分步角标、奖励互助循环心智（去白嫖腔/去卖卡感）、重点突出、无未定义 CSS 变量、移动端优先样式
+  // 1. 静态文案与样式契约：温和可信互助说明公告 + 红点/双按钮/禁词与样式变量契约
   for (const phrase of [
-    '① 互助原理 · 先帮后得',
-    '② 用卡加速 · 抢着帮你拼',
-    '③ 平时攒卡 · 认准标志',
-    '你帮别人拼，别人才抢着帮你',
-    '帮别人赚奖励 → 用奖励吸引人',
-    '放上「必成卡」，不用苦等求人',
-    '没卡也能发',
-    '有空顺手帮拼，把卡提前存好',
-    '回本页点「我已拼单」',
-    '下一页：必成卡怎么吸引人',
-    '下一页：平时怎么攒卡',
-    '我明白了，进入大厅',
-    '先普通挂着',
-    'gh-ob-progress',
+    '🤝 互助拼团说明',
+    '你帮别人拼 1 单，就换 1 个人帮你拼成',
+    '① 帮人拼 · 存机会',
+    '② 用卡发团 · 必有人帮',
+    '不用到处求人，24 小时内必定成团',
+    '拼成得 1 张必成卡',
+    '🛡️ 必成卡不卖不充，纯靠大家互助攒',
+    '明白了，进入大厅',
+    '还没拼？重新去拼多多参团',
     'gh-ob-compare',
     'gh-ob-demo-card',
-    'gh-ob-hl',
-    'gh-ob-points',
-    'gh-ob-safe-pill',
+    'gh-ob-enter-btn',
+    'gh-btn-claim-primary',
+    'gh-btn-rejoin-secondary',
   ]) {
-    assert.ok(html.includes(phrase), `HTML contains onboarding phrase/class: ${phrase}`);
+    assert.ok(html.includes(phrase), `HTML contains onboarding/UX phrase/class: ${phrase}`);
   }
-  for (const bannedTone of ['发多人团需要几张卡', '免费领', '有多爽', '全额退', '零风险']) {
-    assert.equal(html.includes(bannedTone), false, `HTML avoids misleading/salesy phrase: ${bannedTone}`);
+  const obBlock = html.slice(html.indexOf('默认 1 页温和可信理念公告'), html.indexOf('弹窗 3：首次下架确认提醒'));
+  for (const removedOb of ['差1人', '没拼成自动退卡', '已有卡 / 直接发团']) {
+    assert.equal(obBlock.includes(removedOb), false, `onboarding omits distracting phrase: ${removedOb}`);
+  }
+  for (const bannedTone of ['发多人团需要几张卡', '免费领', '有多爽', '全额退', '零风险', '① 互助原理 · 先帮后得']) {
+    assert.equal(html.includes(bannedTone), false, `HTML avoids removed/misleading phrase: ${bannedTone}`);
   }
   assert.ok(html.includes('helpModal.failedItem || (posterUploadEnabled && !helpModal.mandatory)'), 'mandatory onboarding never gets trapped in posterUploadEnabled branch');
-  assert.ok(css.includes('.gh-ob-progress') && css.includes('.gh-ob-compare') && css.includes('.gh-ob-hl') && css.includes('.gh-ob-safe-pill'));
+  assert.ok(css.includes('.gh-ob-compare') && css.includes('.gh-btn-claim-primary') && css.includes('.gh-result-hero'));
   assert.equal(/@media\s*\(\s*min-width:/i.test(css), false);
 
   // 1.1 自动化防回归守卫：group_help.css 中引用的所有 CSS 变量必须在 :root 中真实定义，禁止白底白字等静默失效
@@ -6983,7 +6984,7 @@ test('group_help mandatory 3-card onboarding teaches mutual-help, bicheng card r
   const undefinedVars = [...new Set(usedVars.filter(v => !definedVars.has(v)))];
   assert.deepEqual(undefinedVars, [], `all var(--*) in group_help.css are defined in :root: ${undefinedVars.join(', ')}`);
 
-  // 2. 首次访问 /group_help（空 localStorage）：自动弹出强制 3 页教程且不可跳过/ESC/返回关闭
+  // 2. 首次访问 /group_help（空 localStorage）：自动弹出强制 1 页理念公告且不可跳过/ESC/返回关闭
   const h = harness({ url: 'https://shop.test/group_help' });
   h.load('session', 'format', 'group_help');
   h.mounted[0]();
@@ -6993,42 +6994,35 @@ test('group_help mandatory 3-card onboarding teaches mutual-help, bicheng card r
   assert.equal(h.page.helpModal.value.visible, true);
   assert.equal(h.page.helpModal.value.mandatory, true);
   assert.equal(h.page.helpModal.value.step, 0);
-  assert.equal(h.page.ONBOARDING_TOTAL_STEPS, 3);
+  assert.equal(h.page.ONBOARDING_TOTAL_STEPS, 1);
 
   h.page.closeHelpGuide();
   h.fire('keydown', { key: 'Escape' });
   h.fire('popstate', {});
-  h.page.goOnboardingStep(2);
-  h.page.completeOnboardingGuide();
   assert.equal(h.page.helpModal.value.visible, true);
   assert.equal(h.page.helpModal.value.step, 0);
 
-  // 逐页翻看：0 -> 1 -> 0 -> 1 -> 2，再点「我明白了，进入大厅」写入永久已读标记
-  h.page.nextOnboardingStep();
-  assert.equal(h.page.helpModal.value.step, 1);
-  h.page.completeOnboardingGuide();
-  assert.equal(h.page.helpModal.value.visible, true);
-  h.page.prevOnboardingStep();
-  assert.equal(h.page.helpModal.value.step, 0);
-  h.page.nextOnboardingStep();
-  h.page.nextOnboardingStep();
-  assert.equal(h.page.helpModal.value.step, 2);
-  h.page.goOnboardingStep(0);
-  assert.equal(h.page.helpModal.value.step, 0, 'mandatory mode allows reviewing earlier card');
-  h.page.goOnboardingStep(2);
-  assert.equal(h.page.helpModal.value.step, 0, 'cannot skip ahead after jumping back to step 0');
-  h.page.nextOnboardingStep();
-  h.page.nextOnboardingStep();
-  assert.equal(h.page.helpModal.value.step, 2);
-
+  // 唯一关闭出口：点「明白了，进入大厅」写入当前版本已读标记
   h.page.completeOnboardingGuide();
   assert.equal(h.page.helpModal.value.visible, false);
   assert.equal(h.page.helpModal.value.mandatory, false);
-  assert.equal(h.context.localStorage.getItem('pdd_gh_onboarding_v1'), '1');
+  assert.equal(h.context.localStorage.getItem('pdd_gh_onboarding_v1'), h.page.ONBOARDING_ACK_VERSION);
 
-  // 3. 已完成引导的二次访问不强弹；手动点「怎么用」可自由跳页、ESC/点关闭退出
+  // 2.1 老用户旧版本已读标记 '20261209-v3'：因公告已升级版本，重新打开仍必须弹出一次更新后的理念公告
+  const hOld = harness({ url: 'https://shop.test/group_help' });
+  hOld.context.localStorage.setItem('pdd_gh_onboarding_v1', '20261209-v3');
+  hOld.load('session', 'format', 'group_help');
+  hOld.mounted[0]();
+  await flush();
+  await hOld.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  assert.equal(hOld.page.helpModal.value.visible, true);
+  assert.equal(hOld.page.helpModal.value.mandatory, true);
+  hOld.page.completeOnboardingGuide();
+  assert.equal(hOld.context.localStorage.getItem('pdd_gh_onboarding_v1'), hOld.page.ONBOARDING_ACK_VERSION);
+
+  // 3. 已完成当前版本引导的二次访问不强弹；手动点「怎么用」可非强制查看且 ESC 可关
   const h2 = harness({ url: 'https://shop.test/group_help' });
-  h2.context.localStorage.setItem('pdd_gh_onboarding_v1', '1');
+  h2.context.localStorage.setItem('pdd_gh_onboarding_v1', h.page.ONBOARDING_ACK_VERSION);
   h2.load('session', 'format', 'group_help');
   h2.mounted[0]();
   await flush();
@@ -7038,8 +7032,7 @@ test('group_help mandatory 3-card onboarding teaches mutual-help, bicheng card r
   h2.page.openHelpGuide(null);
   assert.equal(h2.page.helpModal.value.visible, true);
   assert.equal(h2.page.helpModal.value.mandatory, false);
-  h2.page.goOnboardingStep(2);
-  assert.equal(h2.page.helpModal.value.step, 2);
+  assert.equal(h2.page.helpModal.value.step, 0);
   h2.fire('keydown', { key: 'Escape' });
   assert.equal(h2.page.helpModal.value.visible, false);
 
@@ -7059,7 +7052,7 @@ test('group_help mandatory 3-card onboarding teaches mutual-help, bicheng card r
 
 test('177. group_help auto_rejected status text and live poll transition toast differentiate system unverified from owner rejection', async () => {
   const h = harness({ url: 'https://shop.test/group_help' });
-  h.context.localStorage.setItem('pdd_gh_onboarding_v1', '1');
+  h.context.localStorage.setItem('pdd_gh_onboarding_v1', '20261209-v4');
   h.load('session', 'format', 'group_help');
   h.mounted[0]();
   await flush();
@@ -7133,6 +7126,688 @@ test('177. group_help auto_rejected status text and live poll transition toast d
     `expected auto-reject toast, got: ${JSON.stringify(h.page.toastMsg.value)}`
   );
   assert.equal(h.page.claimStatusText(h.page.mySubmittedClaims.value[0]), '名单未查到 · 可改昵称重交');
+});
+
+test('178. group_help closed-loop UX covers return modal, nick double-confirm, pending nick edit, blocking result modal, and appeal summary', async () => {
+  let fakeNow = 1797100000000;
+  const h = harness({ url: 'https://shop.test/group_help' });
+  const vmDate = vm.runInContext('Date', h.context);
+  const realVmDateNow = vmDate.now;
+  vmDate.now = () => fakeNow;
+  try {
+    h.context.localStorage.setItem('pdd_gh_onboarding_v1', '20261209-v4');
+    h.load('session', 'format', 'group_help');
+    h.mounted[0]();
+    await flush();
+
+    const rewardGroup = {
+      group_order_id: 'tok_UxLoop1',
+      parse_status: 'parsed',
+      group_status: 'active',
+      goods_name: '抽纸整箱24包',
+      group_price: 19.9,
+      remain_people: 1,
+      remaining_seconds: 3600,
+      help_reward_cards: 2,
+      reward_per_helper: 2,
+      has_custom_reward: true,
+      owner_uid: 'u_owner_ux',
+      share_code: 'UXLOOP11',
+      share_text: '7:/⇥UXLOOP11⇤ 抽纸整箱24包',
+    };
+    await h.finish(0, {
+      status: 'success',
+      data: {
+        items: [rewardGroup],
+        total: 1,
+        has_more: false,
+        viewer_guard: { logged_in: true, uid: 'u_helper_ux', help_card_balance: 1 },
+      },
+    });
+    h.session.saveUser(user('u_helper_ux', 'tok_helper_ux'));
+    h.page.openAuthModal();
+    h.page.authModal.value.phone = '13800138800';
+    h.page.authModal.value.password = 'pass1234';
+    const authP = h.page.submitInlineAuth();
+    await flush();
+    await h.finish(h.requests.length - 1, {
+      status: 'success',
+      user: { uid: 'u_helper_ux', phone: '138****8800', auth_token: 'tok_helper_ux' },
+    });
+    await flush();
+    await h.finish(h.requests.length - 1, {
+      status: 'success',
+      data: {
+        items: [rewardGroup],
+        total: 1,
+        has_more: false,
+        viewer_guard: { logged_in: true, uid: 'u_helper_ux', help_card_balance: 1, pdd_nick: '' },
+      },
+    });
+    await flush();
+    await h.finish(h.requests.length - 1, {
+      status: 'success',
+      data: {
+        viewer_guard: { logged_in: true, uid: 'u_helper_ux', help_card_balance: 1, pdd_nick: '' },
+        owner_groups: [],
+        pending_claims_by_group: {},
+        my_submitted_claims: [],
+      },
+    });
+    await authP;
+
+    // 1. 复制口令去微信/拼多多后切回 (>=8s)：弹出 returnClaimModal，取消不残留顶部橙色横幅且详情保留双按钮能力
+    h.page.openDetail(rewardGroup);
+    const copyIdx = h.requests.length;
+    await h.page.copyGroupToken(rewardGroup);
+    await h.finish(copyIdx, { status: 'success' });
+    assert.equal(h.page.hasClickedGroup('tok_UxLoop1'), true);
+
+    h.context.document.hidden = true;
+    h.fire('visibilitychange');
+    fakeNow += 9000;
+    h.context.document.hidden = false;
+    const visCenterIdx = h.requests.length;
+    h.fire('visibilitychange');
+    await flush();
+    if (h.requests[visCenterIdx]) {
+      await h.finish(visCenterIdx, {
+        status: 'success',
+        data: {
+          viewer_guard: { logged_in: true, uid: 'u_helper_ux', help_card_balance: 1, pdd_nick: '' },
+          owner_groups: [],
+          pending_claims_by_group: {},
+          my_submitted_claims: [],
+        },
+      });
+    }
+    assert.equal(h.page.returnClaimModal.value.visible, true);
+    assert.equal(h.page.returnClaimModal.value.group.group_order_id, 'tok_UxLoop1');
+    h.page.closeReturnClaimModal();
+    assert.equal(h.page.returnClaimModal.value.visible, false);
+    assert.equal(h.page.hasClickedGroup('tok_UxLoop1'), true);
+
+    // 2. 昵称客户端拦错（占位词/4位尾号/误贴口令）+ 大字二次核对 + 提交后跳转「我的」领卡记录与启动极速轮询
+    h.page.requestClaimHelpCard(rewardGroup);
+    assert.equal(h.page.claimModal.value.visible, true);
+    assert.equal(h.page.claimModal.value.step, 'input');
+
+    for (const badNick of ['已拼', '4039', '1:/⇥UXLOOP11⇤ 拼团购买 仅剩1人']) {
+      h.page.claimModal.value.pdd_nick = badNick;
+      h.page.proceedClaimConfirmStep();
+      assert.equal(h.page.claimModal.value.step, 'input', `bad nick stays in input: ${badNick}`);
+      assert.ok(h.page.claimModal.value.errorMsg.length > 0);
+    }
+
+    h.page.claimModal.value.pdd_nick = '187****4039';
+    h.page.proceedClaimConfirmStep();
+    assert.equal(h.page.claimModal.value.step, 'confirm');
+    h.page.backToClaimInputStep();
+    assert.equal(h.page.claimModal.value.step, 'input');
+    h.page.proceedClaimConfirmStep();
+    assert.equal(h.page.claimModal.value.step, 'confirm');
+
+    const submitIdx = h.requests.length;
+    const subP = h.page.submitClaimHelpCard();
+    await flush();
+    const pendingClaim = {
+      claim_id: 'ghc_ux1',
+      group_order_id: 'tok_UxLoop1',
+      goods_name: '抽纸整箱24包',
+      helper_pdd_nick: '187****4039',
+      reward_cards: 2,
+      status: 'pending',
+      nick_edit_count: 0,
+      can_edit_nick: true,
+      auto_check_hint: '',
+      auto_checked_at: 0,
+      can_resubmit: false,
+      needs_support: false,
+    };
+    await h.finish(submitIdx, {
+      status: 'success',
+      claim: pendingClaim,
+      data: rewardGroup,
+      viewer_guard: { logged_in: true, uid: 'u_helper_ux', help_card_balance: 1, pdd_nick: '187****4039' },
+    });
+    await subP;
+    assert.equal(h.page.claimModal.value.visible, false);
+    assert.equal(h.page.actionDialog.value.visible, true);
+    assert.equal(h.page.actionDialog.value.kind, 'claim_success');
+    const burstDelays = [...h.timers.values()].map(t => t.delay);
+    assert.ok(burstDelays.includes(8000) && burstDelays.includes(18000), `expected fast verify burst delays, got ${burstDelays}`);
+
+    // 点「去「我的」看进度」自动切换到我的-领卡记录
+    h.page.confirmActionDialog();
+    assert.equal(h.page.filterMode.value, 'mine');
+    assert.equal(h.page.mineSubTab.value, 'claims');
+
+    // 3. 查账途中系统标出 hint_not_found -> 阻塞结果弹窗不可被 ESC/返回关掉，点主按钮进入待审改名流程
+    const pollHintP = h.page.refreshMyCenter(true);
+    await flush();
+    await h.finish(h.requests.length - 1, {
+      status: 'success',
+      data: {
+        viewer_guard: { logged_in: true, uid: 'u_helper_ux', help_card_balance: 1, pdd_nick: '187****4039' },
+        owner_groups: [],
+        pending_claims_by_group: {},
+        my_submitted_claims: [{
+          ...pendingClaim,
+          auto_check_hint: 'not_found_in_pdd',
+          auto_checked_at: Math.floor(fakeNow / 1000),
+        }],
+      },
+    });
+    await pollHintP;
+    assert.equal(h.page.claimResultModal.value.visible, true);
+    assert.equal(h.page.claimResultModal.value.kind, 'hint_not_found');
+
+    h.fire('keydown', { key: 'Escape' });
+    h.fire('popstate', {});
+    assert.equal(h.page.claimResultModal.value.visible, true, 'blocking result modal cannot be dismissed by Escape/popstate');
+
+    h.page.handleActionFromClaimResult();
+    assert.equal(h.page.claimResultModal.value.visible, false);
+    assert.equal(h.page.claimModal.value.visible, true);
+    assert.equal(h.page.claimModal.value.mode, 'edit_pending');
+    h.page.claimModal.value.pdd_nick = '真拼友昵称';
+    h.page.proceedClaimConfirmStep();
+    assert.equal(h.page.claimModal.value.step, 'confirm');
+
+    const editIdx = h.requests.length;
+    const editP = h.page.submitClaimHelpCard();
+    await flush();
+    assert.ok(h.requests[editIdx].url.includes('/api/group_help/claims/ghc_ux1/update_nick'));
+    await h.finish(editIdx, {
+      status: 'success',
+      claim: { ...pendingClaim, helper_pdd_nick: '真拼友昵称', nick_edit_count: 1, auto_check_hint: '', auto_checked_at: 0 },
+      viewer_guard: { logged_in: true, uid: 'u_helper_ux', help_card_balance: 1, pdd_nick: '真拼友昵称' },
+    });
+    await editP;
+    assert.equal(h.page.mySubmittedClaims.value[0].helper_pdd_nick, '真拼友昵称');
+    h.page.closeActionDialog();
+
+    // 4. 在线变更为 confirmed -> 阻塞到账弹窗，点我知道了写入已读标记不重弹
+    const pollOkP = h.page.refreshMyCenter(true);
+    await flush();
+    await h.finish(h.requests.length - 1, {
+      status: 'success',
+      data: {
+        viewer_guard: { logged_in: true, uid: 'u_helper_ux', help_card_balance: 3, pdd_nick: '真拼友昵称' },
+        owner_groups: [],
+        pending_claims_by_group: {},
+        my_submitted_claims: [{
+          ...pendingClaim,
+          helper_pdd_nick: '真拼友昵称',
+          nick_edit_count: 1,
+          status: 'confirmed',
+          resolved_at: Math.floor(fakeNow / 1000),
+          auto_verified: true,
+        }],
+      },
+    });
+    await pollOkP;
+    assert.equal(h.page.claimResultModal.value.visible, true);
+    assert.equal(h.page.claimResultModal.value.kind, 'confirmed');
+    h.page.acknowledgeClaimResultModal();
+    assert.equal(h.page.claimResultModal.value.visible, false);
+
+    // 5. 申诉免打字一键复制信息
+    const rejectedNoRetry = {
+      ...pendingClaim,
+      claim_id: 'ghc_ux_rej',
+      status: 'rejected',
+      can_resubmit: false,
+      needs_support: true,
+    };
+    h.page.openSupportAppealModal(rejectedNoRetry);
+    assert.equal(h.page.actionDialog.value.visible, true);
+    assert.equal(h.page.actionDialog.value.kind, 'support_appeal');
+    assert.ok(h.page.actionDialog.value.appealSummary.includes('tok_UxLoop1'));
+    assert.ok(h.page.actionDialog.value.appealSummary.includes('187****4039'));
+    assert.ok(h.page.actionDialog.value.appealSummary.includes('抽纸整箱24包'));
+    h.page.copyAppealSummary();
+    await flush();
+    assert.ok(h.copied.some(txt => txt.includes('tok_UxLoop1')));
+
+    // 6. 冷启动离线出结果（未点过确认且在 7 天内已核定）：同样主动阻塞弹窗
+    const hCold = harness({ url: 'https://shop.test/group_help' });
+    const coldVmDate = vm.runInContext('Date', hCold.context);
+    const realColdNow = coldVmDate.now;
+    coldVmDate.now = () => fakeNow;
+    try {
+      hCold.context.localStorage.setItem('pdd_gh_onboarding_v1', '20261209-v4');
+      hCold.session.saveUser(user('u_cold_ux', 'tok_cold_ux'));
+      hCold.load('session', 'format', 'group_help');
+      hCold.mounted[0]();
+      await flush();
+      await hCold.finish(0, {
+        status: 'success',
+        data: { items: [], total: 0, has_more: false, viewer_guard: { logged_in: true, uid: 'u_cold_ux', help_card_balance: 2 } },
+      });
+      await flush();
+      await hCold.finish(1, {
+        status: 'success',
+        data: {
+          viewer_guard: { logged_in: true, uid: 'u_cold_ux', help_card_balance: 2, pdd_nick: '离线拼友' },
+          owner_groups: [],
+          pending_claims_by_group: {},
+          my_submitted_claims: [{
+            claim_id: 'ghc_cold_1',
+            group_order_id: 'tok_Cold1',
+            goods_name: '离线出结果洗衣液',
+            helper_pdd_nick: '离线拼友',
+            reward_cards: 2,
+            status: 'confirmed',
+            resolved_at: Math.floor(fakeNow / 1000) - 60,
+            auto_verified: true,
+          }],
+        },
+      });
+      assert.equal(hCold.page.claimResultModal.value.visible, true);
+      assert.equal(hCold.page.claimResultModal.value.kind, 'confirmed');
+      assert.equal(hCold.page.claimResultModal.value.claim.claim_id, 'ghc_cold_1');
+    } finally {
+      coldVmDate.now = realColdNow;
+    }
+  } finally {
+    vmDate.now = realVmDateNow;
+  }
+});
+
+test('179. group_help supports dismissed rejected alerts, prominent claim status hero, pinned hallOwnGroups, and boost-or-earn CTAs', async () => {
+  const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const js = fs.readFileSync(path.join(root, 'static', 'js', 'group_help.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+
+  // 1. 静态页面契约：去除了仅自己可见/真实排序/去下面等干扰或误导表达，且全端统一极简必成卡视觉卡片
+  for (const phrase of [
+    '一定要填【拼多多】里的名字',
+    '一定要一模一样，填错审核不通过',
+    'gh-mc-status-hero',
+    'gh-hall-own-section',
+    'gh-hall-section-bar',
+    'gh-hall-self-tag',
+    '大家的拼团',
+    '我没拼，忽略',
+    '我没拼过，忽略提醒',
+    'gh-boost-hero',
+    'gh-action-hero',
+    'gh-trust-pill',
+    'gh-boost-perks',
+  ]) {
+    assert.ok(html.includes(phrase), `HTML contains phrase/class: ${phrase}`);
+  }
+  for (const removedPhrase of ['仅自己可见', '真实排序', '去下面']) {
+    assert.equal(html.includes(removedPhrase), false, `HTML removes confusing phrase: ${removedPhrase}`);
+    assert.equal(js.includes(removedPhrase), false, `JS removes confusing phrase: ${removedPhrase}`);
+  }
+  assert.equal((html.match(/class="gh-mark-dot"/g) || []).length, 2, 'exact 2 orange dots preserved');
+  assert.equal((html.match(/class="gh-owner-home-link"/g) || []).length, 1, 'exact 1 owner home link preserved');
+  assert.ok(
+    css.includes('.gh-mc-status-hero') &&
+      css.includes('.gh-hall-own-section') &&
+      css.includes('.gh-nick-confirm-red') &&
+      css.includes('.gh-boost-hero') &&
+      css.includes('.gh-action-hero')
+  );
+
+  // 2. 驳回提醒支持「我没拼，忽略」：立刻消掉红点与异常区、写入作用域持久化，但保留「领卡记录」历史
+  const savedStorage = {};
+  const h = harness({ url: 'https://shop.test/group_help', saved: savedStorage });
+  h.context.localStorage.setItem('pdd_gh_onboarding_v1', '20261209-v4');
+  h.session.saveUser(user('u_ux5', 'tok_ux5'));
+  h.load('session', 'format', 'group_help');
+  h.mounted[0]();
+  await flush();
+
+  const ownPlainGroup = {
+    group_order_id: 'tok_OwnPlain1',
+    parse_status: 'parsed',
+    group_status: 'active',
+    goods_name: '自己发的普通团纸巾',
+    group_price: 12.9,
+    remain_people: 2,
+    remaining_seconds: 3600,
+    has_custom_reward: false,
+    reward_per_helper: 0,
+    escrow_cards: 0,
+    is_owner: true,
+    owner_uid: 'u_ux5',
+  };
+  const otherGroup = {
+    group_order_id: 'tok_OtherHall1',
+    parse_status: 'parsed',
+    group_status: 'active',
+    goods_name: '别人发的必成卡团',
+    group_price: 9.9,
+    remain_people: 1,
+    remaining_seconds: 3600,
+    help_reward_cards: 1,
+    has_custom_reward: true,
+    reward_per_helper: 1,
+    owner_uid: 'u_other',
+  };
+
+  await h.finish(0, {
+    status: 'success',
+    data: {
+      items: [otherGroup, ownPlainGroup],
+      total: 2,
+      has_more: false,
+      viewer_guard: { logged_in: true, uid: 'u_ux5', help_card_balance: 0, pdd_nick: '测试拼友' },
+    },
+  });
+  await flush();
+  const rejectedClaim = {
+    claim_id: 'ghc_rej_dismiss1',
+    group_order_id: 'tok_OtherHall1',
+    goods_name: '误点没拼的团',
+    helper_pdd_nick: '测试拼友',
+    reward_cards: 1,
+    status: 'rejected',
+    resubmit_count: 0,
+    can_resubmit: true,
+    needs_support: false,
+    resolved_at: Math.floor(Date.now() / 1000) - 60,
+  };
+  await h.finish(1, {
+    status: 'success',
+    data: {
+      viewer_guard: { logged_in: true, uid: 'u_ux5', help_card_balance: 0, pdd_nick: '测试拼友' },
+      owner_groups: [ownPlainGroup],
+      pending_claims_by_group: {},
+      my_submitted_claims: [rejectedClaim],
+    },
+  });
+
+  // 刚冷启动时：异常红点计数为 1，且阻断弹窗弹出 rejected
+  assert.equal(h.page.myActionableRejectedClaimsList.value.length, 1);
+  assert.equal(h.page.claimResultModal.value.visible, true);
+  assert.equal(h.page.claimResultModal.value.kind, 'rejected');
+
+  // 点「我没拼过，忽略提醒」：立刻关闭弹窗并清空红点/异常列表，历史仍留着
+  h.page.dismissClaimFromResultModal();
+  assert.equal(h.page.claimResultModal.value.visible, false);
+  assert.equal(h.page.myActionableRejectedClaimsList.value.length, 0);
+  assert.equal(h.page.mySubmittedClaims.value.length, 1);
+  assert.equal(h.page.isRejectedClaimDismissed(rejectedClaim), true);
+
+  // 重载页面后仍保持忽略状态（不再重弹也不冒红点）
+  const sc = h.session.scope();
+  const reloadSeed = {
+    pdd_gh_onboarding_v1: '20261209-v4',
+    [`pdd_gh_dismissed_claims_v1::${sc}`]: h.context.localStorage.getItem(`pdd_gh_dismissed_claims_v1::${sc}`),
+    [`pdd_gh_ack_claims_v1::${sc}`]: h.context.localStorage.getItem(`pdd_gh_ack_claims_v1::${sc}`),
+  };
+  const hReload = harness({ url: 'https://shop.test/group_help', saved: reloadSeed });
+  hReload.session.saveUser(user('u_ux5', 'tok_ux5'));
+  hReload.load('session', 'format', 'group_help');
+  hReload.mounted[0]();
+  await flush();
+  await hReload.finish(0, {
+    status: 'success',
+    data: { items: [otherGroup, ownPlainGroup], total: 2, has_more: false, viewer_guard: { logged_in: true, uid: 'u_ux5', help_card_balance: 2 } },
+  });
+  await flush();
+  await hReload.finish(1, {
+    status: 'success',
+    data: {
+      viewer_guard: { logged_in: true, uid: 'u_ux5', help_card_balance: 2, pdd_nick: '测试拼友' },
+      owner_groups: [ownPlainGroup],
+      pending_claims_by_group: {},
+      my_submitted_claims: [rejectedClaim],
+    },
+  });
+  assert.equal(hReload.page.myActionableRejectedClaimsList.value.length, 0);
+  assert.equal(hReload.page.claimResultModal.value.visible, false);
+
+  // 2.1 已处理/已忽略/已到账记录应降权退居次位，未处理记录保持高亮，纯CSS呼吸动画规则存在
+  assert.equal(h.page.isClaimSettledForView({ status: 'confirmed' }), true);
+  assert.equal(h.page.isClaimSettledForView({ status: 'closed' }), true);
+  assert.equal(h.page.isClaimSettledForView({ status: 'pending' }), false);
+  assert.equal(h.page.isClaimSettledForView(rejectedClaim), true);
+  assert.equal(h.page.isClaimSettledForView({ ...rejectedClaim, claim_id: 'ghc_unacked' }), false);
+  assert.ok(css.includes('@keyframes ghBreathe') && css.includes('.gh-mc-card.is-settled'));
+
+  // 3. 大厅置顶「我的拼团」与下方「大家的拼团」并存：无论余额够不够，先弹确认100%成团，不够再引导下面免费攒卡；余额充足确认后弹24h必成+超时退卡说明
+  assert.equal(h.page.hallOwnGroups.value.length, 1);
+  assert.equal(h.page.hallOwnGroups.value[0].group_order_id, 'tok_OwnPlain1');
+  assert.equal(h.page.items.value.length, 2, 'own group stays in real hall items list below');
+
+  // 0 张卡点击使用必成卡 -> 先弹高吸引确认卡（100% 成团）-> 点确认后弹窗说明必成卡免费纯靠帮拼获得，点按钮去大厅
+  h.page.requestSetGroupReward(ownPlainGroup, 1);
+  assert.equal(h.page.rewardConfirmModal.value.visible, true);
+  assert.equal(h.page.rewardConfirmModal.value.remainPeople, 2);
+  await h.page.confirmSetGroupReward();
+  assert.equal(h.page.rewardConfirmModal.value.visible, false);
+  assert.equal(h.page.actionDialog.value.visible, true);
+  assert.equal(h.page.actionDialog.value.kind, 'insufficient_cards');
+  assert.ok(h.page.actionDialog.value.note.includes('去大厅'));
+  assert.ok(h.page.actionDialog.value.confirmText.includes('去大厅'));
+  h.page.confirmActionDialog();
+  assert.ok(String(h.page.toastMsg.value || '').includes('帮拼 1 单即可赚卡'));
+
+  // 拥有 2 张卡后点确认 -> 调接口成功 -> 弹出 boost_success 告知 24 小时内 100% 成团（非秒成）及未成退卡承诺
+  h.page.viewerGuard.value.help_card_balance = 2;
+  h.page.requestSetGroupReward(ownPlainGroup, 1);
+  assert.equal(h.page.rewardConfirmModal.value.visible, true);
+  const boostReqIdx = h.requests.length;
+  const boostP = h.page.confirmSetGroupReward();
+  await flush();
+  await h.finish(boostReqIdx, {
+    status: 'success',
+    data: { ...ownPlainGroup, has_custom_reward: true, reward_per_helper: 1, escrow_cards: 2 },
+    viewer_guard: { logged_in: true, uid: 'u_ux5', help_card_balance: 0, help_card_frozen: 2 },
+  });
+  await flush();
+  const hallRefreshIdx = h.requests.length - 1;
+  assert.ok(h.requests[hallRefreshIdx].url.includes('/api/group_help/list'));
+  await h.finish(hallRefreshIdx, {
+    status: 'success',
+    data: {
+      items: [{ ...ownPlainGroup, has_custom_reward: true, reward_per_helper: 1 }, otherGroup],
+      total: 2,
+      has_more: false,
+    },
+  });
+  await boostP;
+  assert.equal(h.page.items.value[0].group_order_id, 'tok_OwnPlain1');
+  assert.equal(h.page.actionDialog.value.visible, true);
+  assert.equal(h.page.actionDialog.value.kind, 'boost_success');
+  assert.ok(h.page.actionDialog.value.body.includes('24 小时内 100% 成团'));
+  assert.ok(h.page.actionDialog.value.note.includes('自动退回'));
+  h.page.confirmActionDialog();
+  assert.equal(h.page.actionDialog.value.visible, false);
+
+  // 3.1 SSOT 阶梯加速文案与追加加卡流程（tier 1 -> 2 -> 3，全端三处保持一致）
+  assert.equal((html.match(/gh-ho-upgrade-btn/g) || []).length, 3, 'all 3 own-group views expose unified speed-upgrade CTA');
+  assert.equal(h.page.nextBoostTier({ reward_per_helper: 0 }), 1);
+  assert.equal(h.page.nextBoostTier({ reward_per_helper: 1 }), 2);
+  assert.equal(h.page.nextBoostTier({ reward_per_helper: 2 }), 3);
+  assert.equal(h.page.nextBoostTier({ reward_per_helper: 3 }), 0);
+  const boostedTier1 = { ...ownPlainGroup, has_custom_reward: true, reward_per_helper: 1, escrow_cards: 2 };
+  assert.ok(h.page.boostActionButtonText(boostedTier1).includes('极速成团'));
+  assert.ok(h.page.boostStatusText(boostedTier1).includes('24小时必成'));
+  h.page.viewerGuard.value.help_card_balance = 2;
+  h.page.requestSetGroupReward(boostedTier1, 2);
+  assert.equal(h.page.rewardConfirmModal.value.visible, true);
+  assert.equal(h.page.rewardConfirmModal.value.tier, 2);
+  assert.equal(h.page.rewardConfirmModal.value.needCards, 2);
+  const upgReqIdx = h.requests.length;
+  const upgP = h.page.confirmSetGroupReward();
+  await flush();
+  await h.finish(upgReqIdx, {
+    status: 'success',
+    data: { ...boostedTier1, reward_per_helper: 2, escrow_cards: 4 },
+    viewer_guard: { logged_in: true, uid: 'u_ux5', help_card_balance: 0, help_card_frozen: 4 },
+  });
+  await flush();
+  await h.finish(h.requests.length - 1, { status: 'success', data: { items: [], total: 0, has_more: false } });
+  await upgP;
+  assert.equal(h.page.actionDialog.value.visible, true);
+  assert.equal(h.page.actionDialog.value.kind, 'boost_success');
+  assert.ok(h.page.actionDialog.value.title.includes('极速成团'));
+  assert.ok(h.page.actionDialog.value.body.includes('提速约 3 倍'));
+  h.page.confirmActionDialog();
+
+  // 放卡前确认弹窗（弹窗 10）只能展示正向承诺，绝不能提前露出不成团退卡/退回话术
+  const boostConfirmHtml = html.slice(html.indexOf('弹窗 10：'), html.indexOf('弹窗 11：'));
+  assert.ok(boostConfirmHtml.includes('24 小时内 100% 拼成'));
+  assert.equal(boostConfirmHtml.includes('没成团'), false);
+  assert.equal(boostConfirmHtml.includes('退回'), false);
+  assert.equal(boostConfirmHtml.includes('退卡'), false);
+
+  // 4. 点置顶区「管理 ›」直达 我的 -> 我发的团；在「我的」里 0 卡点用必成卡同样能从去大厅按钮回到首页大厅
+  h.page.openMyGroupsFromHall();
+  assert.equal(h.page.filterMode.value, 'mine');
+  assert.equal(h.page.mineSubTab.value, 'groups');
+  h.page.requestSetGroupReward({ ...ownPlainGroup, group_order_id: 'tok_OwnInMine', has_custom_reward: false, escrow_cards: 0, remain_people: 1 }, 1);
+  await h.page.confirmSetGroupReward();
+  assert.equal(h.page.actionDialog.value.kind, 'insufficient_cards');
+  const goHallIdx = h.requests.length;
+  h.page.confirmActionDialog();
+  assert.equal(h.page.filterMode.value, 'active');
+  assert.ok(h.requests[goHallIdx] && h.requests[goHallIdx].url.includes('/api/group_help/list'));
+});
+
+test('180. group_help full-screen detail page, body scroll lock, boostActionMeta/hallCardCtaText SSOT, and 1-tap boost entry', async () => {
+  const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const js = fs.readFileSync(path.join(root, 'static', 'js', 'group_help.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+
+  // 1. 全屏原生详情页、顶栏返回、底部固定参团栏、主图展示、奖励激励条、大厅卡片档位视觉与非截断说明条
+  for (const token of [
+    'gh-detail-page',
+    'gh-detail-nav',
+    'gh-detail-back-btn',
+    'gh-detail-scroll',
+    'gh-detail-bottom-bar',
+    'gh-detail-hero-box',
+    'gh-detail-reward-strip',
+    'gh-poster-close-btn',
+    'data-boost-tier',
+    'gh-ho-goods-row',
+    'boostPublishedOwnGroup',
+  ]) {
+    assert.ok(html.includes(token), `group_help.html contains ${token}`);
+  }
+  assert.equal(html.includes('一键粘贴'), false);
+  assert.equal(js.includes('clipboard.readText'), false);
+  assert.ok(css.includes('.gh-detail-page') && css.includes('.gh-detail-nav') && css.includes('.gh-detail-bottom-bar'));
+  assert.ok(css.includes('position: sticky;') && css.includes('.gh-filter-bar'));
+  assert.ok(css.includes('white-space: normal;'));
+  assert.ok(css.includes('.gh-card.is-boosted[data-boost-tier="2"]'));
+  assert.ok(css.includes('@keyframes ghWarmGlow'));
+  assert.equal(/@media\s*\(\s*min-width:/i.test(css), false);
+
+  const rootMatch = css.match(/:root\s*\{([\s\S]*?)\}/);
+  assert.ok(rootMatch, ':root exists');
+  const definedVars = new Set([...rootMatch[1].matchAll(/(--[a-z0-9-]+)\s*:/gi)].map(m => m[1]));
+  const undefinedVars = [...new Set([...css.matchAll(/var\(\s*(--[a-z0-9-]+)/gi)].map(m => m[1]).filter(v => !definedVars.has(v)))];
+  assert.deepEqual(undefinedVars, []);
+
+  // 2. 运行态：openDetail 锁定 body 滚动，closeDetail / popstate / goToHallForCards / unmount 均正确恢复
+  const h = harness({ url: 'https://shop.test/group_help' });
+  h.context.document.body.style = {};
+  h.load('session', 'format', 'group_help');
+  h.mounted[0]();
+  await flush();
+  await h.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false, viewer_guard: { logged_in: true, uid: 'u_180', help_card_balance: 3 } } });
+
+  const otherGroup = {
+    group_order_id: 'tok_Other180',
+    goods_name: '维达抽纸',
+    group_price: '19.9',
+    remain_people: 1,
+    remaining_seconds: 1800,
+    group_status: 'active',
+    share_code: 'code180',
+    has_custom_reward: true,
+    reward_per_helper: 2,
+    help_reward_cards: 2,
+  };
+  const ownPlainGroup = {
+    group_order_id: 'tok_Own180',
+    goods_name: '蓝月亮洗衣液',
+    group_price: '29.9',
+    remain_people: 2,
+    remaining_seconds: 3600,
+    group_status: 'active',
+    parse_status: 'parsed',
+    is_owner: true,
+    has_custom_reward: false,
+    reward_per_helper: 0,
+    help_reward_cards: 0,
+  };
+
+  h.page.openDetail(otherGroup);
+  assert.equal(h.context.document.body.style.overflow, 'hidden');
+  h.page.closeDetail();
+  assert.equal(h.context.document.body.style.overflow, '');
+
+  // popstate 返回键关闭详情并解除滚动锁定
+  h.page.openDetail(otherGroup);
+  assert.equal(h.context.document.body.style.overflow, 'hidden');
+  h.fire('popstate', {});
+  assert.equal(h.page.selectedGroup.value, null);
+  assert.equal(h.context.document.body.style.overflow, '');
+
+  // 3. SSOT 分档文案与大厅按钮激励文案
+  assert.deepEqual({ ...h.page.boostActionMeta({ remain_people: 2, reward_per_helper: 0 }) }, {
+    tier: 1,
+    need: 2,
+    main: '⚡ 用必成卡 · 24小时100%拼成',
+    pill: '用2张 ›',
+  });
+  assert.deepEqual({ ...h.page.boostActionMeta({ remain_people: 2, reward_per_helper: 1, escrow_cards: 2 }) }, {
+    tier: 2,
+    need: 2,
+    main: '🚀 极速成团 · 抢着帮你拼',
+    pill: '再加2张 ›',
+  });
+  assert.deepEqual({ ...h.page.boostActionMeta({ remain_people: 2, reward_per_helper: 2, escrow_cards: 4 }) }, {
+    tier: 3,
+    need: 2,
+    main: '👑 最高加速 · 全场最快抢拼',
+    pill: '再加2张 ›',
+  });
+  assert.equal(h.page.boostActionMeta({ remain_people: 2, reward_per_helper: 3 }), null);
+  assert.equal(h.page.boostActionButtonText({ remain_people: 2, reward_per_helper: 3 }), '');
+
+  assert.equal(h.page.hallCardCtaText({ group_order_id: 'tok_P1', help_reward_cards: 0 }), '复制口令');
+  assert.equal(h.page.hallCardCtaText({ group_order_id: 'tok_P2', h5_join_url: 'https://mobile.yangkeduo.com/a', help_reward_cards: 0 }), '去参团');
+  assert.equal(h.page.hallCardCtaText({ group_order_id: 'tok_C1', help_reward_cards: 1 }), '帮拼领卡');
+  assert.equal(h.page.hallCardCtaText({ group_order_id: 'tok_C2', help_reward_cards: 2 }), '抢拼得2张卡');
+  assert.equal(h.page.hallCardCtaText({ group_order_id: 'tok_Own180', help_reward_cards: 2, is_owner: true }), '复制口令');
+
+  // 4. 发团完成弹窗一键用卡（boostPublishedOwnGroup）& 引导窗（handleHelpCardIntroPrimary）直接拉起确认用卡弹窗
+  h.page.openUploadResultModal(ownPlainGroup);
+  assert.equal(h.page.uploadResultModal.value.visible, true);
+  h.page.boostPublishedOwnGroup();
+  assert.equal(h.page.uploadResultModal.value.visible, false);
+  assert.equal(h.page.selectedGroup.value.group_order_id, 'tok_Own180');
+  assert.equal(h.page.rewardConfirmModal.value.visible, true);
+  assert.equal(h.page.rewardConfirmModal.value.tier, 1);
+  h.page.closeRewardConfirmModal();
+
+  h.page.myGroups.value = [ownPlainGroup];
+  h.page.helpCardIntroModal.value.visible = true;
+  h.page.handleHelpCardIntroPrimary();
+  assert.equal(h.page.helpCardIntroModal.value.visible, false);
+  assert.equal(h.page.rewardConfirmModal.value.visible, true);
+  h.page.closeRewardConfirmModal();
+
+  // goToHallForCards 与卸载时均恢复 body 滚动锁定
+  h.page.openDetail(ownPlainGroup);
+  assert.equal(h.context.document.body.style.overflow, 'hidden');
+  h.page.goToHallForCards();
+  assert.equal(h.context.document.body.style.overflow, '');
+
+  h.page.openDetail(ownPlainGroup);
+  assert.equal(h.context.document.body.style.overflow, 'hidden');
+  h.unmounted[0]();
+  assert.equal(h.context.document.body.style.overflow, '');
 });
 
 

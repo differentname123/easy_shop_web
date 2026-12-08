@@ -22,6 +22,7 @@ from config import logger
 from infrastructure.ai_api.json_parser import parse_llm_json
 from infrastructure.logging_utils import format_exc_summary
 from infrastructure.runtime_io import load_prompt_cached
+from infrastructure.transport import create_http_session, register_gateway_fallback_ips
 from models.group_help import (
     CLAIM_STATUS_CLOSED,
     CLAIM_STATUS_CONFIRMED,
@@ -37,7 +38,9 @@ from models.group_help import (
     HELPER_SOURCE_AUTO_SETTLE,
     HELPER_SOURCE_OWNER_CONFIRM,
     MAX_CLAIM_RESUBMIT_COUNT,
+    MAX_PENDING_NICK_EDITS,
     MAX_TAKEDOWNS_PER_WINDOW,
+    FULL_GROUP_CLAIM_GRACE_SECONDS,
     OFFICIAL_SUPPORT_WECHAT,
     OWNER_AUTO_SETTLE_GRACE_SECONDS,
     PARSE_STATUS_PARSED,
@@ -152,6 +155,22 @@ def decode_qr_from_image_bytes(image_bytes: bytes) -> str:
 
 _MAX_REDIRECT_HOPS = 3
 
+register_gateway_fallback_ips("file-link.pinduoduo.com", ("81.69.130.65", "121.5.84.77"))
+register_gateway_fallback_ips("p.pinduoduo.com", ("81.69.130.65", "121.5.84.77"))
+register_gateway_fallback_ips("mobile.yangkeduo.com", ("81.69.208.12", "81.69.212.29"))
+
+_PDD_LINK_SESSION_LOCK = threading.Lock()
+_PDD_LINK_SESSION: Optional[requests.Session] = None
+
+
+def _get_pdd_link_session() -> requests.Session:
+    global _PDD_LINK_SESSION
+    if _PDD_LINK_SESSION is None:
+        with _PDD_LINK_SESSION_LOCK:
+            if _PDD_LINK_SESSION is None:
+                _PDD_LINK_SESSION = create_http_session(pool_connections=8, pool_maxsize=16)
+    return _PDD_LINK_SESSION
+
 
 def resolve_pdd_qr_link(qr_url: str, http_get: Optional[Callable] = None) -> Dict[str, str]:
     """免登录核验二维码或分享链接中的拼多多短链，在官方域名白名单内最多追踪 3 跳提取 group_order_id。"""
@@ -177,13 +196,13 @@ def resolve_pdd_qr_link(qr_url: str, http_get: Optional[Callable] = None) -> Dic
             error_code="product_link_not_group",
         )
 
-    getter = http_get or requests.get
+    getter = http_get or _get_pdd_link_session().get
     current_url = clean_url
     visited = {clean_url}
 
     for _ in range(_MAX_REDIRECT_HOPS):
         try:
-            resp = getter(current_url, headers=_DEFAULT_HEADERS, allow_redirects=False, timeout=8)
+            resp = getter(current_url, headers=_DEFAULT_HEADERS, allow_redirects=False, timeout=5)
         except Exception as exc:
             raise ValueError(f"核验拼团短链网络超时，请稍后重试 ({type(exc).__name__})") from exc
 
@@ -1132,8 +1151,27 @@ class GroupHelpService:
 
         if float(existing.get("expires_at") or 0) <= now or existing.get("group_status") == GROUP_STATUS_EXPIRED:
             raise ValueError("该拼团已结束，无法申请必成卡")
-        if existing.get("group_status") != GROUP_STATUS_ACTIVE or rem_people <= 0:
-            raise ValueError("该拼团已满员，无法再申请必成卡")
+
+        recorded_click = self._jump_click_ts.get(f"{clean_uid}:{gid}")
+        eff_click = float(recorded_click or clicked_at or 0)
+        is_full_group = existing.get("group_status") != GROUP_STATUS_ACTIVE or rem_people <= 0
+        if is_full_group:
+            closed_at = float(existing.get("closed_at") or 0)
+            within_grace = bool(
+                existing.get("group_status") == GROUP_STATUS_FULL
+                and closed_at > 0
+                and (now - closed_at) <= FULL_GROUP_CLAIM_GRACE_SECONDS
+                and eff_click > 0
+                and eff_click <= closed_at + 120
+                and (has_real_reward or not guard.get("has_used_help_card"))
+            )
+            if not within_grace:
+                if eff_click > 0:
+                    raise GroupHelpInputError(
+                        f"该拼团刚刚已满员，无法在线领卡。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实补卡",
+                        error_code="claim_needs_support",
+                    )
+                raise ValueError("该拼团已满员，无法再申请必成卡")
 
         if has_real_reward:
             is_starter_bonus = False
@@ -1203,7 +1241,6 @@ class GroupHelpService:
         if raw_nick:
             self.user_repo.update_pdd_nick(clean_uid, clean_nick)
 
-        recorded_click = self._jump_click_ts.get(f"{clean_uid}:{gid}")
         click_ts = float(recorded_click or clicked_at or now)
         server_click_ts = float(recorded_click) if recorded_click else 0.0
         if is_resubmit and prev_claim is not None:
@@ -1252,6 +1289,87 @@ class GroupHelpService:
                 viewer_starter_eligible=not bool(new_guard.get("has_used_help_card")),
             ),
             "viewer_guard": new_guard,
+        }
+
+    def update_pending_claim_nick(
+        self,
+        claim_id: str,
+        viewer_uid: Optional[str],
+        pdd_nick: str,
+    ) -> Optional[Dict[str, Any]]:
+        """待核对期间允许帮拼人自助修正拼多多账号名称，便于快车道立刻重新核对。"""
+        clean_uid = str(viewer_uid or "").strip()
+        if not clean_uid:
+            raise GroupHelpAuthRequiredError("请先登录账号后再修改拼多多昵称")
+        guard = self.get_viewer_guard(clean_uid)
+        if not guard.get("logged_in"):
+            raise GroupHelpAuthRequiredError("登录状态已过期，请重新登录")
+
+        cid = str(claim_id or "").strip()
+        claim = self.claim_repo.get_by_claim_id(cid)
+        if not claim:
+            return None
+        if str(claim.get("helper_uid") or "").strip() != clean_uid:
+            raise GroupHelpPermissionError(
+                "仅本人可修改该申请的拼多多昵称",
+                error_code="helper_only",
+                status_code=403,
+            )
+        if str(claim.get("status") or "") != CLAIM_STATUS_PENDING:
+            raise ValueError("该申请已有审核结果，无法再修改昵称")
+
+        clean_nick = validate_pdd_nick(pdd_nick)
+        if normalize_pdd_nick_for_match(clean_nick) == normalize_pdd_nick_for_match(
+            claim.get("helper_pdd_nick")
+        ):
+            raise GroupHelpInputError(
+                "请输入修改后的拼多多昵称（不能与当前相同）",
+                error_code="same_pdd_nick",
+            )
+
+        if int(claim.get("nick_edit_count") or 0) >= MAX_PENDING_NICK_EDITS:
+            raise GroupHelpInputError(
+                f"该申请已修改过多次昵称，如确认已真实参团请联系官方客服微信 {OFFICIAL_SUPPORT_WECHAT}",
+                error_code="claim_needs_support",
+            )
+
+        now = time.time()
+        week_start = current_beijing_week_start_ts(now)
+        weekly_nick_cnt = self.claim_repo.count_weekly_nick_claims(clean_uid, clean_nick, week_start)
+        if weekly_nick_cnt >= WEEKLY_PDD_NICK_CLAIM_LIMIT:
+            raise GroupHelpPermissionError(
+                f"拼多多每个号每周最多帮拼 4 次，昵称「{clean_nick}」本周已满。如有其他拼多多号，换填对应昵称再试，或下周一再来",
+                error_code="weekly_pdd_nick_limit",
+                status_code=429,
+            )
+
+        active_nicks = self.claim_repo.list_weekly_active_claim_nicks(clean_uid, week_start)
+        active_nick_keys = {
+            (extract_nick_core_for_match(n) or normalize_pdd_nick_for_match(n))
+            for n in active_nicks
+        }
+        active_nick_keys.discard("")
+        cur_nick_key = extract_nick_core_for_match(clean_nick) or normalize_pdd_nick_for_match(clean_nick)
+        if cur_nick_key:
+            active_nick_keys.add(cur_nick_key)
+        weekly_distinct_nicks_count = max(1, len(active_nick_keys))
+
+        self.user_repo.update_pdd_nick(clean_uid, clean_nick)
+        updated = self.claim_repo.update_pending_claim_nick(
+            cid,
+            clean_uid,
+            new_pdd_nick=clean_nick,
+            weekly_distinct_nicks_count=weekly_distinct_nicks_count,
+            now=now,
+        )
+        if not updated:
+            raise GroupHelpInputError(
+                f"该申请暂时无法修改昵称，如确认已真实参团请联系官方客服微信 {OFFICIAL_SUPPORT_WECHAT}",
+                error_code="claim_needs_support",
+            )
+        return {
+            "claim": format_claim_doc(updated),
+            "viewer_guard": self.get_viewer_guard(clean_uid),
         }
 
     def auto_verify_claims_from_pdd_members(

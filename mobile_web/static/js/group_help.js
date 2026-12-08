@@ -12,11 +12,24 @@
   const PDD_NICK_STORAGE_KEY = 'pdd_gh_pdd_nick_v1';
   const HELP_CARD_INTRO_ACK_KEY = 'pdd_gh_card_intro_v1';
   const ONBOARDING_ACK_KEY = 'pdd_gh_onboarding_v1';
-  const ONBOARDING_TOTAL_STEPS = 3;
+  const ONBOARDING_ACK_VERSION = '20261209-v4';
+  const ONBOARDING_TOTAL_STEPS = 1;
   const RETURN_GROUP_SESSION_KEY = 'pdd_gh_return_group_v1';
+  const ACKED_CLAIMS_STORAGE_KEY = 'pdd_gh_ack_claims_v1';
+  const DISMISSED_CLAIMS_STORAGE_KEY = 'pdd_gh_dismissed_claims_v1';
   const ECO_SHARE_STATE_KEY = 'pdd_gh_eco_share_v1';
   const OFFICIAL_SUPPORT_WECHAT = 'easyeverything98';
   const ECO_SHARE_MIN_GAP_SEC = 3600;
+  const RETURN_GROUP_LOCAL_TTL_MS = 2 * 60 * 60 * 1000;
+  const RETURN_POPUP_MIN_AWAY_MS = 8000;
+  const PLACEHOLDER_PDD_NICKS = new Set([
+    '已拼', '拼了', '拼好', '拼好了', '拼完', '拼完了',
+    '已参团', '参团', '参团了', '帮拼', '帮拼了',
+    '完成', '已完成', '好了', '好的', 'ok', 'yes',
+    '领卡', '必成卡', '谢谢', '测试', 'test',
+    '随便', '无', '没有', '不知道',
+    '123', '1234', '666', '888',
+  ]);
   const DEAL_FALLBACK_IMG =
     'data:image/svg+xml;charset=UTF-8,' +
     encodeURIComponent(
@@ -662,8 +675,11 @@
       const joinedGroupIds = ref({});
       const clickedGroupIds = ref({});
       const claimedGroupIds = ref({});
+      const dismissedRejectedClaims = ref({});
       const pendingClaimsByGroup = ref({});
       const mySubmittedClaims = ref([]);
+      const mineSubTab = ref('claims'); // 'claims' | 'groups'
+      let mineSubTabUserTouched = false;
       const showAllMyClaims = ref(false);
       const submittingReward = ref(false);
       const selectedGroup = ref(null);
@@ -698,6 +714,61 @@
         });
         return Math.max(mapTotal, Number(viewerGuard.value.pending_owner_claims_count || 0));
       });
+
+      const rejectedDismissSig = cl => {
+        if (!cl || !cl.claim_id || getClaimStatus(cl) !== 'rejected') return '';
+        return `rejected:${Number(cl.resubmit_count || 0)}`;
+      };
+
+      const isRejectedClaimDismissed = cl => {
+        const sig = rejectedDismissSig(cl);
+        return Boolean(sig && dismissedRejectedClaims.value[cl.claim_id] === sig);
+      };
+
+      const isClaimSettledForView = cl => {
+        if (!cl) return false;
+        const st = getClaimStatus(cl);
+        if (st === 'confirmed' || st === 'closed') return true;
+        return st === 'rejected' && isRejectedClaimDismissed(cl);
+      };
+
+      const myActionableRejectedClaimsList = computed(() =>
+        (Array.isArray(mySubmittedClaims.value) ? mySubmittedClaims.value : []).filter(
+          cl =>
+            cl &&
+            getClaimStatus(cl) === 'rejected' &&
+            (cl.can_resubmit || cl.needs_support) &&
+            !isRejectedClaimDismissed(cl)
+        )
+      );
+
+      const hallOwnGroups = computed(() =>
+        (Array.isArray(myGroups.value) ? myGroups.value : []).filter(it => {
+          if (!it || it.is_owner === false) return false;
+          if (it.parse_status === 'uploading' || it.parse_status === 'pending') return true;
+          if (it.parse_status !== 'parsed') return false;
+          if (it.group_status === 'pending_confirm') return Number(it.remaining_seconds || 0) > 0;
+          return (
+            it.group_status === 'active' &&
+            Number(it.remaining_seconds || 0) > 0 &&
+            Number(it.remain_people || 0) > 0
+          );
+        })
+      );
+
+      const activeUnboostedOwnGroup = computed(
+        () =>
+          (Array.isArray(myGroups.value) ? myGroups.value : []).find(
+            g =>
+              g &&
+              g.is_owner !== false &&
+              g.parse_status === 'parsed' &&
+              g.group_status === 'active' &&
+              Number(g.remaining_seconds || 0) > 0 &&
+              Number(g.remain_people || 0) > 0 &&
+              !g.has_custom_reward
+          ) || null
+      );
 
       const pendingOwnerClaimsList = computed(() => {
         const list = [];
@@ -780,6 +851,9 @@
       const loadClickedGroupsFromStorage = () => loadKeyMap(CLICKED_GROUPS_KEY);
       const persistClaimedGroups = mapObj => persistKeyMap(CLAIMED_GROUPS_KEY, mapObj);
       const loadClaimedGroupsFromStorage = () => loadKeyMap(CLAIMED_GROUPS_KEY);
+      const persistDismissedClaims = mapObj =>
+        persistKeyMap(DISMISSED_CLAIMS_STORAGE_KEY, mapObj, v => String(v));
+      const loadDismissedClaimsFromStorage = () => loadKeyMap(DISMISSED_CLAIMS_STORAGE_KEY);
 
       const loadSavedPddNick = () => {
         try {
@@ -809,15 +883,19 @@
         seenOwnerClaimIds = new Set();
         prevSubmittedClaimStates = new Map();
         centerHydrated = false;
+        mineSubTabUserTouched = false;
+        clearFastVerifyBurst();
         joinedGroupIds.value = loadJoinedGroupsFromStorage();
         clickedGroupIds.value = loadClickedGroupsFromStorage();
         claimedGroupIds.value = loadClaimedGroupsFromStorage();
+        dismissedRejectedClaims.value = loadDismissedClaimsFromStorage();
         myGroups.value = loadMyGroupsFromStorage();
         ecoShare.seedFromMyGroups(myGroups.value);
         if (resetCenter) {
           pendingClaimsByGroup.value = {};
           mySubmittedClaims.value = [];
           liveClaimBanner.value = null;
+          claimResultModal.value = { visible: false, kind: '', claim: null };
         }
       };
 
@@ -899,10 +977,24 @@
       const claimModal = ref({
         visible: false,
         group: null,
+        claim_id: '',
+        mode: 'submit', // 'submit' | 'resubmit' | 'edit_pending'
+        step: 'input', // 'input' | 'confirm'
         pdd_nick: '',
         isResubmit: false,
         submitting: false,
         errorMsg: '',
+      });
+
+      const returnClaimModal = ref({
+        visible: false,
+        group: null,
+      });
+
+      const claimResultModal = ref({
+        visible: false,
+        kind: '', // 'confirmed' | 'rejected' | 'hint_not_found'
+        claim: null,
       });
 
       const nickModal = ref({
@@ -917,6 +1009,7 @@
         group: null,
         tier: 1,
         needCards: 1,
+        remainPeople: 1,
         submitting: false,
       });
 
@@ -928,6 +1021,8 @@
         note: '',
         copyValue: '',
         copied: false,
+        appealSummary: '',
+        appealCopied: false,
         cancelText: '取消',
         confirmText: '知道了',
         submitting: false,
@@ -983,6 +1078,8 @@
       let pollTimer = null;
       let centerPollTimer = null;
       let focusSearchTimer = null;
+      let fastBurstTimers = [];
+      let lastHiddenAt = 0;
       let listGeneration = 0;
       let pushedHistoryCount = 0;
       let ignoreNextPopState = false;
@@ -1068,12 +1165,19 @@
       };
 
       const closeTopmostModal = () => {
+        if (claimResultModal.value.visible) {
+          return 'local';
+        }
         if (fullPosterUrl.value) {
           fullPosterUrl.value = '';
           return 'history';
         }
         if (authModal.value.visible) {
           authModal.value.visible = false;
+          return 'local';
+        }
+        if (returnClaimModal.value.visible) {
+          returnClaimModal.value.visible = false;
           return 'local';
         }
         if (actionDialog.value.visible && !actionDialog.value.submitting) {
@@ -1131,6 +1235,7 @@
           copiedGroupId.value = '';
           showRawToken.value = false;
           syncGroupPageTitle(null);
+          setBodyScrollLock(false);
           return 'history';
         }
         return '';
@@ -1460,19 +1565,20 @@
             currentPendingClaims.forEach(cl => seenOwnerClaimIds.add(cl.claim_id));
 
             if (Array.isArray(d.my_submitted_claims)) {
+              const oldPrevStates = prevSubmittedClaimStates;
               if (centerHydrated) {
                 for (const cl of d.my_submitted_claims) {
                   if (!cl || !cl.claim_id) continue;
-                  const prev = prevSubmittedClaimStates.get(cl.claim_id);
+                  const prev = oldPrevStates.get(cl.claim_id);
                   const curSt = getClaimStatus(cl);
                   if (prev && prev.status === 'pending' && curSt === 'confirmed') {
                     const cards = Number(cl.reward_cards || 1);
                     showToast(
                       cl.auto_verified
-                        ? `✅ 已自动审核通过！+${cards} 张必成卡已到账，快去【我的团】用上置顶`
+                        ? `✅ 已自动审核通过！+${cards} 张必成卡已到账，快去【我的】用上置顶`
                         : cl.auto_settled
                           ? `✅ 团长逾期未核对，系统已自动补发 +${cards} 张必成卡`
-                          : `✅ 团长已核对通过！+${cards} 张必成卡已到账，快去【我的团】用上置顶`,
+                          : `✅ 团长已核对通过！+${cards} 张必成卡已到账，快去【我的】用上置顶`,
                       3800
                     );
                     break;
@@ -1480,11 +1586,11 @@
                   if (prev && prev.status === 'pending' && curSt === 'rejected') {
                     const rejectedMsg = cl.auto_rejected
                       ? (cl.can_resubmit
-                        ? '⚠️ 拼多多真实名单暂未核对到你的参团，可在【我的团】点「改昵称重交」再提交 1 次'
-                        : `⚠️ 系统核对未查到你的参团记录，可在【我的团】联系客服 ${OFFICIAL_SUPPORT_WECHAT}`)
+                        ? '⚠️ 拼多多真实名单暂未核对到你的参团，请修改拼多多名字重新提交'
+                        : `⚠️ 系统核对未查到你的参团记录，可联系客服 ${OFFICIAL_SUPPORT_WECHAT}`)
                       : (cl.can_resubmit
-                        ? '⚠️ 有团长未核对到你的参团，可在【我的团】点「改昵称重交」再提交 1 次'
-                        : `⚠️ 帮拼申请未通过，可在【我的团】联系客服 ${OFFICIAL_SUPPORT_WECHAT}`);
+                        ? '⚠️ 有团长未核对到你的参团，请修改拼多多名字重新提交'
+                        : `⚠️ 帮拼申请未通过，可联系客服 ${OFFICIAL_SUPPORT_WECHAT}`);
                     showToast(rejectedMsg, 4200);
                     break;
                   }
@@ -1496,11 +1602,17 @@
                   nextStates.set(cl.claim_id, {
                     status: getClaimStatus(cl),
                     resubmit_count: Number(cl.resubmit_count || 0),
+                    nick_edit_count: Number(cl.nick_edit_count || 0),
+                    auto_check_hint: String(cl.auto_check_hint || ''),
                   });
                 }
               });
               prevSubmittedClaimStates = nextStates;
               mySubmittedClaims.value = d.my_submitted_claims;
+              if (!mineSubTabUserTouched) {
+                mineSubTab.value = resolveDefaultMineSubTab();
+              }
+              checkUnseenClaimResults(d.my_submitted_claims, oldPrevStates);
               const nextClaimed = { ...claimedGroupIds.value };
               d.my_submitted_claims.forEach(cl => {
                 if (cl && cl.group_order_id) nextClaimed[cl.group_order_id] = 1;
@@ -1743,6 +1855,36 @@
         fetchGroups(true);
       };
 
+      const resolveDefaultMineSubTab = () => {
+        if (myActionableRejectedClaimsList.value.length > 0) return 'claims';
+        if (mySubmittedClaims.value.some(cl => cl && getClaimStatus(cl) === 'pending')) return 'claims';
+        if (myGroups.value.length === 0 && mySubmittedClaims.value.length > 0) return 'claims';
+        return 'groups';
+      };
+
+      const openMyGroupsFromHall = () => {
+        switchFilter('mine');
+        mineSubTabUserTouched = true;
+        mineSubTab.value = 'groups';
+      };
+
+      const scrollToEveryoneHall = () => {
+        try {
+          if (global.document && typeof global.document.getElementById === 'function') {
+            const el = global.document.getElementById('gh-hall-everyone-section');
+            if (el && typeof el.scrollIntoView === 'function') {
+              el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+          }
+        } catch (_) {}
+        showToast('👇 认准大厅带「必成卡」标志的团，帮拼 1 单即可赚卡', 3200);
+      };
+
+      const switchMineSubTab = tab => {
+        mineSubTabUserTouched = true;
+        mineSubTab.value = tab === 'claims' ? 'claims' : 'groups';
+      };
+
       const switchFilter = mode => {
         if (filterMode.value === mode) return;
         clearDetailUrlIfNeeded();
@@ -1750,6 +1892,8 @@
         if (mode === 'mine') {
           liveClaimBanner.value = null;
           recDeals.clear();
+          mineSubTabUserTouched = false;
+          mineSubTab.value = resolveDefaultMineSubTab();
           refreshMyGroups(false, false);
           refreshMyCenter();
         } else {
@@ -1912,6 +2056,14 @@
       };
 
       // ==================== 弹窗交互与问号引导 ====================
+      const setBodyScrollLock = locked => {
+        try {
+          if (global.document && global.document.body && global.document.body.style) {
+            global.document.body.style.overflow = locked ? 'hidden' : '';
+          }
+        } catch (_) {}
+      };
+
       const openDetail = item => {
         if (!item) return;
         if (!selectedGroup.value) {
@@ -1922,6 +2074,7 @@
           showRawToken.value = false;
         }
         selectedGroup.value = { ...item };
+        setBodyScrollLock(true);
         syncGroupPageTitle(selectedGroup.value);
         recDeals.matchForGroup(selectedGroup.value);
       };
@@ -1935,6 +2088,7 @@
         selectedGroup.value = null;
         copiedGroupId.value = '';
         showRawToken.value = false;
+        setBodyScrollLock(false);
         syncGroupPageTitle(null);
         popModalHistorySilently();
       };
@@ -2251,6 +2405,7 @@
       };
 
       const openActionDialog = opts => {
+        const hasCancelText = Boolean(opts && Object.prototype.hasOwnProperty.call(opts, 'cancelText'));
         actionDialog.value = {
           visible: true,
           kind: String((opts && opts.kind) || ''),
@@ -2259,7 +2414,9 @@
           note: String((opts && opts.note) || ''),
           copyValue: String((opts && opts.copyValue) || ''),
           copied: false,
-          cancelText: String((opts && opts.cancelText) || '取消'),
+          appealSummary: String((opts && opts.appealSummary) || ''),
+          appealCopied: false,
+          cancelText: hasCancelText ? String(opts.cancelText || '') : '取消',
           confirmText: String((opts && opts.confirmText) || '知道了'),
           submitting: false,
           payload: (opts && opts.payload) || null,
@@ -2276,6 +2433,13 @@
         if (!val) return null;
         actionDialog.value.copied = true;
         return copyShareText(val, `已复制客服微信号 ${val}，去微信添加并发送参团截图即可`);
+      };
+
+      const copyAppealSummary = () => {
+        const txt = String(actionDialog.value.appealSummary || '').trim();
+        if (!txt) return null;
+        actionDialog.value.appealCopied = true;
+        return copyShareText(txt, '已复制拼单信息，加微信后直接粘贴发给客服即可');
       };
 
       const confirmActionDialog = async () => {
@@ -2297,7 +2461,11 @@
         }
         d.visible = false;
         if (d.kind === 'insufficient_cards') {
-          goToHallForCards();
+          if (filterMode.value !== 'mine' && !selectedGroup.value) {
+            scrollToEveryoneHall();
+          } else {
+            goToHallForCards();
+          }
           return;
         }
         if (d.kind === 'claim_success' || d.kind === 'pending_block') {
@@ -2309,6 +2477,10 @@
           }
           clearDetailUrlIfNeeded();
           switchFilter('mine');
+          if (d.kind === 'claim_success') {
+            mineSubTabUserTouched = true;
+            mineSubTab.value = 'claims';
+          }
         }
       };
 
@@ -2644,7 +2816,10 @@
 
       const hasAckedOnboarding = () => {
         try {
-          return Boolean(global.localStorage && global.localStorage.getItem(ONBOARDING_ACK_KEY) === '1');
+          return Boolean(
+            global.localStorage &&
+              global.localStorage.getItem(ONBOARDING_ACK_KEY) === ONBOARDING_ACK_VERSION
+          );
         } catch (_) {
           return false;
         }
@@ -2709,7 +2884,7 @@
         }
         try {
           if (global.localStorage) {
-            global.localStorage.setItem(ONBOARDING_ACK_KEY, '1');
+            global.localStorage.setItem(ONBOARDING_ACK_KEY, ONBOARDING_ACK_VERSION);
           }
         } catch (_) {}
         helpModal.value = {
@@ -2788,6 +2963,15 @@
         if (own) {
           shareGroup(own);
           openDetail(own);
+        }
+      };
+
+      const boostPublishedOwnGroup = () => {
+        const own = uploadResultModal.value.ownGroup;
+        closeUploadResultModal();
+        if (own) {
+          openDetail(own);
+          requestSetGroupReward(own, 1);
         }
       };
 
@@ -2901,6 +3085,13 @@
           return null;
         }
         recordClick(item.group_order_id);
+        if (
+          !isMyOwnGroup(item.group_order_id, item) &&
+          item.group_status === 'active' &&
+          Number(item.remaining_seconds || 0) > 0
+        ) {
+          rememberReturnGroup(item);
+        }
         copiedGroupId.value = String(item.group_order_id || '');
         const revealIfCopyFailed = () => {
           if (String(toastMsg.value || '').includes('复制失败')) {
@@ -2964,34 +3155,62 @@
 
       const rememberReturnGroup = item => {
         if (!item || !item.group_order_id) return;
+        const payload = JSON.stringify({
+          gid: String(item.group_order_id),
+          ts: Date.now(),
+          snapshot: sanitizeGroupForStorage(item),
+        });
+        const key = scopedStorageKey(RETURN_GROUP_SESSION_KEY);
         try {
           if (global.sessionStorage) {
-            global.sessionStorage.setItem(
-              scopedStorageKey(RETURN_GROUP_SESSION_KEY),
-              JSON.stringify({
-                gid: String(item.group_order_id),
-                ts: Date.now(),
-                snapshot: item,
-              })
-            );
+            global.sessionStorage.setItem(key, payload);
+          }
+        } catch (_) {}
+        try {
+          if (global.localStorage) {
+            global.localStorage.setItem(key, payload);
           }
         } catch (_) {}
       };
 
-      const consumeReturnGroup = () => {
+      const peekReturnGroup = () => {
+        const key = scopedStorageKey(RETURN_GROUP_SESSION_KEY);
+        const nowMs = Date.now();
         try {
-          if (!global.sessionStorage) return null;
-          const key = scopedStorageKey(RETURN_GROUP_SESSION_KEY);
-          const raw = global.sessionStorage.getItem(key);
-          if (!raw) return null;
-          global.sessionStorage.removeItem(key);
-          const parsed = JSON.parse(raw);
-          if (!parsed || !parsed.gid) return null;
-          if (Date.now() - Number(parsed.ts || 0) > RETURN_GROUP_TTL_MS) return null;
-          return parsed;
-        } catch (_) {
-          return null;
-        }
+          if (global.sessionStorage) {
+            const raw = global.sessionStorage.getItem(key);
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (parsed && parsed.gid && nowMs - Number(parsed.ts || 0) <= RETURN_GROUP_TTL_MS) {
+                return parsed;
+              }
+            }
+          }
+        } catch (_) {}
+        try {
+          if (global.localStorage) {
+            const raw = global.localStorage.getItem(key);
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (parsed && parsed.gid && nowMs - Number(parsed.ts || 0) <= RETURN_GROUP_LOCAL_TTL_MS) {
+                return parsed;
+              }
+            }
+          }
+        } catch (_) {}
+        return null;
+      };
+
+      const consumeReturnGroup = () => {
+        const key = scopedStorageKey(RETURN_GROUP_SESSION_KEY);
+        const found = peekReturnGroup();
+        try {
+          if (global.sessionStorage) global.sessionStorage.removeItem(key);
+        } catch (_) {}
+        try {
+          if (global.localStorage) global.localStorage.removeItem(key);
+        } catch (_) {}
+        return found;
       };
 
       const recordClick = async gid => {
@@ -3263,6 +3482,7 @@
           selectedGroup.value = null;
           copiedGroupId.value = '';
           showRawToken.value = false;
+          setBodyScrollLock(false);
           syncGroupPageTitle(null);
         }
         clearDetailUrlIfNeeded();
@@ -3278,6 +3498,7 @@
           selectedGroup.value = null;
           copiedGroupId.value = '';
           showRawToken.value = false;
+          setBodyScrollLock(false);
           syncGroupPageTitle(null);
         }
         clearDetailUrlIfNeeded();
@@ -3296,9 +3517,18 @@
           goToHallForCards();
           return;
         }
-        if (!selectedGroup.value) {
-          goToMineFromIntro();
+        if (selectedGroup.value) {
+          if (isMyOwnGroup(selectedGroup.value.group_order_id, selectedGroup.value) && !selectedGroup.value.has_custom_reward) {
+            requestSetGroupReward(selectedGroup.value, 1);
+          }
+          return;
         }
+        if (activeUnboostedOwnGroup.value) {
+          openDetail(activeUnboostedOwnGroup.value);
+          requestSetGroupReward(activeUnboostedOwnGroup.value, 1);
+          return;
+        }
+        goToMineFromIntro();
       };
 
       const goToMineFromDetailBoost = () => {
@@ -3306,6 +3536,7 @@
           selectedGroup.value = null;
           copiedGroupId.value = '';
           showRawToken.value = false;
+          setBodyScrollLock(false);
           syncGroupPageTitle(null);
         }
         clearDetailUrlIfNeeded();
@@ -3316,20 +3547,306 @@
         }
       };
 
-      const openClaimModal = (group, existingClaim = null) => {
+      const validatePddNickClient = raw => {
+        const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+        if (!clean || clean.length > 32) {
+          return { ok: false, errorMsg: '请填写 1~32 个字的拼多多名字，方便核对' };
+        }
+        if (/https?:\/\//i.test(clean)) {
+          return { ok: false, errorMsg: '拼多多名字里不能包含网址链接' };
+        }
+        if (/⇥\s*[A-Za-z0-9]{6,28}\s*⇤/.test(clean) || (/拼团购买/.test(clean) && /(?:仅剩|还差|人团)/.test(clean))) {
+          return { ok: false, errorMsg: '你贴成了拼团口令！这里请填你自己的拼多多名字（个人中心头像旁）' };
+        }
+        const lowered = clean.toLowerCase();
+        if (PLACEHOLDER_PDD_NICKS.has(lowered)) {
+          return { ok: false, errorMsg: `不能填「${clean}」，请去拼多多右下角【个人中心】看头像旁的名字原样填进来` };
+        }
+        if (/^\d{4}$/.test(clean)) {
+          return { ok: false, errorMsg: '不要只填手机后4位！如果拼多多显示 187****4039，请填完整 187****4039 或完整 11 位手机号' };
+        }
+        return { ok: true, nick: clean };
+      };
+
+      const loadAckedClaimsMap = () => loadKeyMap(ACKED_CLAIMS_STORAGE_KEY);
+      const saveAckedClaimsMap = mapObj => {
+        try {
+          const keys = Object.keys(mapObj || {}).slice(-80);
+          const compact = {};
+          keys.forEach(k => {
+            if (mapObj[k]) compact[k] = String(mapObj[k]);
+          });
+          global.localStorage.setItem(scopedStorageKey(ACKED_CLAIMS_STORAGE_KEY), JSON.stringify(compact));
+        } catch (_) {}
+      };
+
+      const claimAckSignature = cl => {
+        if (!cl || !cl.claim_id) return '';
+        const st = getClaimStatus(cl);
+        if (st === 'confirmed') return 'confirmed';
+        if (st === 'rejected') {
+          return `rejected:${Number(cl.resubmit_count || 0)}:${cl.can_resubmit ? 1 : 0}`;
+        }
+        if (st === 'pending' && cl.auto_check_hint === 'not_found_in_pdd') {
+          return `hint_not_found:${Number(cl.nick_edit_count || 0)}`;
+        }
+        return '';
+      };
+
+      const markClaimAcked = cl => {
+        if (!cl || !cl.claim_id) return;
+        const sig = claimAckSignature(cl);
+        if (!sig) return;
+        const mapObj = loadAckedClaimsMap();
+        mapObj[cl.claim_id] = sig;
+        saveAckedClaimsMap(mapObj);
+      };
+
+      const clearClaimAcked = claimId => {
+        if (!claimId) return;
+        const mapObj = loadAckedClaimsMap();
+        if (mapObj[claimId]) {
+          delete mapObj[claimId];
+          saveAckedClaimsMap(mapObj);
+        }
+      };
+
+      const checkUnseenClaimResults = (claimsList, oldPrevStates = null) => {
+        if (claimResultModal.value.visible) return;
+        if (!Array.isArray(claimsList) || claimsList.length === 0) return;
+        const ackedMap = loadAckedClaimsMap();
+        const prevMap = oldPrevStates || prevSubmittedClaimStates;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const candidates = [];
+
+        claimsList.forEach(cl => {
+          if (!cl || !cl.claim_id) return;
+          if (claimModal.value.visible && claimModal.value.claim_id === cl.claim_id) return;
+          const sig = claimAckSignature(cl);
+          if (!sig || ackedMap[cl.claim_id] === sig) return;
+          const st = getClaimStatus(cl);
+          const prev = prevMap ? prevMap.get(cl.claim_id) : null;
+          const wasPending = Boolean(prev && prev.status === 'pending');
+          const hintAppeared = Boolean(
+            prev &&
+              prev.status === 'pending' &&
+              prev.auto_check_hint !== 'not_found_in_pdd' &&
+              cl.auto_check_hint === 'not_found_in_pdd'
+          );
+          if (st === 'confirmed' || st === 'rejected') {
+            const resAt = Number(cl.resolved_at || 0);
+            const isRecentOffline = resAt > 0 && nowSec - resAt <= 7 * 86400;
+            if (!wasPending && !isRecentOffline) return;
+            candidates.push({
+              priority: st === 'rejected' ? 0 : 2,
+              kind: st,
+              claim: cl,
+            });
+          } else if (st === 'pending' && cl.auto_check_hint === 'not_found_in_pdd') {
+            const chkAt = Number(cl.auto_checked_at || 0);
+            const isRecentOffline = chkAt > 0 && nowSec - chkAt <= 7 * 86400;
+            if (!hintAppeared && !isRecentOffline) return;
+            candidates.push({
+              priority: 1,
+              kind: 'hint_not_found',
+              claim: cl,
+            });
+          }
+        });
+
+        if (candidates.length === 0) return;
+        candidates.sort((a, b) => a.priority - b.priority);
+        const picked = candidates[0];
+        returnClaimModal.value.visible = false;
+        claimResultModal.value = {
+          visible: true,
+          kind: picked.kind,
+          claim: { ...picked.claim },
+        };
+      };
+
+      const acknowledgeClaimResultModal = () => {
+        const cur = claimResultModal.value;
+        if (!cur.visible) return;
+        if (cur.claim) {
+          markClaimAcked(cur.claim);
+        }
+        claimResultModal.value = { visible: false, kind: '', claim: null };
+        checkUnseenClaimResults(mySubmittedClaims.value, prevSubmittedClaimStates);
+      };
+
+      const dismissRejectedClaimAlert = cl => {
+        if (!cl || !cl.claim_id) return;
+        const sig = rejectedDismissSig(cl);
+        if (!sig) return;
+        const nextMap = { ...dismissedRejectedClaims.value, [cl.claim_id]: sig };
+        dismissedRejectedClaims.value = nextMap;
+        persistDismissedClaims(nextMap);
+        markClaimAcked(cl);
+        showToast('已关闭该条提醒（记录仍保留在「领卡记录」）', 2600);
+      };
+
+      const dismissClaimFromResultModal = () => {
+        const cur = claimResultModal.value;
+        const cl = cur && cur.claim;
+        if (cl && getClaimStatus(cl) === 'rejected') {
+          dismissRejectedClaimAlert(cl);
+        } else if (cl) {
+          markClaimAcked(cl);
+        }
+        claimResultModal.value = { visible: false, kind: '', claim: null };
+        checkUnseenClaimResults(mySubmittedClaims.value, prevSubmittedClaimStates);
+      };
+
+      const goBoostOwnGroupFromResult = () => {
+        const target = activeUnboostedOwnGroup.value;
+        acknowledgeClaimResultModal();
+        if (target) {
+          openDetail(target);
+        } else {
+          switchFilter('mine');
+          mineSubTabUserTouched = true;
+          mineSubTab.value = 'groups';
+        }
+      };
+
+      const goMineClaimsFromResult = () => {
+        acknowledgeClaimResultModal();
+        if (selectedGroup.value) {
+          selectedGroup.value = null;
+          copiedGroupId.value = '';
+          showRawToken.value = false;
+          syncGroupPageTitle(null);
+        }
+        clearDetailUrlIfNeeded();
+        if (filterMode.value !== 'mine') {
+          switchFilter('mine');
+        }
+        mineSubTabUserTouched = true;
+        mineSubTab.value = 'claims';
+      };
+
+      const handleActionFromClaimResult = () => {
+        const cur = claimResultModal.value;
+        const cl = cur.claim;
+        const kind = cur.kind;
+        if (!cl) {
+          acknowledgeClaimResultModal();
+          return;
+        }
+        markClaimAcked(cl);
+        claimResultModal.value = { visible: false, kind: '', claim: null };
+        if (kind === 'hint_not_found') {
+          openPendingNickEditModal(cl);
+          return;
+        }
+        if (kind === 'rejected') {
+          if (cl.can_resubmit) {
+            resubmitRejectedClaimFromCenter(cl);
+          } else {
+            openSupportAppealModal(cl);
+          }
+        }
+      };
+
+      const clearFastVerifyBurst = () => {
+        if (fastBurstTimers.length > 0) {
+          fastBurstTimers.forEach(id => global.clearTimeout(id));
+          fastBurstTimers = [];
+        }
+      };
+
+      const scheduleFastVerifyBurst = () => {
+        clearFastVerifyBurst();
+        [8000, 18000, 30000, 45000].forEach(delayMs => {
+          const tid = global.setTimeout(() => {
+            if (global.document && global.document.hidden) return;
+            const hasPend = mySubmittedClaims.value.some(c => c && getClaimStatus(c) === 'pending');
+            if (!hasPend) {
+              clearFastVerifyBurst();
+              return;
+            }
+            refreshMyCenter(true);
+          }, delayMs);
+          fastBurstTimers.push(tid);
+        });
+      };
+
+      const openClaimModal = (group, existingClaim = null, explicitMode = '') => {
         if (!group) return;
+        const isResub = Boolean(existingClaim && getClaimStatus(existingClaim) === 'rejected');
+        const mode = explicitMode || (isResub ? 'resubmit' : 'submit');
         const fallbackNick = existingClaim && existingClaim.helper_pdd_nick
           ? String(existingClaim.helper_pdd_nick).trim()
           : '';
-        const presetNick = String(viewerGuard.value.pdd_nick || fallbackNick || loadSavedPddNick() || '').trim();
+        const presetNick = mode === 'edit_pending'
+          ? fallbackNick
+          : String(viewerGuard.value.pdd_nick || fallbackNick || loadSavedPddNick() || '').trim();
         claimModal.value = {
           visible: true,
           group: { ...group },
+          claim_id: existingClaim && existingClaim.claim_id ? String(existingClaim.claim_id) : '',
+          mode,
+          step: 'input',
           pdd_nick: presetNick,
-          isResubmit: Boolean(existingClaim && getClaimStatus(existingClaim) === 'rejected'),
+          isResubmit: isResub,
           submitting: false,
           errorMsg: '',
         };
+      };
+
+      const openPendingNickEditModal = cl => {
+        if (!cl || !cl.claim_id) return;
+        if (!currentToken()) {
+          openAuthModal('center', null, 'center');
+          return;
+        }
+        if (!cl.can_edit_nick) {
+          openSupportAppealModal(cl);
+          return;
+        }
+        const targetGroup =
+          items.value.find(it => it && it.group_order_id === cl.group_order_id) ||
+          myGroups.value.find(it => it && it.group_order_id === cl.group_order_id) ||
+          {
+            group_order_id: cl.group_order_id,
+            goods_name: cl.goods_name || '拼多多多人团商品',
+            help_reward_cards: cl.reward_cards || 1,
+          };
+        openClaimModal(targetGroup, cl, 'edit_pending');
+      };
+
+      const proceedClaimConfirmStep = () => {
+        const m = claimModal.value;
+        if (m.submitting) return false;
+        const check = validatePddNickClient(m.pdd_nick);
+        if (!check.ok) {
+          m.errorMsg = check.errorMsg;
+          return false;
+        }
+        m.pdd_nick = check.nick;
+        if (m.mode === 'edit_pending' && m.claim_id) {
+          const curClaim = mySubmittedClaims.value.find(c => c && c.claim_id === m.claim_id);
+          if (curClaim && String(curClaim.helper_pdd_nick || '').trim().toLowerCase() === check.nick.toLowerCase()) {
+            m.errorMsg = '请输入修改后的拼多多名字（不能与当前相同）';
+            return false;
+          }
+        } else if (m.isResubmit && m.group) {
+          const prev = myClaimForGroup(m.group.group_order_id);
+          if (prev && String(prev.helper_pdd_nick || '').trim().toLowerCase() === check.nick.toLowerCase()) {
+            m.errorMsg = '请修改为你真实的拼多多名字后再重新提交（不能与上次被驳回的名字相同）';
+            return false;
+          }
+        }
+        m.errorMsg = '';
+        m.step = 'confirm';
+        return true;
+      };
+
+      const backToClaimInputStep = () => {
+        if (claimModal.value.submitting) return;
+        claimModal.value.step = 'input';
+        claimModal.value.errorMsg = '';
       };
 
       const closeClaimModal = () => {
@@ -3337,14 +3854,31 @@
         claimModal.value.visible = false;
       };
 
+      const buildAppealSummaryText = claimOrGroup => {
+        if (!claimOrGroup || typeof claimOrGroup !== 'object') return '';
+        const gname = String(claimOrGroup.goods_name || '').trim().slice(0, 30);
+        const gid = String(claimOrGroup.group_order_id || '').trim();
+        const nick = String(claimOrGroup.helper_pdd_nick || viewerGuard.value.pdd_nick || '').trim();
+        const phone = String(viewerGuard.value.phone || '').trim();
+        if (!gid && !gname) return '';
+        return [
+          '领卡核实',
+          gname ? `商品:${gname}` : '',
+          gid ? `团号:${gid}` : '',
+          nick ? `名字:${nick}` : '',
+          phone ? `账号:${phone}` : '',
+        ].filter(Boolean).join(' | ');
+      };
+
       const openSupportAppealModal = (claimOrGroup = null, reason = '') => {
         openActionDialog({
           kind: 'support_appeal',
-          title: '联系客服人工核实',
+          title: '联系客服人工核实补卡',
           body:
             String(reason || '').trim() ||
-            `您对该团的申请已多次未被核对通过。如确认已真实参团，请添加官方客服微信 ${OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实处理`,
+            `如确认已真实参团，请添加官方客服微信 ${OFFICIAL_SUPPORT_WECHAT} 并发送拼单截图，客服会为您核实补卡`,
           copyValue: OFFICIAL_SUPPORT_WECHAT,
+          appealSummary: buildAppealSummaryText(claimOrGroup),
           cancelText: '我知道了',
           confirmText: '一键复制微信号',
           payload: claimOrGroup || null,
@@ -3365,7 +3899,7 @@
             goods_name: cl.goods_name || '拼多多多人团商品',
             help_reward_cards: cl.reward_cards || 1,
           };
-        openClaimModal(targetGroup, cl);
+        openClaimModal(targetGroup, cl, 'resubmit');
       };
 
       const requestClaimHelpCard = group => {
@@ -3381,7 +3915,7 @@
               return;
             }
             if (existingClaim.can_resubmit) {
-              openClaimModal(target, existingClaim);
+              openClaimModal(target, existingClaim, 'resubmit');
             } else {
               openSupportAppealModal(existingClaim);
             }
@@ -3391,11 +3925,15 @@
             showToast(`该拼团已核对通过，+${Number(existingClaim.reward_cards || 1)} 张必成卡已到账`);
             return;
           }
-          showToast('您已提交过该拼团的帮拼申请，请等待团长核对确认');
+          if (existingClaim.can_edit_nick) {
+            openPendingNickEditModal(existingClaim);
+            return;
+          }
+          showToast('您已提交过该拼团的帮拼申请，请等待核对确认');
           return;
         }
         if (hasClaimedGroup(gid)) {
-          showToast('您已提交过该拼团的帮拼申请，请等待团长核对确认');
+          showToast('您已提交过该拼团的帮拼申请，请等待核对确认');
           return;
         }
         if (!hasClickedGroup(gid)) {
@@ -3412,14 +3950,73 @@
       const submitClaimHelpCard = async () => {
         const m = claimModal.value;
         if (m.submitting || !m.group) return;
-        const cleanNick = String(m.pdd_nick || '').replace(/\s+/g, ' ').trim();
-        if (!cleanNick || cleanNick.length > 32) {
-          m.errorMsg = '请填写 1~32 个字的拼多多昵称，方便团长核对';
+        const check = validatePddNickClient(m.pdd_nick);
+        if (!check.ok) {
+          m.errorMsg = check.errorMsg;
           return;
         }
+        const cleanNick = check.nick;
         m.errorMsg = '';
         m.submitting = true;
         const gid = m.group.group_order_id;
+
+        if (m.mode === 'edit_pending' && m.claim_id) {
+          try {
+            const res = await api.post(
+              `/api/group_help/claims/${encodeURIComponent(m.claim_id)}/update_nick`,
+              { pdd_nick: cleanNick },
+              { token: currentToken() }
+            );
+            const json = res.data || {};
+            if (res.status === 401 || (json && json.error_code === 'auth_required')) {
+              m.visible = false;
+              clearExpiredAuth();
+              openAuthModal('center', null, 'center');
+              return;
+            }
+            if (json && json.error_code === 'claim_needs_support') {
+              m.visible = false;
+              openSupportAppealModal(m.group, json.error_msg);
+              return;
+            }
+            if (res.ok && json.status === 'success') {
+              savePddNickToStorage(cleanNick);
+              if (json.viewer_guard) applyViewerGuard(json.viewer_guard);
+              if (json.claim) {
+                clearClaimAcked(json.claim.claim_id);
+                mySubmittedClaims.value = mySubmittedClaims.value.map(c =>
+                  c && c.claim_id === json.claim.claim_id ? json.claim : c
+                );
+                prevSubmittedClaimStates.set(json.claim.claim_id, {
+                  status: getClaimStatus(json.claim) || 'pending',
+                  resubmit_count: Number(json.claim.resubmit_count || 0),
+                  nick_edit_count: Number(json.claim.nick_edit_count || 0),
+                  auto_check_hint: '',
+                });
+              }
+              m.visible = false;
+              scheduleFastVerifyBurst();
+              managePendingPoll();
+              openActionDialog({
+                kind: 'claim_success',
+                title: '✅ 名字已修改，正在重新查账',
+                body: `已按「${cleanNick}」重新查账，你可以先自由逛大厅。`,
+                note: '结果出来会自动弹窗！也能随时点顶部「我的」看状态或改名字。',
+                cancelText: '继续逛大厅',
+                confirmText: '去「我的」看进度',
+              });
+            } else {
+              m.step = 'input';
+              m.errorMsg = (json && (json.error_msg || json.detail)) || '修改失败，请稍后重试';
+            }
+          } catch (_) {
+            m.errorMsg = '网络异常，请稍后重试';
+          } finally {
+            m.submitting = false;
+          }
+          return;
+        }
+
         const clickedAt = Number(clickedGroupIds.value[gid] || 0) || Math.floor(Date.now() / 1000);
         try {
           const res = await api.post(
@@ -3436,7 +4033,10 @@
           }
           if (json && json.error_code === 'claim_needs_support') {
             m.visible = false;
-            openSupportAppealModal(m.group, json.error_msg);
+            openSupportAppealModal(
+              { ...m.group, helper_pdd_nick: cleanNick },
+              json.error_msg
+            );
             return;
           }
           if (res.ok && json.status === 'success') {
@@ -3446,6 +4046,13 @@
             persistClaimedGroups(nextClaimed);
             if (json.viewer_guard) applyViewerGuard(json.viewer_guard);
             if (json.claim) {
+              clearClaimAcked(json.claim.claim_id);
+              if (dismissedRejectedClaims.value[json.claim.claim_id]) {
+                const nextDismissed = { ...dismissedRejectedClaims.value };
+                delete nextDismissed[json.claim.claim_id];
+                dismissedRejectedClaims.value = nextDismissed;
+                persistDismissedClaims(nextDismissed);
+              }
               mySubmittedClaims.value = [
                 json.claim,
                 ...mySubmittedClaims.value.filter(c => c && c.claim_id !== json.claim.claim_id),
@@ -3453,6 +4060,8 @@
               prevSubmittedClaimStates.set(json.claim.claim_id, {
                 status: getClaimStatus(json.claim) || 'pending',
                 resubmit_count: Number(json.claim.resubmit_count || 0),
+                nick_edit_count: Number(json.claim.nick_edit_count || 0),
+                auto_check_hint: String(json.claim.auto_check_hint || ''),
               });
               centerHydrated = true;
             }
@@ -3467,16 +4076,18 @@
               (json.claim && json.claim.reward_cards) || m.group.help_reward_cards || 1
             );
             m.visible = false;
+            scheduleFastVerifyBurst();
             openActionDialog({
               kind: 'claim_success',
-              title: '✅ 已登记，等发卡',
-              body: `已用拼多多昵称「${cleanNick}」登记领取 ${rewardCards} 张必成卡。`,
-              note: '核对通过后必成卡立刻到账，以后自己发团用上大家抢着帮你拼；万一团长忘了处理，团结束 24 小时后系统也会自动补发给你。',
-              cancelText: '继续逛/发团',
-              confirmText: '查看申请状态',
+              title: '✅ 已提交查账',
+              body: `已按「${cleanNick}」登记领 ${rewardCards} 张必成卡，你可以先自由逛大厅。`,
+              note: '结果出来会自动弹窗！也能随时点顶部「我的」看状态或改名字。',
+              cancelText: '继续逛大厅',
+              confirmText: '去「我的」看进度',
             });
             managePendingPoll();
           } else {
+            m.step = 'input';
             m.errorMsg = (json && (json.error_msg || json.detail)) || '提交失败，请稍后重试';
           }
         } catch (_) {
@@ -3548,6 +4159,74 @@
         return Math.max(0, rem * Number(tier) - curEscrow);
       };
 
+      const canBoostTierOneNow = item =>
+        Boolean(
+          item &&
+            viewerGuard.value.logged_in &&
+            Number(viewerGuard.value.help_card_balance || 0) >= needCardsForTier(item, 1)
+        );
+
+      const nextBoostTier = item => {
+        if (!item) return 1;
+        const cur = Math.max(0, Number(item.reward_per_helper || 0));
+        return cur >= 3 ? 0 : cur + 1;
+      };
+
+      const boostActionMeta = item => {
+        const nextTier = nextBoostTier(item);
+        if (!nextTier) return null;
+        const need = needCardsForTier(item, nextTier);
+        if (nextTier === 1) {
+          return {
+            tier: 1,
+            need,
+            main: '⚡ 用必成卡 · 24小时100%拼成',
+            pill: `用${need}张 ›`,
+          };
+        }
+        if (nextTier === 2) {
+          return {
+            tier: 2,
+            need,
+            main: '🚀 极速成团 · 抢着帮你拼',
+            pill: `再加${need}张 ›`,
+          };
+        }
+        return {
+          tier: 3,
+          need,
+          main: '👑 最高加速 · 全场最快抢拼',
+          pill: `再加${need}张 ›`,
+        };
+      };
+
+      const boostActionButtonText = item => {
+        const meta = boostActionMeta(item);
+        if (!meta) return '';
+        return `${meta.main}（${meta.pill.replace(/\s*›$/, '')}）`;
+      };
+
+      const hallCardCtaText = item => {
+        if (!item) return '去参团';
+        const rewardCards = Math.max(0, Number(item.help_reward_cards || 0));
+        const isOwn = isMyOwnGroup(item.group_order_id, item);
+        if (rewardCards > 0 && !isOwn && !item.is_starter_reward) {
+          return rewardCards >= 2 ? `抢拼得${rewardCards}张卡` : '帮拼领卡';
+        }
+        if (rewardCards > 0 && !isOwn) {
+          return '帮拼领卡';
+        }
+        return resolveH5JoinUrl(item) || resolveAppWakeUrl(item) ? '去参团' : '复制口令';
+      };
+
+      const boostStatusText = item => {
+        if (!item || !item.has_custom_reward) return '';
+        const cur = Math.max(1, Number(item.reward_per_helper || 1));
+        if (cur >= 3) return '👑 最高级加速中（每人送3张）';
+        if (cur === 2) return '🚀 极速加速中（每人送2张）';
+        return '🔥 已用必成卡 · 24小时必成';
+      };
+
       const isRewardTierDisabled = (item, tier) => {
         if (!item || submittingReward.value) return true;
         const curReward = Math.max(0, Number(item.reward_per_helper || 0));
@@ -3571,34 +4250,18 @@
         if (!item || submittingReward.value) return;
         const targetTier = Number(tier);
         const curReward = Math.max(0, Number(item.reward_per_helper || 0));
-        if (!viewerGuard.value.logged_in) {
-          openAuthModal('boost_group', null, 'boost');
-          return;
-        }
         if (targetTier <= curReward) {
           showToast(targetTier === curReward ? '当前已是此档位' : '已选更高档位，不能调低', 2600);
           return;
         }
         const needCards = needCardsForTier(item, targetTier);
-        const bal = Number(viewerGuard.value.help_card_balance || 0);
-        if (bal < needCards) {
-          const shortCards = Math.max(1, needCards - bal);
-          openActionDialog({
-            kind: 'insufficient_cards',
-            title: `必成卡不够（还差 ${shortCards} 张）`,
-            body: `设为每人得 ${targetTier} 张需 ${needCards} 张必成卡，当前可用 ${bal} 张。`,
-            note: '你帮我拼，我才会帮你拼。先去大厅帮别人拼 1 单领必成卡，回来给自己的团用上就能快速拼成！',
-            cancelText: '取消',
-            confirmText: '去大厅帮别人拼',
-            payload: { tier: targetTier, needCards, currentBalance: bal, item },
-          });
-          return;
-        }
+        const remainPeople = Math.max(1, Number(item.remain_people || 1));
         rewardConfirmModal.value = {
           visible: true,
           group: { ...item },
           tier: targetTier,
           needCards,
+          remainPeople,
           submitting: false,
         };
       };
@@ -3677,6 +4340,22 @@
       const confirmSetGroupReward = async () => {
         const m = rewardConfirmModal.value;
         if (m.submitting || !m.group) return;
+        const needCards = Number(m.needCards || needCardsForTier(m.group, m.tier));
+        const bal = viewerGuard.value.logged_in ? Number(viewerGuard.value.help_card_balance || 0) : 0;
+        if (!viewerGuard.value.logged_in || bal < needCards) {
+          const shortCards = Math.max(1, needCards - bal);
+          m.visible = false;
+          openActionDialog({
+            kind: 'insufficient_cards',
+            title: `还差 ${shortCards} 张必成卡`,
+            body: '必成卡纯靠大家「你帮我、我帮你」拼单获得。',
+            note: `去大厅找带「必成卡」标志的团，帮拼 ${shortCards} 单马上凑够！`,
+            cancelText: '知道了',
+            confirmText: '🔥 去大厅帮拼赚卡',
+            payload: { tier: m.tier, needCards, shortCards, currentBalance: bal, item: m.group },
+          });
+          return;
+        }
         m.submitting = true;
         submittingReward.value = true;
         const gid = m.group.group_order_id;
@@ -3705,9 +4384,36 @@
             }
             m.visible = false;
             managePendingPoll();
-            showToast(json.message || '已放卡排到最前！', 3200);
+            const tierUsed = Math.max(1, Number(m.tier || 1));
+            const successSpec =
+              tierUsed >= 3
+                ? {
+                    title: '👑 已开启最高级加速！',
+                    body: '每人拼成可得 3 张必成卡，全场最高奖励，急单优先被抢着拼齐！',
+                    note: '万一未成团，全部必成卡自动退回你的账号！',
+                  }
+                : tierUsed === 2
+                  ? {
+                      title: '🚀 已开启极速成团！',
+                      body: '每人拼成可得 2 张必成卡，提速约 3 倍，大家会抢着优先帮你拼！',
+                      note: '万一未成团，全部必成卡自动退回你的账号！',
+                    }
+                  : {
+                      title: '✅ 已使用必成卡！',
+                      body: '24 小时内 100% 成团（不是秒成，耐心等待即可）。',
+                      note: '万一 24 小时未成团，必成卡自动退回你的账号！',
+                    };
+            openActionDialog({
+              kind: 'boost_success',
+              title: successSpec.title,
+              body: successSpec.body,
+              note: successSpec.note,
+              cancelText: '',
+              confirmText: '知道了',
+              payload: { tier: tierUsed, rewardPerHelper: tierUsed },
+            });
           } else {
-            showToast((json && (json.error_msg || json.detail)) || '放卡失败，请稍后重试', 3400);
+            showToast((json && (json.error_msg || json.detail)) || '使用必成卡失败，请稍后重试', 3400);
           }
         } catch (_) {
           showToast('网络异常，请稍后重试');
@@ -4084,26 +4790,66 @@
         } catch (_) {}
       };
 
+      const maybePromptReturnClaim = returned => {
+        if (!returned || !returned.gid) return false;
+        if (
+          claimModal.value.visible ||
+          claimResultModal.value.visible ||
+          authModal.value.visible ||
+          helpModal.value.visible
+        ) {
+          return false;
+        }
+        const g = returned.snapshot || items.value.find(it => it && it.group_order_id === returned.gid);
+        if (!g || isMyOwnGroup(g.group_order_id, g)) return false;
+        if (Number(g.help_reward_cards || 0) <= 0) return false;
+        if (myClaimForGroup(g.group_order_id) || hasClaimedGroup(g.group_order_id)) return false;
+        if (g.group_status === 'expired' || Number(g.remaining_seconds || 0) <= 0) return false;
+        returnClaimModal.value = {
+          visible: true,
+          group: { ...g },
+        };
+        return true;
+      };
+
+      const closeReturnClaimModal = () => {
+        returnClaimModal.value = { visible: false, group: null };
+      };
+
+      const confirmReturnClaimModal = () => {
+        const g = returnClaimModal.value.group;
+        returnClaimModal.value = { visible: false, group: null };
+        if (g) {
+          requestClaimHelpCard(g);
+        }
+      };
+
       const restoreReturnedGroupDetail = async returned => {
         if (!returned || !returned.gid) return;
         if (returned.snapshot && returned.snapshot.group_order_id === returned.gid) {
           openDetail(returned.snapshot);
         }
+        let latestGroup = returned.snapshot || null;
         try {
           const res = await api.get(`/api/group_help/detail/${encodeURIComponent(returned.gid)}`, {
             token: currentToken(),
           });
-          if (!res.ok) return;
-          const json = res.data || {};
-          if (json && json.status === 'success' && json.data) {
-            if (json.my_claim && json.my_claim.group_order_id) {
-              const nextClaimed = { ...claimedGroupIds.value, [json.my_claim.group_order_id]: 1 };
-              claimedGroupIds.value = nextClaimed;
-              persistClaimedGroups(nextClaimed);
+          if (res.ok) {
+            const json = res.data || {};
+            if (json && json.status === 'success' && json.data) {
+              if (json.my_claim && json.my_claim.group_order_id) {
+                const nextClaimed = { ...claimedGroupIds.value, [json.my_claim.group_order_id]: 1 };
+                claimedGroupIds.value = nextClaimed;
+                persistClaimedGroups(nextClaimed);
+              }
+              latestGroup = json.data;
+              openDetail(json.data);
             }
-            openDetail(json.data);
           }
         } catch (_) {}
+        if (latestGroup) {
+          maybePromptReturnClaim({ ...returned, snapshot: latestGroup });
+        }
       };
 
       const openDeepLinkedGroup = async (gid, fromModalHistory = false) => {
@@ -4166,17 +4912,43 @@
 
       const onDocumentVisibilityChange = () => {
         if (global.document && global.document.hidden) {
+          lastHiddenAt = Date.now();
           clearAppFallbackTimer();
+          managePendingPoll();
+          return;
         }
         managePendingPoll();
+        if (currentToken()) {
+          refreshMyCenter(true);
+        }
+        const peeked = peekReturnGroup();
+        if (peeked && peeked.gid) {
+          const awayMs = lastHiddenAt > 0
+            ? (Date.now() - lastHiddenAt)
+            : (Date.now() - Number(peeked.ts || 0));
+          lastHiddenAt = 0;
+          if (awayMs >= RETURN_POPUP_MIN_AWAY_MS) {
+            const consumed = consumeReturnGroup();
+            if (consumed) {
+              maybePromptReturnClaim(consumed);
+            }
+          }
+        } else {
+          lastHiddenAt = 0;
+        }
       };
 
       const onWindowPageShow = event => {
         clearAppFallbackTimer();
         if (event && event.persisted) {
-          consumeReturnGroup();
-          if (selectedGroup.value && selectedGroup.value.group_order_id) {
+          const returned = consumeReturnGroup();
+          if (returned && returned.gid) {
+            restoreReturnedGroupDetail(returned);
+          } else if (selectedGroup.value && selectedGroup.value.group_order_id) {
             refreshSingleGroupSilently(selectedGroup.value.group_order_id);
+          }
+          if (currentToken()) {
+            refreshMyCenter(true);
           }
         }
       };
@@ -4239,12 +5011,14 @@
           global.document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
         }
         clearAppFallbackTimer();
+        clearFastVerifyBurst();
         if (focusSearchTimer) {
           global.clearTimeout(focusSearchTimer);
           focusSearchTimer = null;
         }
         if (pollTimer) global.clearInterval(pollTimer);
         if (centerPollTimer) global.clearInterval(centerPollTimer);
+        setBodyScrollLock(false);
         browser.dispose();
       });
 
@@ -4262,6 +5036,18 @@
         pendingClaimsByGroup,
         pendingOwnerClaimsList,
         mySubmittedClaims,
+        myActionableRejectedClaimsList,
+        hallOwnGroups,
+        activeUnboostedOwnGroup,
+        mineSubTab,
+        switchMineSubTab,
+        openMyGroupsFromHall,
+        scrollToEveryoneHall,
+        isRejectedClaimDismissed,
+        isClaimSettledForView,
+        dismissRejectedClaimAlert,
+        dismissClaimFromResultModal,
+        canBoostTierOneNow,
         showAllMyClaims,
         pendingOwnerClaimsCount,
         selectedGroup,
@@ -4289,6 +5075,8 @@
         submitInlineAuth,
         DEAL_FALLBACK_IMG,
         claimModal,
+        returnClaimModal,
+        claimResultModal,
         nickModal,
         rewardConfirmModal,
         actionDialog,
@@ -4299,19 +5087,34 @@
         closeActionDialog,
         confirmActionDialog,
         copyActionDialogValue,
+        copyAppealSummary,
         dismissLiveClaimBanner,
         openMineFromLiveBanner,
         formatConfirmedHelperLabel,
         openClaimModal,
+        openPendingNickEditModal,
+        proceedClaimConfirmStep,
+        backToClaimInputStep,
         closeClaimModal,
         requestClaimHelpCard,
         submitClaimHelpCard,
+        closeReturnClaimModal,
+        confirmReturnClaimModal,
+        acknowledgeClaimResultModal,
+        handleActionFromClaimResult,
+        goBoostOwnGroupFromResult,
+        goMineClaimsFromResult,
         openSupportAppealModal,
         resubmitRejectedClaimFromCenter,
         openNickModal,
         closeNickModal,
         submitNickModal,
         needCardsForTier,
+        nextBoostTier,
+        boostActionMeta,
+        boostActionButtonText,
+        hallCardCtaText,
+        boostStatusText,
         isRewardTierDisabled,
         canSuggestEarnMoreCards,
         requestSetGroupReward,
@@ -4364,6 +5167,7 @@
         openHelpGuide,
         closeHelpGuide,
         ONBOARDING_TOTAL_STEPS,
+        ONBOARDING_ACK_VERSION,
         nextOnboardingStep,
         prevOnboardingStep,
         goOnboardingStep,
@@ -4428,6 +5232,7 @@
         resolveAppWakeUrl,
         viewPublishedOwnGroup,
         sharePublishedOwnGroup,
+        boostPublishedOwnGroup,
         shareGroup,
         chooseJoinMatchedGroup,
         choosePublishOwnGroup,

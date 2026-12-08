@@ -2510,7 +2510,10 @@ class FastClaimAutoVerifier:
                 arr = pending_by_gid[gid]
                 sig = tuple(
                     sorted(
-                        (str(c.get("claim_id") or ""), int(c.get("resubmit_count") or 0))
+                        (
+                            str(c.get("claim_id") or ""),
+                            int(c.get("resubmit_count") or 0) * 100 + int(c.get("nick_edit_count") or 0),
+                        )
                         for c in arr
                     )
                 )

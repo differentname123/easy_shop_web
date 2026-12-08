@@ -1,0 +1,809 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
+  <title>拼多多多人团互助 · 3 页引导卡片独立预览</title>
+  <style>
+    /* ============================================================================
+     * 1. 线上基础设计变量与共享组件样式（直接从 mobile_web/static/css/group_help.css 提取）
+     * ============================================================================ */
+    :root {
+      --gh-primary: #e02e24;
+      --gh-primary-light: #fff1f0;
+      --gh-bg: #f5f6f8;
+      --gh-card: #ffffff;
+      --gh-text-main: #1f2329;
+      --gh-text-sub: #646a73;
+      --gh-text-muted: #8f959e;
+      --gh-border: #ebeef5;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+      background-color: var(--gh-bg);
+      color: var(--gh-text-main);
+      min-height: 100vh;
+    }
+
+    .gh-remain-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 800;
+      background: #fff1f0;
+      color: var(--gh-primary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .gh-sheet-close {
+      border: none;
+      background: #f2f3f5;
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      font-size: 18px;
+      color: #666;
+      cursor: pointer;
+    }
+
+    .gh-btn-app-jump {
+      width: 100%;
+      padding: 14px 16px;
+      border: none;
+      border-radius: 12px;
+      background: linear-gradient(90deg, #ff5722 0%, #e02e24 100%);
+      color: #fff;
+      font-size: 16px;
+      font-weight: 800;
+      cursor: pointer;
+      box-shadow: 0 4px 12px rgba(224, 46, 36, 0.25);
+    }
+
+    .gh-dialog {
+      width: 100%;
+      max-width: 380px;
+      max-height: 88vh;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      background: #fff;
+      border-radius: 16px;
+      padding: 18px 16px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.24);
+    }
+
+    .gh-dialog-actions {
+      display: grid;
+      grid-template-columns: 1fr 1.1fr;
+      gap: 10px;
+    }
+
+    .gh-btn-secondary {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #d9d9d9;
+      border-radius: 10px;
+      background: #f7f8fa;
+      color: var(--gh-text-sub);
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .gh-help-alt-row {
+      margin-top: 10px;
+      text-align: center;
+    }
+
+    .gh-help-alt-link {
+      border: none;
+      background: transparent;
+      color: var(--gh-primary);
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      padding: 2px 4px;
+    }
+
+    .gh-reward-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      background: #f5f7fa;
+      border: 1px solid #e4e7ed;
+      color: #606266;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .gh-reward-badge.is-custom {
+      background: linear-gradient(90deg, #fff3e6 0%, #ffe4c4 100%);
+      border-color: #ffa940;
+      color: #ad4e00;
+      font-weight: 800;
+    }
+
+    .gh-pin-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 10.5px;
+      font-weight: 800;
+      color: #fff;
+      background: linear-gradient(135deg, #ff4d4f 0%, #fa8c16 100%);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* ============================================================================
+     * 2. 新手必看 3 页交互引导卡片专属样式（调整卡片视觉可直接改这里）
+     * ============================================================================ */
+    .gh-ob-dialog {
+      padding: 16px 16px 15px;
+    }
+
+    .gh-ob-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .gh-ob-eyebrow {
+      font-size: 12.5px;
+      font-weight: 800;
+      color: var(--gh-primary);
+      background: #fff1f0;
+      border: 1px solid #ffd8d6;
+      padding: 3px 9px;
+      border-radius: 99px;
+    }
+
+    .gh-ob-top-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .gh-ob-step-num {
+      font-size: 12px;
+      font-weight: 800;
+      color: var(--gh-text-sub);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .gh-ob-progress {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+
+    .gh-ob-seg {
+      height: 5px;
+      border-radius: 99px;
+      border: none;
+      padding: 0;
+      background: #eceef2;
+      cursor: pointer;
+    }
+
+    .gh-ob-seg.is-done {
+      background: #ffaca8;
+    }
+
+    .gh-ob-seg.is-active {
+      background: var(--gh-primary);
+    }
+
+    .gh-ob-stage {
+      margin-bottom: 14px;
+    }
+
+    .gh-ob-card {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .gh-ob-card-title {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 900;
+      color: var(--gh-text-main);
+      line-height: 1.3;
+      letter-spacing: -0.2px;
+    }
+
+    .gh-ob-card-desc {
+      margin: 0;
+      font-size: 13.5px;
+      color: #363b42;
+      line-height: 1.6;
+    }
+
+    .gh-ob-compare {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 10px;
+      border-radius: 12px;
+      background: #f7f8fa;
+      border: 1px solid #eceef2;
+    }
+
+    .gh-ob-cmp-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 9px;
+      border-radius: 9px;
+      font-size: 12.5px;
+      line-height: 1.4;
+    }
+
+    .gh-ob-cmp-row.is-bad {
+      background: #fff;
+      color: #646a73;
+      border: 1px dashed #d9dce2;
+    }
+
+    .gh-ob-cmp-row.is-good {
+      background: #fff6f2;
+      color: #1f2329;
+      font-weight: 700;
+      border: 1px solid #ffccc7;
+    }
+
+    .gh-ob-cmp-tag {
+      flex-shrink: 0;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 800;
+    }
+
+    .gh-ob-cmp-row.is-bad .gh-ob-cmp-tag {
+      background: #e8ebf0;
+      color: #4e5969;
+    }
+
+    .gh-ob-cmp-row.is-good .gh-ob-cmp-tag {
+      background: var(--gh-primary);
+      color: #ffffff;
+    }
+
+    .gh-ob-cmp-text {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .gh-ob-demo-card {
+      padding: 11px 12px;
+      border-radius: 12px;
+      background: #f9fafc;
+      border: 1px solid #e5e7eb;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .gh-ob-demo-card.is-boost {
+      background: linear-gradient(135deg, #fff8eb 0%, #fff2eb 100%);
+      border: 1.5px solid #ffd591;
+    }
+
+    .gh-ob-demo-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .gh-ob-demo-foot {
+      font-size: 12px;
+      font-weight: 700;
+      color: #ad4e00;
+    }
+
+    .gh-ob-actions {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .gh-dialog-actions.gh-ob-actions-2 {
+      grid-template-columns: 0.72fr 1.28fr;
+    }
+
+    .gh-ob-hl {
+      display: inline-block;
+      padding: 0 5px;
+      margin: 0 2px;
+      border-radius: 5px;
+      background: #fff1f0;
+      border: 1px solid #ffccc7;
+      color: #cf1322;
+      font-weight: 800;
+    }
+
+    .gh-ob-em {
+      color: #1f2329;
+      font-weight: 800;
+    }
+
+    .gh-ob-points {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .gh-ob-point {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      font-size: 13px;
+      line-height: 1.55;
+      color: #363b42;
+    }
+
+    .gh-ob-point-ico {
+      flex-shrink: 0;
+      font-size: 14px;
+      line-height: 1.45;
+    }
+
+    .gh-ob-demo-tip {
+      font-size: 11.5px;
+      font-weight: 800;
+      color: var(--gh-primary);
+    }
+
+    .gh-ob-boost-pos {
+      font-size: 11.5px;
+      font-weight: 800;
+      color: #ad4e00;
+    }
+
+    .gh-ob-safe-pill {
+      display: inline-flex;
+      align-items: center;
+      align-self: flex-start;
+      padding: 3px 9px;
+      border-radius: 99px;
+      background: #f6ffed;
+      border: 1px solid #b7eb8f;
+      color: #237804;
+      font-size: 11.5px;
+      font-weight: 800;
+    }
+
+    /* ============================================================================
+     * 3. 预览展示壳样式（仅用于本独立演示页面，与线上弹窗本体无关）
+     * ============================================================================ */
+    .preview-toolbar {
+      background: #ffffff;
+      border-bottom: 1px solid #e5e7eb;
+      padding: 12px 16px;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+    }
+
+    .preview-toolbar-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .preview-title {
+      font-size: 14px;
+      font-weight: 800;
+      color: #1f2329;
+    }
+
+    .preview-sub {
+      font-size: 12px;
+      color: #646a73;
+      margin-top: 2px;
+    }
+
+    .preview-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .preview-btn {
+      border: 1px solid #d9dce2;
+      background: #f7f8fa;
+      color: #363b42;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 6px 11px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    .preview-btn.is-active {
+      background: #1f2329;
+      border-color: #1f2329;
+      color: #ffffff;
+    }
+
+    .preview-btn.is-reset {
+      color: #e02e24;
+      border-color: #ffccc7;
+      background: #fff1f0;
+    }
+
+    .preview-divider {
+      width: 1px;
+      height: 18px;
+      background: #e5e7eb;
+      margin: 0 2px;
+    }
+
+    .preview-stage {
+      min-height: calc(100vh - 64px);
+      background: rgba(15, 23, 42, 0.52);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+    }
+
+    .preview-stage.is-gallery {
+      background: #eef1f6;
+      align-items: flex-start;
+    }
+
+    .preview-gallery {
+      max-width: 1200px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 20px;
+    }
+
+    .preview-gallery-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      max-width: 380px;
+    }
+
+    .preview-gallery-label {
+      font-size: 12px;
+      font-weight: 700;
+      color: #4e5969;
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      padding: 3px 10px;
+      border-radius: 99px;
+    }
+
+    .preview-toast {
+      position: fixed;
+      left: 50%;
+      bottom: 28px;
+      transform: translateX(-50%);
+      background: rgba(17, 24, 39, 0.9);
+      color: #fff;
+      padding: 9px 16px;
+      border-radius: 99px;
+      font-size: 13px;
+      font-weight: 600;
+      z-index: 99;
+      display: none;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+    }
+
+    .preview-toast.is-show {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- 顶部预览工具条（可切换：强制首次模式 / 手动查看模式 / 3页平铺对比模式） -->
+  <div class="preview-toolbar">
+    <div class="preview-toolbar-inner">
+      <div>
+        <div class="preview-title">拼多多多人团互助 · 新手 3 页引导卡片独立预览</div>
+        <div class="preview-sub">本目录完全独立、零后端/外部脚本依赖；直接调整本页 HTML 文案或上方 .gh-ob-* 样式并刷新浏览器即可看效果</div>
+      </div>
+      <div class="preview-controls">
+        <button type="button" class="preview-btn is-active" data-mode="mandatory" onclick="setPreviewMode('mandatory')">手机弹窗（强制首次）</button>
+        <button type="button" class="preview-btn" data-mode="manual" onclick="setPreviewMode('manual')">手机弹窗（点「怎么用」）</button>
+        <button type="button" class="preview-btn" data-mode="gallery" onclick="setPreviewMode('gallery')">3 页平铺总览</button>
+        <span class="preview-divider"></span>
+        <button type="button" class="preview-btn" data-step="0" onclick="jumpStep(0)">第 1 页</button>
+        <button type="button" class="preview-btn" data-step="1" onclick="jumpStep(1)">第 2 页</button>
+        <button type="button" class="preview-btn" data-step="2" onclick="jumpStep(2)">第 3 页</button>
+        <button type="button" class="preview-btn is-reset" onclick="resetPreview()">重置重看</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 主展示区 -->
+  <div id="previewStage" class="preview-stage"></div>
+  <div id="previewToast" class="preview-toast"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // =========================================================================
+      // 3 张卡片完整文案与 HTML 结构（与线上 mobile_web/static/group_help.html 一致）
+      // 直接修改下面第 1 / 第 2 / 第 3 页的 HTML 即可实时调试效果
+      // =========================================================================
+      var EYEBROWS = [
+        '① 互助原理 · 先帮后得',
+        '② 用卡加速 · 抢着帮你拼',
+        '③ 平时攒卡 · 认准标志',
+      ];
+
+      var CARD_BODIES = [
+        // 第 1 页：帮别人赚奖励 → 用奖励吸引人
+        '<div class="gh-ob-card">' +
+          '<h3 class="gh-ob-card-title">你帮别人拼，别人才抢着帮你</h3>' +
+          '<div class="gh-ob-compare">' +
+            '<div class="gh-ob-cmp-row is-bad">' +
+              '<span class="gh-ob-cmp-tag">单干等拼</span>' +
+              '<span class="gh-ob-cmp-text">只发自己的团没人理 · 找人互拼费时，等到超时白忙活</span>' +
+            '</div>' +
+            '<div class="gh-ob-cmp-row is-good">' +
+              '<span class="gh-ob-cmp-tag">互助用卡</span>' +
+              '<span class="gh-ob-cmp-text">帮别人拼赚「必成卡」→ 发团放卡吸引大家抢着帮你拼</span>' +
+            '</div>' +
+          '</div>' +
+          '<p class="gh-ob-card-desc">' +
+            '这里靠<strong class="gh-ob-em">「帮别人赚奖励 → 用奖励吸引人」</strong>运转：<span class="gh-ob-hl">必成卡</span>只靠帮拼获得（不卖不充），帮得越多、自己成团越快。' +
+          '</p>' +
+        '</div>',
+
+        // 第 2 页：放卡吸引大家抢拼 + 没卡也可发
+        '<div class="gh-ob-card">' +
+          '<h3 class="gh-ob-card-title">放上「必成卡」，不用苦等求人</h3>' +
+          '<div class="gh-ob-demo-card is-boost">' +
+            '<div class="gh-ob-demo-row">' +
+              '<span class="gh-pin-badge">置顶</span>' +
+              '<span class="gh-reward-badge is-custom">拼成得 1 张必成卡</span>' +
+              '<span class="gh-ob-boost-pos">排大厅最前</span>' +
+            '</div>' +
+            '<div class="gh-ob-safe-pill">✓ 没拼成卡自动退回账号，不浪费</div>' +
+          '</div>' +
+          '<div class="gh-ob-points">' +
+            '<div class="gh-ob-point">' +
+              '<span class="gh-ob-point-ico" aria-hidden="true">🚀</span>' +
+              '<span><strong class="gh-ob-em">放卡排最前：</strong>自己发团时放上<span class="gh-ob-hl">必成卡</span>，别人想拿这张卡，就会<strong class="gh-ob-em">主动抢着帮你凑齐</strong>，不用到处求人。</span>' +
+            '</div>' +
+            '<div class="gh-ob-point">' +
+              '<span class="gh-ob-point-ico" aria-hidden="true">📌</span>' +
+              '<span><strong class="gh-ob-em">没卡也能发：</strong>不放卡同样可以发团普通排队；放上卡后优先曝光、拼成快得多。</span>' +
+            '</div>' +
+          '</div>' +
+        '</div>',
+
+        // 第 3 页：平时顺手存卡 + 认准带卡标志
+        '<div class="gh-ob-card">' +
+          '<h3 class="gh-ob-card-title">有空顺手帮拼，把卡提前存好</h3>' +
+          '<div class="gh-ob-demo-card">' +
+            '<div class="gh-ob-demo-row">' +
+              '<span class="gh-remain-badge">还差1人</span>' +
+              '<span class="gh-reward-badge is-custom">拼成得 1 张必成卡</span>' +
+              '<span class="gh-ob-demo-tip">← 认准标志</span>' +
+            '</div>' +
+            '<div class="gh-ob-demo-foot">只有带这个标志的团才发卡 · 拼完回本页点「我已拼单」领卡</div>' +
+          '</div>' +
+          '<div class="gh-ob-points">' +
+            '<div class="gh-ob-point">' +
+              '<span class="gh-ob-point-ico" aria-hidden="true">🕒</span>' +
+              '<span><strong class="gh-ob-em">闲暇顺手存卡：</strong>平时刷到合适商品，帮带<span class="gh-ob-hl">必成卡</span>标志的团拼单后，<strong class="gh-ob-em">回本页点「我已拼单」登记领卡</strong>，存在账号随时备用。</span>' +
+            '</div>' +
+            '<div class="gh-ob-point">' +
+              '<span class="gh-ob-point-ico" aria-hidden="true">🎯</span>' +
+              '<span><strong class="gh-ob-em">要用直接放出：</strong>等自己真要开 2 人团或多人团时，把存好的卡放上去，<strong class="gh-ob-em">马上有人抢着帮你拼</strong>！</span>' +
+            '</div>' +
+          '</div>' +
+        '</div>',
+      ];
+
+      var TOTAL_STEPS = CARD_BODIES.length;
+      var state = {
+        mode: 'mandatory', // 'mandatory' | 'manual' | 'gallery'
+        step: 0,
+      };
+      var toastTimer = null;
+
+      function showToast(msg) {
+        var el = document.getElementById('previewToast');
+        el.textContent = msg;
+        el.classList.add('is-show');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          el.classList.remove('is-show');
+        }, 2200);
+      }
+
+      function renderDialogHtml(step, mandatory, interactive) {
+        var progressHtml = '';
+        for (var i = 0; i < TOTAL_STEPS; i++) {
+          var segCls = 'gh-ob-seg' + (step === i ? ' is-active' : (step > i ? ' is-done' : ''));
+          var clickAttr = interactive ? ' onclick="clickSeg(' + i + ')"' : '';
+          progressHtml += '<button type="button" class="' + segCls + '"' + clickAttr + ' aria-label="第' + (i + 1) + '页"></button>';
+        }
+
+        var actionsHtml = '';
+        if (step === 0) {
+          actionsHtml =
+            '<div class="gh-ob-actions">' +
+              '<button type="button" class="gh-btn-app-jump" style="padding:11px;font-size:14px"' + (interactive ? ' onclick="nextStep()"' : '') + '>' +
+                '下一页：必成卡怎么吸引人 ›' +
+              '</button>' +
+            '</div>';
+        } else if (step === 1) {
+          actionsHtml =
+            '<div class="gh-dialog-actions gh-ob-actions-2">' +
+              '<button type="button" class="gh-btn-secondary"' + (interactive ? ' onclick="prevStep()"' : '') + '>上一页</button>' +
+              '<button type="button" class="gh-btn-app-jump" style="padding:10px 8px;font-size:13.5px;white-space:nowrap"' + (interactive ? ' onclick="nextStep()"' : '') + '>' +
+                '下一页：平时怎么攒卡 ›' +
+              '</button>' +
+            '</div>';
+        } else {
+          actionsHtml =
+            '<div class="gh-dialog-actions gh-ob-actions-2">' +
+              '<button type="button" class="gh-btn-secondary"' + (interactive ? ' onclick="prevStep()"' : '') + '>上一页</button>' +
+              '<button type="button" class="gh-btn-app-jump" style="padding:10px 8px;font-size:13.5px;white-space:nowrap"' + (interactive ? ' onclick="completeGuide()"' : '') + '>' +
+                '我明白了，进入大厅' +
+              '</button>' +
+            '</div>';
+        }
+
+        var closeBtnHtml = !mandatory
+          ? '<button type="button" class="gh-sheet-close"' + (interactive ? ' onclick="closeGuide()"' : '') + ' aria-label="关闭">×</button>'
+          : '';
+
+        var altRowHtml = !mandatory && step === TOTAL_STEPS - 1
+          ? '<div class="gh-help-alt-row"><button type="button" class="gh-help-alt-link"' + (interactive ? ' onclick="switchToText()"' : '') + '>已有卡 / 直接发团？去贴口令 ›</button></div>'
+          : '';
+
+        return (
+          '<div class="gh-dialog gh-ob-dialog">' +
+            '<div class="gh-ob-top">' +
+              '<span class="gh-ob-eyebrow">' + EYEBROWS[step] + '</span>' +
+              '<div class="gh-ob-top-right">' +
+                '<span class="gh-ob-step-num">' + (step + 1) + ' / ' + TOTAL_STEPS + '</span>' +
+                closeBtnHtml +
+              '</div>' +
+            '</div>' +
+            '<div class="gh-ob-progress" role="progressbar" aria-valuenow="' + (step + 1) + '" aria-valuemax="' + TOTAL_STEPS + '">' +
+              progressHtml +
+            '</div>' +
+            '<div class="gh-ob-stage">' + CARD_BODIES[step] + '</div>' +
+            actionsHtml +
+            altRowHtml +
+          '</div>'
+        );
+      }
+
+      function syncToolbar() {
+        var modeBtns = document.querySelectorAll('[data-mode]');
+        for (var i = 0; i < modeBtns.length; i++) {
+          modeBtns[i].classList.toggle('is-active', modeBtns[i].getAttribute('data-mode') === state.mode);
+        }
+        var stepBtns = document.querySelectorAll('[data-step]');
+        for (var j = 0; j < stepBtns.length; j++) {
+          var s = Number(stepBtns[j].getAttribute('data-step'));
+          stepBtns[j].classList.toggle('is-active', state.mode !== 'gallery' && s === state.step);
+        }
+      }
+
+      function render() {
+        var stage = document.getElementById('previewStage');
+        syncToolbar();
+        if (state.mode === 'gallery') {
+          stage.className = 'preview-stage is-gallery';
+          var cardsHtml = '<div class="preview-gallery">';
+          for (var i = 0; i < TOTAL_STEPS; i++) {
+            cardsHtml +=
+              '<div class="preview-gallery-item">' +
+                '<span class="preview-gallery-label">第 ' + (i + 1) + ' 页（手动点「怎么用」态）</span>' +
+                renderDialogHtml(i, false, false) +
+              '</div>';
+          }
+          cardsHtml += '</div>';
+          stage.innerHTML = cardsHtml;
+        } else {
+          stage.className = 'preview-stage';
+          stage.innerHTML = renderDialogHtml(state.step, state.mode === 'mandatory', true);
+        }
+      }
+
+      window.setPreviewMode = function (mode) {
+        state.mode = mode;
+        render();
+      };
+
+      window.jumpStep = function (idx) {
+        if (state.mode === 'gallery') {
+          state.mode = 'manual';
+        }
+        state.step = Math.max(0, Math.min(TOTAL_STEPS - 1, Number(idx) || 0));
+        render();
+      };
+
+      window.resetPreview = function () {
+        if (state.mode === 'gallery') {
+          state.mode = 'mandatory';
+        }
+        state.step = 0;
+        render();
+        showToast('已重置到第 1 页');
+      };
+
+      window.nextStep = function () {
+        if (state.step < TOTAL_STEPS - 1) {
+          state.step += 1;
+          render();
+        }
+      };
+
+      window.prevStep = function () {
+        if (state.step > 0) {
+          state.step -= 1;
+          render();
+        }
+      };
+
+      window.clickSeg = function (idx) {
+        if (state.mode === 'mandatory' && idx > state.step) {
+          showToast('首次引导模式禁止直接跳过前页（可点下方按钮逐页查看）');
+          return;
+        }
+        state.step = idx;
+        render();
+      };
+
+      window.completeGuide = function () {
+        showToast('已点「我明白了，进入大厅」（演示预览，点右上角可重置重看）');
+      };
+
+      window.closeGuide = function () {
+        showToast('已点关闭「×」（演示预览，可切到第 1 页或点重置）');
+      };
+
+      window.switchToText = function () {
+        showToast('已触发：已有卡 / 直接发团？去贴口令 ›');
+      };
+
+      render();
+    })();
+  </script>
+</body>
+</html>

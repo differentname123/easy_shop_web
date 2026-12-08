@@ -2001,6 +2001,14 @@ def test_inspect_single_token_waits_for_group_info_and_fast_verifier_retries_unk
     assert _make_unk_verifier().poll_once() is None
     assert len(unk_runs) == 3
 
+    # 3. 待审期间帮拼人自助改名（nick_edit_count 0 -> 1）应立即打破退避冷却重抓一次
+    claims_col.update_one(
+        {"claim_id": "cl_unk1"},
+        {"$set": {"nick_edit_count": 1, "helper_pdd_nick": "修正后的真实名字"}},
+    )
+    assert _make_unk_verifier().poll_once() is not None
+    assert len(unk_runs) == 4
+
 
 
 

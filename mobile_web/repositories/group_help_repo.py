@@ -30,6 +30,7 @@ from models.group_help import (
     LOCAL_GROUP_SOURCES,
     MAX_CLAIM_RESUBMIT_COUNT,
     MAX_PARSE_ATTEMPTS,
+    MAX_PENDING_NICK_EDITS,
     OFFLINE_REASON_UPSTREAM_MISSING,
     PARSE_STATUS_FAILED,
     PARSE_STATUS_PARSED,
@@ -1261,6 +1262,7 @@ def format_claim_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
     """脱敏序列化帮拼领卡申请记录。"""
     status = str(doc.get("status") or CLAIM_STATUS_PENDING)
     resubmit_count = max(0, int(doc.get("resubmit_count") or 0))
+    nick_edit_count = max(0, int(doc.get("nick_edit_count") or 0))
     resolve_source = str(doc.get("resolve_source") or "")
     return {
         "claim_id": str(doc.get("claim_id") or ""),
@@ -1272,6 +1274,10 @@ def format_claim_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
         "is_starter_bonus": bool(doc.get("is_starter_bonus")),
         "status": status,
         "resubmit_count": resubmit_count,
+        "nick_edit_count": nick_edit_count,
+        "can_edit_nick": bool(status == CLAIM_STATUS_PENDING and nick_edit_count < MAX_PENDING_NICK_EDITS),
+        "auto_check_hint": str(doc.get("auto_check_hint") or ""),
+        "auto_checked_at": int(doc.get("auto_checked_at") or 0),
         "resolve_source": resolve_source,
         "auto_settled": resolve_source == HELPER_SOURCE_AUTO_SETTLE,
         "auto_verified": resolve_source == HELPER_SOURCE_PDD_AUTO_VERIFY,
@@ -1345,6 +1351,9 @@ class GroupHelpClaimRepository(BaseRepository):
             "is_starter_bonus": bool(data.get("is_starter_bonus")),
             "status": CLAIM_STATUS_PENDING,
             "resubmit_count": 0,
+            "nick_edit_count": 0,
+            "auto_check_hint": "",
+            "auto_checked_at": 0.0,
             "clicked_at": float(data.get("clicked_at") or 0.0),
             "server_clicked_at": float(data.get("server_clicked_at") or 0.0),
             "first_created_at": float(data.get("first_created_at") or now),
@@ -1433,6 +1442,8 @@ class GroupHelpClaimRepository(BaseRepository):
             "resolved_at": 0.0,
             "resolve_by_uid": "",
             "resolve_source": "",
+            "auto_check_hint": "",
+            "auto_checked_at": 0.0,
         }
         if weekly_distinct_nicks_count is not None:
             set_fields["weekly_distinct_nicks_count"] = max(1, int(weekly_distinct_nicks_count))
@@ -1448,6 +1459,48 @@ class GroupHelpClaimRepository(BaseRepository):
             {
                 "$set": set_fields,
                 "$inc": {"resubmit_count": 1},
+            },
+            projection={"_id": 0},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    def update_pending_claim_nick(
+        self,
+        claim_id: str,
+        helper_uid: str,
+        *,
+        new_pdd_nick: str,
+        weekly_distinct_nicks_count: Optional[int] = None,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """待核对期间允许帮拼人自助修正拼多多昵称（最多 MAX_PENDING_NICK_EDITS 次）。"""
+        cid = str(claim_id or "").strip()
+        clean_uid = str(helper_uid or "").strip()
+        clean_nick = str(new_pdd_nick or "").strip()
+        if not cid or not clean_uid or not clean_nick:
+            return None
+        current_ts = float(now if now is not None else time.time())
+        set_fields: Dict[str, Any] = {
+            "helper_pdd_nick": clean_nick,
+            "auto_check_hint": "",
+            "auto_checked_at": 0.0,
+            "updated_at": current_ts,
+        }
+        if weekly_distinct_nicks_count is not None:
+            set_fields["weekly_distinct_nicks_count"] = max(1, int(weekly_distinct_nicks_count))
+        return self.col.find_one_and_update(
+            {
+                "claim_id": cid,
+                "helper_uid": clean_uid,
+                "status": CLAIM_STATUS_PENDING,
+                "$or": [
+                    {"nick_edit_count": {"$lt": MAX_PENDING_NICK_EDITS}},
+                    {"nick_edit_count": None},
+                ],
+            },
+            {
+                "$set": set_fields,
+                "$inc": {"nick_edit_count": 1},
             },
             projection={"_id": 0},
             return_document=ReturnDocument.AFTER,

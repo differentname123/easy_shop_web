@@ -349,6 +349,11 @@ def auto_verify_group_claims_from_pdd_members(
             continue
         if assigned is None:
             if not is_starter_bonus:
+                if not dry_run and str(cl.get("auto_check_hint") or "") != "not_found_in_pdd":
+                    claims_col.update_one(
+                        {"claim_id": cid, "status": CLAIM_STATUS_PENDING},
+                        {"$set": {"auto_check_hint": "not_found_in_pdd", "auto_checked_at": now}},
+                    )
                 report["skipped"] += 1
                 continue
             reject_reason = (
@@ -460,6 +465,8 @@ def auto_verify_group_claims_from_pdd_members(
                     "pay_delta_from_click_sec": audit_info["pay_delta_from_click_sec"],
                     "pay_delta_from_claim_sec": audit_info["pay_delta_from_claim_sec"],
                     "audit_flags": audit_info["audit_flags"],
+                    "auto_check_hint": "",
+                    "auto_checked_at": now,
                 }
             },
             projection={"_id": 0},

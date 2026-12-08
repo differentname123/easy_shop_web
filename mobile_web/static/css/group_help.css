@@ -37,8 +37,7 @@ body {
 
 /* 顶部导航与搜索区 */
 .gh-header {
-  position: sticky;
-  top: 0;
+  position: relative;
   z-index: 90;
   background: linear-gradient(135deg, #e02e24 0%, #ff5722 100%);
   padding: 12px 14px;
@@ -66,16 +65,17 @@ body {
 }
 
 .gh-upload-trigger-btn {
-  background: rgba(255, 255, 255, 0.18);
-  color: #fff;
-  border: 1px solid rgba(255, 255, 255, 0.65);
+  background: #fff;
+  color: var(--gh-primary);
+  border: none;
   border-radius: 99px;
-  padding: 5px 11px;
+  padding: 5px 12px;
   font-size: 12.5px;
-  font-weight: 700;
+  font-weight: 800;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
 }
 
 .gh-help-text-btn {
@@ -173,12 +173,16 @@ body {
 
 /* 顶部标签栏 */
 .gh-filter-bar {
+  position: sticky;
+  top: 0;
+  z-index: 95;
   display: flex;
   align-items: center;
   justify-content: space-between;
   background: #fff;
   padding: 9px 14px;
   border-bottom: 1px solid var(--gh-border);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
 }
 
 .gh-filter-chips {
@@ -228,6 +232,17 @@ body {
   gap: 12px;
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.04);
   cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+.gh-card:active,
+.gh-ho-card:active,
+.gh-join-btn:active,
+.gh-btn-app-jump:active,
+.gh-ho-boost-btn:active,
+.gh-ho-upgrade-btn:active,
+.gh-btn-claim-primary:active {
+  transform: scale(0.985);
 }
 
 .gh-thumb-box {
@@ -382,6 +397,19 @@ body {
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
+  transition: transform 0.12s ease;
+}
+
+.gh-join-btn.is-earn {
+  background: linear-gradient(90deg, #ff6a26 0%, #e02e24 100%);
+  font-weight: 800;
+  box-shadow: 0 2px 8px rgba(224, 46, 36, 0.22);
+}
+
+.gh-join-btn.is-earn-high {
+  background: linear-gradient(90deg, #ff7a18 0%, #d42018 100%);
+  font-weight: 900;
+  box-shadow: 0 3px 10px rgba(212, 32, 24, 0.28);
 }
 
 /* 我的团状态样式 */
@@ -508,7 +536,7 @@ body {
   margin-bottom: 16px;
 }
 
-/* 详情抽屉 (主次分明：突出商品与参团大按钮，弱化次要辅助项) */
+/* 详情抽屉 & 全屏原生感详情页 (主次分明：顶栏返回 + 主图展示 + 底部固定参团大按钮) */
 .gh-modal-mask {
   position: fixed;
   inset: 0;
@@ -517,6 +545,225 @@ body {
   display: flex;
   align-items: flex-end;
   justify-content: center;
+}
+
+.gh-detail-page {
+  position: fixed;
+  inset: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 100%;
+  max-width: 540px;
+  height: 100vh;
+  height: 100dvh;
+  z-index: 200;
+  background: var(--gh-bg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: ghPageSlideIn 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ghPageSlideIn {
+  from {
+    opacity: 0.4;
+    transform: translateX(calc(-50% + 24px));
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%);
+  }
+}
+
+.gh-detail-nav {
+  height: calc(48px + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) 12px 0;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  z-index: 5;
+}
+
+.gh-detail-back-btn {
+  border: none;
+  background: transparent;
+  padding: 6px 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--gh-text-main);
+  cursor: pointer;
+  min-width: 64px;
+}
+
+.gh-detail-back-btn svg {
+  width: 20px;
+  height: 20px;
+  fill: currentColor;
+}
+
+.gh-detail-nav-title {
+  font-size: 15.5px;
+  font-weight: 800;
+  color: var(--gh-text-main);
+}
+
+.gh-detail-nav-right {
+  min-width: 64px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.gh-detail-share-btn {
+  border: 1px solid #ffd5cc;
+  background: #fff5f3;
+  color: var(--gh-primary);
+  font-size: 12.5px;
+  font-weight: 800;
+  border-radius: 99px;
+  padding: 4px 12px;
+  cursor: pointer;
+}
+
+.gh-detail-scroll {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 12px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gh-detail-hero-box {
+  position: relative;
+  background: #fff;
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.045);
+}
+
+.gh-detail-hero-img {
+  width: 100%;
+  max-height: 270px;
+  object-fit: contain;
+  display: block;
+  background: #fff;
+  cursor: zoom-in;
+}
+
+.gh-detail-hero-zoom {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 99px;
+  cursor: pointer;
+  backdrop-filter: blur(4px);
+}
+
+.gh-detail-card {
+  background: #fff;
+  border-radius: 14px;
+  padding: 14px;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.045);
+}
+
+.gh-detail-countdown {
+  font-size: 12px;
+  font-weight: 700;
+  color: #ad4e00;
+  background: #fff7e6;
+  border: 1px solid #ffe7ba;
+  padding: 2px 8px;
+  border-radius: 99px;
+  white-space: nowrap;
+}
+
+.gh-detail-badge-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gh-detail-reward-strip {
+  margin-top: 2px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  background: linear-gradient(90deg, #fff9e6 0%, #f6ffed 100%);
+  border: 1px solid #ffd591;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.gh-drs-title {
+  font-size: 13.5px;
+  font-weight: 900;
+  color: #ad4e00;
+}
+
+.gh-drs-sub {
+  font-size: 12px;
+  font-weight: 600;
+  color: #237804;
+  line-height: 1.4;
+}
+
+.gh-detail-bottom-bar {
+  background: #fff;
+  border-top: 1px solid var(--gh-border);
+  box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.06);
+  padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px));
+  flex-shrink: 0;
+  z-index: 6;
+}
+
+.gh-detail-bottom-bar .gh-jump-section {
+  margin-bottom: 0;
+}
+
+.gh-bottom-wake-tip {
+  text-align: center;
+  font-size: 12px;
+  font-weight: 800;
+  color: #d4380d;
+  margin-bottom: 6px;
+  line-height: 1.35;
+}
+
+.gh-poster-close-btn {
+  position: fixed;
+  top: calc(16px + env(safe-area-inset-top, 0px));
+  right: 16px;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.58);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  font-size: 22px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 10;
 }
 
 .gh-sheet {
@@ -582,7 +829,7 @@ body {
 }
 
 .gh-detail-summary {
-  margin-bottom: 16px;
+  margin-bottom: 0;
 }
 
 .gh-detail-summary.has-poster {
@@ -638,10 +885,10 @@ body {
 }
 
 .gh-detail-price {
-  font-size: 22px;
+  font-size: 26px;
   font-weight: 800;
   color: var(--gh-primary);
-  line-height: 1.1;
+  line-height: 1.05;
 }
 
 /* 核心主操作区 */
@@ -660,6 +907,7 @@ body {
   font-weight: 800;
   cursor: pointer;
   box-shadow: 0 4px 12px rgba(224, 46, 36, 0.25);
+  transition: transform 0.12s ease;
 }
 
 .gh-action-hint {
@@ -926,9 +1174,8 @@ body {
   font-size: 12.5px;
   font-weight: 700;
   color: #7a3200;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  line-height: 1.42;
 }
 
 .gh-sfb-cta {
@@ -1076,11 +1323,11 @@ body {
 
 .gh-auth-input {
   width: 100%;
-  height: 40px;
+  height: 42px;
   padding: 0 12px;
   border: 1px solid #dcdfe6;
   border-radius: 9px;
-  font-size: 14px;
+  font-size: 15px;
   color: var(--gh-text-main);
   outline: none;
 }
@@ -1275,11 +1522,11 @@ body {
 
 .gh-form-textarea {
   width: 100%;
-  min-height: 68px;
-  padding: 8px 10px;
+  min-height: 86px;
+  padding: 9px 11px;
   border: 1px solid #dcdfe6;
   border-radius: 9px;
-  font-size: 13px;
+  font-size: 15px;
   line-height: 1.45;
   color: var(--gh-text-main);
   resize: vertical;
@@ -2425,6 +2672,14 @@ body {
   font-weight: 800;
 }
 
+.gh-reward-badge.is-custom.is-high {
+  background: linear-gradient(90deg, #ff6a26 0%, #e02e24 100%);
+  border-color: transparent;
+  color: #fff;
+  font-weight: 900;
+  box-shadow: 0 1px 5px rgba(224, 46, 36, 0.24);
+}
+
 .gh-my-profile-card {
   background: #fff;
   border: 1px solid #ebeef5;
@@ -2443,8 +2698,19 @@ body {
 
 .gh-mp-stat {
   display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gh-mp-card-pill {
+  display: inline-flex;
   align-items: baseline;
   gap: 5px;
+  padding: 3px 10px;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #fff7e6 0%, #fff1dc 100%);
+  border: 1px solid #ffd591;
 }
 
 .gh-mp-label {
@@ -2832,8 +3098,8 @@ body {
 }
 
 .gh-mc-status.is-rejected {
-  background: #f5f5f5;
-  color: #8c8c8c;
+  background: #fff1f0;
+  color: #cf1322;
 }
 
 .gh-claim-nick-warn {
@@ -3012,6 +3278,13 @@ body {
   box-shadow: 0 2px 10px rgba(250, 140, 22, 0.12);
 }
 
+.gh-card.is-boosted[data-boost-tier="2"],
+.gh-card.is-boosted[data-boost-tier="3"] {
+  border-color: #ff9c38;
+  background: linear-gradient(180deg, #fff8eb 0%, #ffffff 46%);
+  box-shadow: 0 4px 14px rgba(250, 112, 22, 0.18);
+}
+
 .gh-pin-badge {
   display: inline-flex;
   align-items: center;
@@ -3173,10 +3446,10 @@ body {
 .gh-ob-eyebrow {
   font-size: 12.5px;
   font-weight: 800;
-  color: var(--gh-primary);
-  background: #fff1f0;
-  border: 1px solid #ffd8d6;
-  padding: 3px 9px;
+  color: #1d6f42;
+  background: #effaf3;
+  border: 1px solid #b7eb8f;
+  padding: 3px 10px;
   border-radius: 99px;
 }
 
@@ -3229,10 +3502,10 @@ body {
 
 .gh-ob-card-title {
   margin: 0;
-  font-size: 18px;
+  font-size: 19.5px;
   font-weight: 900;
   color: var(--gh-text-main);
-  line-height: 1.3;
+  line-height: 1.32;
   letter-spacing: -0.2px;
 }
 
@@ -3246,7 +3519,7 @@ body {
 .gh-ob-compare {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
   padding: 10px;
   border-radius: 12px;
   background: #f7f8fa;
@@ -3255,12 +3528,13 @@ body {
 
 .gh-ob-cmp-row {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 9px;
-  border-radius: 9px;
-  font-size: 12.5px;
-  line-height: 1.4;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  font-size: 14px;
+  line-height: 1.45;
 }
 
 .gh-ob-cmp-row.is-bad {
@@ -3322,9 +3596,9 @@ body {
 }
 
 .gh-ob-demo-foot {
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 700;
-  color: #ad4e00;
+  color: #237804;
 }
 
 .gh-ob-actions {
@@ -3398,8 +3672,1185 @@ body {
   font-weight: 800;
 }
 
+/* ==================== 领卡主副按钮互换、防填错昵称指引、阻塞结果窗与「我的」红警区 ==================== */
+.gh-btn-claim-primary {
+  width: 100%;
+  min-height: 46px;
+  padding: 12px 16px;
+  border: none;
+  border-radius: 12px;
+  background: linear-gradient(90deg, #52c41a 0%, #237804 100%);
+  color: #fff;
+  font-size: 15.5px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(35, 120, 4, 0.25);
+  transition: transform 0.12s ease;
+}
 
+.gh-btn-claim-primary:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
 
+.gh-btn-rejoin-secondary {
+  width: 100%;
+  min-height: 40px;
+  margin-top: 8px;
+  padding: 9px 14px;
+  border: 1px solid #dcdfe6;
+  border-radius: 10px;
+  background: #f7f8fa;
+  color: var(--gh-text-sub);
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
 
+.gh-claim-wake-hint,
+.gh-claim-wake-hint-inline {
+  color: #d4380d;
+  font-weight: 700;
+}
 
+.gh-detail-claim-card {
+  margin-bottom: 10px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--gh-border);
+  background: #f9fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
 
+.gh-detail-claim-card.is-rejected {
+  background: #fff1f0;
+  border-color: #ffa39e;
+}
+
+.gh-detail-claim-card.is-confirmed {
+  background: #f6ffed;
+  border-color: #b7eb8f;
+}
+
+.gh-dcc-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.gh-dcc-status {
+  font-weight: 800;
+  color: var(--gh-text-main);
+}
+
+.gh-dcc-nick {
+  font-size: 12px;
+  color: var(--gh-text-sub);
+}
+
+.gh-full-action-btn {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: none;
+  font-size: 14px;
+  font-weight: 800;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.gh-full-action-btn.is-warn {
+  background: linear-gradient(90deg, #ff7a18 0%, #e02e24 100%);
+  color: #fff;
+  box-shadow: 0 3px 10px rgba(224, 46, 36, 0.22);
+}
+
+.gh-full-action-btn.is-soft-warn {
+  background: #fff7e6;
+  border: 1px solid #ffa940;
+  color: #ad4e00;
+}
+
+.gh-full-action-btn.is-support {
+  background: #1677ff;
+  color: #fff;
+  box-shadow: 0 3px 10px rgba(22, 119, 255, 0.2);
+}
+
+/* 昵称输入顶部警示 + 拼多多头像位置示意图 + 24px大字核对框 */
+.gh-claim-top-warn {
+  background: #fff7e6;
+  border: 1.5px solid #ffd591;
+  border-radius: 10px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gh-ctw-title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #cf1322;
+  line-height: 1.45;
+}
+
+.gh-pdd-nick-demo {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.gh-pnd-path {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #8c4a00;
+}
+
+.gh-pnd-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #fff;
+  border: 1px solid #ffe58f;
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
+.gh-pnd-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: #fff1f0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.gh-pnd-name {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--gh-text-main);
+  background: #fffbe6;
+  border: 1px dashed #fa8c16;
+  border-radius: 5px;
+  padding: 2px 7px;
+}
+
+.gh-pnd-arrow {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--gh-primary);
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.gh-nick-big-confirm {
+  padding: 14px 12px;
+  border-radius: 12px;
+  background: #fff7e6;
+  border: 2px solid #ffa940;
+  text-align: center;
+  font-size: 24px;
+  font-weight: 900;
+  color: var(--gh-text-main);
+  word-break: break-word;
+  line-height: 1.3;
+}
+
+.gh-nick-confirm-sub {
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--gh-text-sub);
+  line-height: 1.5;
+  text-align: center;
+}
+
+/* 回流确认弹窗 & 阻塞结果通知弹窗 */
+.gh-return-goods-card {
+  background: #f9fafc;
+  border: 1px solid var(--gh-border);
+  border-radius: 11px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gh-return-goods-card.has-thumb {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+
+.gh-rgc-thumb {
+  width: 52px;
+  height: 52px;
+  border-radius: 8px;
+  object-fit: cover;
+  object-position: center 18%;
+  flex-shrink: 0;
+  border: 1px solid var(--gh-border);
+}
+
+.gh-rgc-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gh-rgc-title {
+  font-size: 14.5px;
+  font-weight: 800;
+  color: var(--gh-text-main);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.gh-rgc-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gh-return-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.gh-result-hero {
+  border-radius: 12px;
+  padding: 14px 12px;
+  text-align: center;
+  margin-bottom: 12px;
+}
+
+.gh-result-hero.is-success {
+  background: #f6ffed;
+  border: 1.5px solid #95de64;
+}
+
+.gh-result-hero.is-danger {
+  background: #fff1f0;
+  border: 1.5px solid #ffa39e;
+}
+
+.gh-result-hero.is-warn {
+  background: #fff7e6;
+  border: 1.5px solid #ffd591;
+}
+
+.gh-rh-emoji {
+  font-size: 28px;
+  line-height: 1.1;
+  margin-bottom: 4px;
+}
+
+.gh-rh-title {
+  font-size: 17px;
+  font-weight: 900;
+  color: var(--gh-text-main);
+}
+
+.gh-rh-cards {
+  margin-top: 6px;
+  font-size: 20px;
+  font-weight: 900;
+  color: #237804;
+}
+
+.gh-rh-bal {
+  margin-top: 3px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #389e0d;
+}
+
+.gh-result-goods {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--gh-text-main);
+  line-height: 1.45;
+  margin-bottom: 8px;
+  word-break: break-word;
+}
+
+.gh-result-sub {
+  font-size: 12.5px;
+  color: var(--gh-text-sub);
+  line-height: 1.5;
+}
+
+.gh-result-nick-box {
+  padding: 9px 11px;
+  border-radius: 9px;
+  font-size: 13.5px;
+  text-align: center;
+  word-break: break-word;
+}
+
+.gh-result-nick-box.is-danger {
+  background: #fff1f0;
+  border: 1px solid #ffa39e;
+  color: #cf1322;
+}
+
+.gh-result-nick-box.is-warn {
+  background: #fffbe6;
+  border: 1px solid #ffe58f;
+  color: #ad4e00;
+}
+
+.gh-result-reasons {
+  margin-top: 9px;
+  font-size: 12.5px;
+  color: var(--gh-text-sub);
+  line-height: 1.6;
+  background: #f7f8fa;
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+/* 「我的」页面置顶异常红区 & 双子 Tab & 零打字客服申诉信息 */
+.gh-rejected-inbox {
+  background: #fff1f0;
+  border: 1.5px solid #ff7875;
+  border-radius: 12px;
+  padding: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gh-ri-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 900;
+  color: #cf1322;
+}
+
+.gh-ri-item {
+  background: #fff;
+  border: 1px solid #ffccc7;
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.gh-ri-goods {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--gh-text-main);
+  line-height: 1.4;
+}
+
+.gh-ri-reason {
+  font-size: 12.5px;
+  color: #cf1322;
+  line-height: 1.45;
+}
+
+.gh-mine-subtabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background: #e9ecf2;
+  padding: 3px;
+  border-radius: 10px;
+}
+
+.gh-mine-subtab {
+  border: none;
+  background: transparent;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--gh-text-sub);
+  cursor: pointer;
+}
+
+.gh-mine-subtab.active {
+  background: #fff;
+  color: var(--gh-primary);
+  font-weight: 800;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+
+.gh-mc-card {
+  background: #fff;
+  border: 1px solid var(--gh-border);
+  border-radius: 11px;
+  padding: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.gh-mc-card.is-rejected {
+  border-color: #ffa39e;
+  background: #fffafa;
+}
+
+.gh-mc-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gh-mc-hint-warn {
+  font-size: 12px;
+  color: #ad4e00;
+  background: #fff7e6;
+  border: 1px solid #ffd591;
+  border-radius: 7px;
+  padding: 6px 8px;
+  line-height: 1.45;
+}
+
+.gh-appeal-summary-box {
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: #f7f8fa;
+  border: 1px solid #e4e7ed;
+}
+
+.gh-asb-head {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--gh-text-sub);
+  margin-bottom: 5px;
+}
+
+.gh-asb-text {
+  font-size: 12px;
+  color: var(--gh-text-main);
+  background: #fff;
+  border: 1px dashed #d9d9d9;
+  border-radius: 7px;
+  padding: 7px 8px;
+  line-height: 1.45;
+  word-break: break-all;
+  user-select: all;
+}
+
+.gh-ob-cmp-text {
+  font-size: 14.5px;
+  font-weight: 800;
+  color: var(--gh-text-main);
+}
+
+.gh-ob-cmp-sub {
+  font-size: 13px;
+  font-weight: 600;
+  color: #4e5969;
+  line-height: 1.4;
+}
+
+.gh-ob-cmp-row.is-calm-green {
+  background: #f4fbf6;
+  border: 1px solid #c9ebd4;
+  color: var(--gh-text-main);
+}
+
+.gh-ob-cmp-row.is-calm-green .gh-ob-cmp-tag {
+  background: #1d8f4e;
+  color: #fff;
+}
+
+.gh-ob-cmp-row.is-calm-gold {
+  background: #fffaf0;
+  border: 1px solid #ffe2a8;
+  color: var(--gh-text-main);
+}
+
+.gh-ob-cmp-row.is-calm-gold .gh-ob-cmp-tag {
+  background: #e67e22;
+  color: #fff;
+}
+
+.gh-ob-enter-btn {
+  width: 100%;
+  border: none;
+  border-radius: 12px;
+  padding: 13px 16px;
+  font-size: 15.5px;
+  font-weight: 900;
+  color: #fff;
+  background: linear-gradient(90deg, #1d8f4e 0%, #157347 100%);
+  box-shadow: 0 4px 12px rgba(29, 143, 78, 0.24);
+  cursor: pointer;
+}
+
+/* 昵称防呆强化红框 + 大字二次红字核对 */
+.gh-ctw-title.is-big {
+  font-size: 15.5px;
+  font-weight: 900;
+  color: #cf1322;
+}
+
+.gh-ctw-sub-red {
+  font-size: 14.5px;
+  font-weight: 900;
+  color: #cf1322;
+  line-height: 1.35;
+}
+
+.gh-nick-large-input {
+  font-size: 16px;
+  font-weight: 700;
+  padding: 11px 12px;
+}
+
+.gh-nick-confirm-red {
+  margin-top: 11px;
+  font-size: 15px;
+  font-weight: 900;
+  color: #cf1322;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.gh-result-sub.is-strong,
+.gh-result-reasons.is-strong {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--gh-text-main);
+}
+
+/* 领卡记录状态优先大横幅 + 克制操作按钮 */
+.gh-mc-status-hero {
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 9px;
+  font-size: 15.5px;
+  font-weight: 900;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.gh-mc-status-hero.is-pending {
+  background: #fff7e6;
+  border: 1.5px solid #ffd591;
+  color: #ad4e00;
+}
+
+.gh-mc-status-hero.is-pending.is-hint-warn {
+  background: #fff2e8;
+  border: 1.5px solid #ffbb96;
+  color: #cf1322;
+}
+
+.gh-mc-status-hero.is-confirmed {
+  background: #f6ffed;
+  border: 1.5px solid #95de64;
+  color: #237804;
+}
+
+.gh-mc-status-hero.is-rejected {
+  background: #fff1f0;
+  border: 1.5px solid #ff7875;
+  color: #cf1322;
+}
+
+.gh-mc-status-hero.is-closed {
+  background: #f5f5f5;
+  border: 1px solid #d9d9d9;
+  color: #595959;
+}
+
+.gh-mc-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.gh-mc-btn {
+  flex: 1;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--gh-border);
+  background: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.gh-mc-btn.is-primary-warn {
+  background: #fff2e8;
+  border-color: #ff9c6e;
+  color: #d4380d;
+}
+
+.gh-mc-btn.is-soft-warn {
+  background: #fffbe6;
+  border-color: #ffd591;
+  color: #ad4e00;
+}
+
+.gh-mc-btn.is-support {
+  background: #e6f4ff;
+  border-color: #91caff;
+  color: #0958d9;
+}
+
+.gh-mc-btn.is-ghost {
+  background: #f7f8fa;
+  border-color: #e4e7ed;
+  color: var(--gh-text-sub);
+}
+
+.gh-dcc-status.is-hero {
+  font-size: 15px;
+  font-weight: 900;
+}
+
+.gh-dcc-status.is-hero.is-confirmed {
+  color: #237804;
+}
+
+.gh-dcc-status.is-hero.is-rejected {
+  color: #cf1322;
+}
+
+.gh-dcc-status.is-hero.is-pending {
+  color: #ad4e00;
+}
+
+/* 首页大厅置顶「我的拼团（仅自己可见）」+ 「大家的拼团」分区 */
+.gh-hall-own-section {
+  margin: 10px 12px 2px;
+  padding: 11px;
+  border-radius: 13px;
+  background: linear-gradient(180deg, #fff9f2 0%, #ffffff 100%);
+  border: 1.5px solid #ffd8bf;
+  box-shadow: 0 2px 10px rgba(250, 140, 22, 0.08);
+}
+
+.gh-ho-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.gh-ho-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gh-ho-title {
+  font-size: 14.5px;
+  font-weight: 900;
+  color: var(--gh-text-main);
+}
+
+.gh-ho-self-pill {
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: #f2f3f5;
+  color: var(--gh-text-muted);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.gh-ho-manage-btn {
+  border: none;
+  background: transparent;
+  color: var(--gh-primary);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.gh-ho-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gh-ho-card {
+  background: #fff;
+  border: 1px solid #ffe7ba;
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  cursor: pointer;
+}
+
+.gh-ho-card.is-boosted {
+  border-color: #ffa940;
+  background: #fffdf8;
+}
+
+.gh-ho-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.gh-ho-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+
+.gh-ho-badge.is-boosted {
+  background: #fff3e6;
+  color: #d4380d;
+}
+
+.gh-ho-badge.is-plain {
+  background: #f2f3f5;
+  color: var(--gh-text-sub);
+}
+
+.gh-ho-badge.is-pending {
+  background: #e6f4ff;
+  color: #0958d9;
+}
+
+.gh-ho-goods-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gh-ho-thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  object-fit: cover;
+  object-position: center 18%;
+  flex-shrink: 0;
+  border: 1px solid #ffe7ba;
+}
+
+.gh-ho-goods {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--gh-text-main);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gh-ho-detail-hint {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--gh-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.gh-ho-boost-btn {
+  width: 100%;
+  min-height: 44px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  border: none;
+  background: linear-gradient(135deg, #ff7024 0%, #e02e24 68%, #d6241a 100%);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(224, 46, 36, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  transition: transform 0.12s ease;
+}
+
+.gh-boost-btn-main {
+  font-size: 14px;
+  font-weight: 900;
+  text-align: left;
+  line-height: 1.25;
+}
+
+.gh-boost-btn-pill {
+  padding: 3px 9px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.36);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.gh-boost-btn-pill.is-upgrade {
+  background: #fff;
+  border-color: #ffb870;
+  color: #d4380d;
+}
+
+.gh-ho-earn-btn {
+  width: 100%;
+  min-height: 38px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1.5px solid #ff9c6e;
+  background: #fff7e6;
+  color: #d4380d;
+  font-size: 13px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.gh-ho-boosted-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gh-ho-boosted-tip {
+  font-size: 12px;
+  font-weight: 700;
+  color: #237804;
+}
+
+.gh-ho-mini-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gh-hall-section-bar {
+  margin: 12px 12px 0;
+  padding: 2px 2px 4px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gh-hsb-title {
+  font-size: 14px;
+  font-weight: 900;
+  color: var(--gh-text-main);
+}
+
+.gh-hsb-sub {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--gh-text-muted);
+}
+
+.gh-hall-self-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #e6f4ff;
+  border: 1px solid #91caff;
+  color: #0958d9;
+  font-size: 10.5px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+/* 已完结 / 已处理 / 已忽略记录：大幅降低视觉权重，让位给待处理条目 */
+.gh-mc-card.is-settled,
+.gh-my-card.is-settled {
+  background: #f8f9fb;
+  border-color: #eceef2;
+  opacity: 0.72;
+  box-shadow: none;
+}
+
+.gh-mc-settled-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gh-mc-settled-status {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--gh-text-muted);
+}
+
+.gh-mc-settled-status.is-confirmed {
+  color: #52c41a;
+}
+
+.gh-mc-goods.is-settled {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--gh-text-sub);
+}
+
+.gh-mc-quiet-link {
+  border: none;
+  background: transparent;
+  color: var(--gh-text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+/* 纯 CSS 柔和呼吸光晕：仅用于真正待操作/需注意的区块与按钮 */
+@keyframes ghBreathe {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(224, 46, 36, 0.28);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(224, 46, 36, 0.06);
+  }
+}
+
+@keyframes ghWarmGlow {
+  0%, 100% {
+    box-shadow: 0 4px 12px rgba(255, 112, 36, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  }
+  50% {
+    box-shadow: 0 5px 16px rgba(255, 140, 22, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.36);
+  }
+}
+
+.gh-ho-boost-btn {
+  animation: ghWarmGlow 2.4s ease-in-out infinite;
+}
+
+.gh-red-dot-badge,
+.gh-rejected-inbox,
+.gh-pending-inbox,
+.gh-mc-status-hero.is-rejected,
+.gh-mc-status-hero.is-hint-warn {
+  animation: ghBreathe 2.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gh-detail-page,
+  .gh-red-dot-badge,
+  .gh-rejected-inbox,
+  .gh-pending-inbox,
+  .gh-ho-boost-btn,
+  .gh-mc-status-hero.is-rejected,
+  .gh-mc-status-hero.is-hint-warn {
+    animation: none;
+  }
+
+  .gh-card,
+  .gh-btn-app-jump,
+  .gh-btn-claim-primary,
+  .gh-join-btn,
+  .gh-ho-boost-btn,
+  .gh-ho-upgrade-btn {
+    transition: none;
+  }
+
+  .gh-card:active,
+  .gh-ho-card:active,
+  .gh-join-btn:active,
+  .gh-btn-app-jump:active,
+  .gh-ho-boost-btn:active,
+  .gh-ho-upgrade-btn:active,
+  .gh-btn-claim-primary:active {
+    transform: none;
+  }
+}
+
+/* 必成卡漏斗高吸引力视觉卡片（确认使用 / 差卡赚卡 / 成功保障） */
+.gh-boost-hero {
+  border-radius: 13px;
+  padding: 14px 12px;
+  text-align: center;
+  background: linear-gradient(135deg, #fff8eb 0%, #fff1e6 100%);
+  border: 1.5px solid #ffd591;
+  margin-bottom: 11px;
+}
+
+.gh-bh-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: #fff;
+  border: 1px solid #ffd591;
+  color: #d4380d;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+
+.gh-bh-big {
+  margin-top: 6px;
+  font-size: 26px;
+  font-weight: 900;
+  color: #d4380d;
+  line-height: 1.15;
+  letter-spacing: -0.3px;
+}
+
+.gh-bh-metrics {
+  margin-top: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.gh-bh-chip {
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid #ffe7ba;
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--gh-text-main);
+}
+
+.gh-bh-chip.is-gold {
+  background: linear-gradient(90deg, #ff7a18 0%, #e02e24 100%);
+  border-color: transparent;
+  color: #fff;
+}
+
+.gh-bh-arrow {
+  font-size: 14px;
+  font-weight: 900;
+  color: #fa8c16;
+}
+
+.gh-boost-perks {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  background: #f9fafc;
+  border: 1px solid #eceef2;
+  border-radius: 10px;
+  padding: 9px 11px;
+}
+
+.gh-bp-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--gh-text-main);
+  line-height: 1.45;
+}
+
+.gh-bp-sub {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--gh-text-sub);
+  margin-top: 2px;
+}
+
+.gh-action-hero {
+  border-radius: 13px;
+  padding: 13px 12px;
+  text-align: center;
+  margin-bottom: 11px;
+}
+
+.gh-action-hero.is-gold {
+  background: linear-gradient(135deg, #fff9e6 0%, #fff2eb 100%);
+  border: 1.5px solid #ffd591;
+}
+
+.gh-action-hero.is-success {
+  background: linear-gradient(135deg, #f6ffed 0%, #e6fffb 100%);
+  border: 1.5px solid #95de64;
+}
+
+.gh-ah-icon {
+  font-size: 28px;
+  line-height: 1.1;
+  margin-bottom: 4px;
+}
+
+.gh-ah-title {
+  font-size: 18px;
+  font-weight: 900;
+  color: var(--gh-text-main);
+}
+
+.gh-trust-pill {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 6px;
+  padding: 3px 10px;
+  border-radius: 99px;
+  background: #f6ffed;
+  border: 1px solid #b7eb8f;
+  color: #237804;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.gh-action-guide-card {
+  margin-top: 9px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: #fff7e6;
+  border: 1px solid #ffd591;
+  font-size: 13.5px;
+  font-weight: 800;
+  color: #ad4e00;
+  line-height: 1.45;
+}
+
+.gh-ho-upgrade-btn {
+  width: 100%;
+  min-height: 40px;
+  margin-top: 6px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1.5px solid #ffa940;
+  background: linear-gradient(90deg, #fff7e6 0%, #fff1dc 100%);
+  color: #d4380d;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}

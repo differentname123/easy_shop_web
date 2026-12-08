@@ -13,6 +13,7 @@ from models.group_help import (
     GroupHelpAuthRequiredError,
     GroupHelpClaimResolveRequest,
     GroupHelpClaimSubmitRequest,
+    GroupHelpClaimUpdateNickRequest,
     GroupHelpInputError,
     GroupHelpMyCenterRequest,
     GroupHelpPermissionError,
@@ -355,6 +356,35 @@ def submit_help_claim(
         "claim": res["claim"],
         "viewer_guard": res["viewer_guard"],
         "data": res["data"],
+    }
+
+
+@router.post("/claims/{claim_id}/update_nick")
+def update_pending_claim_nick(
+    request: Request,
+    payload: GroupHelpClaimUpdateNickRequest,
+    claim_id: str = Path(..., min_length=8, max_length=32, pattern=r"^ghc_[A-Za-z0-9]+$"),
+):
+    """帮拼用户待核对期间自助修正拼多多账号名称。"""
+    uid, token_expired = extract_viewer_auth_soft(request)
+    try:
+        res = group_help_service.update_pending_claim_nick(
+            claim_id=claim_id,
+            viewer_uid=uid,
+            pdd_nick=payload.pdd_nick,
+        )
+    except (GroupHelpAuthRequiredError, GroupHelpPermissionError, GroupHelpInputError, ValueError) as exc:
+        return _handle_group_help_error(exc, uid=uid, token_expired=token_expired)
+    if not res:
+        return JSONResponse(
+            status_code=404,
+            content={"status": "error", "error_code": "not_found", "error_msg": "未找到该帮拼登记记录"},
+        )
+    return {
+        "status": "success",
+        "message": "拼多多名字已更新，正在重新查账",
+        "claim": res["claim"],
+        "viewer_guard": res["viewer_guard"],
     }
 
 

@@ -59,6 +59,8 @@ WEEKLY_PDD_NICK_CLAIM_LIMIT = 4
 WEEKLY_HELPER_ACCOUNT_CLAIM_LIMIT = 12
 WEEKLY_HELPER_REJECT_LIMIT = 3
 MAX_CLAIM_RESUBMIT_COUNT = 1
+MAX_PENDING_NICK_EDITS = 2
+FULL_GROUP_CLAIM_GRACE_SECONDS = 1800
 OWNER_AUTO_SETTLE_GRACE_SECONDS = 24 * 3600
 OFFICIAL_SUPPORT_WECHAT = "easyeverything98"
 
@@ -170,6 +172,16 @@ class GroupTextSubmitRequest(BaseModel):
     owner_token: Optional[str] = Field(default=None, max_length=64, description="前端生成的团长本地管理口令")
 
 
+_PLACEHOLDER_PDD_NICKS = frozenset({
+    "已拼", "拼了", "拼好", "拼好了", "拼完", "拼完了",
+    "已参团", "参团", "参团了", "帮拼", "帮拼了",
+    "完成", "已完成", "好了", "好的", "ok", "yes",
+    "领卡", "必成卡", "谢谢", "测试", "test",
+    "随便", "无", "没有", "不知道",
+    "123", "1234", "666", "888",
+})
+
+
 def validate_pdd_nick(raw: Any) -> str:
     """校验并清洗拼多多账号名称（用于团长核对是否实际参团）。"""
     cleaned = re.sub(r"\s+", " ", str(raw or "")).strip()
@@ -182,6 +194,21 @@ def validate_pdd_nick(raw: Any) -> str:
         raise GroupHelpInputError(
             "拼多多账号名称不能包含链接或违规引流信息",
             error_code="invalid_pdd_nick",
+        )
+    if _PDD_TOKEN_CODE_RE.search(cleaned) or ("拼团购买" in cleaned and ("仅剩" in cleaned or "还差" in cleaned or "人团" in cleaned)):
+        raise GroupHelpInputError(
+            "你贴成了拼团口令！这里请填你自己的拼多多昵称（个人中心头像旁的名字）",
+            error_code="pasted_token_as_nick",
+        )
+    if normalize_pdd_nick_for_match(cleaned) in _PLACEHOLDER_PDD_NICKS:
+        raise GroupHelpInputError(
+            f"不能填「{cleaned}」，请去拼多多右下角【个人中心】看头像旁的名字原样填进来",
+            error_code="placeholder_pdd_nick",
+        )
+    if re.fullmatch(r"\d{4}", cleaned):
+        raise GroupHelpInputError(
+            "不要只填手机后4位！如果拼多多显示 187****4039，请填完整 187****4039 或完整 11 位手机号",
+            error_code="partial_phone_pdd_nick",
         )
     return cleaned
 
@@ -202,6 +229,11 @@ class GroupHelpClaimResolveRequest(BaseModel):
     """团长核对确认/驳回帮拼领卡申请请求。"""
     decision: str = Field(..., pattern="^(confirm|reject)$", description="核对结果: confirm | reject")
     owner_token: Optional[str] = Field(default=None, max_length=64, description="发团团长管理口令")
+
+
+class GroupHelpClaimUpdateNickRequest(BaseModel):
+    """帮拼用户待核对期间修改拼多多账号名称请求。"""
+    pdd_nick: str = Field(..., min_length=1, max_length=32, description="修改后的拼多多账号名称")
 
 
 class GroupHelpProfileUpdateRequest(BaseModel):

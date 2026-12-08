@@ -4735,6 +4735,282 @@ def test_simple_pre_publish_filter_and_non_blocking_verify_audit_records(
     assert repo.get_by_group_order_id("tok_AudDup")["confirmed_helpers"][1]["pay_time"] == int(base_ts + 50)
 
 
+def test_validate_pdd_nick_blocks_placeholders_tokens_and_partial_phone():
+    """验证昵称防呆校验：拦下常见口头禅、4位尾号、误贴拼团口令，放行完整脱敏手机号与真实昵称。"""
+    from models.group_help import GroupHelpInputError, validate_pdd_nick
+
+    for bad_token in ("7:/⇥ABCD1234⇤", "拼团购买抽纸仅剩1人"):
+        with pytest.raises(GroupHelpInputError) as exc:
+            validate_pdd_nick(bad_token)
+        assert exc.value.error_code == "pasted_token_as_nick"
+
+    for placeholder in ("已拼", "拼好了", "123", "OK", "完成"):
+        with pytest.raises(GroupHelpInputError) as exc:
+            validate_pdd_nick(placeholder)
+        assert exc.value.error_code == "placeholder_pdd_nick"
+
+    with pytest.raises(GroupHelpInputError) as phone_exc:
+        validate_pdd_nick("4039")
+    assert phone_exc.value.error_code == "partial_phone_pdd_nick"
+
+    assert validate_pdd_nick(" 187****4039 ") == "187****4039"
+    assert validate_pdd_nick("小王同学") == "小王同学"
+
+
+def test_update_pending_claim_nick_route_and_auto_check_hint_flow(tmp_path, monkeypatch):
+    """验证待审改名接口(上限2次/防同昵称/周4次限额)、unmatched标记not_found_in_pdd及改名后自动核对清除hint。"""
+    from dataclasses import replace
+    import config
+    import main as main_module
+    from api import user as user_api
+    import services.group_help_service as svc_mod
+    from models.group_help import CLAIM_STATUS_CONFIRMED, CLAIM_STATUS_PENDING
+    from services.user_service import UserService
+
+    mem_db = _MemoryDB()
+    repo = GroupHelpRepository(db_instance=mem_db)
+    service = GroupHelpService(repo=repo, poster_dir=tmp_path)
+    monkeypatch.setattr(group_help_api, "group_help_service", service)
+    monkeypatch.setattr(user_api, "user_service", UserService(user_repo=service.user_repo))
+    monkeypatch.setattr(
+        main_module,
+        "settings",
+        replace(config.settings, warmup_enabled=False, detail_prefetch_enabled=False),
+    )
+
+    base_ts = 1797200000.0
+    now_box = [base_ts]
+    monkeypatch.setattr(svc_mod.time, "time", lambda: now_box[0])
+
+    app = create_app()
+    with TestClient(app) as client:
+        u_owner = client.post(
+            "/api/user/register_or_login",
+            json={"phone": "13900007001", "password": "password123", "mode": "register"},
+        ).json()["user"]
+        u_helper = client.post(
+            "/api/user/register_or_login",
+            json={"phone": "13900007002", "password": "password123", "mode": "register"},
+        ).json()["user"]
+        helper_h = {"Authorization": f"Bearer {u_helper['auth_token']}"}
+        service.user_repo.grant_help_cards(u_owner["uid"], 5)
+
+        def _seed_reward_group(gid: str) -> None:
+            repo.upsert_parsed_group(
+                {
+                    "group_order_id": gid,
+                    "goods_name": f"测试商品_{gid}",
+                    "group_price": 12.9,
+                    "remain_people": 2,
+                    "total_people": 3,
+                    "source": "user_text",
+                    "owner_uid": u_owner["uid"],
+                    "created_at": base_ts - 300.0,
+                    "expires_at": base_ts + 86400.0,
+                }
+            )
+            repo.col.update_one(
+                {"group_order_id": gid},
+                {"$set": {"escrow_cards": 1, "reward_per_helper": 1}},
+            )
+
+        # 占满「满额拼号」本周 4 次上限，后面用于验证改名也不可绕过
+        for idx in range(4):
+            gid_cap = f"tok_UpdCap{idx}"
+            _seed_reward_group(gid_cap)
+            service.submit_help_claim(gid_cap, viewer_uid=u_helper["uid"], pdd_nick="满额拼号")
+
+        _seed_reward_group("tok_UpdHint1")
+        c_res = service.submit_help_claim("tok_UpdHint1", viewer_uid=u_helper["uid"], pdd_nick="错别字昵称")
+        cid = c_res["claim"]["claim_id"]
+
+        # 1. 非新手单未匹配拼多多名单时，保持 pending 但写入 auto_check_hint="not_found_in_pdd"
+        rep_unmatch = service.auto_verify_claims_from_pdd_members(
+            "tok_UpdHint1",
+            {
+                "groupStatus": 0,
+                "groupUserList": [
+                    {"nickName": "团长", "isOwner": True, "payTime": int(base_ts - 250)},
+                    {"nickName": "正确名字", "isOwner": False, "payTime": int(base_ts + 5)},
+                ],
+            },
+            now=base_ts + 10.0,
+        )
+        assert rep_unmatch["verified"] == 0
+        assert rep_unmatch["skipped"] == 1
+        pending_db = service.claim_repo.get_by_claim_id(cid)
+        assert pending_db["status"] == CLAIM_STATUS_PENDING
+        assert pending_db["auto_check_hint"] == "not_found_in_pdd"
+        assert pending_db["auto_checked_at"] == int(base_ts + 10.0)
+
+        # 2. 同昵称修改拦截
+        r_same = client.post(
+            f"/api/group_help/claims/{cid}/update_nick",
+            headers=helper_h,
+            json={"pdd_nick": "错别字昵称"},
+        )
+        assert r_same.status_code == 400
+        assert r_same.json()["error_code"] == "same_pdd_nick"
+
+        # 3. 换绑满额昵称触发 429
+        r_cap = client.post(
+            f"/api/group_help/claims/{cid}/update_nick",
+            headers=helper_h,
+            json={"pdd_nick": "满额拼号"},
+        )
+        assert r_cap.status_code == 429
+        assert r_cap.json()["error_code"] == "weekly_pdd_nick_limit"
+
+        # 4. 第 1 次成功改名并清除 hint + 同步用户默认昵称
+        r_ok1 = client.post(
+            f"/api/group_help/claims/{cid}/update_nick",
+            headers=helper_h,
+            json={"pdd_nick": "中间名字"},
+        )
+        assert r_ok1.status_code == 200
+        c1_json = r_ok1.json()["claim"]
+        assert c1_json["helper_pdd_nick"] == "中间名字"
+        assert c1_json["nick_edit_count"] == 1
+        assert c1_json["can_edit_nick"] is True
+        assert c1_json["auto_check_hint"] == ""
+        assert service.get_viewer_guard(u_helper["uid"])["pdd_nick"] == "中间名字"
+
+        # 5. 第 2 次改名为真实下单名字，达上限 can_edit_nick=False
+        r_ok2 = client.post(
+            f"/api/group_help/claims/{cid}/update_nick",
+            headers=helper_h,
+            json={"pdd_nick": "正确名字"},
+        )
+        assert r_ok2.status_code == 200
+        c2_json = r_ok2.json()["claim"]
+        assert c2_json["nick_edit_count"] == 2
+        assert c2_json["can_edit_nick"] is False
+
+        # 6. 第 3 次改名转客服分流 claim_needs_support
+        r_ok3 = client.post(
+            f"/api/group_help/claims/{cid}/update_nick",
+            headers=helper_h,
+            json={"pdd_nick": "还要再改"},
+        )
+        assert r_ok3.status_code == 400
+        assert r_ok3.json()["error_code"] == "claim_needs_support"
+
+        # 7. 复查名单成功到账并清空 auto_check_hint
+        rep_ok = service.auto_verify_claims_from_pdd_members(
+            "tok_UpdHint1",
+            {
+                "groupStatus": 0,
+                "groupUserList": [
+                    {"nickName": "团长", "isOwner": True, "payTime": int(base_ts - 250)},
+                    {"nickName": "正确名字", "isOwner": False, "payTime": int(base_ts + 5)},
+                ],
+            },
+            now=base_ts + 20.0,
+        )
+        assert rep_ok["verified"] == 1
+        done_db = service.claim_repo.get_by_claim_id(cid)
+        assert done_db["status"] == CLAIM_STATUS_CONFIRMED
+        assert done_db["auto_check_hint"] == ""
+
+
+def test_full_group_claim_grace_window_and_clicked_support_routing(tmp_path, monkeypatch):
+    """验证刚满员团 30 分钟宽限期内先点后拼可提交领卡；超时或无剩余托管卡且点过的走 claim_needs_support。"""
+    import services.group_help_service as svc_mod
+    from models.group_help import (
+        CLAIM_STATUS_PENDING,
+        FULL_GROUP_CLAIM_GRACE_SECONDS,
+        GROUP_STATUS_FULL,
+        GroupHelpInputError,
+    )
+    from repositories.user_repo import UserRepository
+    from services.user_service import UserService
+
+    mem_db = _MemoryDB()
+    repo = GroupHelpRepository(db_instance=mem_db)
+    user_repo = UserRepository(db_instance=mem_db)
+    user_svc = UserService(user_repo=user_repo)
+    service = GroupHelpService(repo=repo, user_repo=user_repo, poster_dir=tmp_path)
+
+    base_ts = 1797300000.0
+    now_box = [base_ts]
+    monkeypatch.setattr(svc_mod.time, "time", lambda: now_box[0])
+
+    owner = user_svc.register_or_login("13900007101", "pass1234", mode="register")["user"]
+    h1 = user_svc.register_or_login("13900007102", "pass1234", mode="register")["user"]
+    h2 = user_svc.register_or_login("13900007103", "pass1234", mode="register")["user"]
+    h3 = user_svc.register_or_login("13900007104", "pass1234", mode="register")["user"]
+
+    # 场景1：点击后拼团刚满员（仍在 1800s 宽限期内且仍有托管卡），允许提交领卡
+    repo.upsert_parsed_group(
+        {
+            "group_order_id": "tok_GraceFull1",
+            "goods_name": "宽限期洗洁精",
+            "group_price": 14.9,
+            "remain_people": 1,
+            "total_people": 2,
+            "source": "user_text",
+            "owner_uid": owner["uid"],
+            "created_at": base_ts - 300.0,
+            "expires_at": base_ts + 86400.0,
+        }
+    )
+    service.record_jump_click("tok_GraceFull1", viewer_uid=h1["uid"])
+    now_box[0] = base_ts + 60.0
+    closed_ts = now_box[0]
+    repo.col.update_one(
+        {"group_order_id": "tok_GraceFull1"},
+        {
+            "$set": {
+                "group_status": GROUP_STATUS_FULL,
+                "remain_people": 0,
+                "closed_at": closed_ts,
+                "escrow_cards": 1,
+                "reward_per_helper": 1,
+            }
+        },
+    )
+    now_box[0] = closed_ts + 300.0
+    grace_res = service.submit_help_claim("tok_GraceFull1", viewer_uid=h1["uid"], pdd_nick="宽限期买家")
+    assert grace_res["claim"]["status"] == CLAIM_STATUS_PENDING
+
+    # 场景2：超过 30 分钟宽限期后，之前点击过的买家提交走客服分流 claim_needs_support；未点击过的走普通满员提示
+    now_box[0] = closed_ts + FULL_GROUP_CLAIM_GRACE_SECONDS + 10.0
+    with pytest.raises(GroupHelpInputError) as sup_err:
+        service.submit_help_claim("tok_GraceFull1", viewer_uid=h2["uid"], pdd_nick="超时但拼了", clicked_at=base_ts)
+    assert sup_err.value.error_code == "claim_needs_support"
+
+    with pytest.raises(ValueError) as no_click_err:
+        service.submit_help_claim("tok_GraceFull1", viewer_uid=h3["uid"], pdd_nick="未点过的人")
+    assert "满员" in str(no_click_err.value)
+
+
+def test_resolve_pdd_qr_link_registers_fallback_ips_and_uses_pooled_session(monkeypatch):
+    """验证拼多多多人团短链域名已纳入防 Windows DNS 卡死白名单，且默认走连接池会话与 5s 超时（兼容测试注入 http_get）。"""
+    import services.group_help_service as svc_mod
+    from infrastructure import transport
+
+    for host in ("file-link.pinduoduo.com", "p.pinduoduo.com", "mobile.yangkeduo.com"):
+        assert host in transport._GATEWAY_FALLBACK_IPS
+        assert len(transport._GATEWAY_FALLBACK_IPS[host]) >= 2
+
+    calls = []
+
+    class _FakeSess:
+        def get(self, url, headers=None, allow_redirects=False, timeout=0):
+            calls.append((url, allow_redirects, timeout))
+            return SimpleNamespace(
+                status_code=302,
+                headers={"Location": "https://mobile.yangkeduo.com/group7.html?group_order_id=3525684479019302652"},
+                text="",
+            )
+
+    monkeypatch.setattr(svc_mod, "_get_pdd_link_session", lambda: _FakeSess())
+    parsed = svc_mod.resolve_pdd_qr_link("https://file-link.pinduoduo.com/pFOuTxKrCT")
+    assert parsed["group_order_id"] == "3525684479019302652"
+    assert calls == [("https://file-link.pinduoduo.com/pFOuTxKrCT", False, 5)]
+
+
+
 
 
 
