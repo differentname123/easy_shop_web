@@ -12,8 +12,8 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/group_help.css?v=ux-20261205-1">
-  <script src="/static/js/vue.global.prod.js?v=ux-20261205-1"></script>
+  <link rel="stylesheet" href="/static/css/group_help.css?v=ux-20261209-1">
+  <script src="/static/js/vue.global.prod.js?v=ux-20261209-1"></script>
 </head>
 <body>
 <div id="group-help-app" v-cloak>
@@ -140,8 +140,8 @@
       </template>
     </section>
 
-    <!-- 置顶「领卡未通过」异常红区：状态一眼最醒目 + 支持「我没拼，忽略」消掉红点 -->
-    <section class="gh-rejected-inbox" v-if="viewerGuard.logged_in && myActionableRejectedClaimsList.length > 0">
+    <!-- 置顶「领卡未通过」异常红区：在【我的-我发的团】或切 Tab 时高亮提醒，避免在领卡记录Tab同屏叠双红框 -->
+    <section class="gh-rejected-inbox" v-if="viewerGuard.logged_in && myActionableRejectedClaimsList.length > 0 && mineSubTab !== 'claims'">
       <div class="gh-ri-head">
         <span class="gh-claim-alert-dot"></span>
         <span>未通过 · 卡未到账（{{ myActionableRejectedClaimsList.length }}）</span>
@@ -265,7 +265,7 @@
               >
                 <template v-if="mc.status === 'rejected'">❌ 未通过 · {{ claimStatusText(mc) }}</template>
                 <template v-else-if="mc.status === 'pending' && mc.auto_check_hint === 'not_found_in_pdd'">⚠️ 暂未查到名字 · 请核对</template>
-                <template v-else>⏳ 查账中 · 待核对</template>
+                <template v-else>⏳ 核对中 · 待确认</template>
               </div>
               <div class="gh-mc-goods">{{ mc.goods_name || '拼多多多人团商品' }}</div>
               <div class="gh-mc-sub">
@@ -449,7 +449,7 @@
             v-if="item.group_status === 'active' && item.remaining_seconds > 0 && item.remain_people > 0 && !item.has_custom_reward && boostActionMeta(item)"
             type="button"
             class="gh-ho-boost-btn"
-            @click="requestSetGroupReward(item, 1)"
+            @click="requestSetGroupReward(item, nextBoostTier(item))"
           >
             <span class="gh-boost-btn-main">{{ boostActionMeta(item).main }}</span>
             <span class="gh-boost-btn-pill">{{ boostActionMeta(item).pill }}</span>
@@ -535,7 +535,7 @@
             <span v-if="own.parse_status === 'uploading' || own.parse_status === 'pending'" class="gh-ho-badge is-pending">识别中 · 即将上架</span>
             <span v-else-if="own.group_status === 'pending_confirm'" class="gh-ho-badge is-pending">待你确认商品图</span>
             <span v-else-if="own.has_custom_reward" class="gh-ho-badge is-boosted">{{ boostStatusText(own) }}</span>
-            <span v-else class="gh-ho-badge is-plain">等待自然拼 · 未开必成保障</span>
+            <span v-else class="gh-ho-badge is-plain">普通排队中 · 未用必成卡</span>
             <span class="gh-sub-meta" v-if="own.parse_status === 'parsed' && own.remaining_seconds > 0">
               差{{ own.remain_people }}人 · 剩{{ formatRemaining(own.remaining_seconds) }}
             </span>
@@ -550,7 +550,7 @@
               v-if="own.parse_status === 'parsed' && own.group_status === 'active' && !own.has_custom_reward && boostActionMeta(own)"
               type="button"
               class="gh-ho-boost-btn"
-              @click="requestSetGroupReward(own, 1)"
+              @click="requestSetGroupReward(own, nextBoostTier(own))"
             >
               <span class="gh-boost-btn-main">{{ boostActionMeta(own).main }}</span>
               <span class="gh-boost-btn-pill">{{ boostActionMeta(own).pill }}</span>
@@ -811,7 +811,7 @@
             <button
               type="button"
               class="gh-ho-boost-btn"
-              @click="requestSetGroupReward(selectedGroup, 1)"
+              @click="requestSetGroupReward(selectedGroup, nextBoostTier(selectedGroup))"
             >
               <span class="gh-boost-btn-main">{{ boostActionMeta(selectedGroup).main }}</span>
               <span class="gh-boost-btn-pill">{{ boostActionMeta(selectedGroup).pill }}</span>
@@ -943,6 +943,53 @@
               </button>
             </div>
           </template>
+          <template v-else-if="myClaimForGroup(selectedGroup.group_order_id)">
+            <div class="gh-detail-claim-card" :class="'is-' + getClaimStatus(myClaimForGroup(selectedGroup.group_order_id))">
+              <div class="gh-dcc-top">
+                <span class="gh-dcc-status is-hero" :class="'is-' + getClaimStatus(myClaimForGroup(selectedGroup.group_order_id))">{{ claimStatusText(myClaimForGroup(selectedGroup.group_order_id)) }}</span>
+                <span class="gh-dcc-nick">名字：{{ myClaimForGroup(selectedGroup.group_order_id).helper_pdd_nick }}</span>
+              </div>
+              <button
+                v-if="getClaimStatus(myClaimForGroup(selectedGroup.group_order_id)) === 'pending' && myClaimForGroup(selectedGroup.group_order_id).can_edit_nick"
+                type="button"
+                class="gh-full-action-btn is-soft-warn"
+                @click="openPendingNickEditModal(myClaimForGroup(selectedGroup.group_order_id))"
+              >
+                ✏️ 填错了？修改拼多多名字重新查
+              </button>
+              <button
+                v-else-if="getClaimStatus(myClaimForGroup(selectedGroup.group_order_id)) === 'rejected' && myClaimForGroup(selectedGroup.group_order_id).can_resubmit"
+                type="button"
+                class="gh-full-action-btn is-warn"
+                :disabled="submittingFeedback"
+                @click="requestClaimHelpCard(selectedGroup)"
+              >
+                ✏️ 未查到 · 修改拼多多名字重新提交
+              </button>
+              <button
+                v-else-if="getClaimStatus(myClaimForGroup(selectedGroup.group_order_id)) === 'rejected'"
+                type="button"
+                class="gh-full-action-btn is-support"
+                @click="requestClaimHelpCard(selectedGroup)"
+              >
+                💬 确认已拼？联系客服人工补卡
+              </button>
+            </div>
+          </template>
+          <template v-else-if="effectiveClaimRewardCards(selectedGroup) > 0">
+            <div class="gh-detail-reward-strip" style="margin-bottom:10px">
+              <div class="gh-drs-title">🎫 刚刚拼满了？30 分钟内仍可补领 {{ effectiveClaimRewardCards(selectedGroup) }} 张必成卡</div>
+              <div class="gh-drs-sub">如你刚在拼多多付完最后一单，点下面立刻登记领卡</div>
+            </div>
+            <button
+              type="button"
+              class="gh-btn-claim-primary"
+              :disabled="submittingFeedback"
+              @click="requestClaimHelpCard(selectedGroup)"
+            >
+              ✓ 我已拼单 · 补领 {{ effectiveClaimRewardCards(selectedGroup) }} 张必成卡
+            </button>
+          </template>
           <span v-else class="gh-feedback-muted-text">该拼团已满或已下架</span>
         </div>
 
@@ -1037,7 +1084,7 @@
                   class="gh-fb-btn fb-joined"
                   disabled
                 >
-                  已登记 · 查账中
+                  已登记 · 核对中
                 </button>
               </template>
               <button
@@ -1489,6 +1536,7 @@
           <span class="gh-boost-btn-pill">{{ boostActionMeta(uploadResultModal.ownGroup).pill }}</span>
         </button>
         <div class="gh-dialog-actions">
+          <button class="gh-btn-secondary" @click="viewPublishedOwnGroup">查看详情</button>
           <button
             class="gh-btn-app-jump"
             style="padding:10px;font-size:13.5px"
@@ -1663,7 +1711,7 @@
   </footer>
 
   <!-- Toast 提示 -->
-  <div class="gh-toast" v-if="toastMsg">{{ toastMsg }}</div>
+  <div class="gh-toast" v-if="toastMsg && !claimResultModal.visible">{{ toastMsg }}</div>
 
   <!-- ==================== 弹窗 6：发口令 / 链接拼团 ==================== -->
   <div
@@ -2306,7 +2354,7 @@
           </div>
         </div>
       </template>
-      <div class="gh-dialog-actions">
+      <div class="gh-dialog-actions" :class="{ 'is-single': !actionDialog.cancelText }">
         <button v-if="actionDialog.cancelText" class="gh-btn-secondary" :disabled="actionDialog.submitting" @click="closeActionDialog">
           {{ actionDialog.cancelText }}
         </button>
@@ -2328,7 +2376,7 @@
       <div class="gh-action-hero is-gold">
         <div class="gh-ah-icon">🎫</div>
         <div class="gh-ah-title">刚才那单拼好了吗？</div>
-        <span class="gh-trust-pill">+{{ returnClaimModal.group.help_reward_cards || 1 }} 张必成卡待领取</span>
+        <span class="gh-trust-pill">+{{ effectiveClaimRewardCards(returnClaimModal.group) || 1 }} 张必成卡待领取</span>
       </div>
       <div class="gh-dialog-body" style="margin-bottom:14px">
         <div class="gh-return-goods-card" :class="{ 'has-thumb': Boolean(returnClaimModal.group.poster_url) }">
@@ -2342,14 +2390,14 @@
             <div class="gh-rgc-title">{{ returnClaimModal.group.goods_name }}</div>
             <div class="gh-rgc-meta">
               <span class="gh-dgc-price" v-if="returnClaimModal.group.group_price">¥{{ returnClaimModal.group.group_price }}</span>
-              <span class="gh-reward-badge is-custom">拼成得 {{ returnClaimModal.group.help_reward_cards || 1 }} 张必成卡</span>
+              <span class="gh-reward-badge is-custom">拼成得 {{ effectiveClaimRewardCards(returnClaimModal.group) || 1 }} 张必成卡</span>
             </div>
           </div>
         </div>
       </div>
       <div class="gh-return-actions">
         <button type="button" class="gh-btn-claim-primary" @click="confirmReturnClaimModal">
-          ✓ 拼好了，领 {{ returnClaimModal.group.help_reward_cards || 1 }} 张必成卡
+          ✓ 拼好了，领 {{ effectiveClaimRewardCards(returnClaimModal.group) || 1 }} 张必成卡
         </button>
         <button type="button" class="gh-btn-secondary" @click="closeReturnClaimModal">
           还没拼，先关掉
@@ -2471,10 +2519,10 @@
   </div>
 
 </div>
-<script src="/static/js/api.js?v=ux-20261205-1"></script>
-<script src="/static/js/session.js?v=ux-20261205-1"></script>
-<script src="/static/js/format.js?v=ux-20261205-1"></script>
-<script src="/static/js/browser.js?v=ux-20261205-1"></script>
-<script src="/static/js/group_help.js?v=ux-20261205-1"></script>
+<script src="/static/js/api.js?v=ux-20261209-1"></script>
+<script src="/static/js/session.js?v=ux-20261209-1"></script>
+<script src="/static/js/format.js?v=ux-20261209-1"></script>
+<script src="/static/js/browser.js?v=ux-20261209-1"></script>
+<script src="/static/js/group_help.js?v=ux-20261209-1"></script>
 </body>
 </html>

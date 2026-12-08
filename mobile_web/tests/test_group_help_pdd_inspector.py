@@ -1667,12 +1667,12 @@ def test_fast_claim_auto_verifier_triggers_backoff_resubmit_budget_and_full_grou
     assert "tok_F_ST0" in inspected_batches[-1]
     assert "tok_F_NO0" not in inspected_batches[-1]
 
-    # 8. sync_cloud_takedowns 并行审卡：0 托管新手单刚提交仅 5s 未匹配到也立刻自动驳回并计入 auto_verify_rejected；有卡团长单保持 pending 不驳回
+    # 8. sync_cloud_takedowns 并行审卡：0 托管新手单刚提交仅 5s 先标 not_found_in_pdd 给改名/同步缓冲；满 45s 仍未匹配再自动驳回；有卡团长单保持 pending
     import time as _time
     fresh_claim_ts = _time.time() - 5.0
     claims_col.update_one(
         {"claim_id": "cf_st0"},
-        {"$set": {"helper_pdd_nick": "虚假卡漏洞号", "created_at": fresh_claim_ts}},
+        {"$set": {"helper_pdd_nick": "虚假卡漏洞号", "created_at": fresh_claim_ts, "updated_at": fresh_claim_ts}},
     )
     groups_col.insert_one({
         "group_order_id": "tok_F_OWN_KEEP",
@@ -1727,6 +1727,22 @@ def test_fast_claim_auto_verifier_triggers_backoff_resubmit_budget_and_full_grou
             },
         },
     }
+    rep_early = mod.sync_cloud_takedowns(
+        [rej_rec_st, rej_rec_own],
+        cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+        dry_run=False,
+        auto_verify_claims=True,
+        client_factory=lambda _u: _FastClient(),
+    )
+    assert rep_early["auto_verify_rejected"] == 0
+    assert claims_col.find_one({"claim_id": "cf_st0"})["status"] == "pending"
+    assert claims_col.find_one({"claim_id": "cf_st0"})["auto_check_hint"] == "not_found_in_pdd"
+
+    stale_claim_ts = _time.time() - 50.0
+    claims_col.update_one(
+        {"claim_id": "cf_st0"},
+        {"$set": {"created_at": stale_claim_ts, "updated_at": stale_claim_ts}},
+    )
     rep_rej = mod.sync_cloud_takedowns(
         [rej_rec_st, rej_rec_own],
         cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",

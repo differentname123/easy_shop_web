@@ -33,6 +33,7 @@ from models.group_help import (
 )
 
 _PRE_PUBLISH_PAY_GRACE_SECONDS = 300
+_STARTER_AUTO_REJECT_GRACE_SECONDS = 45.0
 _AUDIT_CLICK_BEFORE_GRACE_SEC = 300
 _AUDIT_CLAIM_LONG_BEFORE_SEC = 1800
 _AUDIT_MULTI_NICKS_THRESHOLD = 3
@@ -214,6 +215,12 @@ def _record_confirmed_helper_entry(
         set_fields["remain_people"] = new_rem
         if new_rem <= 0:
             set_fields["group_status"] = "full"
+            cur_rph = max(
+                int(group_doc.get("reward_per_helper") or 0),
+                int(group_doc.get("last_reward_per_helper") or 0),
+            )
+            if cur_rph > 0:
+                set_fields["last_reward_per_helper"] = cur_rph
             set_fields["reward_per_helper"] = 0
             set_fields["pre_takedown_remain"] = max(1, cur_rem)
             if not group_doc.get("closed_at"):
@@ -356,6 +363,19 @@ def auto_verify_group_claims_from_pdd_members(
                     )
                 report["skipped"] += 1
                 continue
+            claim_ref_ts = max(float(cl.get("created_at") or 0), float(cl.get("updated_at") or 0))
+            if (
+                not pdd_group_closed
+                and claim_ref_ts > 0
+                and (now - claim_ref_ts) < _STARTER_AUTO_REJECT_GRACE_SECONDS
+            ):
+                if not dry_run and str(cl.get("auto_check_hint") or "") != "not_found_in_pdd":
+                    claims_col.update_one(
+                        {"claim_id": cid, "status": CLAIM_STATUS_PENDING},
+                        {"$set": {"auto_check_hint": "not_found_in_pdd", "auto_checked_at": now}},
+                    )
+                report["skipped"] += 1
+                continue
             reject_reason = (
                 "pdd_group_closed"
                 if pdd_group_closed
@@ -488,9 +508,10 @@ def auto_verify_group_claims_from_pdd_members(
                 escrow_after.get("remain_people") if escrow_after.get("remain_people") is not None else 1
             )
             if rph > 0 and (rem_escrow < rph or rem_people <= 0):
+                last_rph = max(rph, int(escrow_after.get("last_reward_per_helper") or 0))
                 groups_col.update_one(
                     {"group_order_id": gid},
-                    {"$set": {"reward_per_helper": 0, "updated_at": now}},
+                    {"$set": {"reward_per_helper": 0, "last_reward_per_helper": last_rph, "updated_at": now}},
                 )
             eff_owner_uid = str(escrow_after.get("owner_uid") or owner_uid or "").strip()
             if eff_owner_uid:

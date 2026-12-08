@@ -792,6 +792,24 @@ def format_group_doc(
         if has_custom_reward
         else (STARTER_HELP_CARD_BONUS if is_starter_reward else 0)
     )
+    closed_at_val = float(doc.get("closed_at") or 0)
+    is_full_grace = bool(
+        is_local
+        and effective_status == GROUP_STATUS_FULL
+        and closed_at_val > 0
+        and (current_ts - closed_at_val) <= FULL_GROUP_CLAIM_GRACE_SECONDS
+        and remaining_seconds > 0
+    )
+    last_rph = max(reward_per_helper, int(doc.get("last_reward_per_helper") or 0))
+    grace_reward_cards = (
+        (
+            last_rph
+            if last_rph > 0
+            else (STARTER_HELP_CARD_BONUS if (viewer_starter_eligible and not is_owner) else 0)
+        )
+        if is_full_grace
+        else 0
+    )
 
     raw_helpers = doc.get("confirmed_helpers") or []
     confirmed_helpers: List[Dict[str, Any]] = []
@@ -843,6 +861,8 @@ def format_group_doc(
         "reward_per_helper": reward_per_helper,
         "escrow_cards": escrow_cards,
         "help_reward_cards": help_reward_cards,
+        "grace_reward_cards": grace_reward_cards,
+        "full_claim_grace_active": bool(is_full_grace and grace_reward_cards > 0),
         "has_custom_reward": has_custom_reward,
         "is_starter_reward": is_starter_reward,
         "pending_claim_count": max(0, int(doc.get("pending_claim_count") or 0)),

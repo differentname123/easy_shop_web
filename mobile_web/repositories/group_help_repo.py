@@ -1078,6 +1078,8 @@ class GroupHelpRepository(BaseRepository):
             "reward_per_helper": max(0, int(reward_per_helper)),
             "updated_at": current_ts,
         }
+        if int(reward_per_helper) > 0:
+            set_fields["last_reward_per_helper"] = int(reward_per_helper)
         existing = self.get_by_group_order_id(gid)
         if not existing:
             return None
@@ -1157,16 +1159,25 @@ class GroupHelpRepository(BaseRepository):
         releasable = max(0, remaining - reserved)
         owner_uid = str(existing.get("owner_uid") or "").strip()
         if releasable <= 0:
-            if int(existing.get("reward_per_helper") or 0) > 0:
+            cur_rph = int(existing.get("reward_per_helper") or 0)
+            if cur_rph > 0:
+                last_rph = max(cur_rph, int(existing.get("last_reward_per_helper") or 0))
                 self.col.find_one_and_update(
                     {"group_order_id": gid},
-                    {"$set": {"reward_per_helper": 0, "updated_at": current_ts}},
+                    {"$set": {"reward_per_helper": 0, "last_reward_per_helper": last_rph, "updated_at": current_ts}},
                     projection={"_id": 0},
                 )
             return 0, owner_uid
+        cur_rph = max(
+            int(existing.get("reward_per_helper") or 0),
+            int(existing.get("last_reward_per_helper") or 0),
+        )
+        release_set: Dict[str, Any] = {"escrow_cards": reserved, "reward_per_helper": 0, "updated_at": current_ts}
+        if cur_rph > 0:
+            release_set["last_reward_per_helper"] = cur_rph
         updated = self.col.find_one_and_update(
             {"group_order_id": gid, "escrow_cards": remaining},
-            {"$set": {"escrow_cards": reserved, "reward_per_helper": 0, "updated_at": current_ts}},
+            {"$set": release_set},
             projection={"_id": 0},
             return_document=ReturnDocument.AFTER,
         )
@@ -1246,6 +1257,12 @@ class GroupHelpRepository(BaseRepository):
                 set_fields["remain_people"] = new_rem
                 if new_rem == 0:
                     set_fields["group_status"] = GROUP_STATUS_FULL
+                    cur_rph = max(
+                        int(existing.get("reward_per_helper") or 0),
+                        int(existing.get("last_reward_per_helper") or 0),
+                    )
+                    if cur_rph > 0:
+                        set_fields["last_reward_per_helper"] = cur_rph
                     set_fields["reward_per_helper"] = 0
                     set_fields["pre_takedown_remain"] = max(1, cur_rem)
                     set_fields["closed_at"] = current_ts

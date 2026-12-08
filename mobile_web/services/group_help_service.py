@@ -1153,7 +1153,10 @@ class GroupHelpService:
             raise ValueError("该拼团已结束，无法申请必成卡")
 
         recorded_click = self._jump_click_ts.get(f"{clean_uid}:{gid}")
-        eff_click = float(recorded_click or clicked_at or 0)
+        server_click = float(recorded_click or 0)
+        any_click = float(recorded_click or clicked_at or 0)
+        last_rph = max(0, int(existing.get("last_reward_per_helper") or 0))
+        grace_reward_tier = reward_per_helper if has_real_reward else last_rph
         is_full_group = existing.get("group_status") != GROUP_STATUS_ACTIVE or rem_people <= 0
         if is_full_group:
             closed_at = float(existing.get("closed_at") or 0)
@@ -1161,21 +1164,26 @@ class GroupHelpService:
                 existing.get("group_status") == GROUP_STATUS_FULL
                 and closed_at > 0
                 and (now - closed_at) <= FULL_GROUP_CLAIM_GRACE_SECONDS
-                and eff_click > 0
-                and eff_click <= closed_at + 120
-                and (has_real_reward or not guard.get("has_used_help_card"))
+                and server_click > 0
+                and server_click <= closed_at + 120
+                and (has_real_reward or grace_reward_tier > 0 or not guard.get("has_used_help_card"))
             )
             if not within_grace:
-                if eff_click > 0:
+                if any_click > 0:
                     raise GroupHelpInputError(
                         f"该拼团刚刚已满员，无法在线领卡。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实补卡",
                         error_code="claim_needs_support",
                     )
                 raise ValueError("该拼团已满员，无法再申请必成卡")
 
+        needs_grace_reescrow = False
         if has_real_reward:
             is_starter_bonus = False
             reward_cards = reward_per_helper
+        elif is_full_group and grace_reward_tier > 0:
+            is_starter_bonus = False
+            reward_cards = grace_reward_tier
+            needs_grace_reescrow = True
         elif (not guard.get("has_used_help_card")) or (
             is_resubmit and bool(prev_claim and prev_claim.get("is_starter_bonus"))
         ):
@@ -1240,6 +1248,19 @@ class GroupHelpService:
 
         if raw_nick:
             self.user_repo.update_pdd_nick(clean_uid, clean_nick)
+
+        if needs_grace_reescrow:
+            if not owner_uid or not self.user_repo.freeze_help_cards(owner_uid, reward_cards):
+                raise GroupHelpInputError(
+                    f"该拼团刚刚已满员且托管卡已退回，无法自动补扣。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实补卡",
+                    error_code="claim_needs_support",
+                )
+            self.repo.set_reward_escrow(
+                gid,
+                reward_per_helper=0,
+                add_escrow=reward_cards,
+                now=now,
+            )
 
         click_ts = float(recorded_click or clicked_at or now)
         server_click_ts = float(recorded_click) if recorded_click else 0.0

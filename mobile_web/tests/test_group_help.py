@@ -4374,14 +4374,42 @@ def test_auto_reject_starter_claims_only_with_grace_closed_and_roster_guards(tmp
         "groupUserList": [{"nickName": "团长本人", "isOwner": True, "payTime": int(now - 5)}],
     }
 
-    # 2. 进行中团 + 有效仅团长名单：无需等待 45s，首轮 (~8s) 拿到名单即立即自动驳回；dry_run 仅预览不改库
-    r_dry = auto_verify_group_claims_from_pdd_members(
+    # 2. 进行中团 + 有效仅团长名单，在 45s 宽限期内：只标 hint_not_found 保留 pending，给新手改名与拼多多付款同步缓冲
+    r_early_dry = auto_verify_group_claims_from_pdd_members(
         repo.col,
         service.claim_repo.col,
         service.user_repo.col,
         group_order_id="tok_RejStarter1",
         group_info=owner_only_active,
         now_ts=now + 8.0,
+        dry_run=True,
+    )
+    assert r_early_dry["would_reject"] == 0
+    assert r_early_dry["skipped"] == 1
+
+    r_early = auto_verify_group_claims_from_pdd_members(
+        repo.col,
+        service.claim_repo.col,
+        service.user_repo.col,
+        group_order_id="tok_RejStarter1",
+        group_info=owner_only_active,
+        now_ts=now + 8.0,
+        dry_run=False,
+    )
+    assert r_early["rejected"] == 0
+    assert r_early["skipped"] == 1
+    cl_early = service.claim_repo.get_by_claim_id(st_claim["claim_id"])
+    assert cl_early["status"] == CLAIM_STATUS_PENDING
+    assert cl_early["auto_check_hint"] == "not_found_in_pdd"
+
+    # 3. 超过 45s 宽限期仍未查到：dry_run 仅预览，live 立即原子自动驳回并解锁重交
+    r_dry = auto_verify_group_claims_from_pdd_members(
+        repo.col,
+        service.claim_repo.col,
+        service.user_repo.col,
+        group_order_id="tok_RejStarter1",
+        group_info=owner_only_active,
+        now_ts=now + 50.0,
         dry_run=True,
     )
     assert r_dry["would_reject"] == 1
@@ -4396,7 +4424,7 @@ def test_auto_reject_starter_claims_only_with_grace_closed_and_roster_guards(tmp
         service.user_repo.col,
         group_order_id="tok_RejStarter1",
         group_info=owner_only_active,
-        now_ts=now + 8.0,
+        now_ts=now + 50.0,
         dry_run=False,
     )
     assert r_live["rejected"] == 1
@@ -4537,6 +4565,7 @@ def test_auto_reject_starter_claims_only_with_grace_closed_and_roster_guards(tmp
             "created_at": now,
         }
     )
+    # 6. 同团混合场景：首次 (~8s) 核对真拼上新手立即通过、未匹配新手先留 pending 给改名/同步缓冲；满 45s 后仍未匹配再自动驳回
     r_mix = auto_verify_group_claims_from_pdd_members(
         repo.col,
         service.claim_repo.col,
@@ -4552,8 +4581,26 @@ def test_auto_reject_starter_claims_only_with_grace_closed_and_roster_guards(tmp
         now_ts=now + 8.0,
     )
     assert r_mix["verified"] == 1
-    assert r_mix["rejected"] == 1
+    assert r_mix["rejected"] == 0
     assert service.claim_repo.get_by_claim_id(c_real["claim_id"])["status"] == CLAIM_STATUS_CONFIRMED
+    assert service.claim_repo.get_by_claim_id(c_fake["claim_id"])["status"] == CLAIM_STATUS_PENDING
+    assert service.claim_repo.get_by_claim_id(c_fake["claim_id"])["auto_check_hint"] == "not_found_in_pdd"
+
+    r_mix_late = auto_verify_group_claims_from_pdd_members(
+        repo.col,
+        service.claim_repo.col,
+        service.user_repo.col,
+        group_order_id="tok_MixStarter1",
+        group_info={
+            "groupStatus": 0,
+            "groupUserList": [
+                {"nickName": "团长本人", "isOwner": True, "payTime": int(now - 5)},
+                {"nickName": "真下单拼友", "isOwner": False, "payTime": int(now + 8)},
+            ],
+        },
+        now_ts=now + 50.0,
+    )
+    assert r_mix_late["rejected"] == 1
     assert service.claim_repo.get_by_claim_id(c_fake["claim_id"])["status"] == CLAIM_STATUS_REJECTED
     assert service.get_viewer_guard(u_real["uid"])["help_card_balance"] == 1
     assert service.get_viewer_guard(u_fake["uid"])["help_card_balance"] == 0
@@ -4626,7 +4673,7 @@ def test_simple_pre_publish_filter_and_non_blocking_verify_audit_records(
                 {"nickName": "发团前老路人", "isOwner": False, "payTime": int(base_ts - 1500)},
             ],
         },
-        now=base_ts + 8.0,
+        now=base_ts + 50.0,
     )
     assert rep_pre["verified"] == 0
     assert rep_pre["rejected"] == 1
@@ -4982,6 +5029,64 @@ def test_full_group_claim_grace_window_and_clicked_support_routing(tmp_path, mon
     with pytest.raises(ValueError) as no_click_err:
         service.submit_help_claim("tok_GraceFull1", viewer_uid=h3["uid"], pdd_nick="未点过的人")
     assert "满员" in str(no_click_err.value)
+
+    # 场景3：真实生产流——老用户点击带卡团后，团被人标满触发退卡清零 reward_per_helper，30分钟宽限期内回来仍可补扣领卡；
+    # 伪造客户端 clicked_at 无服务端点击记录不得进宽限期；团长把卡全花光则 Fail-Closed 转客服
+    from models.group_help import format_group_doc
+
+    h_exp = user_svc.register_or_login("13900007105", "pass1234", mode="register")["user"]
+    h_spoof = user_svc.register_or_login("13900007106", "pass1234", mode="register")["user"]
+    for _u in (h_exp, h_spoof):
+        user_repo.col.update_one({"uid": _u["uid"]}, {"$set": {"has_used_help_card": True}})
+    user_repo.grant_help_cards(owner["uid"], 2)
+    repo.upsert_parsed_group(
+        {
+            "group_order_id": "tok_GraceReal1",
+            "goods_name": "真实退卡宽限期洗发水",
+            "group_price": 25.9,
+            "remain_people": 1,
+            "total_people": 2,
+            "source": "user_text",
+            "owner_uid": owner["uid"],
+            "created_at": base_ts,
+            "expires_at": base_ts + 86400.0,
+        }
+    )
+    service.set_group_reward("tok_GraceReal1", 1, viewer_uid=owner["uid"])
+    now_box[0] = base_ts + 10.0
+    service.record_jump_click("tok_GraceReal1", viewer_uid=h_exp["uid"])
+    now_box[0] = base_ts + 30.0
+    service.submit_feedback_detailed("tok_GraceReal1", "mark_full", viewer_uid=h1["uid"])
+    doc_after_full = repo.get_by_group_order_id("tok_GraceReal1")
+    assert doc_after_full["escrow_cards"] == 0
+    assert doc_after_full["reward_per_helper"] == 0
+    assert doc_after_full["last_reward_per_helper"] == 1
+    fmt_grace = format_group_doc(doc_after_full, now=now_box[0], viewer_uid=h_exp["uid"])
+    assert fmt_grace["full_claim_grace_active"] is True
+    assert fmt_grace["grace_reward_cards"] == 1
+    assert fmt_grace["help_reward_cards"] == 0
+
+    now_box[0] = base_ts + 120.0
+    # 仅传客户端 clicked_at 无服务端点击记录不得放行宽限期
+    with pytest.raises(GroupHelpInputError) as spoof_err:
+        service.submit_help_claim("tok_GraceReal1", viewer_uid=h_spoof["uid"], pdd_nick="伪造时间戳", clicked_at=base_ts + 10.0)
+    assert spoof_err.value.error_code == "claim_needs_support"
+
+    # 有真实服务端点击记录的老用户可成功进入宽限期并重冻结团长 1 张卡
+    exp_claim = service.submit_help_claim("tok_GraceReal1", viewer_uid=h_exp["uid"], pdd_nick="真实补满老用户")
+    assert exp_claim["claim"]["status"] == CLAIM_STATUS_PENDING
+    assert exp_claim["claim"]["is_starter_bonus"] is False
+    assert exp_claim["claim"]["reward_cards"] == 1
+    assert repo.get_by_group_order_id("tok_GraceReal1")["escrow_cards"] == 1
+
+    # 若团长已把余额花成 0，另一个老用户即使有点击也严格 Fail-Closed 引导客服
+    user_repo.col.update_one({"uid": owner["uid"]}, {"$set": {"help_card_balance": 0}})
+    h_exp2 = user_svc.register_or_login("13900007107", "pass1234", mode="register")["user"]
+    user_repo.col.update_one({"uid": h_exp2["uid"]}, {"$set": {"has_used_help_card": True}})
+    service._jump_click_ts.set(f"{h_exp2['uid']}:tok_GraceReal1", base_ts + 15.0)
+    with pytest.raises(GroupHelpInputError) as no_bal_err:
+        service.submit_help_claim("tok_GraceReal1", viewer_uid=h_exp2["uid"], pdd_nick="余额归零补领")
+    assert no_bal_err.value.error_code == "claim_needs_support"
 
 
 def test_resolve_pdd_qr_link_registers_fallback_ips_and_uses_pooled_session(monkeypatch):
