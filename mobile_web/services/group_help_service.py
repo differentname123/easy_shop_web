@@ -52,6 +52,7 @@ from models.group_help import (
     GroupHelpInputError,
     GroupHelpPermissionError,
     current_beijing_week_start_ts,
+    extract_nick_core_for_match,
     format_group_doc,
     is_allowed_pdd_url,
     is_local_group_source,
@@ -868,7 +869,9 @@ class GroupHelpService:
             return None
         clean_uid = str(viewer_uid or "").strip()
         if clean_uid:
-            self._jump_click_ts.set(f"{clean_uid}:{doc['group_order_id']}", time.time())
+            click_key = f"{clean_uid}:{doc['group_order_id']}"
+            if not self._jump_click_ts.get(click_key):
+                self._jump_click_ts.set(click_key, time.time())
         return format_group_doc(
             doc,
             viewer_uid=clean_uid,
@@ -1186,18 +1189,30 @@ class GroupHelpService:
                 error_code="weekly_account_claim_limit",
                 status_code=429,
             )
+        active_nicks = self.claim_repo.list_weekly_active_claim_nicks(clean_uid, week_start)
+        active_nick_keys = {
+            (extract_nick_core_for_match(n) or normalize_pdd_nick_for_match(n))
+            for n in active_nicks
+        }
+        active_nick_keys.discard("")
+        cur_nick_key = extract_nick_core_for_match(clean_nick) or normalize_pdd_nick_for_match(clean_nick)
+        if cur_nick_key:
+            active_nick_keys.add(cur_nick_key)
+        weekly_distinct_nicks_count = max(1, len(active_nick_keys))
 
         if raw_nick:
             self.user_repo.update_pdd_nick(clean_uid, clean_nick)
 
         recorded_click = self._jump_click_ts.get(f"{clean_uid}:{gid}")
         click_ts = float(recorded_click or clicked_at or now)
+        server_click_ts = float(recorded_click) if recorded_click else 0.0
         if is_resubmit and prev_claim is not None:
             claim = self.claim_repo.resubmit_rejected_claim(
                 str(prev_claim.get("claim_id") or ""),
                 new_pdd_nick=clean_nick,
                 helper_ip=str(client_ip or "").strip(),
                 clicked_at=click_ts,
+                weekly_distinct_nicks_count=weekly_distinct_nicks_count,
                 now=now,
             )
             if claim is None:
@@ -1218,6 +1233,9 @@ class GroupHelpService:
                     "reward_cards": reward_cards,
                     "is_starter_bonus": is_starter_bonus,
                     "clicked_at": click_ts,
+                    "server_clicked_at": server_click_ts,
+                    "first_created_at": now,
+                    "weekly_distinct_nicks_count": weekly_distinct_nicks_count,
                     "created_at": now,
                 }
             )

@@ -1346,6 +1346,9 @@ class GroupHelpClaimRepository(BaseRepository):
             "status": CLAIM_STATUS_PENDING,
             "resubmit_count": 0,
             "clicked_at": float(data.get("clicked_at") or 0.0),
+            "server_clicked_at": float(data.get("server_clicked_at") or 0.0),
+            "first_created_at": float(data.get("first_created_at") or now),
+            "weekly_distinct_nicks_count": max(1, int(data.get("weekly_distinct_nicks_count") or 1)),
             "created_at": now,
             "resolved_at": 0.0,
             "resolve_by_uid": "",
@@ -1412,6 +1415,7 @@ class GroupHelpClaimRepository(BaseRepository):
         new_pdd_nick: str,
         helper_ip: str = "",
         clicked_at: float = 0.0,
+        weekly_distinct_nicks_count: Optional[int] = None,
         now: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """首次被驳回后允许帮拼人核对并修改拼多多昵称重交 1 次。"""
@@ -1420,6 +1424,18 @@ class GroupHelpClaimRepository(BaseRepository):
         if not cid or not clean_nick:
             return None
         current_ts = float(now if now is not None else time.time())
+        set_fields: Dict[str, Any] = {
+            "status": CLAIM_STATUS_PENDING,
+            "helper_pdd_nick": clean_nick,
+            "helper_ip": str(helper_ip or "").strip(),
+            "clicked_at": float(clicked_at or current_ts),
+            "created_at": current_ts,
+            "resolved_at": 0.0,
+            "resolve_by_uid": "",
+            "resolve_source": "",
+        }
+        if weekly_distinct_nicks_count is not None:
+            set_fields["weekly_distinct_nicks_count"] = max(1, int(weekly_distinct_nicks_count))
         return self.col.find_one_and_update(
             {
                 "claim_id": cid,
@@ -1430,16 +1446,7 @@ class GroupHelpClaimRepository(BaseRepository):
                 ],
             },
             {
-                "$set": {
-                    "status": CLAIM_STATUS_PENDING,
-                    "helper_pdd_nick": clean_nick,
-                    "helper_ip": str(helper_ip or "").strip(),
-                    "clicked_at": float(clicked_at or current_ts),
-                    "created_at": current_ts,
-                    "resolved_at": 0.0,
-                    "resolve_by_uid": "",
-                    "resolve_source": "",
-                },
+                "$set": set_fields,
                 "$inc": {"resubmit_count": 1},
             },
             projection={"_id": 0},
@@ -1480,6 +1487,24 @@ class GroupHelpClaimRepository(BaseRepository):
                 }
             )
         )
+
+    def list_weekly_active_claim_nicks(self, helper_uid: str, week_start_ts: float) -> List[str]:
+        clean_uid = str(helper_uid or "").strip()
+        if not clean_uid:
+            return []
+        cursor = self.col.find(
+            {
+                "helper_uid": clean_uid,
+                "status": {"$in": [CLAIM_STATUS_PENDING, CLAIM_STATUS_CONFIRMED]},
+                "created_at": {"$gte": float(week_start_ts)},
+            },
+            {"_id": 0, "helper_pdd_nick": 1},
+        )
+        return [
+            str(doc.get("helper_pdd_nick") or "").strip()
+            for doc in cursor
+            if isinstance(doc, dict) and str(doc.get("helper_pdd_nick") or "").strip()
+        ]
 
     def count_weekly_rejects(self, helper_uid: str, week_start_ts: float) -> int:
         clean_uid = str(helper_uid or "").strip()

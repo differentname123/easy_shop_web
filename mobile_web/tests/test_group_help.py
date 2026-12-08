@@ -4559,6 +4559,184 @@ def test_auto_reject_starter_claims_only_with_grace_closed_and_roster_guards(tmp
     assert service.get_viewer_guard(u_fake["uid"])["help_card_balance"] == 0
 
 
+def test_simple_pre_publish_filter_and_non_blocking_verify_audit_records(
+    tmp_path, monkeypatch
+):
+    """验证极简核对放行+纯审计记录：只排除早于团发布-300s的成员；发布后参团者不论早于申请/点击多久均按先到先得正常通过并记入审计字段，不限每周不同昵称数；且保留首点/首申时间与精确槽位。"""
+    import services.group_help_service as svc_mod
+    from models.group_help import (
+        CLAIM_STATUS_CONFIRMED,
+        CLAIM_STATUS_PENDING,
+        CLAIM_STATUS_REJECTED,
+    )
+
+    mem_db = _MemoryDB()
+    repo = GroupHelpRepository(db_instance=mem_db)
+    service = GroupHelpService(repo=repo, poster_dir=tmp_path)
+
+    base_ts = 1797000000.0
+    now_box = [base_ts]
+    monkeypatch.setattr(svc_mod.time, "time", lambda: now_box[0])
+
+    owner_uid = "u_aud_owner"
+    u_early = "u_aud_early"
+    u_late = "u_aud_late"
+    u_multi = "u_aud_multi"
+    u_slot2 = "u_aud_slot2"
+    for uid in (owner_uid, u_early, u_late, u_multi, u_slot2):
+        service.user_repo.col.insert_one(
+            {
+                "uid": uid,
+                "help_card_balance": 0,
+                "help_card_frozen": 0,
+                "has_used_help_card": False,
+            }
+        )
+    service.user_repo.grant_help_cards(owner_uid, 12)
+
+    def _mk_group(gid: str, *, created_at: float, escrow: int = 0) -> None:
+        repo.upsert_parsed_group(
+            {
+                "group_order_id": gid,
+                "goods_name": f"测试商品-{gid}",
+                "group_price": 19.9,
+                "remain_people": 2,
+                "total_people": 3,
+                "source": "user_text",
+                "owner_uid": owner_uid,
+                "created_at": created_at,
+                "expires_at": created_at + 86400.0,
+            }
+        )
+        if escrow > 0:
+            repo.col.update_one(
+                {"group_order_id": gid},
+                {"$set": {"escrow_cards": escrow, "reward_per_helper": 1}},
+            )
+
+    # 1. 早于发团时间(>300s)的老成员仍然必须排除（新手单直接自动驳回）
+    _mk_group("tok_AudPrePub", created_at=base_ts - 1000.0, escrow=0)
+    res_pre = service.submit_help_claim("tok_AudPrePub", u_early, pdd_nick="发团前老路人")
+    rep_pre = service.auto_verify_claims_from_pdd_members(
+        "tok_AudPrePub",
+        {
+            "groupStatus": 0,
+            "groupUserList": [
+                {"nickName": "团长", "isOwner": True, "payTime": int(base_ts - 1000)},
+                {"nickName": "发团前老路人", "isOwner": False, "payTime": int(base_ts - 1500)},
+            ],
+        },
+        now=base_ts + 8.0,
+    )
+    assert rep_pre["verified"] == 0
+    assert rep_pre["rejected"] == 1
+    assert service.claim_repo.get_by_claim_id(res_pre["claim"]["claim_id"])["status"] == CLAIM_STATUS_REJECTED
+
+    # 2. 发团之后才拼的成员（即使比用户点击/申请早 2 小时）：正常通过不拦，先申者先得；同时落盘完整的审计标记与时间差
+    _mk_group("tok_AudPassAndLog", created_at=base_ts - 21600.0, escrow=1)
+    service.record_jump_click("tok_AudPassAndLog", viewer_uid=u_early)
+    now_box[0] = base_ts + 60.0
+    service.record_jump_click("tok_AudPassAndLog", viewer_uid=u_early)  # 手滑重点不覆盖首点
+    res_first = service.submit_help_claim("tok_AudPassAndLog", u_early, pdd_nick="早拼路人")
+    now_box[0] = base_ts + 70.0
+    res_second = service.submit_help_claim("tok_AudPassAndLog", u_late, pdd_nick="早拼路人")
+    assert service.claim_repo.get_by_claim_id(res_first["claim"]["claim_id"])["server_clicked_at"] == base_ts
+
+    pay_early_ts = int(base_ts - 7200)  # 发布后参团，但早于点击/申请 7200 秒
+    rep_aud = service.auto_verify_claims_from_pdd_members(
+        "tok_AudPassAndLog",
+        {
+            "groupStatus": 0,
+            "groupUserList": [
+                {"nickName": "团长", "isOwner": True, "payTime": int(base_ts - 21600)},
+                {"nickName": "早拼路人", "isOwner": False, "payTime": pay_early_ts},
+            ],
+        },
+        now=base_ts + 78.0,
+    )
+    assert rep_aud["verified"] == 1
+    assert rep_aud["skipped"] == 1
+    first_db = service.claim_repo.get_by_claim_id(res_first["claim"]["claim_id"])
+    second_db = service.claim_repo.get_by_claim_id(res_second["claim"]["claim_id"])
+    assert first_db["status"] == CLAIM_STATUS_CONFIRMED  # 先提交的拿到唯一槽位
+    assert second_db["status"] == CLAIM_STATUS_PENDING  # 后提交的不重发
+    assert first_db["matched_pdd_nick"] == "早拼路人"
+    assert first_db["matched_pay_time"] == pay_early_ts
+    assert first_db["pay_delta_from_click_sec"] == -7200
+    assert first_db["pay_delta_from_claim_sec"] == -7260
+    assert set(first_db["audit_flags"]) >= {"pay_before_server_click", "pay_long_before_claim"}
+    det0 = rep_aud["details"][0]
+    assert det0["matched_pay_time"] == pay_early_ts
+    assert set(det0["audit_flags"]) >= {"pay_before_server_click", "pay_long_before_claim"}
+
+    # 3. 不限制每周换多少个不同昵称：第 4、5 个全新昵称一律不拦截，只静默记入 weekly_distinct_nicks_count 并打上 multi_distinct_nicks_week 审计标记
+    now_box[0] = base_ts
+    last_claim_res = None
+    for idx, nick in enumerate(["家人号1", "家人号2", "家人号3", "家人号4", "家人号5"], 1):
+        gid = f"tok_AudN{idx}"
+        _mk_group(gid, created_at=base_ts - 200.0, escrow=1)
+        last_claim_res = service.submit_help_claim(gid, u_multi, pdd_nick=nick)
+        db_row = service.claim_repo.get_by_claim_id(last_claim_res["claim"]["claim_id"])
+        assert db_row["status"] == CLAIM_STATUS_PENDING
+        assert db_row["weekly_distinct_nicks_count"] == idx
+
+    rep_n5 = service.auto_verify_claims_from_pdd_members(
+        "tok_AudN5",
+        {
+            "groupStatus": 0,
+            "groupUserList": [
+                {"nickName": "团长N5", "isOwner": True, "payTime": int(base_ts - 180)},
+                {"nickName": "家人号5", "isOwner": False, "payTime": int(base_ts + 5)},
+            ],
+        },
+        now=base_ts + 10.0,
+    )
+    assert rep_n5["verified"] == 1
+    assert rep_n5["details"][0]["weekly_distinct_nicks_count"] == 5
+    assert "multi_distinct_nicks_week" in rep_n5["details"][0]["audit_flags"]
+    assert "multi_distinct_nicks_week" in service.claim_repo.get_by_claim_id(last_claim_res["claim"]["claim_id"])["audit_flags"]
+
+    # 4. 错字被驳回后重交保留 first_created_at，且 confirmed_helpers 精确记录 pay_time 防同昵称双人冲突
+    _mk_group("tok_AudDup", created_at=base_ts - 500.0, escrow=2)
+    c_dup1 = service.submit_help_claim("tok_AudDup", u_multi, pdd_nick="拼错了")
+    service.resolve_help_claim(c_dup1["claim"]["claim_id"], decision="reject", viewer_uid=owner_uid)
+    assert service.claim_repo.get_by_claim_id(c_dup1["claim"]["claim_id"])["status"] == CLAIM_STATUS_REJECTED
+    now_box[0] = base_ts + 3600.0
+    c_dup1_resub = service.submit_help_claim("tok_AudDup", u_multi, pdd_nick="同名好友")
+    assert service.claim_repo.get_by_claim_id(c_dup1_resub["claim"]["claim_id"])["first_created_at"] == base_ts
+    rep_d1 = service.auto_verify_claims_from_pdd_members(
+        "tok_AudDup",
+        {
+            "groupStatus": 0,
+            "groupUserList": [
+                {"nickName": "团长Dup", "isOwner": True, "payTime": int(base_ts - 400)},
+                {"nickName": "同名好友", "isOwner": False, "payTime": int(base_ts + 10)},
+            ],
+        },
+        now=base_ts + 3610.0,
+    )
+    assert rep_d1["verified"] == 1
+    assert repo.get_by_group_order_id("tok_AudDup")["confirmed_helpers"][0]["pay_time"] == int(base_ts + 10)
+
+    service.submit_help_claim("tok_AudDup", u_slot2, pdd_nick="同名好友")
+    rep_d2 = service.auto_verify_claims_from_pdd_members(
+        "tok_AudDup",
+        {
+            "groupStatus": 0,
+            "groupUserList": [
+                {"nickName": "团长Dup", "isOwner": True, "payTime": int(base_ts - 400)},
+                {"nickName": "同名好友", "isOwner": False, "payTime": int(base_ts + 10)},
+                {"nickName": "同名好友", "isOwner": False, "payTime": int(base_ts + 50)},
+            ],
+        },
+        now=base_ts + 3660.0,
+    )
+    assert rep_d2["verified"] == 1
+    assert repo.get_by_group_order_id("tok_AudDup")["confirmed_helpers"][1]["pay_time"] == int(base_ts + 50)
+
+
+
+
 
 
 

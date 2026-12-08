@@ -1801,6 +1801,18 @@ def sync_cloud_takedowns(
                     report["auto_verify_would_reject"] += int(v_res.get("would_reject") or 0)
                     if v_res.get("details"):
                         report["auto_verify_details"].append(v_res)
+                        for det in v_res.get("details") or []:
+                            if (
+                                isinstance(det, dict)
+                                and det.get("action") in ("verified", "would_verify")
+                                and det.get("audit_flags")
+                            ):
+                                emit_info(
+                                    f"[审卡审计观察] gid={gid} uid={det.get('helper_uid')} nick={det.get('helper_pdd_nick')} "
+                                    f"pay_time={det.get('matched_pay_time')} delta_claim={det.get('pay_delta_from_claim_sec')}s "
+                                    f"delta_click={det.get('pay_delta_from_click_sec')}s week_nicks={det.get('weekly_distinct_nicks_count')} "
+                                    f"flags={','.join(det.get('audit_flags') or [])}"
+                                )
                         rec["cloud_auto_verify"] = v_res
                         record_file = str(rec.get("record_file") or "").strip()
                         if record_file and Path(record_file).is_file():

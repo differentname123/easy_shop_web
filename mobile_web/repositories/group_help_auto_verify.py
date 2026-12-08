@@ -33,6 +33,36 @@ from models.group_help import (
 )
 
 _PRE_PUBLISH_PAY_GRACE_SECONDS = 300
+_AUDIT_CLICK_BEFORE_GRACE_SEC = 300
+_AUDIT_CLAIM_LONG_BEFORE_SEC = 1800
+_AUDIT_MULTI_NICKS_THRESHOLD = 3
+
+
+def _build_verify_audit_record(
+    claim: Dict[str, Any], matched_nick: str, matched_pay_time: int
+) -> Dict[str, Any]:
+    """生成纯记录不拦截的审卡审计指标，留作后台异常排查依据。"""
+    server_clicked = float(claim.get("server_clicked_at") or 0.0)
+    anchor_ts = float(claim.get("first_created_at") or claim.get("created_at") or 0.0)
+    distinct_nicks = int(claim.get("weekly_distinct_nicks_count") or 0)
+    pt = int(matched_pay_time or 0)
+    delta_click = (int(pt) - int(server_clicked)) if (pt > 0 and server_clicked > 0) else None
+    delta_claim = (int(pt) - int(anchor_ts)) if (pt > 0 and anchor_ts > 0) else None
+    flags: List[str] = []
+    if delta_click is not None and delta_click < -_AUDIT_CLICK_BEFORE_GRACE_SEC:
+        flags.append("pay_before_server_click")
+    if delta_claim is not None and delta_claim < -_AUDIT_CLAIM_LONG_BEFORE_SEC:
+        flags.append("pay_long_before_claim")
+    if distinct_nicks >= _AUDIT_MULTI_NICKS_THRESHOLD:
+        flags.append("multi_distinct_nicks_week")
+    return {
+        "matched_pdd_nick": str(matched_nick or ""),
+        "matched_pay_time": pt,
+        "pay_delta_from_click_sec": delta_click,
+        "pay_delta_from_claim_sec": delta_claim,
+        "weekly_distinct_nicks_count": distinct_nicks,
+        "audit_flags": flags,
+    }
 
 
 def _has_valid_pdd_group_roster(group_info: Any) -> bool:
@@ -143,6 +173,7 @@ def _record_confirmed_helper_entry(
     helper_uid: str,
     now: float,
     decrement_remain: bool,
+    pay_time: int = 0,
 ) -> None:
     group_doc = groups_col.find_one({"group_order_id": group_order_id}, {"_id": 0})
     if not isinstance(group_doc, dict):
@@ -163,14 +194,15 @@ def _record_confirmed_helper_entry(
             exists = True
             break
     if not exists:
-        helpers.append(
-            {
-                "pdd_nick": pdd_nick,
-                "uid": clean_uid,
-                "source": HELPER_SOURCE_PDD_AUTO_VERIFY,
-                "confirmed_at": int(now),
-            }
-        )
+        entry: Dict[str, Any] = {
+            "pdd_nick": pdd_nick,
+            "uid": clean_uid,
+            "source": HELPER_SOURCE_PDD_AUTO_VERIFY,
+            "confirmed_at": int(now),
+        }
+        if int(pay_time or 0) > 0:
+            entry["pay_time"] = int(pay_time)
+        helpers.append(entry)
         helpers = helpers[-20:]
     set_fields: Dict[str, Any] = {
         "confirmed_helpers": helpers,
@@ -250,17 +282,24 @@ def auto_verify_group_claims_from_pdd_members(
 
     used_indices: set[int] = set()
 
-    def _pick_best_member(helper_nick: Any, min_score: int) -> Tuple[Optional[int], int]:
+    def _pick_best_member(
+        helper_nick: Any,
+        min_score: int,
+        *,
+        exact_pay_time: int = 0,
+    ) -> Tuple[Optional[int], int]:
         best_idx: Optional[int] = None
         best_score = 0
         best_pay = 10**18
         for idx, member in enumerate(eligible_members):
             if idx in used_indices:
                 continue
+            pt = int(member.get("pay_time") or 0)
+            if exact_pay_time > 0 and pt != exact_pay_time:
+                continue
             sc = score_pdd_nick_match(helper_nick, member.get("nick_name"))
             if sc < min_score:
                 continue
-            pt = int(member.get("pay_time") or 0)
             if sc > best_score or (sc == best_score and pt < best_pay):
                 best_idx = idx
                 best_score = sc
@@ -269,7 +308,14 @@ def auto_verify_group_claims_from_pdd_members(
 
     for ch in group_doc.get("confirmed_helpers") or []:
         if isinstance(ch, dict):
-            idx, _sc = _pick_best_member(ch.get("pdd_nick"), min_score=60)
+            ch_pt = int(ch.get("pay_time") or 0)
+            idx = None
+            if ch_pt > 0:
+                idx, _sc = _pick_best_member(
+                    ch.get("pdd_nick"), min_score=60, exact_pay_time=ch_pt
+                )
+            if idx is None:
+                idx, _sc = _pick_best_member(ch.get("pdd_nick"), min_score=60)
             if idx is not None:
                 used_indices.add(idx)
 
@@ -359,7 +405,9 @@ def auto_verify_group_claims_from_pdd_members(
             continue
         member_idx, match_score = assigned
         matched_nick = str(eligible_members[member_idx].get("nick_name") or "")
+        matched_pay_time = int(eligible_members[member_idx].get("pay_time") or 0)
         match_tier = _match_tier_label(match_score)
+        audit_info = _build_verify_audit_record(cl, matched_nick, matched_pay_time)
 
         if dry_run:
             if needs_owner_escrow:
@@ -374,6 +422,11 @@ def auto_verify_group_claims_from_pdd_members(
                     "helper_uid": helper_uid,
                     "helper_pdd_nick": helper_nick,
                     "matched_pdd_nick": matched_nick,
+                    "matched_pay_time": audit_info["matched_pay_time"],
+                    "pay_delta_from_click_sec": audit_info["pay_delta_from_click_sec"],
+                    "pay_delta_from_claim_sec": audit_info["pay_delta_from_claim_sec"],
+                    "weekly_distinct_nicks_count": audit_info["weekly_distinct_nicks_count"],
+                    "audit_flags": audit_info["audit_flags"],
                     "match_tier": match_tier,
                     "reward_cards": reward_cards,
                     "is_starter_bonus": is_starter_bonus,
@@ -402,6 +455,11 @@ def auto_verify_group_claims_from_pdd_members(
                     "resolved_at": now,
                     "resolve_by_uid": "pdd_inspector",
                     "resolve_source": HELPER_SOURCE_PDD_AUTO_VERIFY,
+                    "matched_pdd_nick": audit_info["matched_pdd_nick"],
+                    "matched_pay_time": audit_info["matched_pay_time"],
+                    "pay_delta_from_click_sec": audit_info["pay_delta_from_click_sec"],
+                    "pay_delta_from_claim_sec": audit_info["pay_delta_from_claim_sec"],
+                    "audit_flags": audit_info["audit_flags"],
                 }
             },
             projection={"_id": 0},
@@ -443,6 +501,7 @@ def auto_verify_group_claims_from_pdd_members(
             helper_uid=helper_uid,
             now=now,
             decrement_remain=decrement_remain,
+            pay_time=matched_pay_time,
         )
         report["verified"] += 1
         report["details"].append(
@@ -451,6 +510,11 @@ def auto_verify_group_claims_from_pdd_members(
                 "helper_uid": helper_uid,
                 "helper_pdd_nick": helper_nick,
                 "matched_pdd_nick": matched_nick,
+                "matched_pay_time": audit_info["matched_pay_time"],
+                "pay_delta_from_click_sec": audit_info["pay_delta_from_click_sec"],
+                "pay_delta_from_claim_sec": audit_info["pay_delta_from_claim_sec"],
+                "weekly_distinct_nicks_count": audit_info["weekly_distinct_nicks_count"],
+                "audit_flags": audit_info["audit_flags"],
                 "match_tier": match_tier,
                 "reward_cards": reward_cards,
                 "is_starter_bonus": is_starter_bonus,
