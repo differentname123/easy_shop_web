@@ -41,6 +41,8 @@ class _Resp:
 
 
 def test_validate_pdd_link_and_image_compression(tmp_path: Path) -> None:
+    import io
+
     assert mod.validate_pdd_link("https://file-link.pinduoduo.com/eBOhXsQPVn") is True
     assert mod.validate_pdd_link("https://mobile.yangkeduo.com/pincard_ask.html?group_order_id=3524290109593540042") is True
     assert mod.validate_pdd_link("#小程序://拼多多/abc") is True
@@ -52,24 +54,19 @@ def test_validate_pdd_link_and_image_compression(tmp_path: Path) -> None:
     assert data_url.startswith("data:image/jpeg;base64,")
     assert len(data_url) < 600_000
 
-    # 高对比 QR 黑白图经 JPEG 85 + 4:4:4 压缩后仍可被 OpenCV 清晰解码
-    import base64
-    import io
-    import cv2
-    import numpy as np
-    import qrcode
+    # 支持直接传内存图片字节流
+    buf = io.BytesIO()
+    Image.new("RGB", (800, 800), color=(30, 140, 220)).save(buf, format="PNG")
+    bytes_url = mod.compress_image_to_data_url(buf.getvalue())
+    assert bytes_url.startswith("data:image/jpeg;base64,")
+    with pytest.raises(ValueError):
+        mod.compress_image_to_data_url(b"")
 
-    qr_img = qrcode.make("https://file-link.pinduoduo.com/pFOuTxKrCT").convert("RGB")
-    qr_poster = Image.new("RGB", (1226, 2000), (255, 255, 255))
-    qr_resized = qr_img.resize((520, 520), Image.Resampling.NEAREST)
-    qr_poster.paste(qr_resized, (650, 1400))
-    qr_path = tmp_path / "qr_poster.png"
-    qr_poster.save(qr_path, format="PNG")
-    compressed = mod.compress_image_to_data_url(qr_path)
-    raw_jpg = base64.b64decode(compressed.split(",", 1)[1])
-    arr = cv2.imdecode(np.frombuffer(raw_jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
-    decoded, _, _ = cv2.QRCodeDetector().detectAndDecode(arr)
-    assert decoded == "https://file-link.pinduoduo.com/pFOuTxKrCT"
+    assert mod._infer_category("维达抽纸20包") == "paper"
+    assert mod._infer_category("蒙牛纯牛奶250ml*24盒") == "milk"
+    assert mod._infer_category("正宗贝贝南瓜5斤") == "fresh"
+    assert mod._infer_category("满小饱肥汁米线5袋") == "snack"
+    assert mod._infer_category("") == ""
 
 
 def test_publish_to_peiqi_success_with_ocr_autofill_and_session_reuse(tmp_path: Path) -> None:
@@ -106,10 +103,21 @@ def test_publish_to_peiqi_success_with_ocr_autofill_and_session_reuse(tmp_path: 
     assert create_call[1]["category"] == "paper"
     assert create_call[1]["groupOrderId"] == "3524290109593540042"
 
-    # 第二次调用复用缓存的 token
+    # 第二次调用传字节流并带全字段：复用缓存 token 且跳过多余 OCR 请求
     calls.clear()
-    mod.publish_to_peiqi(poster, link, product_name="已有商品名", price=9.9, group_size=3, category="milk", session_file=sess_file, session=_FakeSess())  # type: ignore[arg-type]
+    res2 = mod.publish_to_peiqi(
+        poster.read_bytes(),
+        link,
+        product_name="已有商品名",
+        price=9.9,
+        group_size=3,
+        category="milk",
+        session_file=sess_file,
+        session=_FakeSess(),  # type: ignore[arg-type]
+    )
+    assert res2["ok"] is True
     assert calls[0][1]["token"] == "tok_abc123"
+    assert not any(c[0].endswith("/api/group-buy/ocr") for c in calls)
 
 
 def test_publish_to_peiqi_classifies_duplicate_limit_banned_invalid_and_network_errors(tmp_path: Path) -> None:
@@ -146,15 +154,14 @@ def test_run_batch_publish_filters_publishes_dedups_and_handles_limits(tmp_path:
     now_ts = 1_800_000_000.0
     pdd_dir = tmp_path / "pdd"
     rt_dir = tmp_path / "peiqi_rt"
-    (pdd_dir / "posters").mkdir(parents=True)
     (pdd_dir / "records").mkdir(parents=True)
 
-    # 1. 有海报 + 有直跳链接（本地 record 里带短链）-> 应发布
-    _make_poster_png(pdd_dir / "posters" / "tok_OK1.png")
+    # 1. 有官方主图 hd_thumb_url + 直跳链接（本地 record 里带短链）-> 应发布
     (pdd_dir / "records" / "tok_OK1.json").write_text(json.dumps({
         "ok": True,
         "status": "active",
         "pdd_group_order_id": "3525000000000000001",
+        "hd_thumb_url": "https://img.pddpic.com/goods/ok1.jpg",
         "share_text": "1:/⇥OK1⇤\nhttps://file-link.pinduoduo.com/shortOK1",
         "goods_name": "贝贝南瓜5斤",
         "group_price": 4.72,
@@ -162,16 +169,13 @@ def test_run_batch_publish_filters_publishes_dedups_and_handles_limits(tmp_path:
         "remain_people": 2,
     }), encoding="utf-8")
 
-    # 2. 有海报 + 云端自带数字团号 -> 应发布
-    _make_poster_png(pdd_dir / "posters" / "3525000000000000002.png")
-
-    # 3. 缺少本地海报 -> 跳过等待
+    # 2. 无本地主图，但云端自带用户上传原版海报 + 数字团号 -> 回退云端 poster_url 发布
+    # 3. 既无主图也无云端海报 -> 跳过等待
     (pdd_dir / "records" / "tok_NOIMG.json").write_text(json.dumps({
         "ok": True, "status": "active", "pdd_group_order_id": "3525000000000000003",
     }), encoding="utf-8")
 
     # 4. 已在 state.json 标记发过 -> 跳过
-    _make_poster_png(pdd_dir / "posters" / "tok_DONE.png")
     rt_dir.mkdir(parents=True)
     (rt_dir / "state.json").write_text(json.dumps({
         "updated_at": int(now_ts),
@@ -180,9 +184,9 @@ def test_run_batch_publish_filters_publishes_dedups_and_handles_limits(tmp_path:
 
     cloud_items = [
         {"group_order_id": "tok_OK1", "is_local_user": True, "group_status": "active", "remain_people": 2, "remaining_seconds": 3600},
-        {"group_order_id": "3525000000000000002", "is_local_user": True, "group_status": "active", "goods_name": "云南蓝莓", "group_price": 19.9, "total_people": 4, "remain_people": 1, "remaining_seconds": 3600},
+        {"group_order_id": "3525000000000000002", "is_local_user": True, "has_poster": True, "poster_url": "/api/group_help/poster/3525000000000000002", "group_status": "active", "goods_name": "云南蓝莓", "group_price": 19.9, "total_people": 4, "remain_people": 1, "remaining_seconds": 3600},
         {"group_order_id": "tok_NOIMG", "is_local_user": True, "group_status": "active", "remain_people": 1, "remaining_seconds": 3600},
-        {"group_order_id": "tok_DONE", "is_local_user": True, "group_status": "active", "remain_people": 1, "remaining_seconds": 3600},
+        {"group_order_id": "tok_DONE", "is_local_user": True, "has_poster": True, "group_status": "active", "remain_people": 1, "remaining_seconds": 3600},
         {"group_order_id": "tok_EXT", "is_local_user": False, "source": "acdog", "group_status": "active", "remain_people": 1, "remaining_seconds": 3600},
     ]
 
@@ -190,27 +194,91 @@ def test_run_batch_publish_filters_publishes_dedups_and_handles_limits(tmp_path:
         def get(self, *_a: Any, **_kw: Any) -> _Resp:
             return _Resp(200, {"status": "success", "data": {"items": cloud_items, "total": len(cloud_items)}})
 
-    pub_calls: List[Tuple[str, str]] = []
+    pub_calls: List[Tuple[bytes, str, str]] = []
+    fetched_urls: List[str] = []
 
-    def _fake_pub(image_path: Path, join_url: str, **_kw: Any) -> Dict[str, Any]:
-        pub_calls.append((image_path.name, join_url))
+    def _fake_fetch(url: str) -> bytes:
+        fetched_urls.append(url)
+        return b"\x89PNG\r\n\x1a\n" + b"0" * 120
+
+    def _fake_pub(image_bytes: bytes, join_url: str, **kw: Any) -> Dict[str, Any]:
+        pub_calls.append((image_bytes, join_url, str(kw.get("category") or "")))
         if "shortOK1" in join_url:
             return {"ok": True, "status": "published", "team_id": "pt-ok-1"}
         return {"ok": False, "status": "limit_reached", "message": "今日已达上限"}
 
-    # dry-run: 识别出 2 条可发但 0 次实发
-    dry = mod.run_batch_publish(pdd_data_dir=pdd_dir, runtime_dir=rt_dir, dry_run=True, session=_ListSess(), publish_fn=_fake_pub, now_ts=now_ts)  # type: ignore[arg-type]
+    # dry-run: 识别出 2 条可发但 0 次实发且不下载图片
+    dry = mod.run_batch_publish(
+        pdd_data_dir=pdd_dir,
+        runtime_dir=rt_dir,
+        dry_run=True,
+        session=_ListSess(),  # type: ignore[arg-type]
+        publish_fn=_fake_pub,
+        image_fetcher=_fake_fetch,
+        now_ts=now_ts,
+    )
     assert dry["online_local"] == 4
     assert dry["skipped_done"] == 1
     assert dry["skipped_unready"] == 1
     assert dry["actionable"] == 2
+    assert dry["items"][0]["image_url"] == "https://img.pddpic.com/goods/ok1.jpg"
+    assert dry["items"][1]["image_url"] == "https://www.shop.easyeverything.cn/api/group_help/poster/3525000000000000002"
+    assert fetched_urls == []
     assert pub_calls == []
 
     # 正式批量：第 1 条成功入 state.json，第 2 条遇限频干净中止并返回软跳过退出码 3
-    res = mod.run_batch_publish(pdd_data_dir=pdd_dir, runtime_dir=rt_dir, dry_run=False, session=_ListSess(), publish_fn=_fake_pub, now_ts=now_ts)  # type: ignore[arg-type]
+    res = mod.run_batch_publish(
+        pdd_data_dir=pdd_dir,
+        runtime_dir=rt_dir,
+        dry_run=False,
+        session=_ListSess(),  # type: ignore[arg-type]
+        publish_fn=_fake_pub,
+        image_fetcher=_fake_fetch,
+        now_ts=now_ts,
+    )
     assert res["published"] == 1
     assert res["exit_code"] == 3
-    assert pub_calls[0] == ("tok_OK1.png", "https://file-link.pinduoduo.com/shortOK1")
+    assert fetched_urls == [
+        "https://img.pddpic.com/goods/ok1.jpg",
+        "https://www.shop.easyeverything.cn/api/group_help/poster/3525000000000000002",
+    ]
+    assert pub_calls[0][1] == "https://file-link.pinduoduo.com/shortOK1"
+    assert pub_calls[0][2] == "fresh"
     saved_state = json.loads((rt_dir / "state.json").read_text(encoding="utf-8"))["items"]
     assert saved_state["tok_OK1"]["status"] == "published"
     assert "3525000000000000002" not in saved_state
+
+    # 主图瞬时下载失败 -> failed 计数但不写死终态，下一轮可继续重试
+    fail_res = mod.run_batch_publish(
+        pdd_data_dir=pdd_dir,
+        runtime_dir=rt_dir,
+        dry_run=False,
+        session=_ListSess(),  # type: ignore[arg-type]
+        publish_fn=_fake_pub,
+        image_fetcher=lambda _u: b"",
+        now_ts=now_ts,
+    )
+    assert fail_res["failed"] == 1
+    assert fail_res["items"][0]["status"] == "image_download_failed"
+    saved_after_fail = json.loads((rt_dir / "state.json").read_text(encoding="utf-8"))["items"]
+    assert "3525000000000000002" not in saved_after_fail
+
+
+def test_fetch_online_local_groups_uses_active_filter_and_stops_at_external_prefix(tmp_path: Path) -> None:
+    calls: List[Dict[str, Any]] = []
+    page1 = [
+        {"group_order_id": "3525000000000000001", "is_local_user": True, "source": "user_text", "group_status": "active", "remain_people": 1, "remaining_seconds": 3600}
+    ] + [
+        {"group_order_id": f"ext_{i}", "is_local_user": False, "source": "peiqi", "group_status": "active", "remain_people": 1, "remaining_seconds": 3600}
+        for i in range(49)
+    ]
+
+    class _PagedSess:
+        def get(self, _url: str, *, params: Dict[str, Any], **_kw: Any) -> _Resp:
+            calls.append(dict(params))
+            assert params["filter_mode"] == "active"
+            return _Resp(200, {"status": "success", "data": {"items": page1, "total": 500}})
+
+    items = mod.fetch_online_local_groups("https://www.shop.easyeverything.cn", _PagedSess())  # type: ignore[arg-type]
+    assert len(items) == 1
+    assert len(calls) == 1  # 第 1 页末尾已进外部团区，绝不再拉第 2~10 页

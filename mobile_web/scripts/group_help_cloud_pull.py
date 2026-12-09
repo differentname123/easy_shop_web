@@ -239,7 +239,7 @@ def pull_cloud_groups(
         payload = _request_json(
             api_base,
             "/api/group_help/list",
-            {"filter_mode": "all", "offset": offset, "limit": DEFAULT_PAGE_SIZE},
+            {"filter_mode": "active", "offset": offset, "limit": DEFAULT_PAGE_SIZE},
         )
         data = payload.get("data") or {}
         page_items = data.get("items") or []
@@ -279,6 +279,8 @@ def pull_cloud_groups(
         offset += len(page_items)
         if limit and len(items) >= limit:
             break
+        # 一直翻到服务端报的总数（或 has_more 为假）为止：
+        # 「云端一共有多少条、真人有多少条」必须是真实全量数字，不能靠“提前止损”猜。
         if total and offset >= total:
             break
         if offset >= max_scan_items:
@@ -309,7 +311,12 @@ def describe_funnel(
     数字全部来自同一次分页扫描，逐行都能对上。
     """
     reasons = stats.get("reasons") or {}
-    total = int(stats.get("total_reported") or stats.get("scanned") or 0)
+    scanned = int(stats.get("scanned") or 0)
+    reported = int(stats.get("total_reported") or 0)
+    if reported > scanned:
+        head = f"云端 共 {reported} 条，本次扫描 {scanned} 条"
+    else:
+        head = f"云端 {scanned} 条"
     local = int(stats.get("local_user") or 0)
     token = int(stats.get("local_token") or 0)
     external = int(reasons.get("external", 0))
@@ -324,7 +331,7 @@ def describe_funnel(
     )
     extra = f"（状态文件：{_counts_text(state_counts)}）" if state_counts else ""
     return [
-        f"云端 {total} 条：真人 {local} 条，其中口令型 {token} 条"
+        f"{head}：真人 {local} 条，其中口令型 {token} 条"
         f"（其余 {external} 条为 acdog/miaozhuli 等外部采集源）",
         f"口令型 {token} 条：不可发 {token_bad} 条" + (f"（{detail}）" if detail else "")
         + f"，可发 {token_ok} 条",

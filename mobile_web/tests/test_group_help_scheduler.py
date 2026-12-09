@@ -49,7 +49,7 @@ def test_scheduler_does_not_import_business_scripts() -> None:
     assert "import group_help_wechat_publisher" not in src
     assert "import group_help_shanzhuli_publisher" not in src
     assert "import group_help_peiqi_publisher" not in src
-    assert "import group_help_poster_generator" not in src
+    assert "group_help_poster_generator" not in src
     assert "import group_help_cloud_pull" not in src
 
 
@@ -84,6 +84,29 @@ def test_cloud_pull_request_json_disables_trust_env_and_closes_session(
     assert out["status"] == "success"
     assert created[-1].trust_env is False
     assert created[-1].closed is True
+
+
+def test_pull_cloud_groups_uses_active_filter_and_stops_at_external_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    req_params: List[Dict[str, Any]] = []
+    page1 = [
+        {"group_order_id": "tok_LOC1", "entry_type": "token", "is_local_user": True, "source": "user_text", "parse_status": "parsed", "group_status": "active", "remain_people": 1, "remaining_seconds": 3600, "share_text": "1:/⇥LOC1⇤ 玉米", "share_code": "LOC1", "goods_name": "玉米"},
+    ] + [
+        {"group_order_id": f"ext_{i}", "entry_type": "link", "is_local_user": False, "source": "peiqi", "parse_status": "parsed", "group_status": "active", "remain_people": 1, "remaining_seconds": 3600}
+        for i in range(49)
+    ]
+
+    def _fake_req(_base: str, _path: str, params: Dict[str, Any], **_kw: Any) -> Dict[str, Any]:
+        req_params.append(dict(params))
+        return {"status": "success", "data": {"items": page1, "total": 1500, "has_more": True}}
+
+    monkeypatch.setattr(pull_mod, "_request_json", _fake_req)
+    items, stats = pull_mod.pull_cloud_groups(limit=50)
+    assert len(items) == 1
+    assert len(req_params) == 1
+    assert req_params[0]["filter_mode"] == "active"
+    assert stats["pages"] == 1
 
 
 def test_wechat_publisher_skips_ui_when_zero_actionable_and_rotates_dated_log(
@@ -384,7 +407,6 @@ def test_scheduler_cli_once_dry_run_status_and_lock(
         "--data-dir", str(data_dir),
         "--verify-every", "5",
         "--inspect-min", "10",
-        "--poster-min", "12",
         "--publish-min", "20",
         "--shanzhuli-min", "15",
         "--peiqi-min", "18",
@@ -393,10 +415,9 @@ def test_scheduler_cli_once_dry_run_status_and_lock(
     ])
     assert rc == 0
     assert logging.getLogger().handlers == before_root
-    assert len(recorded_cmds) == 6
+    assert len(recorded_cmds) == 5
     assert any("group_help_pdd_inspector.py" in c[1] and "--fast-only" in c and "--once" in c and "--dry-run" in c for c in recorded_cmds)
     assert any("group_help_pdd_inspector.py" in c[1] and "--fast-only" not in c and "--once" in c and "--dry-run" in c for c in recorded_cmds)
-    assert any("group_help_poster_generator.py" in c[1] and "--dry-run" in c for c in recorded_cmds)
     assert any("group_help_wechat_publisher.py" in c[1] and "--dry-run" in c for c in recorded_cmds)
     assert any("group_help_shanzhuli_publisher.py" in c[1] and "--dry-run" in c for c in recorded_cmds)
     assert any("group_help_peiqi_publisher.py" in c[1] and "--dry-run" in c for c in recorded_cmds)
@@ -407,8 +428,6 @@ def test_scheduler_cli_once_dry_run_status_and_lock(
     assert "极速自动审核" in out
     assert "5s" in out
     assert "拼多多核验更新" in out
-    assert "本地海报补齐" in out
-    assert "720s" in out
     assert "微信自动发布(拉我拼团)" in out
     assert "1200s" in out
     assert "微信自动发布(闪助力)" in out
@@ -416,13 +435,12 @@ def test_scheduler_cli_once_dry_run_status_and_lock(
     assert "佩奇拼团自动发布" in out
     assert "1080s" in out
 
-    # --no-verify --no-shanzhuli --no-poster --no-peiqi 仅跑 2 个任务
+    # --no-verify --no-shanzhuli --no-peiqi 仅跑 2 个任务
     recorded_cmds.clear()
     assert sched_mod.main([
         "--data-dir", str(data_dir),
         "--no-verify",
         "--no-shanzhuli",
-        "--no-poster",
         "--no-peiqi",
         "--once",
         "--dry-run",
@@ -430,15 +448,13 @@ def test_scheduler_cli_once_dry_run_status_and_lock(
     assert len(recorded_cmds) == 2
     assert not any("--fast-only" in c for c in recorded_cmds)
     assert not any("group_help_shanzhuli_publisher.py" in c[1] for c in recorded_cmds)
-    assert not any("group_help_poster_generator.py" in c[1] for c in recorded_cmds)
     assert not any("group_help_peiqi_publisher.py" in c[1] for c in recorded_cmds)
 
-    # 验证默认短周期配置（1-2 分钟全链路自动响应）
+    # 验证默认短周期配置（1-2 分钟全链路自动响应，5 项独立任务）
     defaults = {t.name: t for t in sched_mod.build_default_tasks()}
     assert {k: t.interval_sec for k, t in defaults.items()} == {
         "claim_auto_verify": 8,
         "pdd_inspector": 60,
-        "poster_generator": 30,
         "wechat_publisher": 120,
         "shanzhuli_publisher": 120,
         "peiqi_publisher": 60,

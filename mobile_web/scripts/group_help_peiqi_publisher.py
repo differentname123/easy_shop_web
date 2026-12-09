@@ -4,7 +4,8 @@
 佩奇拼团 (`https://zz.peiqixianbao.cn`) 免浏览器 HTTP 发布插件。
 - 单条直发模式：指定 `--image` 和 `--link` 立即直发一条，返回清晰成功/失败 JSON；
 - 独立批量同步模式（默认，供调度器无焦点并行调用）：从云端 `/api/group_help/list` 拉取在架本平台团，
-  匹配本地已生成的优化海报 (`posters/*.png`) 与拼团链接，逐条补发并记录已发状态（不碰桌面焦点与剪贴板）。
+  读取本地 `records/*.json` 中的官方商品主图 (`hd_thumb_url`) 或云端原版海报与拼团直跳链接，
+  直接补发并记录已发状态（不碰桌面焦点与剪贴板，不依赖本地合成海报）。
 
 用法:
     python mobile_web/scripts/group_help_peiqi_publisher.py                      # 批量拉取+补发在线本平台团
@@ -40,7 +41,6 @@ VALID_GROUP_SIZES = (2, 3, 4, 5, 6, 8, 10)
 VALID_CATEGORIES = ("milk", "paper", "snack", "fresh")
 _CATEGORY_LABEL_MAP = {"牛奶乳品": "milk", "纸品洗护": "paper", "零食饮料": "snack", "生鲜果蔬": "fresh"}
 _LOCAL_SOURCES = {"user_text", "user_upload", ""}
-_POSTER_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 _TERMINAL_STATE_STATUSES = {"published", "duplicate", "invalid_link"}
 _STATE_RETENTION_SECONDS = 7 * 86400
 _GROUP_ID_RE = re.compile(r"^\d{15,24}$")
@@ -79,11 +79,19 @@ def extract_group_order_id(text: str) -> str:
     return ""
 
 
-def compress_image_to_data_url(image_path: Path | str, *, max_side: int = 1200, max_bytes: int = 420_000) -> str:
-    path = Path(image_path).expanduser().resolve()
-    if not path.is_file():
-        raise FileNotFoundError(f"海报文件不存在: {path}")
-    with Image.open(path) as img:
+def compress_image_to_data_url(image_source: Path | str | bytes, *, max_side: int = 1200, max_bytes: int = 420_000) -> str:
+    if isinstance(image_source, (bytes, bytearray)):
+        raw = bytes(image_source)
+        if not raw:
+            raise ValueError("图片内容为空")
+        ctx = Image.open(io.BytesIO(raw))
+    else:
+        path = Path(image_source).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"海报文件不存在: {path}")
+        ctx = Image.open(path)
+
+    with ctx as img:
         rgb = img.convert("RGB")
         w, h = rgb.size
         if max(w, h) > max_side:
@@ -171,7 +179,7 @@ def _safe_json(resp: requests.Response) -> Dict[str, Any]:
 
 
 def publish_to_peiqi(
-    image_path: Path | str,
+    image_path: Path | str | bytes,
     join_url: str,
     *,
     product_name: str = "",
@@ -322,15 +330,59 @@ def _safe_stem(gid: str) -> str:
     return clean or f"tok_{hashlib.sha1(str(gid).encode('utf-8')).hexdigest()[:10]}"
 
 
-def _find_local_poster(posters_dir: Path, gid: str) -> Optional[Path]:
-    if not posters_dir.is_dir() or not str(gid or "").strip():
-        return None
-    stem = _safe_stem(gid)
-    for ext in _POSTER_EXTS:
-        p = posters_dir / f"{stem}{ext}"
-        if p.is_file() and p.stat().st_size > 100:
-            return p
-    return None
+def _infer_category(goods_name: str) -> str:
+    name = str(goods_name or "").strip()
+    if not name:
+        return ""
+    rules = (
+        ("paper", ("抽纸", "卫生纸", "卷纸", "厕纸", "湿巾", "厨房纸", "棉柔巾", "洗衣", "洗发", "沐浴", "洁面", "洁颜", "牙膏", "洗洁精", "卫生巾", "棉条", "安睡裤", "护理垫", "纸巾", "洗护")),
+        ("milk", ("牛奶", "纯奶", "鲜奶", "酸奶", "酸酸乳", "早餐奶", "奶粉", "豆奶", "椰奶", "乳品", "酪蛋白", "拿铁", "奶酪", "芝士")),
+        ("fresh", ("水果", "生鲜", "南瓜", "脐橙", "橙子", "苹果", "蓝莓", "玉米", "板栗", "鸡蛋", "牛肉", "猪肉", "鸡肉", "羊肉", "大虾", "鱼", "海鲜", "蔬菜", "豆腐", "土豆", "红薯", "车厘子", "草莓", "芒果", "香蕉", "梨", "桃", "葡萄")),
+    )
+    for cat, keywords in rules:
+        if any(k in name for k in keywords):
+            return cat
+    return "snack"
+
+
+def _extract_image_url(item: Dict[str, Any], rec: Dict[str, Any], api_base: str) -> str:
+    pdd_raw = rec.get("pdd_raw") if isinstance(rec.get("pdd_raw"), dict) else {}
+    goods_info = pdd_raw.get("goodsInfo") if isinstance(pdd_raw.get("goodsInfo"), dict) else {}
+    for raw in (rec.get("hd_thumb_url"), goods_info.get("hdThumbUrl"), goods_info.get("thumbUrl")):
+        url = str(raw or "").strip()
+        if url.lower().startswith(("http://", "https://")):
+            return url
+
+    if item.get("has_poster") is True or item.get("entry_type") == "poster" or item.get("poster_url"):
+        poster_url = str(item.get("poster_url") or "").strip()
+        if poster_url.lower().startswith(("http://", "https://")):
+            return poster_url
+        if poster_url.startswith("/"):
+            return f"{api_base.rstrip('/')}{poster_url}"
+        gid = str(item.get("group_order_id") or "").strip()
+        if gid:
+            return f"{api_base.rstrip('/')}/api/group_help/poster/{urllib.parse.quote(gid)}"
+    return ""
+
+
+def _download_image_bytes(sess: requests.Session, url: str, *, timeout: int = 15) -> bytes:
+    target = str(url or "").strip()
+    if not target.lower().startswith(("http://", "https://")):
+        return b""
+    headers = {"User-Agent": _UA}
+    try:
+        host = (urllib.parse.urlsplit(target).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if any(k in host for k in ("yangkeduo", "pinduoduo", "pddpic")):
+        headers["Referer"] = "https://mobile.yangkeduo.com/"
+    try:
+        resp = sess.get(target, headers=headers, timeout=timeout)
+        if resp.status_code == 200 and len(resp.content or b"") >= 100:
+            return bytes(resp.content)
+    except Exception:
+        pass
+    return b""
 
 
 def _load_local_record(records_dir: Path, gid: str) -> Dict[str, Any]:
@@ -412,7 +464,7 @@ def fetch_online_local_groups(
     for _ in range(10):
         resp = sess.get(
             f"{base}/api/group_help/list",
-            params={"filter_mode": "all", "offset": offset, "limit": page_size},
+            params={"filter_mode": "active", "offset": offset, "limit": page_size},
             headers={"User-Agent": _UA},
             timeout=timeout,
         )
@@ -448,6 +500,11 @@ def fetch_online_local_groups(
             out.append(item)
 
         offset += len(items)
+        last_item = items[-1]
+        if isinstance(last_item, dict):
+            last_src = str(last_item.get("source") or "").strip()
+            if not (last_item.get("is_local_user") is True or (last_item.get("is_local_user") is None and last_src in _LOCAL_SOURCES)):
+                break
         if total <= 0 or offset >= total:
             break
     return out
@@ -463,12 +520,12 @@ def run_batch_publish(
     limit: int = 10,
     session: Optional[requests.Session] = None,
     publish_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    image_fetcher: Optional[Callable[[str], bytes]] = None,
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """独立批量补发在线本平台团到佩奇拼团（需本地已有海报且有直跳链接）。"""
+    """独立批量补发在线本平台团到佩奇拼团（直接传官方商品主图或云端海报与直跳链接）。"""
     now = float(now_ts if now_ts is not None else time.time())
     pdd_root = Path(pdd_data_dir).expanduser().resolve()
-    posters_dir = pdd_root / "posters"
     records_dir = pdd_root / "records"
     rt_root = Path(runtime_dir).expanduser().resolve()
     state_file = rt_root / "state.json"
@@ -522,9 +579,9 @@ def run_batch_publish(
                     summary["skipped_unready"] += 1
                     continue
 
-            poster_path = _find_local_poster(posters_dir, gid)
+            image_url = _extract_image_url(item, rec, api_base)
             join_link = _extract_join_link(item, rec)
-            if poster_path is None or not join_link:
+            if not image_url or not join_link:
                 summary["skipped_unready"] += 1
                 continue
 
@@ -545,33 +602,41 @@ def run_batch_publish(
 
             ready_jobs.append({
                 "gid": gid,
-                "poster_path": poster_path,
+                "image_url": image_url,
                 "join_link": join_link,
                 "goods_name": goods_name,
                 "price": price_num,
                 "group_size": tot_int,
                 "member_count": mc_int,
+                "category": _infer_category(goods_name),
             })
 
         ready_jobs = ready_jobs[: max(1, int(limit))]
         summary["actionable"] = len(ready_jobs)
         if dry_run or not ready_jobs:
             summary["items"] = [
-                {"gid": j["gid"], "goods_name": j["goods_name"], "join_link": j["join_link"], "poster": j["poster_path"].name}
+                {"gid": j["gid"], "goods_name": j["goods_name"], "join_link": j["join_link"], "image_url": j["image_url"]}
                 for j in ready_jobs
             ]
             return summary
 
         pub_callable = publish_fn or publish_to_peiqi
+        fetcher = image_fetcher or (lambda url: _download_image_bytes(sess, url))
         state_dirty = False
         for job in ready_jobs:
+            img_bytes = fetcher(job["image_url"])
+            if not img_bytes:
+                summary["items"].append({"gid": job["gid"], "status": "image_download_failed", "team_id": "", "message": "商品主图下载失败"})
+                summary["failed"] += 1
+                continue
             res = pub_callable(
-                job["poster_path"],
+                img_bytes,
                 job["join_link"],
                 product_name=job["goods_name"],
                 price=job["price"],
                 group_size=job["group_size"],
                 member_count=job["member_count"],
+                category=job["category"],
                 base_url=base_url,
                 session_file=sess_file,
                 session=sess,
@@ -618,8 +683,8 @@ def run_batch_publish(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="向佩奇拼团 (zz.peiqixianbao.cn) 发布或批量自动同步拼多多海报拼团")
-    parser.add_argument("--image", default="", help="单条模式：本地海报图片路径")
+    parser = argparse.ArgumentParser(description="向佩奇拼团 (zz.peiqixianbao.cn) 发布或批量自动同步拼多多拼团")
+    parser.add_argument("--image", default="", help="单条模式：本地图片路径")
     parser.add_argument("--link", default="", help="单条模式：拼多多拼团链接或 #小程序:// 路径")
     parser.add_argument("--name", default="", help="可选商品名（留空由服务端 OCR 自动识别）")
     parser.add_argument("--price", type=float, default=None, help="可选拼团价")
@@ -629,7 +694,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--session-file", default=str(DEFAULT_SESSION_FILE), help="匿名会话缓存文件")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="目标站点根地址")
     parser.add_argument("--api-base", default=DEFAULT_API_BASE, help="批量模式：云端商城服务地址")
-    parser.add_argument("--data-dir", default=str(DEFAULT_PDD_DATA_DIR), help="批量模式：本地海报与巡检记录目录")
+    parser.add_argument("--data-dir", default=str(DEFAULT_PDD_DATA_DIR), help="批量模式：本地巡检记录目录（含 records/）")
     parser.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR), help="批量模式：佩奇发布状态目录")
     parser.add_argument("--limit", type=int, default=10, help="批量模式：单轮最多发布条数")
     parser.add_argument("--dry-run", action="store_true", help="批量模式：仅预览可发清单，不实际发帖")

@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
 
 from models.deal_constants import (
+    DEAL_PRICE_INCREASE_RATIO,
     DEFAULT_NORMAL_RELIABILITY_SCORE,
     RELIABLE_SCORE_THRESHOLD,
     resolve_reliability_score,
@@ -166,6 +167,83 @@ def unreliable_product_mongo_filter() -> Dict[str, Any]:
     }
 
 
+def _coerce_positive_price(value: Any) -> Optional[float]:
+    """将金额值安全规整为两位小数正浮点数；非正数、非有限数、布尔与非法值返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    to_decimal = getattr(value, "to_decimal", None)
+    try:
+        raw = float(to_decimal()) if callable(to_decimal) else float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(raw) or raw <= 0:
+        return None
+    rounded = round(raw, 2)
+    return rounded if rounded > 0 else None
+
+
+def validate_card_deal_price(
+    deal_price: Any,
+    official_price: Any,
+    snapshot_official_price: Any,
+    *,
+    price_increase_ratio: float = DEAL_PRICE_INCREASE_RATIO,
+) -> Optional[float]:
+    """
+    外层卡片爆料价唯一校验真源（Fail-Closed）：
+    1. 必须具备合法正数 `deal_price`、当前官方在售价 `official_price` 与入库快照官价 `snapshot_official_price`；
+    2. 若当前官价相对入库快照已涨超 5%（尚未被裁判轮询摘标前），拒绝使用旧爆料价；
+    3. 仅当 `deal_price < official_price` 时才允许展示（天然隔离拍多件总价、大规格及官方已降价场景）。
+    """
+    dp = _coerce_positive_price(deal_price)
+    off = _coerce_positive_price(official_price)
+    snap_off = _coerce_positive_price(snapshot_official_price)
+    if dp is None or off is None or snap_off is None:
+        return None
+    max_allowed = snap_off * (1.0 + max(0.0, float(price_increase_ratio)))
+    if off > max_allowed + 1e-6:
+        return None
+    return dp if dp < off else None
+
+
+def extract_reliable_deal_price_basis(doc: Optional[Dict[str, Any]]) -> tuple[Optional[float], Optional[float]]:
+    """
+    从商品文档提取外层卡片可用的新快照可信爆料基准 `(deal_price, snapshot_official_price)`。
+    任一前提缺失（老数据无 `official_snapshot`、非活跃线报、未通过 `price_is_reliable=True` 或存在 `unbuyable` 反馈）一律返回 `(None, None)`。
+    """
+    if not isinstance(doc, dict) or _has_unbuyable_feedback(doc):
+        return None, None
+    deal_info = doc.get("deal_info")
+    if not isinstance(deal_info, dict) or deal_info.get("is_deal_tip") is not True:
+        return None, None
+    if deal_info.get("price_is_reliable") is not True:
+        return None, None
+    snap = deal_info.get("official_snapshot")
+    if not isinstance(snap, dict):
+        return None, None
+    snap_off = _coerce_positive_price(snap.get("official_price"))
+    dp = _coerce_positive_price(deal_info.get("deal_price"))
+    if snap_off is None or dp is None:
+        return None, None
+    return dp, snap_off
+
+
+def resolve_reliable_card_deal_price(
+    doc: Optional[Dict[str, Any]],
+    *,
+    official_price: Any = None,
+) -> Optional[float]:
+    """结合文档与当前官方在售价解析卡片可展示爆料价，不满足严格门禁时返回 None。"""
+    dp, snap_off = extract_reliable_deal_price_basis(doc)
+    if dp is None:
+        return None
+    assert isinstance(doc, dict)
+    off = official_price
+    if off is None:
+        off = doc.get("activity_price") if doc.get("activity_price") is not None else doc.get("price")
+    return validate_card_deal_price(dp, off, snap_off)
+
+
 def _fmt_card_amount(val: float) -> str:
     rounded = round(float(val), 2)
     if abs(rounded - round(rounded)) <= 1e-6:
@@ -205,10 +283,11 @@ def _extract_card_trust_note(mall_name: Any, sales_tip: Any) -> str:
 def enrich_product_summary_value(item: Dict[str, Any]) -> Dict[str, Any]:
     """
     统一卡片价值呈现规则（SSOT，好价列表与全网搜共用）：
-    - 主价始终采用稳妥官方价 `price`，前缀区分 `券后` / `特惠`；
+    - `price` 始终保持稳妥官方在售价不动；仅当具备已校验的更低卡片爆料价 `display_price` 时，
+      以 `display_price` 作为外层卡片展示主价并标为 `攻略价`，否则 `display_price == price` 并区分 `券后` / `特惠`；
     - 保留上游产出的高光短标并按需轻量融合大额隐藏券，不做下游内容黑名单拦截；
     - 无预设高光短标时按 100 法则生成可控真实折扣/大券亮点（<100 突出几折/领券，>=100 突出直降额）；
-    - 仅在 `1.05~4.0x` 且省超 1 元时展示划线原价（超 4 倍虚标且有券时回退至 `price + coupon_amount`）。
+    - 仅在 `1.05~4.0x` 且省超 1 元时展示划线原价（超 4 倍虚标且有券时回退至 `price + coupon_amount`，攻略低价还可回退官方在售价 `price`）。
     """
     if not isinstance(item, dict):
         return item
@@ -226,18 +305,36 @@ def enrich_product_summary_value(item: Dict[str, Any]) -> Dict[str, Any]:
     except (TypeError, ValueError):
         coupon = 0.0
 
+    is_deal_tip = bool(out.get("is_deal_tip") is True)
+    cand_display = _coerce_positive_price(out.get("display_price"))
+    using_deal_price = bool(
+        is_deal_tip
+        and out.get("is_reliable") is not False
+        and price > 0
+        and cand_display is not None
+        and cand_display < price
+    )
+    shown_price = cand_display if using_deal_price else price
+
     compare_price = 0.0
-    if price > 0:
-        if orig_raw > price:
-            ratio = orig_raw / price
-            if 1.05 <= ratio <= 4.0 and (orig_raw - price) > 1.0:
+    if shown_price > 0:
+        if orig_raw > shown_price:
+            ratio = orig_raw / shown_price
+            if 1.05 <= ratio <= 4.0 and (orig_raw - shown_price) > 1.0:
                 compare_price = orig_raw
             elif ratio > 4.0 and coupon > 1.0:
                 compare_price = round(price + coupon, 2)
         elif coupon > 1.0:
             compare_price = round(price + coupon, 2)
+        if (
+            compare_price <= 0
+            and using_deal_price
+            and price > shown_price
+            and 1.05 <= (price / shown_price) <= 4.0
+            and (price - shown_price) > 1.0
+        ):
+            compare_price = price
 
-    is_deal_tip = bool(out.get("is_deal_tip") is True)
     raw_hl = out.get("deal_highlight")
     clean_hl = raw_hl.strip() if isinstance(raw_hl, str) else ""
     highlight_badge = ""
@@ -246,12 +343,25 @@ def enrich_product_summary_value(item: Dict[str, Any]) -> Dict[str, Any]:
         if coupon >= 5.0 and "券" not in clean_hl:
             clean_hl = f"{clean_hl} · 券减¥{_fmt_card_amount(coupon)}"
         highlight_badge = "内部漏" if is_deal_tip else ("隐藏券" if coupon >= 5.0 else "单价省")
-    elif price > 0 and compare_price > price:
-        saved = round(compare_price - price, 2)
-        ratio_disc = price / compare_price
+    elif shown_price > 0 and compare_price > shown_price:
+        saved = round(compare_price - shown_price, 2)
+        ratio_disc = shown_price / compare_price
         if ratio_disc <= 0.85 or saved >= 10.0:
             disc = round(ratio_disc * 10.0, 1)
-            if price < 100.0 and 1.0 <= disc <= 9.5:
+            if using_deal_price:
+                highlight_badge = "内部漏"
+                if shown_price < 100.0 and 1.0 <= disc <= 9.5:
+                    disc_str = f"{_fmt_card_amount(disc)}折"
+                    if coupon >= 3.0:
+                        clean_hl = f"{disc_str} · 领¥{_fmt_card_amount(coupon)}券"
+                    else:
+                        clean_hl = f"{disc_str} · 攻略省¥{_fmt_card_amount(saved)}"
+                else:
+                    if coupon >= 10.0:
+                        clean_hl = f"攻略约省¥{_fmt_card_amount(saved)} · 领¥{_fmt_card_amount(coupon)}券"
+                    else:
+                        clean_hl = f"按攻略约省 ¥{_fmt_card_amount(saved)}"
+            elif price < 100.0 and 1.0 <= disc <= 9.5:
                 disc_str = f"{_fmt_card_amount(disc)}折"
                 if coupon >= 3.0:
                     clean_hl = f"{disc_str} · 领¥{_fmt_card_amount(coupon)}券"
@@ -270,10 +380,11 @@ def enrich_product_summary_value(item: Dict[str, Any]) -> Dict[str, Any]:
                     clean_hl = f"直降立省 ¥{_fmt_card_amount(saved)}"
                     highlight_badge = "直降"
 
+    out["display_price"] = shown_price
     out["deal_highlight"] = clean_hl
     out["highlight_badge"] = highlight_badge
     out["compare_price"] = compare_price
-    out["price_label"] = "券后" if coupon > 0 else "特惠"
+    out["price_label"] = "攻略价" if using_deal_price else ("券后" if coupon > 0 else "特惠")
     out["trust_note"] = _extract_card_trust_note(out.get("mall_name"), out.get("sales_tip"))
     return out
 

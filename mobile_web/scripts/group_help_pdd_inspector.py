@@ -923,6 +923,10 @@ def fetch_cloud_active_tokens(
 
             if len(page_items) < page_size:
                 break
+            if source == "local" and isinstance(page_items[-1], dict):
+                last_src = str(page_items[-1].get("source") or "").strip()
+                if page_items[-1].get("is_local_user") is not True or last_src not in (*LOCAL_GROUP_SOURCES, ""):
+                    break
             offset += len(page_items)
 
         # 优先巡检有待核对帮拼申请的团，让在线等待发卡的拼友最快被“雪中送炭”自动审过

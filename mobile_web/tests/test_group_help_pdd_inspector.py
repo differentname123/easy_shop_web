@@ -399,6 +399,20 @@ def test_fetch_cloud_active_tokens_filters_takedown_and_paginates(
     tasks_all, _ = mod.fetch_cloud_active_tokens(source="all", limit=3)
     assert len(tasks_all) == 3
 
+    # 第 1 页末尾已进入外部采集团时，source="local" 仅发 1 次请求即停止翻页
+    p1_stop = [
+        {"group_order_id": "tok_REAL0001", "entry_type": "token", "is_local_user": True, "source": "user_text", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600, "share_text": "7:/⇥REAL0001⇤ 苹果", "share_code": "REAL0001", "goods_name": "苹果"},
+    ] + [
+        {"group_order_id": f"ext_{i}", "entry_type": "link", "is_local_user": False, "source": "peiqi", "group_status": "active", "user_takedown": False, "remaining_seconds": 3600}
+        for i in range(49)
+    ]
+    created_sessions.clear()
+    page1_items[:] = p1_stop
+    tasks_early, stats_early = mod.fetch_cloud_active_tokens(source="local", limit=0)
+    assert created_sessions[-1].offsets == [0]
+    assert stats_early["pages"] == 1
+    assert [t["group_order_id"] for t in tasks_early] == ["tok_REAL0001"]
+
 
 def test_run_inspection_saves_by_db_group_order_id_and_handles_unresolved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -713,6 +713,7 @@ class TestProductRepository(unittest.TestCase):
                 "deal_info.publish_ts", "deal_info.publish_time",
                 "deal_info.source_site", "deal_info.source_site_name",
                 "deal_info.reliability_score", "deal_info.price_is_reliable",
+                "deal_info.official_snapshot.official_price",
             ), 1),
         })
         for heavy_field in ("deal_info.original_copywriting", "deal_info.tutorial_steps", "deal_info.coupon_links"):
@@ -2429,6 +2430,206 @@ class TestProductRepository(unittest.TestCase):
         }])
         self.assertFalse(overlaid[0]["is_reliable"])
         self.assertEqual(overlaid[0]["compare_price"], 0.0)
+
+    def test_reliable_snapshot_card_display_price_and_fail_closed_gates(self):
+        """验证新快照可信低价在卡片 `display_price` 生效、`price` 保持官方价不动，且所有风险门禁严格 Fail-Closed。"""
+        import cache
+        from models.product import enrich_product_summary_value
+        from services.product_service import ProductService
+
+        cache.clear_all_caches()
+        now = datetime.datetime(2026, 12, 9, 4, 0, 0)
+        self.col.docs = [
+            {
+                # 1. 合格新快照 + 无预设高光：display_price=6.36，price=19.9 不动，price_label=攻略价，compare_price=24.9
+                "platform": "taobao", "product_id": "SNAP_OK_NO_HL", "name": "鸭锁骨250g",
+                "activity_price": 19.9, "original_price": 24.9, "coupon_amount": 0.0,
+                "channel_type": 5, "updated_at": now,
+                "deal_info": {
+                    "is_deal_tip": True, "deal_price": 6.36, "price_is_reliable": True,
+                    "reliability_score": 10, "card_highlight": "",
+                    "official_snapshot": {"official_price": 19.9},
+                    "publish_ts": 1796000000.0,
+                },
+            },
+            {
+                # 2. 合格新快照 + 有单位高光 + 原价超4倍虚标(无券)：保留单位高光，compare_price 安全回退至官方在售价 19.9
+                "platform": "pdd", "product_id": "SNAP_OK_UNIT_BLOATED", "name": "薯条10包",
+                "activity_price": 19.9, "original_price": 199.0, "coupon_amount": 0.0,
+                "channel_type": 5, "updated_at": now,
+                "deal_info": {
+                    "is_deal_tip": True, "deal_price": 9.9, "price_is_reliable": True,
+                    "reliability_score": 10, "card_highlight": "0.99元/包",
+                    "official_snapshot": {"official_price": 19.9},
+                    "publish_ts": 1796000000.0,
+                },
+            },
+            {
+                # 3. 高客单(>=100)无高光新快照：生成「按攻略约省 ¥...」亮点
+                "platform": "jd", "product_id": "SNAP_OK_BIG", "name": "无线吸尘器",
+                "activity_price": 199.0, "original_price": 229.0, "coupon_amount": 10.0,
+                "channel_type": 5, "updated_at": now,
+                "deal_info": {
+                    "is_deal_tip": True, "deal_price": 149.0, "price_is_reliable": True,
+                    "reliability_score": 10, "card_highlight": "",
+                    "official_snapshot": {"official_price": 199.0},
+                    "publish_ts": 1796000000.0,
+                },
+            },
+            {
+                # 4. 历史老数据（无 official_snapshot）：即使 price_is_reliable=True 且更低，仍 Fail-Closed 走官方价
+                "platform": "taobao", "product_id": "LEGACY_NO_SNAP", "name": "老数据保温杯",
+                "activity_price": 225.9, "original_price": 225.9, "coupon_amount": 0.0,
+                "channel_type": 5, "updated_at": now,
+                "deal_info": {
+                    "is_deal_tip": True, "deal_price": 22.9, "price_is_reliable": True,
+                    "reliability_score": 20, "card_highlight": "",
+                    "publish_ts": 1795000000.0,
+                },
+            },
+            {
+                # 5. 价格不可信（即使来源分 >= 20）：必须走官方价
+                "platform": "jd", "product_id": "UNREL_PRICE_SRC_OK", "name": "来源高分但价格不可信",
+                "activity_price": 59.9, "original_price": 69.9, "coupon_amount": 10.0,
+                "channel_type": 5, "updated_at": now,
+                "deal_info": {
+                    "is_deal_tip": True, "deal_price": 29.9, "price_is_reliable": False,
+                    "reliability_score": 20, "card_highlight": "",
+                    "official_snapshot": {"official_price": 59.9},
+                    "publish_ts": 1796000000.0,
+                },
+            },
+            {
+                # 6. price_is_reliable 为 None：必须走官方价
+                "platform": "jd", "product_id": "NONE_PRICE_REL", "name": "未判定可信性",
+                "activity_price": 49.9, "original_price": 49.9, "coupon_amount": 0.0,
+                "channel_type": 5, "updated_at": now,
+                "deal_info": {
+                    "is_deal_tip": True, "deal_price": 19.9, "price_is_reliable": None,
+                    "reliability_score": 20, "card_highlight": "",
+                    "official_snapshot": {"official_price": 49.9},
+                    "publish_ts": 1796000000.0,
+                },
+            },
+            {
+                # 7. 已失效线报 (is_deal_tip=False)：必须走官方价
+                "platform": "pdd", "product_id": "EXPIRED_TIP", "name": "已失效线报",
+                "activity_price": 39.9, "original_price": 39.9, "coupon_amount": 0.0,
+                "channel_type": 5, "updated_at": now,
+                "deal_info": {
+                    "is_deal_tip": False, "deal_price": 19.9, "price_is_reliable": True,
+                    "official_snapshot": {"official_price": 39.9},
+                    "publish_ts": 1796000000.0,
+                },
+            },
+            {
+                # 8. 收到买不到反馈 (user_stats.unbuyable > 0)：必须走官方价
+                "platform": "jd", "product_id": "UNBUYABLE_DEAL", "name": "买不到线报",
+                "activity_price": 29.9, "original_price": 29.9, "coupon_amount": 0.0,
+                "channel_type": 5, "updated_at": now,
+                "user_stats": {"unbuyable": 1},
+                "deal_info": {
+                    "is_deal_tip": True, "deal_price": 9.9, "price_is_reliable": True,
+                    "official_snapshot": {"official_price": 29.9},
+                    "publish_ts": 1796000000.0,
+                },
+            },
+            {
+                # 9. 多件总价或同价 (deal_price >= official_price)：必须走官方价
+                "platform": "jd", "product_id": "MULTIPACK_HIGHER", "name": "拍3件洗发水",
+                "activity_price": 19.9, "original_price": 24.9, "coupon_amount": 5.0,
+                "channel_type": 5, "updated_at": now,
+                "deal_info": {
+                    "is_deal_tip": True, "deal_price": 39.9, "price_is_reliable": True,
+                    "card_highlight": "13.3元/瓶",
+                    "official_snapshot": {"official_price": 19.9},
+                    "publish_ts": 1796000000.0,
+                },
+            },
+            {
+                # 10. 官价已较快照涨超 5%（尚未摘标前）：必须拒绝旧爆料价，走当前官价
+                "platform": "jd", "product_id": "DRIFTED_OFFICIAL", "name": "已涨价未摘标",
+                "activity_price": 25.0, "original_price": 25.0, "coupon_amount": 0.0,
+                "channel_type": 5, "updated_at": now,
+                "deal_info": {
+                    "is_deal_tip": True, "deal_price": 15.0, "price_is_reliable": True,
+                    "official_snapshot": {"official_price": 20.0},
+                    "publish_ts": 1796000000.0,
+                },
+            },
+        ]
+
+        res = self.repo.query_boom_products(page=1, page_size=20)
+        by_id = {d["product_id"]: d for d in res["data"]}
+
+        # 合格新快照商品验证
+        ok1 = by_id["SNAP_OK_NO_HL"]
+        self.assertEqual(ok1["price"], 19.9)
+        self.assertEqual(ok1["display_price"], 6.36)
+        self.assertEqual(ok1["price_label"], "攻略价")
+        self.assertEqual(ok1["compare_price"], 24.9)
+        self.assertEqual(ok1["highlight_badge"], "内部漏")
+        self.assertEqual(ok1["deal_highlight"], "2.6折 · 攻略省¥18.54")
+
+        ok2 = by_id["SNAP_OK_UNIT_BLOATED"]
+        self.assertEqual(ok2["price"], 19.9)
+        self.assertEqual(ok2["display_price"], 9.9)
+        self.assertEqual(ok2["price_label"], "攻略价")
+        self.assertEqual(ok2["compare_price"], 19.9)
+        self.assertEqual(ok2["deal_highlight"], "0.99元/包")
+        self.assertEqual(ok2["highlight_badge"], "内部漏")
+
+        ok3 = by_id["SNAP_OK_BIG"]
+        self.assertEqual(ok3["price"], 199.0)
+        self.assertEqual(ok3["display_price"], 149.0)
+        self.assertEqual(ok3["price_label"], "攻略价")
+        self.assertEqual(ok3["compare_price"], 229.0)
+        self.assertEqual(ok3["deal_highlight"], "攻略约省¥80 · 领¥10券")
+
+        # 幂等性校验：二次调用 enrich_product_summary_value 不重复拼接、不漂移
+        self.assertEqual(enrich_product_summary_value(ok1), ok1)
+        self.assertEqual(enrich_product_summary_value(ok2), ok2)
+
+        # 所有 Fail-Closed 拦截门禁均回退官方价
+        for pid, expected_label in (
+            ("LEGACY_NO_SNAP", "特惠"),
+            ("UNREL_PRICE_SRC_OK", "券后"),
+            ("NONE_PRICE_REL", "特惠"),
+            ("EXPIRED_TIP", "特惠"),
+            ("UNBUYABLE_DEAL", "特惠"),
+            ("MULTIPACK_HIGHER", "券后"),
+            ("DRIFTED_OFFICIAL", "特惠"),
+        ):
+            card = by_id[pid]
+            self.assertEqual(card["display_price"], card["price"], pid)
+            self.assertEqual(card["price_label"], expected_label, pid)
+
+        # 详情页规范化保持 price=官方价、display_price=攻略展示价、deal_tip.deal_price=爆料价
+        detail_ok1 = self.repo.get_product_detail("SNAP_OK_NO_HL", platform="taobao")
+        self.assertEqual(detail_ok1["price"], 19.9)
+        self.assertEqual(detail_ok1["display_price"], 6.36)
+        self.assertEqual(detail_ok1["deal_tip"]["deal_price"], 6.36)
+
+        # 实时搜索/推荐叠加路径 (_overlay_deal_card_info)：随实时官方价动态校验且绝不外泄内部快照键
+        svc = ProductService(product_repo=self.repo)
+        overlaid = svc._overlay_deal_card_info("taobao", [
+            # 实时官价仍在快照 5% 内且大于爆料价 -> 展示 display_price=6.36
+            {"platform": "taobao", "goods_id": "SNAP_OK_NO_HL", "name": "鸭锁骨250g", "price": 20.5, "original_price": 24.9, "coupon_amount": 0.0},
+            # 实时官价已涨超快照 5% -> Fail-Closed 回退实时官价 25.0
+            {"platform": "taobao", "goods_id": "SNAP_OK_NO_HL", "name": "鸭锁骨250g", "price": 25.0, "original_price": 25.0, "coupon_amount": 0.0},
+            # 实时官价已降到比爆料价还低 -> 回退实时官价 5.0
+            {"platform": "taobao", "goods_id": "SNAP_OK_NO_HL", "name": "鸭锁骨250g", "price": 5.0, "original_price": 5.0, "coupon_amount": 0.0},
+        ])
+        self.assertEqual(overlaid[0]["display_price"], 6.36)
+        self.assertEqual(overlaid[0]["price"], 20.5)
+        self.assertEqual(overlaid[0]["price_label"], "攻略价")
+        self.assertEqual(overlaid[1]["display_price"], 25.0)
+        self.assertEqual(overlaid[1]["price_label"], "特惠")
+        self.assertEqual(overlaid[2]["display_price"], 5.0)
+        self.assertEqual(overlaid[2]["price_label"], "特惠")
+        for ov_item in overlaid:
+            self.assertNotIn("card_deal_price", ov_item)
+            self.assertNotIn("snapshot_official_price", ov_item)
 
 
 if __name__ == "__main__":

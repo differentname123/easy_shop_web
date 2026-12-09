@@ -130,3 +130,5 @@ python group_help_shanzhuli_publisher.py
 ## 状态含义
 
 与拉我拼团共用同一套词（`success` / `invalid_token` / `needs_product_link` / `failed`）。闪助力侧目前只出现过 `success`、`invalid_token`、`failed` 三种；「补填商品名」分支已预留判定，尚未在真实数据上触发。
+
+---

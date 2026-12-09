@@ -6,7 +6,7 @@
   1. 本调度器绝不 import `group_help_pdd_inspector`、`group_help_wechat_publisher` 或 `group_help_shanzhuli_publisher`；
      每轮任务都在独立 OS 子进程中运行 `--once` / 单轮命令，彼此状态文件、浏览器目录、
      日志目录完全隔离，唯一衔接媒介是云端数据库。
-  2. 每个任务可独立配置执行周期（默认：极速自动审核 8 秒、拼多多核验更新 10 分钟、拉我拼团发布 20 分钟、闪助力发布 20 分钟）。
+  2. 每个任务可独立配置执行周期（默认：极速自动审核 8 秒、拼多多核验更新 1 分钟、拉我拼团发布 2 分钟、闪助力发布 2 分钟、佩奇拼团发布 1 分钟）。
   3. 两套互斥组严格避免本地资源争抢，且跨组完全独立、互不连累：
      - `mutex_group="pdd_browser"`：「极速自动审核」与「拼多多核验更新」串行复用浏览器目录，拼多多掉线(2)/风控(3) 仅暂停拼多多侧任务；
      - `mutex_group="wechat_ui"`：「拉我拉我拼团」与「闪助力」串行占用桌面焦点/鼠标/剪贴板，绝不并行抢焦点；
@@ -52,31 +52,25 @@ INSPECTOR_SCRIPT = SCRIPTS_DIR / "group_help_pdd_inspector.py"
 PUBLISHER_SCRIPT = SCRIPTS_DIR / "group_help_wechat_publisher.py"
 SHANZHULI_SCRIPT = SCRIPTS_DIR / "group_help_shanzhuli_publisher.py"
 PEIQI_SCRIPT = SCRIPTS_DIR / "group_help_peiqi_publisher.py"
-POSTER_SCRIPT = SCRIPTS_DIR / "group_help_poster_generator.py"
-DEFAULT_DATA_DIR = MOBILE_WEB_DIR / "runtime" / "group_help_pdd"
 DEFAULT_DATA_DIR = MOBILE_WEB_DIR / "runtime" / "group_help_scheduler"
 
 SCHEDULER_CONFIG: Dict[str, Any] = {
     "verify_interval_sec": 8,          # 极速自动审核待审申请周期（默认 8 秒，有单才启动浏览器）
     "inspector_interval_sec": 60,      # 拼多多核验更新周期（默认 1 分钟，无新团 0 请求拼多多）
-    "poster_interval_sec": 30,         # 本地海报补齐周期（默认 30 秒，无新团纯扫本地 0 消耗）
     "publisher_interval_sec": 120,     # 微信「拉我拉我拼团」自动发布周期（默认 2 分钟，无新团不抢焦点）
     "shanzhuli_interval_sec": 120,     # 微信「闪助力」自动发布周期（默认 2 分钟，无新团不抢焦点）
     "peiqi_interval_sec": 60,          # 佩奇拼团（网页端 HTTP）自动发布周期（默认 1 分钟，免焦点独立并行）
-    "poster_start_delay_sec": 10,      # 启动后海报补齐首次延后秒数（等巡检先拉一轮 records）
     "publisher_start_delay_sec": 15,   # 启动后「拉我拉我拼团」首次延后秒数（先让巡检下架已满团）
     "shanzhuli_start_delay_sec": 15,   # 启动后「闪助力」首次延后秒数（与拉我拼团同属 wechat_ui 互斥组，自动串行）
     "peiqi_start_delay_sec": 15,       # 启动后「佩奇拼团」首次延后秒数（免桌面焦点，独立并行）
     "verify_timeout_sec": 120,         # 极速自动审核单轮超时上限（秒）
     "inspector_timeout_sec": 240,      # 拼多多核验单轮超时上限（秒）
-    "poster_timeout_sec": 180,         # 本地海报补齐单轮超时上限（秒）
     "publisher_timeout_sec": 300,      # 微信「拉我拉我拼团」单轮超时上限（秒）
     "shanzhuli_timeout_sec": 300,      # 微信「闪助力」单轮超时上限（秒）
     "peiqi_timeout_sec": 180,          # 佩奇拼团单轮超时上限（秒）
     "max_consecutive_errors": 3,       # 单任务连续意外异常达 N 次仅暂停该任务
     "enable_verify": True,
     "enable_inspector": True,
-    "enable_poster": True,
     "enable_publisher": True,
     "enable_shanzhuli": True,
     "enable_peiqi": True,
@@ -245,23 +239,19 @@ def build_default_tasks(
     *,
     enable_verify: bool = True,
     enable_inspector: bool = True,
-    enable_poster: bool = True,
     enable_publisher: bool = True,
     enable_shanzhuli: bool = True,
     enable_peiqi: bool = True,
     verify_interval_sec: int = 8,
     inspector_interval_sec: int = 60,
-    poster_interval_sec: int = 30,
     publisher_interval_sec: int = 120,
     shanzhuli_interval_sec: int = 120,
     peiqi_interval_sec: int = 60,
-    poster_start_delay_sec: int = 10,
     publisher_start_delay_sec: int = 15,
     shanzhuli_start_delay_sec: int = 15,
     peiqi_start_delay_sec: int = 15,
     verify_timeout_sec: int = 120,
     inspector_timeout_sec: int = 240,
-    poster_timeout_sec: int = 180,
     publisher_timeout_sec: int = 300,
     shanzhuli_timeout_sec: int = 300,
     peiqi_timeout_sec: int = 180,
@@ -272,7 +262,7 @@ def build_default_tasks(
     shanzhuli_python: str = "",
     peiqi_python: str = "",
 ) -> List[TaskSpec]:
-    """构建互不耦合的独立子任务规格：审卡 + 巡检 + 海报 + 拉我拼团 + 闪助力 + 佩奇拼团。"""
+    """构建互不耦合的独立子任务规格：审卡 + 巡检 + 拉我拼团 + 闪助力 + 佩奇拼团。"""
     tasks: List[TaskSpec] = []
     insp_py = str(inspector_python or sys.executable).strip()
     pub_py = str(publisher_python or sys.executable).strip()
@@ -318,25 +308,6 @@ def build_default_tasks(
                 max_consecutive_errors=max(1, int(max_consecutive_errors)),
                 mutex_group="pdd_browser",
                 fatal_exit_codes=dict(pdd_fatal_codes),
-                soft_skip_exit_codes={},
-            )
-        )
-
-    if enable_poster:
-        poster_cmd = [insp_py, str(POSTER_SCRIPT)]
-        if dry_run:
-            poster_cmd.append("--dry-run")
-        tasks.append(
-            TaskSpec(
-                name="poster_generator",
-                label="本地海报补齐",
-                command=poster_cmd,
-                interval_sec=max(10, int(poster_interval_sec)),
-                start_delay_sec=max(0, int(poster_start_delay_sec)),
-                timeout_sec=max(15, int(poster_timeout_sec)),
-                max_consecutive_errors=max(1, int(max_consecutive_errors)),
-                mutex_group="",
-                fatal_exit_codes={},
                 soft_skip_exit_codes={},
             )
         )
@@ -951,18 +922,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         help=f"微信「闪助力」单轮超时秒数（默认 {SCHEDULER_CONFIG['shanzhuli_timeout_sec']}）",
     )
     parser.add_argument(
-        "--poster-min",
-        type=float,
-        default=None,
-        help=f"本地海报补齐周期（分钟，默认 {SCHEDULER_CONFIG['poster_interval_sec']} 秒）",
-    )
-    parser.add_argument(
-        "--poster-every",
-        type=int,
-        default=None,
-        help="本地海报补齐周期（秒，优先于 --poster-min）",
-    )
-    parser.add_argument(
         "--peiqi-min",
         type=float,
         default=None,
@@ -987,7 +946,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         help=f"佩奇拼团单轮超时秒数（默认 {SCHEDULER_CONFIG['peiqi_timeout_sec']}）",
     )
     parser.add_argument("--no-inspect", action="store_true", help="暂不调度拼多多核验更新")
-    parser.add_argument("--no-poster", action="store_true", help="暂不调度本地海报补齐")
     parser.add_argument("--no-publish", action="store_true", help="暂不调度微信「拉我拉我拼团」自动发布")
     parser.add_argument("--no-shanzhuli", action="store_true", help="暂不调度微信「闪助力」自动发布")
     parser.add_argument("--no-peiqi", action="store_true", help="暂不调度佩奇拼团自动发布")
@@ -1021,11 +979,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.inspect_min,
         int(SCHEDULER_CONFIG["inspector_interval_sec"]),
     )
-    poster_sec = _resolve_interval_seconds(
-        args.poster_every,
-        args.poster_min,
-        int(SCHEDULER_CONFIG["poster_interval_sec"]),
-    )
     pub_sec = _resolve_interval_seconds(
         args.publish_every,
         args.publish_min,
@@ -1048,7 +1001,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         pub_delay = int(SCHEDULER_CONFIG["publisher_start_delay_sec"])
 
-    poster_delay = 0 if args.once else int(SCHEDULER_CONFIG["poster_start_delay_sec"])
     if args.shanzhuli_delay is not None:
         szl_delay = max(0, int(args.shanzhuli_delay))
     elif args.once:
@@ -1065,23 +1017,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     tasks = build_default_tasks(
         enable_verify=bool(SCHEDULER_CONFIG["enable_verify"] and not args.no_verify),
         enable_inspector=bool(SCHEDULER_CONFIG["enable_inspector"] and not args.no_inspect),
-        enable_poster=bool(SCHEDULER_CONFIG["enable_poster"] and not args.no_poster),
         enable_publisher=bool(SCHEDULER_CONFIG["enable_publisher"] and not args.no_publish),
         enable_shanzhuli=bool(SCHEDULER_CONFIG["enable_shanzhuli"] and not args.no_shanzhuli),
         enable_peiqi=bool(SCHEDULER_CONFIG["enable_peiqi"] and not args.no_peiqi),
         verify_interval_sec=verify_sec,
         inspector_interval_sec=insp_sec,
-        poster_interval_sec=poster_sec,
         publisher_interval_sec=pub_sec,
         shanzhuli_interval_sec=szl_sec,
         peiqi_interval_sec=peiqi_sec,
-        poster_start_delay_sec=poster_delay,
         publisher_start_delay_sec=pub_delay,
         shanzhuli_start_delay_sec=szl_delay,
         peiqi_start_delay_sec=pq_delay,
         verify_timeout_sec=args.verify_timeout,
         inspector_timeout_sec=args.inspect_timeout,
-        poster_timeout_sec=int(SCHEDULER_CONFIG["poster_timeout_sec"]),
         publisher_timeout_sec=args.publish_timeout,
         shanzhuli_timeout_sec=args.shanzhuli_timeout,
         peiqi_timeout_sec=args.peiqi_timeout,

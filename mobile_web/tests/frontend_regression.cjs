@@ -687,6 +687,7 @@ test('formatSales produces universal sales text across multi-platform formats', 
 test('goods card layout removes verification noise, gates guest commission, showcases real value savings, and avoids weak copy', () => {
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
   const detailHtml = fs.readFileSync(path.join(root, 'static', 'detail.html'), 'utf8');
+  const groupHelpHtml = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
   const css = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
 
   // No hardcoded "已拼" in index.html or detail.html; detail keeps formatSales while thumbnail cards focus on clear savings & value
@@ -710,8 +711,12 @@ test('goods card layout removes verification noise, gates guest commission, show
     'both Home and Boom product cards show commission pill only when promoter mode is enabled');
   assert.equal((indexHtml.match(/v-else-if="item\.trust_note" class="card-trust-pill"/g) || []).length, 2,
     'both Home and Boom product cards show subtle trust note for guests');
-  assert.equal((indexHtml.match(/Number\(item\.compare_price\) > Number\(item\.price\)/g) || []).length, 2,
+  assert.equal((indexHtml.match(/Number\(item\.compare_price\) > Number\(item\.display_price \?\? item\.price\)/g) || []).length, 2,
     'both Home and Boom product cards support controlled compare anchor');
+  assert.equal((indexHtml.match(/formatMoney\(item\.display_price \?\? item\.price\)/g) || []).length, 2,
+    'both Home and Boom product cards render display_price with official price fallback');
+  assert.equal((groupHelpHtml.match(/formatMoney\(deal\.display_price \?\? deal\.price\)/g) || []).length, 3,
+    'all 3 group_help recommendation card lists render display_price with official price fallback');
   assert.ok(!indexHtml.includes('单件券后') && !indexHtml.includes('预估佣 '), 'index.html removes legacy 券后/预估佣 labels');
   assert.equal(indexHtml.includes('goods-action-btn'), false, 'index.html removes redundant goods-action-btn');
   assert.equal(indexHtml.includes('deal-time-badge'), false, 'index.html removes deal-time-badge');
@@ -8184,6 +8189,112 @@ test('181. group_help fixes scroll-lock leaks, owner quota bleed, guest/auth con
   assert.equal(hBoost.page.rewardConfirmModal.value.visible, true);
   assert.equal(hBoost.page.rewardConfirmModal.value.group.group_order_id, 'tok_BoostCont181');
   assert.equal(hBoost.page.rewardConfirmModal.value.tier, 1);
+});
+
+test('detail snapshot sync preserves and resets card display_price on expiration or upstream price drift', async () => {
+  const dumpSession = storageObj => {
+    const out = {};
+    for (const k of [
+      'easy_shop_return_state:guest',
+      'easy_shop_search_state:guest',
+      'easy_shop_bfcache_sync:guest',
+      'current_goods_summary:guest:p1_DP_1',
+    ]) {
+      const v = storageObj.getItem(k);
+      if (v !== null) out[k] = v;
+    }
+    return out;
+  };
+
+  // 1. 首页卡片展示攻略价 display_price=9.9，官方价 price=19.9
+  const hApp = harness({ url: 'https://shop.test/' });
+  hApp.load('app');
+  const boot = hApp.mounted[0]();
+  await flush();
+  await hApp.finish(0, { status: 'success', data: platformFixtures });
+  await hApp.finish(1, {
+    status: 'success',
+    data: [{
+      item_code: 'p1_DP_1',
+      platform: 'pdd',
+      name: '测试抽纸',
+      price: 19.9,
+      display_price: 9.9,
+      price_label: '攻略价',
+      compare_price: 19.9,
+      original_price: 25.9,
+      coupon_amount: 0,
+      has_coupon: false,
+      image_url: 'https://img.test/dp1.jpg',
+    }],
+    has_more: false,
+  });
+  await boot;
+
+  hApp.page.openGoodsDetail(hApp.page.goodsList.value[0]);
+  const shared1 = dumpSession(hApp.context.sessionStorage);
+
+  // 2A. 数据库详情返回线报已失效 (display_price 恢复为 19.9，price_label='特惠') -> 同步回外层列表
+  const hDetailExp = harness({ url: 'https://shop.test/detail?item=p1_DP_1', sessionSaved: shared1 });
+  hDetailExp.load('detail');
+  const initExp = hDetailExp.mounted[0]();
+  await hDetailExp.finish(0, {
+    status: 'success',
+    data: {
+      item_code: 'p1_DP_1',
+      platform: 'pdd',
+      name: '测试抽纸',
+      price: 19.9,
+      display_price: 19.9,
+      price_label: '特惠',
+      compare_price: 0,
+      original_price: 19.9,
+      coupon_amount: 0,
+      has_coupon: false,
+      image_url: 'https://img.test/dp1.jpg',
+      carousel_images: ['https://img.test/dp1.jpg'],
+      deal_tip: { is_deal_tip: false, deal_price: 9.9 },
+    },
+  });
+  await initExp;
+  assert.equal(hDetailExp.page.goods.value.price, 19.9);
+  assert.equal(hDetailExp.page.goods.value.display_price, 19.9);
+
+  hApp.context.sessionStorage.setItem('easy_shop_bfcache_sync:guest', hDetailExp.context.sessionStorage.getItem('easy_shop_bfcache_sync:guest'));
+  hApp.fire('pageshow', { persisted: true });
+  assert.equal(hApp.page.goodsList.value[0].display_price, 19.9);
+  assert.equal(hApp.page.goodsList.value[0].price_label, '特惠');
+  assert.equal(hApp.page.goodsList.value[0].compare_price, 0);
+
+  // 2B. 上游实时详情返回涨价 29.9（不含 display_price 字段）-> Fail-Closed 重置外层卡片为 29.9 / '特惠'
+  const hDetailLive = harness({ url: 'https://shop.test/detail?item=p1_DP_1', sessionSaved: shared1 });
+  hDetailLive.load('detail');
+  const initLive = hDetailLive.mounted[0]();
+  await hDetailLive.finish(0, {
+    status: 'success',
+    data: {
+      item_code: 'p1_DP_1',
+      platform: 'pdd',
+      name: '测试抽纸',
+      price: 29.9,
+      original_price: 29.9,
+      coupon_amount: 0,
+      has_coupon: false,
+      image_url: 'https://img.test/dp1.jpg',
+      carousel_images: ['https://img.test/dp1.jpg'],
+    },
+  });
+  await initLive;
+  assert.equal(hDetailLive.page.goods.value.price, 29.9);
+  assert.equal(hDetailLive.page.goods.value.display_price, 29.9);
+  assert.equal(hDetailLive.page.goods.value.price_label, '特惠');
+
+  hApp.context.sessionStorage.setItem('easy_shop_bfcache_sync:guest', hDetailLive.context.sessionStorage.getItem('easy_shop_bfcache_sync:guest'));
+  hApp.fire('pageshow', { persisted: true });
+  assert.equal(hApp.page.goodsList.value[0].price, 29.9);
+  assert.equal(hApp.page.goodsList.value[0].display_price, 29.9);
+  assert.equal(hApp.page.goodsList.value[0].price_label, '特惠');
+  assert.equal(hApp.page.goodsList.value[0].compare_price, 0);
 });
 
 

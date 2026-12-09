@@ -130,7 +130,7 @@
       if (!codes.length) return;
       const patch = {};
       if (!offPromotion && detailItem) {
-        for (const k of ['price', 'original_price', 'compare_price', 'coupon_amount', 'saved_price', 'commission_rate', 'commission_amount']) {
+        for (const k of ['price', 'display_price', 'original_price', 'compare_price', 'coupon_amount', 'saved_price', 'commission_rate', 'commission_amount']) {
           const n = Number(detailItem[k]);
           if (detailItem[k] !== undefined && detailItem[k] !== null && Number.isFinite(n)) patch[k] = Number(n.toFixed(2));
         }
@@ -681,15 +681,32 @@
           currentImgIndex.value = 0;
           isCopywritingExpanded.value = false;
           isExpiredDealExpanded.value = false;
+          const prevGoods = goods.value || {};
           const nextImageUrl = normalizeImg(detail.image_url)
             || normalizeImg(Array.isArray(detail.carousel_images) ? detail.carousel_images[0] : '')
             || safePrevMain;
+          let staleCardReset = {};
+          if (detail.display_price === undefined && detail.price !== undefined && prevGoods.display_price !== undefined) {
+            const nextPrice = Number(detail.price);
+            if (
+              detail.deal_tip?.is_deal_tip === false
+              || !Number.isFinite(nextPrice)
+              || nextPrice !== Number(prevGoods.price)
+              || Number(prevGoods.display_price) >= nextPrice
+            ) {
+              staleCardReset = {
+                display_price: nextPrice,
+                price_label: (detail.has_coupon || Number(detail.coupon_amount) > 0) ? '券后' : '特惠',
+                compare_price: 0,
+              };
+            }
+          }
           goods.value = {
-            ...(goods.value || {}), ...detail,
+            ...prevGoods, ...detail, ...staleCardReset,
             item_code: shop.itemCode(detail) || requestedCode,
             image_url: nextImageUrl,
             carousel_images: (Array.isArray(detail.carousel_images) && detail.carousel_images.length) ? detail.carousel_images : prevImages,
-            deal_tip: detail.deal_tip !== undefined ? detail.deal_tip : (goods.value?.deal_tip || null),
+            deal_tip: detail.deal_tip !== undefined ? detail.deal_tip : (prevGoods.deal_tip || null),
           };
           if (detail.is_favorited !== undefined) {
             isFavorited.value = Boolean(detail.is_favorited);

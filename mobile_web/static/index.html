@@ -100,13 +100,13 @@
           </div>
           <div class="goods-footer">
             <div class="goods-price-box">
-              <div v-if="Number(item.compare_price) > Number(item.price)" class="price-original-row">
+              <div v-if="Number(item.compare_price) > Number(item.display_price ?? item.price)" class="price-original-row">
                 <span class="price-original">¥{{ formatMoney(item.compare_price) }}</span>
               </div>
               <div class="price-row">
                 <span class="price-label">{{ item.price_label || (item.has_coupon && item.coupon_amount > 0 ? '券后' : '特惠') }}</span>
                 <span class="price-unit">¥</span>
-                <span class="price-value">{{ formatMoney(item.price) }}</span>
+                <span class="price-value">{{ formatMoney(item.display_price ?? item.price) }}</span>
               </div>
             </div>
             <span v-if="isLoggedIn && isPromoterMode && Number(item.commission_amount) > 0" class="card-commission-pill" title="平台参考佣金，以最终成交结算为准">佣金 ¥{{ formatMoney(item.commission_amount) }}</span>
@@ -219,13 +219,13 @@
               </div>
               <div class="goods-footer">
                 <div class="goods-price-box">
-                  <div v-if="Number(item.compare_price) > Number(item.price)" class="price-original-row">
+                  <div v-if="Number(item.compare_price) > Number(item.display_price ?? item.price)" class="price-original-row">
                     <span class="price-original">¥{{ formatMoney(item.compare_price) }}</span>
                   </div>
                   <div class="price-row">
                     <span class="price-label">{{ item.price_label || (item.has_coupon && item.coupon_amount > 0 ? '券后' : '特惠') }}</span>
                     <span class="price-unit">¥</span>
-                    <span class="price-value">{{ formatMoney(item.price) }}</span>
+                    <span class="price-value">{{ formatMoney(item.display_price ?? item.price) }}</span>
                   </div>
                 </div>
                 <span v-if="isLoggedIn && isPromoterMode && Number(item.commission_amount) > 0" class="card-commission-pill" title="平台参考佣金，以最终成交结算为准">佣金 ¥{{ formatMoney(item.commission_amount) }}</span>

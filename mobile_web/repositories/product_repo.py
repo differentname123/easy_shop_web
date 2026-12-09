@@ -28,6 +28,7 @@ from models.product import (
     clean_product_id,
     compute_user_stats_score,
     enrich_product_summary_value,
+    extract_reliable_deal_price_basis,
     get_source_site_name,
     is_jd_image_key,
     is_product_reliable,
@@ -36,7 +37,9 @@ from models.product import (
     normalize_platform,
     resolve_item_identity,
     resolve_pdd_super_rp_flag,
+    resolve_reliable_card_deal_price,
     utc_millis,
+    validate_card_deal_price,
 )
 from config import PROMOTION_LINK_TTL, logger, promotion_link_ttl_for_platform
 from infrastructure.jd_client import is_encrypted_jd_item_id
@@ -351,6 +354,7 @@ class ProductRepository(BaseRepository):
             "deal_info.publish_ts", "deal_info.publish_time",
             "deal_info.source_site", "deal_info.source_site_name",
             "deal_info.reliability_score", "deal_info.price_is_reliable",
+            "deal_info.official_snapshot.official_price",
         ), 1),
     }
     _COST_PERFORMANCE_PROJECTION = {
@@ -767,6 +771,12 @@ class ProductRepository(BaseRepository):
             )
             if resolved_super_rp is not None:
                 summary_payload["has_super_rp"] = resolved_super_rp
+        card_deal_price = resolve_reliable_card_deal_price(
+            doc,
+            official_price=activity_price if activity_price > 0 else None,
+        )
+        if card_deal_price is not None:
+            summary_payload["display_price"] = card_deal_price
         return enrich_product_summary_value(summary_payload)
 
     @classmethod
@@ -1258,6 +1268,7 @@ class ProductRepository(BaseRepository):
                     "deal_info.publish_time": 1,
                     "deal_info.reliability_score": 1,
                     "deal_info.price_is_reliable": 1,
+                    "deal_info.official_snapshot.official_price": 1,
                     "user_stats.unbuyable": 1,
                 },
             )
@@ -1275,7 +1286,8 @@ class ProductRepository(BaseRepository):
                 )
                 pub_time = self._format_deal_datetime(get_deal_publish_ts(di)) if is_active_deal else ""
                 is_rel = is_product_reliable(doc)
-                if not highlight and not pub_time and not is_active_deal and is_rel:
+                card_dp, snap_off = extract_reliable_deal_price_basis(doc)
+                if not highlight and not pub_time and not is_active_deal and is_rel and card_dp is None:
                     continue
                 entry = {
                     "is_deal_tip": is_active_deal,
@@ -1283,6 +1295,9 @@ class ProductRepository(BaseRepository):
                     "deal_highlight": highlight,
                     "deal_publish_time": pub_time,
                 }
+                if card_dp is not None and snap_off is not None:
+                    entry["card_deal_price"] = card_dp
+                    entry["snapshot_official_price"] = snap_off
                 for alias in (doc.get("product_id"), doc.get("goods_id"), doc.get("goods_sign")):
                     ak = str(alias or "").strip()
                     if ak:
@@ -1315,6 +1330,14 @@ class ProductRepository(BaseRepository):
             out["deal_highlight"] = ov["deal_highlight"]
         if ov.get("deal_publish_time") and not str(out.get("deal_publish_time") or "").strip():
             out["deal_publish_time"] = ov["deal_publish_time"]
+        live_price = cls._positive_finite_float(out.get("price"))
+        valid_dp = validate_card_deal_price(
+            ov.get("card_deal_price"),
+            live_price,
+            ov.get("snapshot_official_price"),
+        )
+        if valid_dp is not None:
+            out["display_price"] = valid_dp
         return out
 
     @staticmethod

@@ -709,8 +709,8 @@
             </div>
             <div class="gh-rec-price-row">
               <span class="gh-rec-price-label">{{ deal.price_label || (deal.has_coupon && Number(deal.coupon_amount) > 0 ? '券后' : '特惠') }}</span>
-              <span class="gh-rec-price-val">¥{{ formatMoney(deal.price) }}</span>
-              <span v-if="Number(deal.compare_price) > Number(deal.price)" class="gh-rec-compare">¥{{ formatMoney(deal.compare_price) }}</span>
+              <span class="gh-rec-price-val">¥{{ formatMoney(deal.display_price ?? deal.price) }}</span>
+              <span v-if="Number(deal.compare_price) > Number(deal.display_price ?? deal.price)" class="gh-rec-compare">¥{{ formatMoney(deal.compare_price) }}</span>
             </div>
           </div>
         </div>
@@ -1158,8 +1158,8 @@
               <div class="gh-similar-name">{{ deal.name }}</div>
               <div class="gh-similar-meta">
                 <span class="gh-similar-price-label">{{ deal.price_label || (deal.has_coupon && Number(deal.coupon_amount) > 0 ? '券后' : '特惠') }}</span>
-                <span class="gh-similar-price">¥{{ formatMoney(deal.price) }}</span>
-                <span v-if="Number(deal.compare_price) > Number(deal.price)" class="gh-rec-compare">¥{{ formatMoney(deal.compare_price) }}</span>
+                <span class="gh-similar-price">¥{{ formatMoney(deal.display_price ?? deal.price) }}</span>
+                <span v-if="Number(deal.compare_price) > Number(deal.display_price ?? deal.price)" class="gh-rec-compare">¥{{ formatMoney(deal.compare_price) }}</span>
                 <span v-if="deal.has_super_rp" class="gh-similar-tag is-rp">领隐藏红包 · 实付更低</span>
                 <span v-else-if="deal.deal_highlight" class="gh-similar-tag">{{ deal.deal_highlight }}</span>
                 <span v-else-if="deal.has_coupon && Number(deal.coupon_amount) > 0" class="gh-similar-tag">券减¥{{ formatMoney(deal.coupon_amount) }}</span>
@@ -1584,8 +1584,8 @@
               <div class="gh-similar-name">{{ deal.name }}</div>
               <div class="gh-similar-meta">
                 <span class="gh-similar-price-label">{{ deal.price_label || (deal.has_coupon && Number(deal.coupon_amount) > 0 ? '券后' : '特惠') }}</span>
-                <span class="gh-similar-price">¥{{ formatMoney(deal.price) }}</span>
-                <span v-if="Number(deal.compare_price) > Number(deal.price)" class="gh-rec-compare">¥{{ formatMoney(deal.compare_price) }}</span>
+                <span class="gh-similar-price">¥{{ formatMoney(deal.display_price ?? deal.price) }}</span>
+                <span v-if="Number(deal.compare_price) > Number(deal.display_price ?? deal.price)" class="gh-rec-compare">¥{{ formatMoney(deal.compare_price) }}</span>
                 <span v-if="deal.has_super_rp" class="gh-similar-tag is-rp">领隐藏红包 · 实付更低</span>
                 <span v-else-if="deal.deal_highlight" class="gh-similar-tag">{{ deal.deal_highlight }}</span>
                 <span v-else-if="deal.has_coupon && Number(deal.coupon_amount) > 0" class="gh-similar-tag">券减¥{{ formatMoney(deal.coupon_amount) }}</span>
