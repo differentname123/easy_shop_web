@@ -15,15 +15,7 @@ from typing import Any, Dict, List, Optional
 
 SITE_HOST = "www.shop.easyeverything.cn"
 SITE_ORIGIN = f"https://{SITE_HOST}"
-PUBLIC_SITEMAP = Path("/var/www/easyshop_public/seo/sitemap.xml")
-REPO_DEFAULT_SITEMAP = Path(__file__).resolve().parent.parent / "static" / "seo" / "sitemap.xml"
-
-
-def _resolve_default_sitemap() -> Path:
-    return PUBLIC_SITEMAP if PUBLIC_SITEMAP.is_file() else REPO_DEFAULT_SITEMAP
-
-
-DEFAULT_SITEMAP = _resolve_default_sitemap()
+DEFAULT_SITEMAP = Path(__file__).resolve().parent.parent / "static" / "seo" / "sitemap.xml"
 
 
 def load_urls_from_sitemap(sitemap_path: Path) -> List[str]:

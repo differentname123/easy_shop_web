@@ -2478,7 +2478,7 @@ body {
   max-width: 540px;
   margin: 0 auto;
   background-color: var(--bg-page);
-  padding: 12px 12px calc(var(--tab-height) + var(--safe-bottom) + 18px);
+  padding: 12px 12px calc(var(--tab-height) + var(--safe-bottom) + 66px);
 }
 
 .site-icp-footer.site-footer-detail {
