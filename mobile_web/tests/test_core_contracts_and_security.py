@@ -330,6 +330,10 @@ class TestApiSecurityRoutes(unittest.TestCase):
             'if ($uri ~ "^/([A-Za-z0-9_-]{8,64}\\.txt|MP_verify_',
             nginx_text.split("if ($block_bot = 1)")[0],
         )
+        self.assertIn(
+            'location ~ "^/([A-Za-z0-9_-]{8,64}\\.txt|MP_verify_',
+            nginx_text,
+        )
 
         for html_path in (
             mobile_web_dir / "static" / "index.html",
