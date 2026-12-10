@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>好价商品 - 比价算单价助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="p-head">
+    <div class="p-brand">
+      <img src="icons/icon-48.png" alt="好价商品">
+      <span>好价商品 · 单价助手</span>
+    </div>
+    <a class="p-privacy" href="https://www.shop.easyeverything.cn/guide/extension-privacy.html" target="_blank" rel="noopener">隐私与披露</a>
+  </header>
+
+  <section class="p-card">
+    <div class="p-row">
+      <label for="prodTitle">商品名称（自动读取或手动输入）</label>
+      <input id="prodTitle" type="text" placeholder="例如：维达抽纸 100抽*24包">
+    </div>
+    <div class="p-grid2">
+      <div class="p-row">
+        <label for="prodPrice">券后实付价（元）</label>
+        <input id="prodPrice" type="number" step="0.01" min="0" placeholder="29.90">
+      </div>
+      <div class="p-row">
+        <label for="catHint">算价口径</label>
+        <select id="catHint">
+          <option value="auto">自动识别</option>
+          <option value="tissue">抽纸 (元/100抽)</option>
+          <option value="liquid">牛奶/水/油 (元/升)</option>
+          <option value="weight">洗衣液/大米 (元/斤)</option>
+          <option value="wipes">湿巾 (元/80抽)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="p-result" id="unitResult">输入商品名和实付价即可本地算单价</div>
+
+    <div class="p-actions">
+      <button id="btnAddCompare" class="p-btn p-btn-outline" type="button">+ 加入本机比价</button>
+      <button id="btnSearchCoupon" class="p-btn p-btn-primary" type="button">去查隐藏券 ›</button>
+    </div>
+  </section>
+
+  <section class="p-card">
+    <div class="p-list-head">
+      <span>本机对比清单（最多 10 件）</span>
+      <button id="btnClearCompare" class="p-link-btn" type="button">清空</button>
+    </div>
+    <ul id="compareList" class="p-compare-list"></ul>
+    <div id="compareEmpty" class="p-empty">暂无对比项，逛多个商品点「加入本机比价」即可横向排高低</div>
+  </section>
+
+  <footer class="p-foot">
+    <button id="btnGroupHelp" class="p-foot-btn" type="button">拼多多多人团互助 ›</button>
+    <button id="btnCalcPage" class="p-foot-btn" type="button">满减凑单计算器 ›</button>
+  </footer>
+
+  <script src="unit_price_core.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,7 +1,7 @@
 {
-  "name": "内部捡漏",
-  "short_name": "内部捡漏",
-  "description": "内部捡漏 - 隐藏优惠与实时捡漏爆料",
+  "name": "好价商品",
+  "short_name": "好价商品",
+  "description": "好价商品 - 隐藏优惠券、真实单价对比与拼多多多人团互助",
   "start_url": "/?from=desktop",
   "scope": "/",
   "display": "standalone",

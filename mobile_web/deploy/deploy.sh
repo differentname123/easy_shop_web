@@ -24,6 +24,8 @@ CONFIG_FILE="${APP_DIR}/config.local.json"
 NGINX_SRC="${SCRIPT_DIR}/mobile_web.nginx.conf"
 NGINX_AVAIL="/etc/nginx/sites-available/shop.easyeverything.cn.conf"
 NGINX_ENABLED="/etc/nginx/sites-enabled/shop.easyeverything.cn.conf"
+PUBLIC_SEO_DIR="/var/www/easyshop_public"
+PUBLIC_VERIFY_DIR="/var/www/easyshop_verify"
 MEILI_BIN="/opt/meilisearch/meilisearch"
 MEILI_VERSION="v1.12.8"
 
@@ -82,6 +84,8 @@ ST_MEILI="⏭️ 未启用"
 ST_WEB="❌ 未运行"
 ST_GH_IMP="⏭️ 未启用"
 ST_GH_EXP="⏭️ 未启用"
+ST_SEO_DIR="⏭️ 未同步"
+ST_SEO_TIMER="⏭️ 未启用"
 ST_NGINX="⚠️ 未检测"
 ST_HTTPS="⚠️ 未配置"
 ST_LOCAL_HTTP="❌ 未检测"
@@ -180,6 +184,7 @@ MEILI_ENABLED="$(read_cfg meilisearch_enabled true)"
 MEILI_URL="$(read_cfg meilisearch_url http://127.0.0.1:7700)"
 MEILI_KEY="$(read_cfg meilisearch_key easyshop2026)"
 GH_SYNC_RAW="$(read_cfg group_help_external_sync_enabled __UNSET__)"
+SEO_HUB_REFRESH_RAW="$(read_cfg seo_hub_refresh_enabled __UNSET__)"
 
 # ------------------------------------------------------------------------------
 # 3. 无损自检（配置 / MongoDB / 云端 AI）
@@ -471,6 +476,109 @@ echo "ℹ️ 拼团采集: ${ST_GH_IMP}"
 echo "ℹ️ 拼团外发: ${ST_GH_EXP}"
 
 # ------------------------------------------------------------------------------
+# 5c. 同步外围纯静态 SEO 目录至 /var/www/easyshop_public 并配置定时刷新 (可一键开关)
+# ------------------------------------------------------------------------------
+log_step "5c. 同步 SEO 静态直出目录与定时聚合刷新"
+sync_public_seo_assets() {
+  local tmp_dir="${PUBLIC_SEO_DIR}.tmp.$$"
+  rm -rf "${tmp_dir}"
+  mkdir -p "${tmp_dir}/guide" "${tmp_dir}/deals" "${tmp_dir}/seo"
+  if [[ -d "${APP_DIR}/static/guide" ]]; then
+    cp -a "${APP_DIR}/static/guide/." "${tmp_dir}/guide/"
+  fi
+  if [[ -d "${APP_DIR}/static/deals" ]]; then
+    cp -a "${APP_DIR}/static/deals/." "${tmp_dir}/deals/"
+  fi
+  if [[ -d "${APP_DIR}/static/seo" ]]; then
+    cp -a "${APP_DIR}/static/seo/." "${tmp_dir}/seo/"
+  fi
+  chmod -R a+rX "${tmp_dir}"
+  mkdir -p "${PUBLIC_SEO_DIR}"
+  cp -a "${tmp_dir}/." "${PUBLIC_SEO_DIR}/"
+  rm -rf "${tmp_dir}"
+  chmod 755 "${PUBLIC_SEO_DIR}"
+  chmod -R a+rX "${PUBLIC_SEO_DIR}"
+  mkdir -p "${PUBLIC_VERIFY_DIR}"
+  chmod 755 "${PUBLIC_VERIFY_DIR}"
+  ST_SEO_DIR="✅ 已同步 (${PUBLIC_SEO_DIR})"
+}
+
+sync_seo_hub_timer() {
+  local desired="${SEO_HUB_REFRESH_RAW,,}"
+  local svc_file="/etc/systemd/system/seo_hub_refresh.service"
+  local timer_file="/etc/systemd/system/seo_hub_refresh.timer"
+
+  if [[ "${desired}" == "false" || "${desired}" == "0" || "${desired}" == "no" || "${desired}" == "off" ]]; then
+    systemctl disable --now seo_hub_refresh.timer >/dev/null 2>&1 || systemctl stop seo_hub_refresh.timer >/dev/null 2>&1 || true
+    ST_SEO_TIMER="⏭️ 已按配置停用 (seo_hub_refresh_enabled=false)"
+    return
+  fi
+  if [[ "${desired}" != "__unset__" && "${desired}" != "true" && "${desired}" != "1" && "${desired}" != "yes" && "${desired}" != "on" ]]; then
+    ST_SEO_TIMER="⚠️ 配置值无效 (seo_hub_refresh_enabled=${SEO_HUB_REFRESH_RAW})"
+    return
+  fi
+  if [[ -f "${timer_file}" && "${desired}" == "__unset__" ]] && ! systemctl is-enabled --quiet seo_hub_refresh.timer 2>/dev/null; then
+    systemctl stop seo_hub_refresh.timer >/dev/null 2>&1 || true
+    ST_SEO_TIMER="⏭️ 已手动停用 (保留当前禁用状态)"
+    return
+  fi
+
+  cat > "${svc_file}" << EOF
+[Unit]
+Description=EasyShop SEO Static Hubs Generator
+After=network-online.target mongod.service
+Wants=network-online.target mongod.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=${APP_DIR}
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Nice=19
+IOSchedulingClass=idle
+MemoryMax=280M
+ExecStart=${VENV_PY} ${APP_DIR}/scripts/generate_seo_hubs.py --public-dir ${PUBLIC_SEO_DIR}
+StandardOutput=journal
+StandardError=journal
+EOF
+  cat > "${timer_file}" << EOF
+[Unit]
+Description=Refresh EasyShop SEO Static Hubs every 12h
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=12h
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  chmod 644 "${svc_file}" "${timer_file}"
+  systemctl daemon-reload
+  systemctl enable --now seo_hub_refresh.timer >/dev/null 2>&1 || true
+  if systemctl is-active --quiet seo_hub_refresh.timer; then
+    ST_SEO_TIMER="✅ active (每12h低优先级刷新)"
+  else
+    ST_SEO_TIMER="⚠️ 未激活 (systemctl status seo_hub_refresh.timer)"
+  fi
+}
+
+sync_public_seo_assets || ST_SEO_DIR="⚠️ 同步失败"
+if [[ -f "${APP_DIR}/scripts/generate_seo_hubs.py" ]]; then
+  if SEO_GEN_OUT="$("${VENV_PY}" "${APP_DIR}/scripts/generate_seo_hubs.py" --public-dir "${PUBLIC_SEO_DIR}" 2>&1)"; then
+    ST_SEO_DIR="✅ 已生成并同步 (${PUBLIC_SEO_DIR})"
+  else
+    ST_SEO_DIR="⚠️ 静态聚合生成失败，已保留基础页 (${PUBLIC_SEO_DIR})"
+    echo "⚠️ generate_seo_hubs.py 执行报错（不影响主站部署）："
+    echo "${SEO_GEN_OUT}" | tail -n 15
+  fi
+  sync_seo_hub_timer
+fi
+echo "ℹ️ SEO 静态目录: ${ST_SEO_DIR}"
+echo "ℹ️ SEO 定时刷新: ${ST_SEO_TIMER}"
+
+# ------------------------------------------------------------------------------
 # 6. 配置 Nginx 与可选 HTTPS 证书（不覆盖已配好的 443 证书）
 # ------------------------------------------------------------------------------
 log_step "6. 检查 / 部署 Nginx 规则与 HTTPS"
@@ -582,6 +690,8 @@ echo "  Meilisearch 搜索 : ${ST_MEILI}"
 echo "  商城后端服务     : ${ST_WEB}"
 echo "  拼团外部采集     : ${ST_GH_IMP}"
 echo "  拼团自动外发     : ${ST_GH_EXP}"
+echo "  SEO 静态直出     : ${ST_SEO_DIR}"
+echo "  SEO 定时刷新     : ${ST_SEO_TIMER}"
 echo "  后端健康接口     : ${ST_LOCAL_HTTP}"
 echo "  Nginx 服务       : ${ST_NGINX}"
 echo "  HTTPS 证书       : ${ST_HTTPS}"

@@ -299,6 +299,20 @@ class TestApiSecurityRoutes(unittest.TestCase):
             "shop.easyeverything.cn",
             "limit_req_zone",
             "easyshop_heavy",
+            "easyshop_page",
+            "easyshop_bytespider",
+            "$bytespider_limit_key",
+            "/var/www/easyshop_public",
+            "/var/www/easyshop_verify",
+            "location = /deals",
+            "return 301 /deals/;",
+            "MP_verify_",
+            "baidu_verify_",
+            "sogousiteverification",
+            "try_files",
+            "@app_backend",
+            "Disallow: /api/",
+            "sitemap.xml",
             "rate=2r/s",
             "limit_conn_zone",
             "$easyshop_hsts",
@@ -308,6 +322,14 @@ class TestApiSecurityRoutes(unittest.TestCase):
         ):
             self.assertIn(expected, nginx_text)
         self.assertNotIn("includeSubDomains", active_nginx_directives)
+        self.assertNotIn("bytespider", next(
+            (line for line in active_nginx_directives.splitlines() if "sqlmap" in line),
+            "",
+        ))
+        self.assertIn(
+            'if ($uri ~ "^/([A-Za-z0-9_-]{8,64}\\.txt|MP_verify_',
+            nginx_text.split("if ($block_bot = 1)")[0],
+        )
 
         for html_path in (
             mobile_web_dir / "static" / "index.html",
@@ -317,6 +339,17 @@ class TestApiSecurityRoutes(unittest.TestCase):
             html_text = html_path.read_text(encoding="utf-8")
             self.assertIn("蜀ICP备2026073570号-1", html_text, str(html_path))
             self.assertIn("https://beian.miit.gov.cn/", html_text, str(html_path))
+            self.assertIn("site-icp-footer", html_text, str(html_path))
+            self.assertGreater(
+                html_text.index("site-icp-footer"),
+                html_text.index("v-cloak"),
+                f"{html_path.name} footer should be outside v-cloak root",
+            )
+            self.assertNotIn("内部捡漏", html_text.split("</title>")[0], str(html_path))
+
+        index_html = (mobile_web_dir / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('href="/deals/"', index_html)
+        self.assertIn('href="/guide/pdd-duorentuan.html"', index_html)
 
         deploy_sh = deploy_dir / "deploy.sh"
         self.assertTrue(deploy_sh.is_file(), f"missing deploy script: {deploy_sh}")
@@ -334,6 +367,13 @@ class TestApiSecurityRoutes(unittest.TestCase):
             "group_help_external_sync_enabled",
             "group_help_importer.service",
             "group_help_exporter.service",
+            "PUBLIC_SEO_DIR",
+            "PUBLIC_VERIFY_DIR",
+            "MemoryMax=280M",
+            "sync_public_seo_assets",
+            "seo_hub_refresh_enabled",
+            "seo_hub_refresh.timer",
+            "generate_seo_hubs.py",
             "--db-path /data/meili_data/data.ms",
             "rm -rf /data/meili_data/data.ms",
             "WorkingDirectory=/data/meili_data",

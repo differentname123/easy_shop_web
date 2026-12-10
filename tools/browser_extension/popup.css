@@ -1,0 +1,186 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  width: 340px;
+  background: #f6f7f9;
+  color: #222222;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  padding: 10px;
+}
+
+.p-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.p-brand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.p-brand img {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+}
+
+.p-privacy {
+  font-size: 11px;
+  color: #888888;
+  text-decoration: none;
+}
+
+.p-card {
+  background: #ffffff;
+  border: 1px solid #eaecef;
+  border-radius: 10px;
+  padding: 10px;
+  margin-bottom: 10px;
+}
+
+.p-row {
+  margin-bottom: 8px;
+}
+
+.p-row label {
+  display: block;
+  font-size: 11.5px;
+  color: #666666;
+  margin-bottom: 3px;
+}
+
+.p-row input,
+.p-row select {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid #dcdfe6;
+  border-radius: 6px;
+  font-size: 13px;
+  background: #ffffff;
+}
+
+.p-grid2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.p-result {
+  background: #fff2f0;
+  border-radius: 7px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  margin-bottom: 8px;
+}
+
+.p-result strong {
+  color: #e02e24;
+  font-size: 15px;
+}
+
+.p-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.p-btn {
+  padding: 8px 10px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.p-btn-primary {
+  background: #e02e24;
+  color: #ffffff;
+}
+
+.p-btn-outline {
+  background: #ffffff;
+  color: #e02e24;
+  border-color: #f3b5b1;
+}
+
+.p-list-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 600;
+  font-size: 12.5px;
+  margin-bottom: 6px;
+}
+
+.p-link-btn {
+  border: none;
+  background: none;
+  color: #888888;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.p-compare-list {
+  list-style: none;
+  max-height: 170px;
+  overflow-y: auto;
+}
+
+.p-compare-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 0;
+  border-top: 1px dashed #eeeeee;
+  font-size: 12px;
+}
+
+.p-compare-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.p-compare-price {
+  color: #e02e24;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.p-empty {
+  font-size: 11.5px;
+  color: #888888;
+  padding: 4px 0;
+}
+
+.p-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.p-foot-btn {
+  flex: 1;
+  background: #ffffff;
+  border: 1px solid #eaecef;
+  border-radius: 7px;
+  padding: 7px 8px;
+  font-size: 12px;
+  color: #444444;
+  cursor: pointer;
+}

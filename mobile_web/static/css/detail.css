@@ -143,8 +143,8 @@
 }
 .detail-container {
   padding-top: calc(48px + var(--safe-top));
-  padding-bottom: calc(72px + var(--safe-bottom));
-  min-height: 100vh;
+  padding-bottom: 12px;
+  min-height: calc(100vh - 96px);
   background-color: var(--bg-page);
 }
 .hero-carousel {

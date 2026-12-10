@@ -6,6 +6,7 @@ if __name__ == "__main__":
 
 import asyncio
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -205,10 +206,14 @@ def _html_page(filename: str, fallback: str):
     return HTMLResponse(f"<h2>{fallback}</h2>")
 
 
+_SAFE_GUIDE_FILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*\.(?:html|css)$")
+_SAFE_DEAL_FILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*\.html$")
+
+
 def create_app() -> FastAPI:
     enable_docs = str(getattr(settings, "log_level", "INFO") or "INFO").strip().upper() == "DEBUG"
     application = FastAPI(
-        title="内部捡漏 · 隐藏大券与实时捡漏爆料",
+        title="好价商品 · 隐藏大券与实时捡漏爆料",
         description="隐藏内部券筛选、真实单价对比、手把手领券买法与实时爆料",
         version="2.0.0",
         lifespan=lifespan,
@@ -312,6 +317,40 @@ def create_app() -> FastAPI:
         if os.path.isfile(manifest_path):
             return FileResponse(manifest_path, media_type="application/manifest+json", headers={"Cache-Control": "no-cache"})
         return JSONResponse(content={})
+
+    @application.get("/sitemap.xml")
+    def sitemap_xml():
+        sitemap_path = os.path.join(STATIC_DIR, "seo", "sitemap.xml")
+        if os.path.isfile(sitemap_path):
+            return FileResponse(sitemap_path, media_type="application/xml", headers={"Cache-Control": "public, max-age=1800"})
+        return Response(status_code=404)
+
+    @application.get("/guide/{filename}")
+    def guide_static_page(filename: str):
+        if not _SAFE_GUIDE_FILE_RE.fullmatch(filename or ""):
+            return Response(status_code=404)
+        file_path = os.path.join(STATIC_DIR, "guide", filename)
+        if not os.path.isfile(file_path):
+            return Response(status_code=404)
+        media = "text/css" if filename.endswith(".css") else "text/html"
+        return FileResponse(file_path, media_type=media, headers={"Cache-Control": "public, max-age=3600"})
+
+    @application.get("/deals", response_class=HTMLResponse)
+    @application.get("/deals/", response_class=HTMLResponse)
+    def deals_index_page():
+        index_path = os.path.join(STATIC_DIR, "deals", "index.html")
+        if os.path.isfile(index_path):
+            return FileResponse(index_path, media_type="text/html", headers={"Cache-Control": "public, max-age=1800"})
+        return Response(status_code=404)
+
+    @application.get("/deals/{filename}", response_class=HTMLResponse)
+    def deals_hub_page(filename: str):
+        if not _SAFE_DEAL_FILE_RE.fullmatch(filename or ""):
+            return Response(status_code=404)
+        file_path = os.path.join(STATIC_DIR, "deals", filename)
+        if os.path.isfile(file_path):
+            return FileResponse(file_path, media_type="text/html", headers={"Cache-Control": "public, max-age=1800"})
+        return Response(status_code=404)
 
     @application.get("/", response_class=HTMLResponse)
     def index_page():

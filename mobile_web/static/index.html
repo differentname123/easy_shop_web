@@ -8,14 +8,27 @@
   <meta name="theme-color" content="#e02e24">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="内部捡漏">
-  <title>内部捡漏 - 隐藏优惠与实时捡漏爆料</title>
+  <meta name="apple-mobile-web-app-title" content="好价商品">
+  <title>好价商品 - 隐藏优惠券、单价对比与拼多多多人团互助</title>
+  <meta name="description" content="好价商品整理淘宝、京东、拼多多内部隐藏优惠券、实测底价单价对比（抽纸/纯牛奶/洗衣液等）及拼多多多人团必成卡互助，下单全部直跳官方 App。">
+  <meta name="applicable-device" content="pc,mobile">
+  <link rel="canonical" href="https://www.shop.easyeverything.cn/">
+  <meta itemprop="name" content="好价商品 - 隐藏优惠券与实时捡漏爆料">
+  <meta itemprop="description" content="免装 App 查淘宝京东拼多多隐藏券、算清刚需单价，支持拼多多多人团互助。">
+  <meta itemprop="image" content="https://www.shop.easyeverything.cn/static/icons/icon-512.png?v=20261111-1">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="好价商品">
+  <meta property="og:title" content="好价商品 - 隐藏优惠券、单价对比与拼多多多人团互助">
+  <meta property="og:description" content="免装 App 查淘宝京东拼多多隐藏券、算清刚需单价，支持拼多多多人团互助。">
+  <meta property="og:image" content="https://www.shop.easyeverything.cn/static/icons/icon-512.png?v=20261111-1">
+  <meta property="og:url" content="https://www.shop.easyeverything.cn/">
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"好价商品","url":"https://www.shop.easyeverything.cn/","description":"淘宝、京东、拼多多隐藏优惠券查询、刚需商品实测单价对比与拼多多多人团互助工具"}</script>
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261209-1">
+  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261211-1">
   <!-- 离线本地 Vue 3，彻底消除境外 CDN 延迟阻塞，实现 0ms 瞬间加载 -->
-  <script src="/static/js/vue.global.prod.js?v=ux-20261209-1"></script>
+  <script src="/static/js/vue.global.prod.js?v=ux-20261211-1"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -691,19 +704,12 @@
     </div>
   </div>
 
-  <!-- 全站合规 ICP 备案号页脚 -->
-  <div class="site-icp-footer">
-    <span>成都东部新区便易屋信息技术咨询经营部</span>
-    <span class="icp-sep">·</span>
-    <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">蜀ICP备2026073570号-1</a>
-  </div>
-
   <!-- 首页轻量添加到手机桌面引导浮条（点 ✕ 关闭后不再自动打扰） -->
   <div class="a2hs-banner" v-if="showDesktopBanner && !isStandalone && currentTab === 'home'">
     <div class="a2hs-banner-left" @click="triggerAddToDesktop">
-      <img src="/static/icons/icon-192.png?v=20261111-1" alt="内部捡漏" class="a2hs-banner-icon" />
+      <img src="/static/icons/icon-192.png?v=20261111-1" alt="好价商品" class="a2hs-banner-icon" />
       <div class="a2hs-banner-texts">
-        <div class="a2hs-banner-title">把「内部捡漏」放到手机桌面</div>
+        <div class="a2hs-banner-title">把「好价商品」放到手机桌面</div>
         <div class="a2hs-banner-sub">隐藏大券与实时爆料，买前点开不错过</div>
       </div>
     </div>
@@ -749,9 +755,9 @@
       </div>
       <div class="a2hs-guide-body sheet-scroll-body">
         <div class="a2hs-guide-preview">
-          <img src="/static/icons/icon-192.png?v=20261111-1" alt="内部捡漏" class="a2hs-guide-logo" />
+          <img src="/static/icons/icon-192.png?v=20261111-1" alt="好价商品" class="a2hs-guide-logo" />
           <div>
-            <div class="a2hs-guide-appname">内部捡漏</div>
+            <div class="a2hs-guide-appname">好价商品</div>
             <div class="a2hs-guide-appdesc">按下方两步操作即可把图标放到手机桌面，随时打开看实时捡漏</div>
           </div>
         </div>
@@ -874,13 +880,29 @@
 
 </div>
 
+<!-- 全站合规 ICP 备案号页脚（移出 v-cloak 保持常显可见） -->
+<footer class="site-icp-footer site-footer-outer">
+  <nav class="site-footer-links" aria-label="分类好价与实用指南">
+    <a href="/deals/">分类好价榜</a>
+    <a href="/guide/pdd-duorentuan.html">多人团指南</a>
+    <a href="/guide/hidden-coupon.html">隐藏券查法</a>
+    <a href="/guide/unit-price-guide.html">单价对比</a>
+    <a href="/guide/manjian-coudan.html">满减计算</a>
+  </nav>
+  <div>
+    <span>成都东部新区便易屋信息技术咨询经营部</span>
+    <span class="icp-sep">·</span>
+    <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">蜀ICP备2026073570号-1</a>
+  </div>
+</footer>
+
 <!-- 引入前端核心驱动脚本 -->
-<script src="/static/js/api.js?v=ux-20261209-1"></script>
-<script src="/static/js/session.js?v=ux-20261209-1"></script>
-<script src="/static/js/format.js?v=ux-20261209-1"></script>
-<script src="/static/js/browser.js?v=ux-20261209-1"></script>
-<script src="/static/js/feeds.js?v=ux-20261209-1"></script>
-<script src="/static/js/account.js?v=ux-20261209-1"></script>
-<script src="/static/js/app.js?v=ux-20261209-1"></script>
+<script src="/static/js/api.js?v=ux-20261211-1"></script>
+<script src="/static/js/session.js?v=ux-20261211-1"></script>
+<script src="/static/js/format.js?v=ux-20261211-1"></script>
+<script src="/static/js/browser.js?v=ux-20261211-1"></script>
+<script src="/static/js/feeds.js?v=ux-20261211-1"></script>
+<script src="/static/js/account.js?v=ux-20261211-1"></script>
+<script src="/static/js/app.js?v=ux-20261211-1"></script>
 </body>
 </html>

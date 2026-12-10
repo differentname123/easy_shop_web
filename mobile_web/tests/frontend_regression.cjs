@@ -1921,12 +1921,12 @@ test('desktop icon tags, manifest and add-to-home-screen guide work without logi
     assert.ok(html.includes('/manifest.json'), `${page} links manifest.json`);
   }
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
-  assert.ok(indexHtml.includes('<title>内部捡漏 - 隐藏优惠与实时捡漏爆料</title>'), 'index.html uses updated brand title');
+  assert.ok(indexHtml.includes('<title>好价商品 - 隐藏优惠券、单价对比与拼多多多人团互助</title>'), 'index.html uses updated brand title');
   assert.ok(indexHtml.includes('内部') && indexHtml.includes('隐藏') && indexHtml.includes('实时爆料'), 'index.html hero guide highlights internal, hidden and live deals');
   assert.equal(/专挖三平台|普通页面难刷到的真低价/.test(indexHtml), false, 'index.html removes generic 3-platform phrasing');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'static', 'manifest.json'), 'utf8'));
-  assert.equal(manifest.name, '内部捡漏');
-  assert.equal(manifest.short_name, '内部捡漏');
+  assert.equal(manifest.name, '好价商品');
+  assert.equal(manifest.short_name, '好价商品');
   assert.equal(manifest.display, 'standalone');
   assert.equal(manifest.icons.length, 2);
 
@@ -2338,7 +2338,7 @@ test('viral sharing & deep-linking: ?gid= auto-open and full-group retention, de
   });
   await initDetail;
   assert.equal(hDetail.context.localStorage.getItem('easy_shop_pending_invite'), 'INV_SHARER', 'guest session.clear preserves pending invite');
-  assert.equal(hDetail.context.document.title, '【内部捡漏 ¥19.90】农夫山泉矿泉水24瓶 - 内部捡漏');
+  assert.equal(hDetail.context.document.title, '【好价商品 ¥19.90】农夫山泉矿泉水24瓶 - 好价商品');
   await hDetail.page.handleShareDetail();
   assert.ok(!hDetail.requests.some(r => r.url.includes('/api/promote/convert')), 'sharing detail page copies site link without triggering promote/convert');
   assert.equal(hDetail.requests.length, 2, 'sharing detail page only adds lightweight share action telemetry');
@@ -4084,7 +4084,7 @@ test('E2E audit fixes: safe return redirect, detail error layout, PDD sign-only 
 
   for (const htmlName of ['index.html', 'detail.html', 'favorites.html', 'submit_deal.html', 'group_help.html']) {
     const content = fs.readFileSync(path.join(root, 'static', htmlName), 'utf8');
-    assert.ok(content.includes('?v=ux-20261209-1'), `${htmlName} bumped asset version`);
+    assert.ok(content.includes('?v=ux-20261211-1'), `${htmlName} bumped asset version`);
     assert.ok(!content.includes('?v=ux-20261205-1'), `${htmlName} has no stale asset version`);
   }
 });
@@ -5042,7 +5042,7 @@ test('group_help search loads clearly-labeled curated home deals below results w
   const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
 
   // 1. HTML / CSS 契约：引入共享 format.js、清晰标注「站内推荐」与「非拼团」、零敏感词与无桌面断点
-  assert.ok(html.includes('/static/js/format.js?v=ux-20261209-1'));
+  assert.ok(html.includes('/static/js/format.js?v=ux-20261211-1'));
   assert.ok(html.includes('站内推荐') && html.includes('相关单买优惠推荐') && html.includes('非拼团'));
   assert.ok(html.includes('openRecommendedDeal') && html.includes('buildHomeSearchUrl'));
   assert.ok(css.includes('.gh-rec-section') && css.includes('.gh-rec-grid') && css.includes('.gh-rec-card'));
@@ -6101,7 +6101,7 @@ test('group_help help-card closed loop: badges, claim-auth-nick flow, my-center 
   assert.ok(html.includes('我已拼单 · 领 ') && html.includes('拼成得 '));
   assert.equal(html.includes('复制拼团口令 · 得'), false);
   assert.equal(html.includes('去拼多多参团 · 得'), false);
-  assert.ok(html.includes('/static/js/group_help.js?v=ux-20261209-1') && html.includes('/static/css/group_help.css?v=ux-20261209-1'));
+  assert.ok(html.includes('/static/js/group_help.js?v=ux-20261211-1') && html.includes('/static/css/group_help.css?v=ux-20261211-1'));
   assert.equal(css.includes('@media (min-width:'), false);
   const forbidden = /返利|返现|打钱|提现红包|购物补贴|折合到手|自动存入钱包|随时提现|采集|本地源|本站团友|真人|下架权限|佣金|推手/;
   assert.equal(forbidden.test(html), false);

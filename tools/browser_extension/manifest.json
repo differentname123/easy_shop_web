@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "好价商品 - 比价算单价与隐藏券助手",
+  "version": "1.0.0",
+  "description": "在淘宝/京东/拼多多商品页本地自动折算每百抽/每升/每斤单价、加入对比清单，并一键直达好价商品查隐藏优惠券。",
+  "icons": {
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "好价商品 · 算单价与查隐藏券",
+    "default_icon": {
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "permissions": [
+    "activeTab",
+    "storage"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://item.taobao.com/*",
+        "https://detail.tmall.com/*",
+        "https://detail.tmall.hk/*",
+        "https://item.jd.com/*",
+        "https://item.yiyaojd.com/*",
+        "https://npcitem.jd.hk/*",
+        "https://mobile.yangkeduo.com/*",
+        "https://yangkeduo.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "homepage_url": "https://www.shop.easyeverything.cn/guide/unit-price-guide.html"
+}

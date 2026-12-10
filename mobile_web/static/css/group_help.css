@@ -30,9 +30,9 @@ body {
 #group-help-app {
   max-width: 540px;
   margin: 0 auto;
-  min-height: 100vh;
+  min-height: calc(100vh - 96px);
   position: relative;
-  padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px) + 16px);
+  padding-bottom: 12px;
 }
 
 /* 顶部导航与搜索区 */
@@ -2630,6 +2630,26 @@ body {
 .site-icp-footer .icp-sep {
   margin: 0 6px;
   opacity: 0.7;
+}
+
+.site-icp-footer.site-footer-gh {
+  width: 100%;
+  max-width: 540px;
+  margin: 0 auto;
+  padding: 12px 12px calc(56px + env(safe-area-inset-bottom, 0px) + 18px);
+}
+
+.site-footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 10px;
+  margin-bottom: 6px;
+  font-size: 11px;
+}
+
+.site-footer-links a {
+  color: #8f959e;
 }
 
 /* ==================== 帮拼卡互助闭环专属样式 (移动端单栏简洁布局) ==================== */

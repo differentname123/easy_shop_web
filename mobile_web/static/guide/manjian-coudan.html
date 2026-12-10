@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>满减凑单怎么算钱？实付分摊与单独退单计算器 - 好价商品</title>
+  <meta name="description" content="淘宝京东满减凑单怎么算钱？好价商品提供免费满减凑单分摊计算器，一秒算出主商品真实到手价与单件凑单申请退款可退金额，顺手去官网粘链接查隐藏券叠加。">
+  <link rel="canonical" href="https://www.shop.easyeverything.cn/guide/manjian-coudan.html">
+  <meta itemprop="name" content="满减凑单与实付分摊计算器 - 好价商品">
+  <meta itemprop="description" content="算清满减凑单后每件商品的真实实付价与单独退单金额，买前心中有数。">
+  <meta itemprop="image" content="https://www.shop.easyeverything.cn/static/icons/icon-512.png?v=20261111-1">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="好价商品">
+  <meta property="og:title" content="满减凑单怎么算钱？实付分摊与单独退单计算器">
+  <meta property="og:description" content="算清满减凑单后每件商品的真实实付价与单独退单金额，买前心中有数。">
+  <meta property="og:url" content="https://www.shop.easyeverything.cn/guide/manjian-coudan.html">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
+  <link rel="stylesheet" href="/guide/guide.css">
+</head>
+<body>
+  <header class="g-topbar">
+    <div class="g-topbar-inner">
+      <a class="g-brand" href="/"><img src="/static/icons/icon-192.png?v=20261111-1" alt="好价商品"><span>好价商品</span></a>
+      <nav class="g-nav-links" aria-label="快捷入口">
+        <a href="/?tab=user">粘链接查隐藏券</a>
+        <a href="/">今日好价</a>
+        <a href="/guide/unit-price-guide.html">单价对比</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="g-container">
+    <section class="g-hero">
+      <h1>满减凑单怎么算钱？实付分摊与单件退单计算器</h1>
+      <p>大促满 300 减 50、满 200 减 30 时，加凑单商品到底差多少钱？把其中一件退掉，平台会按原价扣还是按比例分摊？用下面这个<strong>纯本地计算器</strong>算清楚，再顺手查一下主商品有没有可叠加的隐藏券。</p>
+      <div class="g-cta-row">
+        <a class="g-btn g-btn-primary" href="/?tab=user">粘商品链接查有没有可叠加隐藏券 ›</a>
+        <a class="g-btn g-btn-outline" href="/">逛今日实测好价榜</a>
+      </div>
+    </section>
+
+    <section class="g-card">
+      <h2>一、满减凑单与实付分摊计算器</h2>
+      <div class="calc-grid">
+        <div class="calc-box">
+          <div class="calc-field"><label>跨店/品类满减门槛（元）</label><input id="mjThreshold" type="number" step="1" min="1" value="300"></div>
+          <div class="calc-field"><label>满减立减金额（元）</label><input id="mjDiscount" type="number" step="0.01" min="0" value="50"></div>
+          <div class="calc-field"><label>主商品券后小计（元）</label><input id="mjMain" type="number" step="0.01" min="0" value="238"></div>
+          <div class="calc-field"><label>凑单商品金额（元，没有填 0）</label><input id="mjFiller" type="number" step="0.01" min="0" value="65"></div>
+          <div class="calc-field"><label>满减叠加方式</label>
+            <select id="mjMode">
+              <option value="per">每满叠加（上不封顶，如每满300减50）</option>
+              <option value="once">单档仅减一次（如满300减50限1次）</option>
+            </select>
+          </div>
+          <div class="calc-field"><label>额外可叠加店铺券/红包（元）</label><input id="mjExtra" type="number" step="0.01" min="0" value="0"></div>
+        </div>
+        <div class="calc-box">
+          <h3>实时分摊测算结果</h3>
+          <div class="calc-result" id="mjSummary">计算中...</div>
+          <div class="g-note" style="margin-top:12px;">
+            <strong>规则说明：</strong>跨店满减和通用平台优惠通常按各件商品<strong>应付金额占总金额的比例</strong>分摊；若其中某件单品单独申请退款，仅退回该件实际分摊的付款额，不会退回已抵扣的满减差价；若使用的是单店指定门槛券或整单赠品门槛，具体以平台订单结算页为准。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="g-card">
+      <h2>二、凑单更省钱的 3 个实用小原则</h2>
+      <ol class="g-list">
+        <li><strong>先查主商品有没有隐藏券，再凑差额</strong>：凑单前先复制主商品链接去<a href="/?tab=user">好价商品查隐藏券</a>，很多时候领到暗券后差额和凑单门槛都会变。</li>
+        <li><strong>凑单金额越贴近门槛余数越好</strong>：比如总价 288 元凑 300-50，只需凑 12~15 元日常刚需品（垃圾袋、湿巾、小包抽纸）就行，凑得越多折扣稀释越小。</li>
+        <li><strong>优先用家里本来就消耗的日用品凑单</strong>：用抽纸、大米、洗洁精凑满减比为了凑满减硬退单更省心，也能避开部分店铺限购或运费规则。</li>
+      </ol>
+      <div class="g-cta-row" style="margin-top:14px;">
+        <a class="g-btn g-btn-primary" href="/?tab=user">去粘贴商品链接查隐藏券 ›</a>
+        <a class="g-btn g-btn-outline" href="/deals/">按品类挑凑单日用品</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="g-footer">
+    <nav class="g-footer-nav" aria-label="更多实用页面">
+      <a href="/">好价商品首页</a>
+      <a href="/deals/">分类好价榜</a>
+      <a href="/guide/pdd-duorentuan.html">多人团指南</a>
+      <a href="/guide/hidden-coupon.html">隐藏券查法</a>
+      <a href="/guide/unit-price-guide.html">单价对比工具</a>
+    </nav>
+    <div>好价商品（微信公众号：好价商品） · 成都东部新区便易屋信息技术咨询经营部 · <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">蜀ICP备2026073570号-1</a></div>
+  </footer>
+
+  <script>
+    (function () {
+      const ids = ['mjThreshold', 'mjDiscount', 'mjMain', 'mjFiller', 'mjMode', 'mjExtra'];
+      function calc() {
+        const threshold = Math.max(0, Number(document.getElementById('mjThreshold').value) || 0);
+        const discount = Math.max(0, Number(document.getElementById('mjDiscount').value) || 0);
+        const mainVal = Math.max(0, Number(document.getElementById('mjMain').value) || 0);
+        const fillerVal = Math.max(0, Number(document.getElementById('mjFiller').value) || 0);
+        const mode = document.getElementById('mjMode').value;
+        const extra = Math.max(0, Number(document.getElementById('mjExtra').value) || 0);
+        const box = document.getElementById('mjSummary');
+
+        const rawTotal = mainVal + fillerVal;
+        if (!(rawTotal > 0)) {
+          box.textContent = '请输入商品金额开始测算。';
+          return;
+        }
+        const hitThreshold = threshold > 0 && rawTotal >= threshold;
+        const times = hitThreshold ? (mode === 'per' ? Math.floor(rawTotal / threshold) : 1) : 0;
+        const mjCut = times * discount;
+        const totalCut = Math.min(rawTotal, mjCut + extra);
+        const finalTotal = Math.max(0, rawTotal - totalCut);
+        const ratio = mainVal / rawTotal;
+        const mainPaid = finalTotal * ratio;
+        const fillerPaid = finalTotal - mainPaid;
+        const gap = Math.max(0, threshold - rawTotal);
+
+        let html = '';
+        if (!hitThreshold && threshold > 0) {
+          html += '还差 <strong>' + gap.toFixed(2) + ' 元</strong> 达满 ' + threshold.toFixed(0) + ' 减 ' + discount.toFixed(0) + ' 门槛。<br>';
+        } else {
+          html += '已达满减门槛！整单共优惠 <strong>' + totalCut.toFixed(2) + ' 元</strong>（相当于 <strong>' + ((finalTotal / rawTotal) * 10).toFixed(2) + ' 折</strong>）。<br>';
+        }
+        html += '整单合计实付：<strong>¥' + finalTotal.toFixed(2) + '</strong><br>';
+        html += '主商品按比例分摊实付：<strong>¥' + mainPaid.toFixed(2) + '</strong><br>';
+        if (fillerVal > 0) {
+          html += '凑单商品分摊实付（若单退凑单件约退此金额）：<strong>¥' + fillerPaid.toFixed(2) + '</strong>';
+        }
+        box.innerHTML = html;
+      }
+      ids.forEach(function (id) {
+        const el = document.getElementById(id);
+        el.addEventListener('input', calc);
+        el.addEventListener('change', calc);
+      });
+      calc();
+    })();
+  </script>
+</body>
+</html>

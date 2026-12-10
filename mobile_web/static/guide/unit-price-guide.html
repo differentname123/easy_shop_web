@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>抽纸/纯牛奶/洗衣液多少钱合适？日用品真实单价计算器 - 好价商品</title>
+  <meta name="description" content="抽纸价格多少合适、纯牛奶多少钱一升划算？好价商品汇总日用品实测单价参考表，附免费浏览器单价对比计算器，一秒算清每百抽、每升、每斤真价格，识破缩水包装。">
+  <link rel="canonical" href="https://www.shop.easyeverything.cn/guide/unit-price-guide.html">
+  <meta itemprop="name" content="抽纸纯牛奶洗衣液单价计算器与参考标准 - 好价商品">
+  <meta itemprop="description" content="秒算每百抽、每升、每斤真实单价，轻松识破少抽少克重包装套路。">
+  <meta itemprop="image" content="https://www.shop.easyeverything.cn/static/icons/icon-512.png?v=20261111-1">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="好价商品">
+  <meta property="og:title" content="抽纸/纯牛奶/洗衣液多少钱合适？日用品真实单价计算器">
+  <meta property="og:description" content="秒算每百抽、每升、每斤真实单价，轻松识破少抽少克重包装套路。">
+  <meta property="og:url" content="https://www.shop.easyeverything.cn/guide/unit-price-guide.html">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
+  <link rel="stylesheet" href="/guide/guide.css">
+</head>
+<body>
+  <header class="g-topbar">
+    <div class="g-topbar-inner">
+      <a class="g-brand" href="/"><img src="/static/icons/icon-192.png?v=20261111-1" alt="好价商品"><span>好价商品</span></a>
+      <nav class="g-nav-links" aria-label="快捷入口">
+        <a href="/deals/">分类好价榜</a>
+        <a href="/">搜商品</a>
+        <a href="/guide/manjian-coudan.html">满减计算</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="g-container">
+    <section class="g-hero">
+      <h1>抽纸、纯牛奶、洗衣液多少钱合适？算清单价再下单</h1>
+      <p>同样写着「24 包抽纸 29.9 元」，有的每包只有 80 抽，有的每包 120 抽，实际用量相差整整一半！下面整理了常见日用品的<strong>真实算价公式</strong>与实测基准，并自带免费多款横向单价计算器。</p>
+      <div class="g-cta-row">
+        <a class="g-btn g-btn-primary" href="/deals/">看今日各品类实测好价榜 ›</a>
+        <a class="g-btn g-btn-outline" href="/">去好价商品搜具体品牌</a>
+      </div>
+    </section>
+
+    <section class="g-card">
+      <h2>一、交互式单价对比计算器（本地实时算，不上传任何数据）</h2>
+      <div class="calc-field" style="max-width:320px;">
+        <label for="calcType">选择要对比的品类</label>
+        <select id="calcType">
+          <option value="tissue">抽纸 / 纸巾（按 元 / 100抽 对比）</option>
+          <option value="milk">纯牛奶 / 饮料 / 食用油（按 元 / 升(L) 对比）</option>
+          <option value="weight">洗衣液 / 大米 / 卷纸（按 元 / 斤 对比）</option>
+        </select>
+      </div>
+      <div class="calc-grid">
+        <div class="calc-box">
+          <h3>款式 A（待对比）</h3>
+          <div class="calc-field"><label>券后实付总价（元）</label><input id="priceA" type="number" step="0.01" min="0" value="29.9"></div>
+          <div class="calc-field"><label>件数 / 包数 / 盒数</label><input id="countA" type="number" step="1" min="1" value="24"></div>
+          <div class="calc-field"><label id="specLabelA">单包规格（抽）</label><input id="specA" type="number" step="0.1" min="0.1" value="100"></div>
+          <div class="calc-field" id="unitWrapA" style="display:none;"><label>规格单位</label>
+            <select id="unitA">
+              <option value="ml">毫升 (ml)</option>
+              <option value="l">升 (L)</option>
+              <option value="g">克 (g)</option>
+              <option value="kg">千克 (kg)</option>
+              <option value="jin">斤</option>
+            </select>
+          </div>
+          <div class="calc-result" id="resA">折合单价：<strong>计算中...</strong></div>
+        </div>
+
+        <div class="calc-box">
+          <h3>款式 B（备选对比）</h3>
+          <div class="calc-field"><label>券后实付总价（元）</label><input id="priceB" type="number" step="0.01" min="0" value="24.9"></div>
+          <div class="calc-field"><label>件数 / 包数 / 盒数</label><input id="countB" type="number" step="1" min="1" value="20"></div>
+          <div class="calc-field"><label id="specLabelB">单包规格（抽）</label><input id="specB" type="number" step="0.1" min="0.1" value="90"></div>
+          <div class="calc-field" id="unitWrapB" style="display:none;"><label>规格单位</label>
+            <select id="unitB">
+              <option value="ml">毫升 (ml)</option>
+              <option value="l">升 (L)</option>
+              <option value="g">克 (g)</option>
+              <option value="kg">千克 (kg)</option>
+              <option value="jin">斤</option>
+            </select>
+          </div>
+          <div class="calc-result" id="resB">折合单价：<strong>计算中...</strong></div>
+        </div>
+      </div>
+      <div class="calc-result" id="compareSummary" style="margin-top:12px;">正在对比...</div>
+    </section>
+
+    <section class="g-card">
+      <h2>二、高频日用品算价口径与当日实测行情参考</h2>
+      <p>切忌把抽纸的「张数（100抽 = 300张/400张）」当成「抽数」算，否则算出的单价会虚低 3~4 倍！以下为好价商品后台按严格官方店铺/自营口径整理的真实参考：</p>
+      <!-- LIVE_BENCHMARKS_START -->
+      <div class="g-table-wrap">
+        <table class="g-table">
+          <thead>
+            <tr>
+              <th>刚需品类</th>
+              <th>统一算价口径</th>
+              <th>日常值得关注的好价门槛（参考）</th>
+              <th>快速直达</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>抽纸</td><td>元 / 100抽</td><td>约 1.0~1.3 元/100抽以内可囤（留意纸幅大小与层数）</td><td><a href="/?q=%E6%8A%BD%E7%BA%B8">搜抽纸好价</a></td></tr>
+            <tr><td>纯牛奶</td><td>元 / L（升）</td><td>国产主流约 6~8 元/L，进口或有机看具体品牌</td><td><a href="/?q=%E7%BA%AF%E7%89%9B%E5%A5%B6">搜纯牛奶好价</a></td></tr>
+            <tr><td>洗衣液</td><td>元 / 斤</td><td>大牌主流约 2.5~4.0 元/斤（留意活性物与浓缩度）</td><td><a href="/?q=%E6%B4%97%E8%A1%A3%E6%B6%B2">搜洗衣液好价</a></td></tr>
+            <tr><td>卷纸</td><td>元 / 斤</td><td>主流原生木浆约 4.5~6.5 元/斤（按克重算更准）</td><td><a href="/?q=%E5%8D%B7%E7%BA%B8">搜卷纸好价</a></td></tr>
+            <tr><td>湿巾 / 湿厕纸</td><td>元 / 80抽</td><td>大包加厚约 2.0~4.0 元/80抽</td><td><a href="/?q=%E6%B9%BF%E5%B7%BE">搜湿巾好价</a></td></tr>
+            <tr><td>大米</td><td>元 / 斤</td><td>日常口粮约 2.2~3.5 元/斤（五常/产地按等级区分）</td><td><a href="/?q=%E5%A4%A7%E7%B1%B3">搜大米好价</a></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <!-- LIVE_BENCHMARKS_END -->
+      <div class="g-cta-row" style="margin-top:14px;">
+        <a class="g-btn g-btn-primary" href="/deals/">浏览今日全部品类聚合榜 ›</a>
+        <a class="g-btn g-btn-outline" href="/guide/manjian-coudan.html">试试满减凑单计算器</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="g-footer">
+    <nav class="g-footer-nav" aria-label="更多实用页面">
+      <a href="/">好价商品首页</a>
+      <a href="/deals/">分类好价榜</a>
+      <a href="/guide/pdd-duorentuan.html">多人团指南</a>
+      <a href="/guide/hidden-coupon.html">隐藏券查法</a>
+      <a href="/guide/manjian-coudan.html">满减凑单计算器</a>
+    </nav>
+    <div>好价商品（微信公众号：好价商品） · 成都东部新区便易屋信息技术咨询经营部 · <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">蜀ICP备2026073570号-1</a></div>
+  </footer>
+
+  <script>
+    (function () {
+      const calcType = document.getElementById('calcType');
+      const unitWrapA = document.getElementById('unitWrapA');
+      const unitWrapB = document.getElementById('unitWrapB');
+      const specLabelA = document.getElementById('specLabelA');
+      const specLabelB = document.getElementById('specLabelB');
+
+      function updateModeUI() {
+        const mode = calcType.value;
+        const showUnit = mode !== 'tissue';
+        unitWrapA.style.display = showUnit ? '' : 'none';
+        unitWrapB.style.display = showUnit ? '' : 'none';
+        if (mode === 'tissue') {
+          specLabelA.textContent = '单包规格（抽）';
+          specLabelB.textContent = '单包规格（抽）';
+          document.getElementById('specA').value = '100';
+          document.getElementById('specB').value = '90';
+          document.getElementById('priceA').value = '29.9';
+          document.getElementById('priceB').value = '24.9';
+          document.getElementById('countA').value = '24';
+          document.getElementById('countB').value = '20';
+        } else if (mode === 'milk') {
+          specLabelA.textContent = '单瓶/盒容量';
+          specLabelB.textContent = '单瓶/盒容量';
+          document.getElementById('unitA').value = 'ml';
+          document.getElementById('unitB').value = 'ml';
+          document.getElementById('specA').value = '250';
+          document.getElementById('specB').value = '200';
+          document.getElementById('priceA').value = '49.9';
+          document.getElementById('priceB').value = '39.9';
+          document.getElementById('countA').value = '24';
+          document.getElementById('countB').value = '24';
+        } else {
+          specLabelA.textContent = '单瓶/袋净含量';
+          specLabelB.textContent = '单瓶/袋净含量';
+          document.getElementById('unitA').value = 'kg';
+          document.getElementById('unitB').value = 'jin';
+          document.getElementById('specA').value = '2';
+          document.getElementById('specB').value = '3';
+          document.getElementById('priceA').value = '32.9';
+          document.getElementById('priceB').value = '26.9';
+          document.getElementById('countA').value = '2';
+          document.getElementById('countB').value = '2';
+        }
+        recalc();
+      }
+
+      function computeSide(prefix) {
+        const mode = calcType.value;
+        const price = Number(document.getElementById('price' + prefix).value);
+        const count = Number(document.getElementById('count' + prefix).value);
+        const spec = Number(document.getElementById('spec' + prefix).value);
+        const unit = document.getElementById('unit' + prefix).value;
+        if (!(price > 0 && count > 0 && spec > 0)) return null;
+
+        if (mode === 'tissue') {
+          const totalDraws = count * spec;
+          const per100 = price / (totalDraws / 100);
+          return { unitPrice: per100, unitText: '元/100抽', totalText: totalDraws + ' 抽' };
+        }
+        if (mode === 'milk') {
+          let mlPerItem = spec;
+          if (unit === 'l') mlPerItem = spec * 1000;
+          else if (unit === 'kg') mlPerItem = spec * 1000;
+          else if (unit === 'jin') mlPerItem = spec * 500;
+          const totalL = (count * mlPerItem) / 1000;
+          if (!(totalL > 0)) return null;
+          return { unitPrice: price / totalL, unitText: '元/升(L)', totalText: totalL.toFixed(2) + ' L' };
+        }
+        let gPerItem = spec;
+        if (unit === 'kg' || unit === 'l') gPerItem = spec * 1000;
+        else if (unit === 'jin') gPerItem = spec * 500;
+        const totalJin = (count * gPerItem) / 500;
+        if (!(totalJin > 0)) return null;
+        return { unitPrice: price / totalJin, unitText: '元/斤', totalText: totalJin.toFixed(2) + ' 斤' };
+      }
+
+      function recalc() {
+        const a = computeSide('A');
+        const b = computeSide('B');
+        const resAEl = document.getElementById('resA');
+        const resBEl = document.getElementById('resB');
+        const sumEl = document.getElementById('compareSummary');
+
+        resAEl.innerHTML = a ? ('总计 ' + a.totalText + ' · 折合 <strong>' + a.unitPrice.toFixed(2) + ' ' + a.unitText + '</strong>') : '请填写正数规格与价格';
+        resBEl.innerHTML = b ? ('总计 ' + b.totalText + ' · 折合 <strong>' + b.unitPrice.toFixed(2) + ' ' + b.unitText + '</strong>') : '请填写正数规格与价格';
+
+        if (!a || !b) {
+          sumEl.textContent = '填入两边价格和规格即可自动比较哪个真省钱';
+          return;
+        }
+        if (Math.abs(a.unitPrice - b.unitPrice) < 0.01) {
+          sumEl.innerHTML = '两款折合单价基本持平（约 <strong>' + a.unitPrice.toFixed(2) + ' ' + a.unitText + '</strong>）。';
+        } else if (a.unitPrice < b.unitPrice) {
+          const pct = (((b.unitPrice - a.unitPrice) / b.unitPrice) * 100).toFixed(1);
+          sumEl.innerHTML = '结论：<strong>款式 A 更划算</strong>（单价低 ' + pct + '%，每单位便宜 ' + (b.unitPrice - a.unitPrice).toFixed(2) + ' 元）。';
+        } else {
+          const pct = (((a.unitPrice - b.unitPrice) / a.unitPrice) * 100).toFixed(1);
+          sumEl.innerHTML = '结论：<strong>款式 B 更划算</strong>（单价低 ' + pct + '%，每单位便宜 ' + (a.unitPrice - b.unitPrice).toFixed(2) + ' 元）。';
+        }
+      }
+
+      calcType.addEventListener('change', updateModeUI);
+      ['priceA', 'countA', 'specA', 'unitA', 'priceB', 'countB', 'specB', 'unitB'].forEach(function (id) {
+        document.getElementById(id).addEventListener('input', recalc);
+        document.getElementById(id).addEventListener('change', recalc);
+      });
+      recalc();
+    })();
+  </script>
+</body>
+</html>

@@ -22,9 +22,9 @@
       if (!global.document) return;
       if (goods.value && goods.value.name && !isOffPromotion.value) {
         const shortName = String(goods.value.name).trim().slice(0, 28);
-        global.document.title = `【内部捡漏 ¥${shop.formatMoney(goods.value.price)}】${shortName} - 内部捡漏`;
+        global.document.title = `【好价商品 ¥${shop.formatMoney(goods.value.price)}】${shortName} - 好价商品`;
       } else {
-        global.document.title = '商品详情 - 内部捡漏';
+        global.document.title = '商品详情 - 好价商品';
       }
     };
     let jumpFallbackModalTimer = null;
