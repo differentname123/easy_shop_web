@@ -235,6 +235,197 @@ class SeoStaticAndHubTests(unittest.TestCase):
             self.assertIn("样本 15 款", unit_guide_text)
             self.assertIn("样本 16 款", unit_guide_text)
 
+    def test_hub_invariants_entity_brand_sort_dedupe_and_price_floor(self):
+        products = [
+            # 1. 咖啡榜：有 core_entities=猫砂 的标题干扰品，即使没配排除词也必须被实体闸门拦截
+            {
+                "platform": "taobao",
+                "product_id": "550001",
+                "name": "肉垫猫砂咖啡渣燕麦豆腐混合猫砂",
+                "mall_name": "肉垫旗舰店",
+                "price": 99.0,
+                "activity_price": 49.0,
+                "coupon_amount": 241.0,
+                "format_status": "success",
+                "format_info": {"core_entities": [{"name": "猫砂"}]},
+                "user_stats": {"unbuyable": 0},
+            },
+            {
+                "platform": "taobao",
+                "product_id": "550002",
+                "name": "隅田川进口黑咖啡冻干咖啡粉2g*30条",
+                "mall_name": "隅田川官方旗舰店",
+                "price": 39.9,
+                "activity_price": 29.9,
+                "coupon_amount": 10.0,
+                "format_status": "success",
+                "format_info": {"core_entities": [{"name": "黑咖啡"}]},
+                "user_stats": {"unbuyable": 0},
+            },
+            # 2. 可乐榜：有 core_entities=鸡翅 的生鲜鸡翅，不得混入可乐榜
+            {
+                "platform": "jd",
+                "product_id": "550003",
+                "name": "圣农可乐鸡翅生鲜鸡翅中2kg",
+                "mall_name": "圣农京东自营旗舰店",
+                "price": 83.9,
+                "activity_price": 69.9,
+                "format_status": "success",
+                "format_info": {"core_entities": [{"name": "鸡翅"}]},
+                "user_stats": {"unbuyable": 0},
+            },
+            {
+                "platform": "jd",
+                "product_id": "550004",
+                "name": "百事可乐无糖汽水330ml*24罐",
+                "mall_name": "百事可乐京东自营旗舰店",
+                "price": 45.9,
+                "activity_price": 39.9,
+                "format_status": "success",
+                "format_info": {"core_entities": [{"name": "碳酸饮料"}]},
+                "user_stats": {"unbuyable": 0},
+            },
+            # 3. 品牌榜：清风 match_brand=True 拒绝“一默四件套 清风觅影”
+            {
+                "platform": "jd",
+                "product_id": "550005",
+                "name": "一默四件套纯棉床上用品 清风觅影 床单款",
+                "brand": "一默",
+                "mall_name": "一默家居家纺旗舰店",
+                "price": 199.0,
+                "activity_price": 119.0,
+                "coupon_amount": 119.0,
+                "user_stats": {"unbuyable": 0},
+            },
+            {
+                "platform": "jd",
+                "product_id": "550006",
+                "name": "清风抽纸原木纯品3层100抽*24包整箱",
+                "brand": "清风",
+                "mall_name": "清风京东自营旗舰店",
+                "price": 49.9,
+                "activity_price": 39.9,
+                "coupon_amount": 5.0,
+                "user_stats": {"unbuyable": 0},
+            },
+            # 4. 牙膏榜：非权威店虚标 ¥410 大券 + C/E/N 后缀刷屏，必须排在权威官旗之后且折叠为 1 张卡
+            {
+                "platform": "taobao",
+                "product_id": "550007",
+                "name": "【口腔协会研发】COUNT KASHI美白牙膏C",
+                "mall_name": "CountKashi旗舰店",
+                "price": 439.9,
+                "activity_price": 29.4,
+                "coupon_amount": 410.0,
+                "format_status": "success",
+                "format_info": {"core_entities": [{"name": "牙膏"}]},
+                "user_stats": {"unbuyable": 0},
+            },
+            {
+                "platform": "taobao",
+                "product_id": "550008",
+                "name": "【口腔协会研发】COUNT KASHI美白牙膏E",
+                "mall_name": "CountKashi旗舰店",
+                "price": 439.9,
+                "activity_price": 29.9,
+                "coupon_amount": 410.0,
+                "format_status": "success",
+                "format_info": {"core_entities": [{"name": "牙膏"}]},
+                "user_stats": {"unbuyable": 0},
+            },
+            {
+                "platform": "taobao",
+                "product_id": "550009",
+                "name": "【口腔协会研发】COUNT KASHI美白牙膏N",
+                "mall_name": "CountKashi旗舰店",
+                "price": 439.9,
+                "activity_price": 29.9,
+                "coupon_amount": 410.0,
+                "format_status": "success",
+                "format_info": {"core_entities": [{"name": "牙膏"}]},
+                "user_stats": {"unbuyable": 0},
+            },
+            {
+                "platform": "taobao",
+                "product_id": "550010",
+                "name": "云南白药薄荷护龈牙膏210g*2支官方正品",
+                "mall_name": "云南白药官方旗舰店",
+                "price": 49.9,
+                "activity_price": 38.9,
+                "coupon_amount": 10.0,
+                "format_status": "success",
+                "format_info": {"core_entities": [{"name": "牙膏"}]},
+                "user_stats": {"unbuyable": 0},
+            },
+            # 5. ¥0.01 试用装脏价必须在入口直接过滤，不得拉低起价
+            {
+                "platform": "taobao",
+                "product_id": "550011",
+                "name": "超低价牙膏1分钱试用装",
+                "mall_name": "云南白药官方旗舰店",
+                "price": 0.01,
+                "activity_price": 0.01,
+                "format_status": "success",
+                "format_info": {"core_entities": [{"name": "牙膏"}]},
+                "user_stats": {"unbuyable": 0},
+            },
+        ]
+        # 追加 16 条权威店抽纸样本以激活基准线展示与单价排序
+        for i in range(1, 17):
+            products.append(_make_tissue_doc(200 + i, brand="维达"))
+
+        config = {
+            "brand_name": "好价商品",
+            "site_origin": "https://www.shop.easyeverything.cn",
+            "default_min_items": 1,
+            "default_max_overlap": 0.80,
+            "max_items_per_page": 18,
+            "hubs": [
+                {"slug": "kafei", "keyword": "咖啡", "group": "高频日用品", "match_entities": ["咖啡", "黑咖啡"]},
+                {"slug": "kele", "keyword": "可乐", "group": "刚需单价榜", "match_entities": ["碳酸饮料", "可乐"]},
+                {"slug": "qingfeng", "keyword": "清风", "group": "国民品牌好价", "match_brand": True},
+                {"slug": "yagao", "keyword": "牙膏", "group": "高频日用品", "match_entities": ["牙膏"]},
+                {"slug": "chouzhi", "keyword": "抽纸", "group": "刚需单价榜", "staple_group": "抽纸", "match_entities": ["抽纸"]},
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            public_dir = tmp_path / "public"
+            report = hubs_gen.generate_seo_hubs(
+                _FakeDB(products),
+                config,
+                deals_dir=tmp_path / "deals",
+                guide_dir=tmp_path / "guide",
+                seo_dir=tmp_path / "seo",
+                public_dir=public_dir,
+            )
+            self.assertEqual(set(report["generated_slugs"]), {"kafei", "kele", "qingfeng", "yagao", "chouzhi"})
+
+            kafei_html = (public_dir / "deals" / "kafei.html").read_text(encoding="utf-8")
+            self.assertIn("隅田川进口黑咖啡", kafei_html)
+            self.assertNotIn("肉垫猫砂", kafei_html)
+
+            kele_html = (public_dir / "deals" / "kele.html").read_text(encoding="utf-8")
+            self.assertIn("百事可乐无糖汽水", kele_html)
+            self.assertNotIn("圣农可乐鸡翅", kele_html)
+
+            qingfeng_html = (public_dir / "deals" / "qingfeng.html").read_text(encoding="utf-8")
+            self.assertIn("清风抽纸原木纯品", qingfeng_html)
+            self.assertNotIn("一默四件套", qingfeng_html)
+
+            yagao_html = (public_dir / "deals" / "yagao.html").read_text(encoding="utf-8")
+            self.assertNotIn("0.01", yagao_html)
+            # 权威官方旗舰店排在前面，且 C/E/N 刷屏只保留 1 张卡（共 2 张商品卡）
+            self.assertLess(yagao_html.index("云南白药薄荷护龈牙膏"), yagao_html.index("COUNT KASHI美白牙膏"))
+            self.assertEqual(yagao_html.count('<div class="deal-title">【口腔协会研发】COUNT KASHI美白牙膏'), 1)
+            self.assertEqual(yagao_html.count('<a class="deal-item"'), 2)
+            self.assertIn("券后参考起价</div><div class=\"deal-stat-val\">¥29.40", yagao_html)
+
+            chouzhi_html = (public_dir / "deals" / "chouzhi.html").read_text(encoding="utf-8")
+            self.assertIn("权威店低价参考线", chouzhi_html)
+            self.assertIn("权威店中位单价", chouzhi_html)
+
     def test_push_seo_urls_dry_run_reads_default_sitemap(self):
         urls = push_seo_urls.load_urls_from_sitemap(push_seo_urls.DEFAULT_SITEMAP)
         self.assertGreaterEqual(len(urls), 8)

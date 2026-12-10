@@ -166,6 +166,7 @@
       "slug": "shiyongyou",
       "keyword": "食用油",
       "group": "高频日用品",
+      "match_entities": ["食用油", "花生油", "玉米油", "菜籽油", "橄榄油", "葵花籽油", "大豆油", "调和油", "核桃油", "亚麻籽油", "牛油果油", "茶油"],
       "exclude_keywords": ["油壶", "吸油纸", "机油", "精油", "润滑油"],
       "title": "今日食用油隐藏优惠券与大牌桶装好价",
       "tips": [
@@ -177,6 +178,7 @@
       "slug": "lajidai",
       "keyword": "垃圾袋",
       "group": "高频日用品",
+      "match_entities": ["垃圾袋"],
       "exclude_keywords": ["垃圾桶", "猫砂盆"],
       "title": "今日垃圾袋隐藏优惠券与加厚抽绳实价",
       "tips": [
@@ -188,6 +190,7 @@
       "slug": "yagao",
       "keyword": "牙膏",
       "group": "高频日用品",
+      "match_entities": ["牙膏"],
       "exclude_keywords": ["牙刷", "漱口水", "牙膏架", "挤压器"],
       "title": "今日牙膏隐藏优惠券与家庭装好价",
       "tips": [
@@ -199,6 +202,7 @@
       "slug": "xifashui",
       "keyword": "洗发水",
       "group": "高频日用品",
+      "match_entities": ["洗发水", "洗发露", "洗护套装"],
       "exclude_keywords": ["发膜", "护发素", "梳子", "吹风机"],
       "title": "今日洗发水隐藏优惠券与旗舰店实价榜",
       "tips": [
@@ -210,6 +214,7 @@
       "slug": "zhiniaoku",
       "keyword": "纸尿裤",
       "group": "高频日用品",
+      "match_entities": ["纸尿裤", "拉拉裤", "尿不湿"],
       "exclude_keywords": ["隔尿垫", "湿巾", "收纳袋"],
       "title": "今日纸尿裤拉拉裤隐藏券与单片实价",
       "tips": [
@@ -221,6 +226,7 @@
       "slug": "maoliang",
       "keyword": "猫粮",
       "group": "高频日用品",
+      "match_entities": ["猫粮"],
       "exclude_keywords": ["猫砂", "猫罐头", "冻干零食", "喂食器", "猫条"],
       "title": "今日猫粮隐藏优惠券与每斤实价汇总",
       "tips": [
@@ -232,6 +238,7 @@
       "slug": "kafei",
       "keyword": "咖啡",
       "group": "高频日用品",
+      "match_entities": ["咖啡", "黑咖啡", "速溶咖啡", "冻干咖啡", "挂耳咖啡", "咖啡粉", "咖啡豆", "咖啡液", "即饮咖啡", "拿铁", "美式咖啡"],
       "exclude_keywords": ["咖啡机", "咖啡杯", "咖啡桌", "咖啡色"],
       "title": "今日黑咖啡速溶冻干隐藏优惠券汇总",
       "tips": [
@@ -243,6 +250,7 @@
       "slug": "fangbianmian",
       "keyword": "方便面",
       "group": "高频日用品",
+      "match_entities": ["方便面", "泡面", "拌面", "拉面", "速食面", "干脆面", "火鸡面"],
       "exclude_keywords": ["泡面碗", "筷子"],
       "title": "今日方便面整箱隐藏优惠券汇总",
       "tips": [
@@ -279,6 +287,7 @@
       "keyword": "清风",
       "group": "国民品牌好价",
       "staple_group": "抽纸",
+      "match_brand": true,
       "exclude_keywords": ["清风空调", "风扇"],
       "title": "清风抽纸卷纸今日隐藏优惠券汇总",
       "tips": [

@@ -53,6 +53,7 @@ _PLATFORM_LABELS = {
     "pdd": "拼多多",
 }
 _SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,60}$")
+MIN_HUB_PRICE = 1.0
 _LIVE_BENCHMARK_BLOCK_RE = re.compile(
     r"<!-- LIVE_BENCHMARKS_START -->.*?<!-- LIVE_BENCHMARKS_END -->",
     flags=re.DOTALL,
@@ -147,7 +148,7 @@ def _is_doc_valid_for_hub(doc: Dict[str, Any]) -> bool:
     pid = clean_product_id(doc.get("product_id")) or str(doc.get("product_id") or "").strip()
     name = str(doc.get("name") or "").strip()
     price = _resolve_effective_price(doc)
-    return bool(plat and pid and name and price is not None)
+    return bool(plat and pid and name and price is not None and price >= MIN_HUB_PRICE)
 
 
 def _compute_benchmarks_from_samples(
@@ -186,6 +187,50 @@ def _build_detail_href(plat: str, pid: str, keyword: str) -> str:
         return f"/?q={urllib.parse.quote(keyword)}"
 
 
+def _normalize_title_key(name: str) -> str:
+    compact = re.sub(r"[\s【】\[\]()（）]+", "", str(name or "")).lower()
+    return re.sub(r"(?<=[\u4e00-\u9fff])[a-z]{1,2}$", "", compact)
+
+
+def _dedupe_display_docs(docs: Sequence[Dict[str, Any]], max_items: int) -> List[Dict[str, Any]]:
+    result: List[Dict[str, Any]] = []
+    seen_keys: Set[Any] = set()
+    for doc in docs:
+        key: Any = _normalize_title_key(str(doc.get("name") or ""))
+        if not key:
+            key = (doc.get("platform") or "", doc.get("product_id") or "")
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        result.append(doc)
+        if len(result) >= max_items:
+            break
+    return result
+
+
+def _hub_sort_key(
+    doc: Dict[str, Any],
+    staple_group: str,
+    benchmark: Optional[Dict[str, Any]],
+) -> Tuple[Any, ...]:
+    strict = int(doc.get("is_strict_mall") or 0)
+    is_deal = int(doc.get("is_deal_tip") or 0)
+    is_rel = int(doc.get("price_is_reliable") or 0)
+    has_coupon = 1 if (_positive_float(doc.get("coupon_amount")) or 0.0) > 0 else 0
+    price = _resolve_effective_price(doc) or 999999.0
+
+    if staple_group:
+        parsed = _resolve_unit_parsed(doc)
+        if parsed and parsed[0] == staple_group:
+            unit_price = parsed[1]
+            floor = (benchmark["p_cutoff"] * 0.5) if benchmark else 0.0
+            if unit_price >= floor:
+                return (strict, 1, -unit_price, is_deal, is_rel, has_coupon, -price)
+        return (strict, 0, 0.0, is_deal, is_rel, has_coupon, -price)
+
+    return (strict, is_deal, is_rel, has_coupon, -price)
+
+
 def _render_hub_html(
     *,
     hub: Dict[str, Any],
@@ -195,6 +240,7 @@ def _render_hub_html(
     site_origin: str,
     generated_date: str,
     max_items: int,
+    benchmarks: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> str:
     slug = str(hub["slug"])
     keyword = str(hub["keyword"])
@@ -207,20 +253,11 @@ def _render_hub_html(
             "点击下方任意商品卡可查看算清后的步骤说明与可用隐藏券，并跳转官方 App 下单。",
         ]
 
-    display_docs = list(docs[:max_items])
-    prices = [p for p in (_resolve_effective_price(d) for d in docs) if p is not None]
+    display_docs = _dedupe_display_docs(docs, max_items)
+    prices = [p for p in (_resolve_effective_price(d) for d in display_docs) if p is not None]
     min_price = min(prices) if prices else 0.0
 
-    unit_prices: List[float] = []
-    unit_label = ""
-    for d in docs:
-        parsed = _resolve_unit_parsed(d)
-        if parsed and (not staple_group or parsed[0] == staple_group):
-            unit_prices.append(parsed[1])
-            unit_label = parsed[2]
-    unit_prices.sort()
-    min_unit = unit_prices[0] if unit_prices else None
-    median_unit = unit_prices[len(unit_prices) // 2] if unit_prices else None
+    bm = (benchmarks or {}).get(staple_group) if staple_group else None
 
     canonical = f"{site_origin.rstrip('/')}/deals/{slug}.html"
     desc = (
@@ -232,13 +269,13 @@ def _render_hub_html(
         f'<div class="deal-stat-pill"><div class="deal-stat-label">当前在售好价款数</div><div class="deal-stat-val">{len(docs)} 款</div></div>',
         f'<div class="deal-stat-pill"><div class="deal-stat-label">券后参考起价</div><div class="deal-stat-val">¥{min_price:.2f}</div></div>',
     ]
-    if min_unit is not None and unit_label:
+    if bm:
+        unit_label = html.escape(str(bm["unit_label"]))
         stats_cards.append(
-            f'<div class="deal-stat-pill"><div class="deal-stat-label">当日实测最低单价</div><div class="deal-stat-val">{min_unit:.2f} {html.escape(unit_label)}</div></div>'
+            f'<div class="deal-stat-pill"><div class="deal-stat-label">权威店低价参考线</div><div class="deal-stat-val">{bm["p_cutoff"]:.2f} {unit_label}</div></div>'
         )
-    if median_unit is not None and unit_label:
         stats_cards.append(
-            f'<div class="deal-stat-pill"><div class="deal-stat-label">在售中位参考单价</div><div class="deal-stat-val">{median_unit:.2f} {html.escape(unit_label)}</div></div>'
+            f'<div class="deal-stat-pill"><div class="deal-stat-label">权威店中位单价</div><div class="deal-stat-val">{bm["p50"]:.2f} {unit_label}</div></div>'
         )
 
     cards_html: List[str] = []
@@ -541,6 +578,7 @@ def _write_outputs_to_dirs(
             site_origin=site_origin,
             generated_date=generated_date,
             max_items=max_items_per_page,
+            benchmarks=benchmarks,
         )
         _atomic_write_text(deals_dir / f"{hub['slug']}.html", html_body)
 
@@ -653,13 +691,13 @@ def generate_seo_hubs(
             "slug": slug,
             "keyword": keyword,
             "kw_lower": keyword.lower(),
+            "staple_group": str(raw_hub.get("staple_group") or "").strip(),
+            "match_brand": bool(raw_hub.get("match_brand", False)),
             "entities": {str(e).strip().lower() for e in (raw_hub.get("match_entities") or []) if str(e).strip()},
             "excludes": [str(x).strip().lower() for x in (raw_hub.get("exclude_keywords") or []) if str(x).strip()],
         })
 
-    buckets: Dict[str, List[Tuple[Tuple[int, int, float, float], Dict[str, Any]]]] = {
-        spec["slug"]: [] for spec in hub_specs
-    }
+    buckets: Dict[str, List[Dict[str, Any]]] = {spec["slug"]: [] for spec in hub_specs}
     seen_by_hub: Dict[str, Set[Tuple[str, str]]] = {spec["slug"]: set() for spec in hub_specs}
     prices_by_group: Dict[str, List[float]] = {g: [] for g in HOMOGENEOUS_STAPLE_GROUPS}
     scanned_valid_products = 0
@@ -713,6 +751,9 @@ def generate_seo_hubs(
         key = (plat, pid)
         name = str(doc.get("name") or "").strip()
         brand = str(doc.get("brand") or "").strip()
+        mall_name = str(doc.get("mall_name") or "").strip()
+        brand_lower = brand.lower()
+        mall_lower = mall_name.lower()
         text_lower = f"{name} {brand}".lower()
         core_ent_lower = _resolve_core_entity(doc).lower()
 
@@ -721,17 +762,19 @@ def generate_seo_hubs(
         di = doc.get("deal_info") if isinstance(doc.get("deal_info"), dict) else {}
         is_deal = 1 if di.get("is_deal_tip") is True else 0
         is_reliable = 1 if di.get("price_is_reliable") is True else 0
-        sort_key = (is_deal, is_reliable, coupon, -price)
 
         slim_doc = {
             "platform": plat,
             "product_id": pid,
             "name": name,
-            "mall_name": str(doc.get("mall_name") or "").strip(),
+            "mall_name": mall_name,
             "image_url": str(doc.get("image_url") or "/static/icons/icon-192.png").strip(),
             "effective_price": price,
             "coupon_amount": coupon,
             "unit_parsed": unit_parsed,
+            "is_strict_mall": 1 if is_strict_mall(mall_name) else 0,
+            "is_deal_tip": is_deal,
+            "price_is_reliable": is_reliable,
         }
 
         for spec in hub_specs:
@@ -742,16 +785,25 @@ def generate_seo_hubs(
             if excludes and any(ex in text_lower for ex in excludes):
                 continue
             entities = spec["entities"]
-            ent_hit = bool(entities and core_ent_lower in entities)
             kw_hit = bool(spec["kw_lower"] and spec["kw_lower"] in text_lower)
             if entities:
-                if not (ent_hit or kw_hit):
+                if core_ent_lower:
+                    if core_ent_lower not in entities:
+                        continue
+                elif not kw_hit:
+                    continue
+            elif spec["match_brand"]:
+                if brand_lower or mall_lower:
+                    if spec["kw_lower"] not in brand_lower and spec["kw_lower"] not in mall_lower:
+                        continue
+                elif not kw_hit:
                     continue
             elif not kw_hit:
                 continue
             seen_by_hub[slug].add(key)
-            buckets[slug].append((sort_key, slim_doc))
+            buckets[slug].append(slim_doc)
 
+    benchmarks = _compute_benchmarks_from_samples(prices_by_group, percentile=0.15)
     generated_date = datetime.datetime.now().strftime("%Y-%m-%d")
     accepted: List[Tuple[Dict[str, Any], List[Dict[str, Any]], Set[Tuple[str, str]]]] = []
     skipped_low_count: List[Dict[str, Any]] = []
@@ -760,13 +812,14 @@ def generate_seo_hubs(
     for spec in hub_specs:
         slug = spec["slug"]
         keyword = spec["keyword"]
-        matched_pairs = buckets[slug]
-        if len(matched_pairs) < eff_min_items:
-            skipped_low_count.append({"slug": slug, "keyword": keyword, "count": len(matched_pairs)})
+        matched_docs = buckets[slug]
+        if len(matched_docs) < eff_min_items:
+            skipped_low_count.append({"slug": slug, "keyword": keyword, "count": len(matched_docs)})
             continue
 
-        matched_pairs.sort(key=lambda pair: pair[0], reverse=True)
-        matched_docs = [pair[1] for pair in matched_pairs]
+        staple_group = spec["staple_group"]
+        bm = benchmarks.get(staple_group) if staple_group else None
+        matched_docs.sort(key=lambda d: _hub_sort_key(d, staple_group, bm), reverse=True)
         id_set = seen_by_hub[slug]
 
         overlapped_with = None
@@ -789,7 +842,8 @@ def generate_seo_hubs(
 
     generated_entries: List[Dict[str, Any]] = []
     for hub, matched_docs, _ in accepted:
-        prices = [p for p in (_resolve_effective_price(d) for d in matched_docs) if p is not None]
+        display_docs = _dedupe_display_docs(matched_docs, max_items_per_page)
+        prices = [p for p in (_resolve_effective_price(d) for d in display_docs) if p is not None]
         generated_entries.append({
             "slug": hub["slug"],
             "keyword": hub["keyword"],
@@ -798,7 +852,6 @@ def generate_seo_hubs(
             "min_price": min(prices) if prices else 0.0,
         })
 
-    benchmarks = _compute_benchmarks_from_samples(prices_by_group, percentile=0.15)
     hub_slugs = [entry["slug"] for entry in generated_entries]
 
     if not dry_run:
