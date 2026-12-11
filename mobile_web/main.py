@@ -352,28 +352,28 @@ def create_app() -> FastAPI:
             return FileResponse(file_path, media_type="text/html", headers={"Cache-Control": "public, max-age=1800"})
         return Response(status_code=404)
 
-    @application.get("/", response_class=HTMLResponse)
+    @application.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def index_page():
         return _html_page("index.html", "移动端页面正在构建中...")
 
-    @application.get("/detail", response_class=HTMLResponse)
+    @application.api_route("/detail", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def detail_page():
         return _html_page("detail.html", "商品详情页构建中...")
 
-    @application.get("/favorites", response_class=HTMLResponse)
+    @application.api_route("/favorites", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def favorites_page():
         return _html_page("favorites.html", "我的收藏页面正在构建中...")
 
-    @application.get("/submit_deal", response_class=HTMLResponse)
+    @application.api_route("/submit_deal", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def submit_deal_page():
         return _html_page("submit_deal.html", "好价爆料页面正在构建中...")
 
     if GROUP_HELP_ENABLED:
-        @application.get("/group_help", response_class=HTMLResponse)
+        @application.api_route("/group_help", methods=["GET", "HEAD"], response_class=HTMLResponse)
         def group_help_page():
             return _html_page("group_help.html", "多人团互助页面正在构建中...")
 
-    @application.get("/health")
+    @application.api_route("/health", methods=["GET", "HEAD"])
     def health_check():
         return {"status": "ok", "service": "mobile_web_service"}
 

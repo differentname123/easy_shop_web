@@ -297,6 +297,7 @@ class TestApiSecurityRoutes(unittest.TestCase):
         for expected in (
             "www.shop.easyeverything.cn",
             "shop.easyeverything.cn",
+            "charset utf-8;",
             "limit_req_zone",
             "easyshop_heavy",
             "easyshop_page",

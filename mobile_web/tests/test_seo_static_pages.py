@@ -43,11 +43,19 @@ class SeoStaticPagesTests(unittest.TestCase):
             body = resp.text
             self.assertIn("好价商品", body, path)
             self.assertIn("蜀ICP备2026073570号-1", body, path)
+            self.assertIn('property="og:image"', body, path)
             self.assertNotIn("http://", body, f"{path} should not contain insecure http:// URLs")
             if path.startswith("/deals/") and path != "/deals/":
                 self.assertIn("/?q=", body, f"{path} should route directly to main search")
                 self.assertIn("?tab=user", body, f"{path} should expose coupon lookup entry")
                 self.assertNotIn("/detail?item=", body, f"{path} must stay 0-DB decoupled")
+
+        for head_path in ("/", "/group_help", "/detail", "/health"):
+            self.assertEqual(client.head(head_path).status_code, 200, head_path)
+
+        detail_html = (MOBILE_WEB_DIR / "static" / "detail.html").read_text(encoding="utf-8")
+        self.assertIn('property="og:image"', detail_html)
+        self.assertIn('name="description"', detail_html)
 
         for bad_path in (
             "/guide/../index.html",
