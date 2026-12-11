@@ -3800,13 +3800,26 @@ def test_submit_help_claim_blocks_same_nick_resubmit_and_closed_group_resubmit_r
     assert cap_err.value.error_code == "weekly_pdd_nick_limit"
     assert cap_err.value.status_code == 429
 
-    # 3. 拼团已满员下架后，曾被驳回的重交机会也应直接分流客服申诉 claim_needs_support
+    # 3. 拼团已满员下架但仍在24h有效期内：曾被驳回的重交机会应与首次提交一样统一放行
     repo.col.update_one(
         {"group_order_id": "tok_ResubOpen1"},
         {"$set": {"group_status": "full", "remain_people": 0}},
     )
+    resub_full = service.submit_help_claim("tok_ResubOpen1", viewer_uid=helper["uid"], pdd_nick="换个新号")["claim"]
+    assert resub_full["status"] == "pending"
+    assert resub_full["resubmit_count"] == 1
+    assert resub_full["helper_pdd_nick"] == "换个新号"
+
+    # 4. 拼团已过期失效后，曾被驳回的重交机会直接分流客服申诉 claim_needs_support
+    _seed_group("tok_ResubExpired1", "active", 2)
+    c_exp = service.submit_help_claim("tok_ResubExpired1", viewer_uid=helper["uid"], pdd_nick="过期重交测试")["claim"]
+    service.resolve_help_claim(c_exp["claim_id"], "reject", viewer_uid=owner["uid"])
+    repo.col.update_one(
+        {"group_order_id": "tok_ResubExpired1"},
+        {"$set": {"group_status": "expired", "remain_people": 0}},
+    )
     with pytest.raises(GroupHelpInputError) as closed_err:
-        service.submit_help_claim("tok_ResubOpen1", viewer_uid=helper["uid"], pdd_nick="换个新号")
+        service.submit_help_claim("tok_ResubExpired1", viewer_uid=helper["uid"], pdd_nick="换个过期号")
     assert closed_err.value.error_code == "claim_needs_support"
 
 
@@ -4961,13 +4974,13 @@ def test_update_pending_claim_nick_route_and_auto_check_hint_flow(tmp_path, monk
 
 
 def test_full_group_claim_grace_window_and_clicked_support_routing(tmp_path, monkeypatch):
-    """验证刚满员团 30 分钟宽限期内先点后拼可提交领卡；超时或无剩余托管卡且点过的走 claim_needs_support。"""
+    """验证满员团在 24h 有效期内可提交与重交领卡；超过有效期拦截；零点击或余额归零按规则分流。"""
     import services.group_help_service as svc_mod
     from models.group_help import (
         CLAIM_STATUS_PENDING,
-        FULL_GROUP_CLAIM_GRACE_SECONDS,
         GROUP_STATUS_FULL,
         GroupHelpInputError,
+        format_group_doc,
     )
     from repositories.user_repo import UserRepository
     from services.user_service import UserService
@@ -4987,7 +5000,7 @@ def test_full_group_claim_grace_window_and_clicked_support_routing(tmp_path, mon
     h2 = user_svc.register_or_login("13900007103", "pass1234", mode="register")["user"]
     h3 = user_svc.register_or_login("13900007104", "pass1234", mode="register")["user"]
 
-    # 场景1：点击后拼团刚满员（仍在 1800s 宽限期内且仍有托管卡），允许提交领卡
+    # 场景1：点击后拼团满员（仍在 24h 有效期内且有托管卡），允许提交领卡
     repo.upsert_parsed_group(
         {
             "group_order_id": "tok_GraceFull1",
@@ -5020,21 +5033,26 @@ def test_full_group_claim_grace_window_and_clicked_support_routing(tmp_path, mon
     grace_res = service.submit_help_claim("tok_GraceFull1", viewer_uid=h1["uid"], pdd_nick="宽限期买家")
     assert grace_res["claim"]["status"] == CLAIM_STATUS_PENDING
 
-    # 场景2：超过 30 分钟宽限期后，之前点击过的买家提交走客服分流 claim_needs_support；未点击过的走普通满员提示
-    now_box[0] = closed_ts + FULL_GROUP_CLAIM_GRACE_SECONDS + 10.0
-    with pytest.raises(GroupHelpInputError) as sup_err:
-        service.submit_help_claim("tok_GraceFull1", viewer_uid=h2["uid"], pdd_nick="超时但拼了", clicked_at=base_ts)
-    assert sup_err.value.error_code == "claim_needs_support"
+    # 场景2：满员超过 2 小时（已无 30 分钟限制，仍在 24h 有效期内）仍可正常申请与展示补领卡；超过 24h 有效期后拦截
+    now_box[0] = closed_ts + 7200.0
+    doc_grace_2h = repo.get_by_group_order_id("tok_GraceFull1")
+    fmt_2h = format_group_doc(doc_grace_2h, now=now_box[0], viewer_uid=h2["uid"])
+    assert fmt_2h["full_claim_grace_active"] is True
+    assert fmt_2h["grace_reward_cards"] == 1
+    grace_2h_res = service.submit_help_claim("tok_GraceFull1", viewer_uid=h2["uid"], pdd_nick="两小时后补领")
+    assert grace_2h_res["claim"]["status"] == CLAIM_STATUS_PENDING
 
-    with pytest.raises(ValueError) as no_click_err:
-        service.submit_help_claim("tok_GraceFull1", viewer_uid=h3["uid"], pdd_nick="未点过的人")
-    assert "满员" in str(no_click_err.value)
+    now_box[0] = base_ts + 86400.0 + 10.0
+    with pytest.raises(ValueError) as exp_err:
+        service.submit_help_claim("tok_GraceFull1", viewer_uid=h3["uid"], pdd_nick="彻底过期买家")
+    assert "结束" in str(exp_err.value)
 
-    # 场景3：真实生产流——老用户点击带卡团后，团被人标满触发退卡清零 reward_per_helper，30分钟宽限期内回来仍可补扣领卡；
-    # 游客先点后注册/重启丢内存/手机时钟偏差场景（团有 click_count>0 且在 30 分钟宽限期内）同样放行；
-    # 从未有人点过的团(click_count==0)以及团长余额归零则 Fail-Closed 转客服
-    from models.group_help import format_group_doc
+    # 重置当前时间回 24h 有效期内继续场景3
+    now_box[0] = base_ts + 120.0
 
+    # 场景3：真实生产流——老用户点击带卡团后，团被人标满触发退卡清零 reward_per_helper，有效期内回来仍可补扣领卡，且被驳回后也可在满员态重交；
+    # 游客先点后注册/重启丢内存/手机时钟偏差场景（团有 click_count>0 且在有效期内）同样放行；
+    # 从未有人点过的团(click_count==0)以及团长余额归零则按规则拦截/分流客服
     h_exp = user_svc.register_or_login("13900007105", "pass1234", mode="register")["user"]
     h_guest = user_svc.register_or_login("13900007106", "pass1234", mode="register")["user"]
     h_starter_guest = user_svc.register_or_login("13900007108", "pass1234", mode="register")["user"]
@@ -5069,7 +5087,7 @@ def test_full_group_claim_grace_window_and_clicked_support_routing(tmp_path, mon
     assert fmt_grace["help_reward_cards"] == 0
 
     now_box[0] = base_ts + 120.0
-    # 游客先点后注册（无内存 _jump_click_ts，即便手机时钟偏差导致 clicked_at 晚于 closed_at+120，只要团在 30 分钟宽限期内且 click_count>0 仍放行 pending）
+    # 游客先点后注册（无内存 _jump_click_ts，即便手机时钟偏差导致 clicked_at 晚于 closed_at+120，只要团在有效期内且 click_count>0 仍放行 pending）
     guest_claim = service.submit_help_claim(
         "tok_GraceReal1",
         viewer_uid=h_guest["uid"],
@@ -5081,7 +5099,20 @@ def test_full_group_claim_grace_window_and_clicked_support_routing(tmp_path, mon
     assert guest_claim["claim"]["reward_cards"] == 1
     assert repo.get_by_group_order_id("tok_GraceReal1")["escrow_cards"] == 1
 
-    # 新手 0 托管团：复现「啊夭夭」场景——游客先点(click_count=1, 内存无 uid) -> 巡检标满 -> 回来才注册，30 分钟内直接放行 pending
+    # 满员退卡团上该申请若被团长驳回（退还托管），在有效期内仍可修改昵称重交并重冻结 1 张卡
+    service.resolve_help_claim(guest_claim["claim"]["claim_id"], "reject", viewer_uid=owner["uid"])
+    assert repo.get_by_group_order_id("tok_GraceReal1")["escrow_cards"] == 0
+    resub_full_claim = service.submit_help_claim(
+        "tok_GraceReal1",
+        viewer_uid=h_guest["uid"],
+        pdd_nick="游客改名重交",
+    )
+    assert resub_full_claim["claim"]["status"] == CLAIM_STATUS_PENDING
+    assert resub_full_claim["claim"]["resubmit_count"] == 1
+    assert resub_full_claim["claim"]["reward_cards"] == 1
+    assert repo.get_by_group_order_id("tok_GraceReal1")["escrow_cards"] == 1
+
+    # 新手 0 托管团：复现「啊夭夭」场景——游客先点(click_count=1, 内存无 uid) -> 巡检标满 -> 回来才注册，有效期内直接放行 pending
     repo.upsert_parsed_group(
         {
             "group_order_id": "tok_GraceStarter1",
@@ -5110,7 +5141,7 @@ def test_full_group_claim_grace_window_and_clicked_support_routing(tmp_path, mon
     assert st_claim["claim"]["is_starter_bonus"] is True
     assert st_claim["claim"]["reward_cards"] == 1
 
-    # 站内从未被任何人点击过的团（click_count==0 且无服务端记录）即使伪造 clicked_at 也不放行宽限期
+    # 站内从未被任何人点击过的团（click_count==0 且无服务端记录）：未传 clicked_at 报普通满员；即使伪造 clicked_at 也不放行，分流客服
     repo.upsert_parsed_group(
         {
             "group_order_id": "tok_GraceZeroClick",
@@ -5129,6 +5160,9 @@ def test_full_group_claim_grace_window_and_clicked_support_routing(tmp_path, mon
         {"$set": {"group_status": GROUP_STATUS_FULL, "remain_people": 0, "closed_at": base_ts + 30.0, "click_count": 0}},
     )
     h_zero = user_svc.register_or_login("13900007109", "pass1234", mode="register")["user"]
+    with pytest.raises(ValueError) as no_click_err:
+        service.submit_help_claim("tok_GraceZeroClick", viewer_uid=h_zero["uid"], pdd_nick="未点过的人")
+    assert "满员" in str(no_click_err.value)
     with pytest.raises(GroupHelpInputError) as zero_click_err:
         service.submit_help_claim(
             "tok_GraceZeroClick",
@@ -5138,7 +5172,7 @@ def test_full_group_claim_grace_window_and_clicked_support_routing(tmp_path, mon
         )
     assert zero_click_err.value.error_code == "claim_needs_support"
 
-    # 有真实服务端点击记录的老用户可成功进入宽限期并重冻结团长 1 张卡
+    # 有真实服务端点击记录的老用户可成功进入满员补领并重冻结团长 1 张卡
     exp_claim = service.submit_help_claim("tok_GraceReal1", viewer_uid=h_exp["uid"], pdd_nick="真实补满老用户")
     assert exp_claim["claim"]["status"] == CLAIM_STATUS_PENDING
     assert exp_claim["claim"]["is_starter_bonus"] is False

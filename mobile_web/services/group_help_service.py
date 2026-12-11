@@ -40,7 +40,6 @@ from models.group_help import (
     MAX_CLAIM_RESUBMIT_COUNT,
     MAX_PENDING_NICK_EDITS,
     MAX_TAKEDOWNS_PER_WINDOW,
-    FULL_GROUP_CLAIM_GRACE_SECONDS,
     OFFICIAL_SUPPORT_WECHAT,
     OWNER_AUTO_SETTLE_GRACE_SECONDS,
     PARSE_STATUS_PARSED,
@@ -1122,26 +1121,16 @@ class GroupHelpService:
 
         prev_claim = self.claim_repo.get_by_group_and_helper(gid, clean_uid)
         is_resubmit = False
+        prev_is_starter = False
         if prev_claim is not None:
             prev_status = str(prev_claim.get("status") or CLAIM_STATUS_PENDING)
             if prev_status == CLAIM_STATUS_REJECTED:
-                prev_is_starter = bool(prev_claim.get("is_starter_bonus"))
-                is_group_open_for_claim = (
-                    float(existing.get("expires_at") or 0) > now
-                    and existing.get("group_status") == GROUP_STATUS_ACTIVE
-                    and rem_people > 0
-                    and (has_real_reward or prev_is_starter)
-                )
                 if int(prev_claim.get("resubmit_count") or 0) >= MAX_CLAIM_RESUBMIT_COUNT:
                     raise GroupHelpInputError(
                         f"您对该团的申请已多次未被核对通过。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实处理",
                         error_code="claim_needs_support",
                     )
-                if not is_group_open_for_claim:
-                    raise GroupHelpInputError(
-                        f"该拼团已结束或必成卡已结算，无法在线重交。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实处理",
-                        error_code="claim_needs_support",
-                    )
+                prev_is_starter = bool(prev_claim.get("is_starter_bonus"))
                 is_resubmit = True
             else:
                 raise GroupHelpInputError(
@@ -1150,25 +1139,32 @@ class GroupHelpService:
                 )
 
         if float(existing.get("expires_at") or 0) <= now or existing.get("group_status") == GROUP_STATUS_EXPIRED:
+            if is_resubmit:
+                raise GroupHelpInputError(
+                    f"该拼团已结束或必成卡已结算，无法在线重交。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实处理",
+                    error_code="claim_needs_support",
+                )
             raise ValueError("该拼团已结束，无法申请必成卡")
 
         recorded_click = self._jump_click_ts.get(f"{clean_uid}:{gid}")
         any_click = float(recorded_click or clicked_at or 0)
-        has_group_click = bool(int(existing.get("click_count") or 0) > 0 or recorded_click)
+        has_group_click = bool(int(existing.get("click_count") or 0) > 0 or recorded_click or is_resubmit)
         last_rph = max(0, int(existing.get("last_reward_per_helper") or 0))
         grace_reward_tier = reward_per_helper if has_real_reward else last_rph
         is_full_group = existing.get("group_status") != GROUP_STATUS_ACTIVE or rem_people <= 0
         if is_full_group:
-            closed_at = float(existing.get("closed_at") or 0)
-            within_grace = bool(
+            can_claim_full = bool(
                 existing.get("group_status") == GROUP_STATUS_FULL
-                and closed_at > 0
-                and (now - closed_at) <= FULL_GROUP_CLAIM_GRACE_SECONDS
                 and has_group_click
-                and (has_real_reward or grace_reward_tier > 0 or not guard.get("has_used_help_card"))
+                and (
+                    has_real_reward
+                    or grace_reward_tier > 0
+                    or not guard.get("has_used_help_card")
+                    or (is_resubmit and prev_is_starter)
+                )
             )
-            if not within_grace:
-                if any_click > 0:
+            if not can_claim_full:
+                if any_click > 0 or is_resubmit:
                     raise GroupHelpInputError(
                         f"该拼团刚刚已满员，无法在线领卡。如确认已真实参团，请添加官方客服微信 {OFFICIAL_SUPPORT_WECHAT} 附参团截图，客服会为您核实补卡",
                         error_code="claim_needs_support",

@@ -60,7 +60,6 @@ WEEKLY_HELPER_ACCOUNT_CLAIM_LIMIT = 12
 WEEKLY_HELPER_REJECT_LIMIT = 3
 MAX_CLAIM_RESUBMIT_COUNT = 1
 MAX_PENDING_NICK_EDITS = 2
-FULL_GROUP_CLAIM_GRACE_SECONDS = 1800
 OWNER_AUTO_SETTLE_GRACE_SECONDS = 24 * 3600
 OFFICIAL_SUPPORT_WECHAT = "easyeverything98"
 
@@ -792,12 +791,9 @@ def format_group_doc(
         if has_custom_reward
         else (STARTER_HELP_CARD_BONUS if is_starter_reward else 0)
     )
-    closed_at_val = float(doc.get("closed_at") or 0)
     is_full_grace = bool(
         is_local
         and effective_status == GROUP_STATUS_FULL
-        and closed_at_val > 0
-        and (current_ts - closed_at_val) <= FULL_GROUP_CLAIM_GRACE_SECONDS
         and remaining_seconds > 0
     )
     last_rph = max(reward_per_helper, int(doc.get("last_reward_per_helper") or 0))
