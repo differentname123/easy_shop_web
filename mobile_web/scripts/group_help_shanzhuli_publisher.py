@@ -37,6 +37,7 @@ except Exception:  # noqa: BLE001
 import uiautomation as auto  # noqa: E402
 import win32con  # noqa: E402
 import win32gui  # noqa: E402
+import win32process  # noqa: E402
 
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
@@ -85,6 +86,7 @@ class ShanZhuliPublisher:
         self.window_regex = window_regex
         self.timeout = timeout
         self.win = None
+        self._topmost_changed = False
         self._edit = None
         self.clip: Optional[ClipboardGuard] = None
 
@@ -110,12 +112,17 @@ class ShanZhuliPublisher:
         if win is None:
             raise ShanZhuliError("没找到「闪助力」小程序窗口，请先在微信里打开它")
         self.win = win
+        hwnd = self._hwnd()
         try:
-            if not win.BoundingRectangle.width() or win.BoundingRectangle.left < -1000:
-                win32gui.ShowWindow(self._hwnd(), win32con.SW_RESTORE)
-                time.sleep(0.6)
+            rect = win.BoundingRectangle
+            if (hwnd and win32gui.IsIconic(hwnd)) or not rect.width() or rect.left < -1000:
+                if hwnd:
+                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                    time.sleep(0.4)
         except Exception:  # noqa: BLE001
             pass
+        self.bring_to_front()
+        time.sleep(0.4)
 
     def _hwnd(self) -> int:
         return int(self.win.NativeWindowHandle) if self.win is not None else 0
@@ -137,23 +144,72 @@ class ShanZhuliPublisher:
 
     def rebind(self) -> None:
         self.win = None
+        self._topmost_changed = False
         self._edit = None
         self.bind()
 
     def bring_to_front(self) -> None:
+        """把小程序窗口拉回前台并置顶，绕过 Windows 前台窗口锁。"""
         if self.win is None:
             self.bind()
         hwnd = self._hwnd()
+        if not hwnd:
+            return
         try:
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            fg = win32gui.GetForegroundWindow()
+            if fg != hwnd:
+                tid_fg = win32process.GetWindowThreadProcessId(fg)[0] if fg else 0
+                tid_me = ctypes.windll.kernel32.GetCurrentThreadId()
+                attached = False
+                try:
+                    if tid_fg and tid_fg != tid_me:
+                        attached = bool(ctypes.windll.user32.AttachThreadInput(tid_me, tid_fg, True))
+                    win32gui.BringWindowToTop(hwnd)
+                    win32gui.SetForegroundWindow(hwnd)
+                    win32gui.SetFocus(hwnd)
+                finally:
+                    if attached:
+                        ctypes.windll.user32.AttachThreadInput(tid_me, tid_fg, False)
+            win32gui.SetWindowPos(
+                hwnd,
+                win32con.HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW,
+            )
+            self._topmost_changed = True
         except Exception:  # noqa: BLE001
             pass
-        for _ in range(3):
-            try:
-                win32gui.SetForegroundWindow(hwnd)
-                return
-            except Exception:  # noqa: BLE001
-                time.sleep(0.3)
+        time.sleep(0.2)
+
+    def restore_topmost(self) -> None:
+        if self.win is not None and self._topmost_changed:
+            hwnd = self._hwnd()
+            restored = False
+            if hwnd:
+                try:
+                    win32gui.SetWindowPos(
+                        hwnd,
+                        win32con.HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE,
+                    )
+                    restored = True
+                except Exception:  # noqa: BLE001
+                    pass
+            if not restored:
+                try:
+                    self.win.SetTopmost(False)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._topmost_changed = False
 
     # ------------------------------------------------------------------ 控件
     def _walk(self, root, max_depth: int = 22):
@@ -219,10 +275,12 @@ class ShanZhuliPublisher:
 
     # ------------------------------------------------------------------ 弹窗
     def open_sheet(self) -> None:
+        self.bring_to_front()
         if self.in_sheet():
             time.sleep(0.5)
             return
         for _ in range(3):
+            self.bring_to_front()
             fab = self._find("pin-fab", "发布拼团") or self._find("pin-fab")
             if fab is not None:
                 self._click(fab)
@@ -245,6 +303,7 @@ class ShanZhuliPublisher:
             if close_btn is not None:
                 self._click(close_btn)
             else:
+                self.bring_to_front()
                 rect = self.win.BoundingRectangle
                 auto.Click(rect.left + rect.width() - 24, rect.top + 512)
             time.sleep(0.6)
@@ -380,16 +439,21 @@ class Runner:
             self.app.close_sheet()
         return last_status, f"{last_message}（重试 {attempts} 次）"
 
-    def run(self, items: Sequence[Dict[str, Any]], force: bool = False) -> Dict[str, int]:
+    def run(self, items: Sequence[Dict[str, Any]], force: bool = False, retry_failed: bool = False) -> Dict[str, int]:
         stats = {"success": 0, "invalid_token": 0, "needs_product_link": 0, "failed": 0, "skipped": 0}
         total = len(items)
         for index, item in enumerate(items, 1):
             key = self.state.key(item)
             old = self.state.status(key)
-            if not force and old in ("success", "invalid_token"):
-                stats["skipped"] += 1
-                _log(f"[{index}/{total}] 跳过 {key}：已处理（{old}）")
-                continue
+            if not force:
+                if old in ("success", "duplicate"):
+                    stats["skipped"] += 1
+                    _log(f"[{index}/{total}] 跳过 {key}：已处理（{old}）")
+                    continue
+                if old and not retry_failed:
+                    stats["skipped"] += 1
+                    _log(f"[{index}/{total}] 跳过 {key}：状态 {old}，如需重试请加 --retry-failed")
+                    continue
             title = str(item.get("goods_name") or "")[:22]
             _log(f"[{index}/{total}] 发布 {key}  ¥{item.get('group_price')}  {title}")
             status, message = self.share_one(item)
@@ -399,6 +463,30 @@ class Runner:
             if index < total:
                 time.sleep(self.interval)
         return stats
+
+
+def filter_actionable_items(
+    items: Sequence[Dict[str, Any]],
+    state: StateStore,
+    *,
+    force: bool = False,
+    retry_failed: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str]]]:
+    """在绑定窗口前纯内存筛选真正待发的记录，避免无新单或仅历史失败时重复抢占桌面窗口。"""
+    actionable: List[Dict[str, Any]] = []
+    skipped: List[Tuple[str, str]] = []
+    for item in items:
+        key = state.key(item)
+        old_status = state.status(key)
+        if not force:
+            if old_status in ("success", "duplicate"):
+                skipped.append((key, old_status))
+                continue
+            if old_status and not retry_failed:
+                skipped.append((key, old_status))
+                continue
+        actionable.append(item)
+    return actionable, skipped
 
 
 # ---------------------------------------------------------------------------
@@ -479,27 +567,24 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             print(f"  {index}. [{state.status(key) or 'new'}] {key}  ¥{item.get('group_price')}  {item.get('goods_name')}")
         return 0
 
-    if args.retry_failed or args.force:
-        items = [
-            item
-            for item in items
-            if args.force or state.status(state.key(item)) not in ("success",)
-        ]
-
-    pending = [
-        item
-        for item in items
-        if args.force or state.status(state.key(item)) not in ("success", "invalid_token")
-    ]
-    if not pending:
-        _log("本次没有要发的口令（都已发过），不碰小程序窗口。")
+    actionable_items, skipped_rows = filter_actionable_items(
+        items,
+        state,
+        force=args.force,
+        retry_failed=args.retry_failed,
+    )
+    if not actionable_items:
+        _log(
+            f"本次没有待发布的新口令（跳过 {len(skipped_rows)} 条已处理/失败记录，如需重试失败请加 --retry-failed），不碰小程序窗口。"
+        )
         return 0
 
+    app = ShanZhuliPublisher(window_regex=args.window_title, timeout=args.timeout)
     try:
-        app = ShanZhuliPublisher(window_regex=args.window_title, timeout=args.timeout)
         app.bind()
         _log(f"已绑定小程序窗口：{app.win.Name}")
     except ShanZhuliError as exc:
+        app.restore_topmost()
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 3
 
@@ -507,19 +592,29 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     try:
         with ClipboardGuard(restore=not args.no_restore_clipboard) as guard:
             app.clip = guard
-            stats = runner.run(items, force=args.force)
+            stats = runner.run(
+                actionable_items,
+                force=args.force,
+                retry_failed=args.retry_failed,
+            )
     except KeyboardInterrupt:
         state.save()
         print("\n[WARN] 已中断，进度已保存。", file=sys.stderr)
         return 130
     finally:
+        app.restore_topmost()
         state.save()
 
+    total_skipped = stats.get("skipped", 0) + len(skipped_rows)
     print(
         "本次完成：成功 {success}，口令无效 {invalid_token}，需补信息 {needs_product_link}，"
-        "失败 {failed}，跳过 {skipped}".format(**{k: stats.get(k, 0) for k in [
-            "success", "invalid_token", "needs_product_link", "failed", "skipped",
-        ]})
+        "失败 {failed}，跳过 {skipped}".format(
+            success=stats.get("success", 0),
+            invalid_token=stats.get("invalid_token", 0),
+            needs_product_link=stats.get("needs_product_link", 0),
+            failed=stats.get("failed", 0),
+            skipped=total_skipped,
+        )
     )
     return 0
 

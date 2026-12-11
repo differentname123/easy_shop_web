@@ -1153,8 +1153,8 @@ class GroupHelpService:
             raise ValueError("该拼团已结束，无法申请必成卡")
 
         recorded_click = self._jump_click_ts.get(f"{clean_uid}:{gid}")
-        server_click = float(recorded_click or 0)
         any_click = float(recorded_click or clicked_at or 0)
+        has_group_click = bool(int(existing.get("click_count") or 0) > 0 or recorded_click)
         last_rph = max(0, int(existing.get("last_reward_per_helper") or 0))
         grace_reward_tier = reward_per_helper if has_real_reward else last_rph
         is_full_group = existing.get("group_status") != GROUP_STATUS_ACTIVE or rem_people <= 0
@@ -1164,8 +1164,7 @@ class GroupHelpService:
                 existing.get("group_status") == GROUP_STATUS_FULL
                 and closed_at > 0
                 and (now - closed_at) <= FULL_GROUP_CLAIM_GRACE_SECONDS
-                and server_click > 0
-                and server_click <= closed_at + 120
+                and has_group_click
                 and (has_real_reward or grace_reward_tier > 0 or not guard.get("has_used_help_card"))
             )
             if not within_grace:

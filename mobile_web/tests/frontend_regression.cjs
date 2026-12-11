@@ -8297,6 +8297,57 @@ test('detail snapshot sync preserves and resets card display_price on expiration
   assert.equal(hApp.page.goodsList.value[0].compare_price, 0);
 });
 
+test('group_help migrates all guest clickedGroupIds when logging in from top center button', async () => {
+  const h = harness({
+    url: 'https://shop.test/group_help',
+    saved: { pdd_gh_onboarding_v1: '20261209-v4' },
+  });
+  h.load('session', 'format', 'group_help');
+  h.mounted[0]();
+  await flush();
+
+  const g = {
+    group_order_id: 'tok_GuestCenterClick1',
+    goods_name: '大宝人参维生素E乳300ml',
+    group_price: 15.5,
+    remain_people: 1,
+    remaining_seconds: 3600,
+    group_status: 'active',
+    parse_status: 'parsed',
+    is_local_user: true,
+    help_reward_cards: 1,
+    is_starter_reward: true,
+    share_text: 'H:/⇥GuestCenterClick1⇤',
+    share_code: 'GuestCenterClick1',
+  };
+  await h.finish(0, { status: 'success', data: { items: [g], total: 1, has_more: false, viewer_guard: { logged_in: false } } });
+
+  h.page.openDetail(g);
+  const clickIdx = h.requests.length;
+  await h.page.copyGroupToken(g);
+  await h.finish(clickIdx, { status: 'success', data: { ...g, click_count: 1 } });
+  assert.equal(h.page.hasClickedGroup('tok_GuestCenterClick1'), true);
+
+  // 游客先走顶部「我的/登录」(center) 而不是直接点领卡触发登录
+  h.page.openAuthModal('center', null, 'center');
+  h.page.authModal.value.isRegister = true;
+  h.page.authModal.value.phone = '18500009336';
+  h.page.authModal.value.password = 'pass1234';
+  const authIdx = h.requests.length;
+  const authP = h.page.submitInlineAuth();
+  await flush();
+  await h.finish(authIdx, { status: 'success', user: { uid: 'u_9336center', phone: '185****9336', auth_token: 'tok_9336center' } });
+  await flush();
+  await h.finish(h.requests.length - 1, { status: 'success', data: { items: [], viewer_guard: { logged_in: true, uid: 'u_9336center', help_card_balance: 0 } } });
+  await flush();
+  await h.finish(h.requests.length - 1, { status: 'success', data: { viewer_guard: { logged_in: true, uid: 'u_9336center', help_card_balance: 0 }, owner_groups: [], pending_claims_by_group: {}, my_submitted_claims: [] } });
+  await authP;
+
+  assert.equal(h.page.hasClickedGroup('tok_GuestCenterClick1'), true);
+  h.page.requestClaimHelpCard(g);
+  assert.equal(h.page.claimModal.value.visible, true);
+});
+
 
 
 

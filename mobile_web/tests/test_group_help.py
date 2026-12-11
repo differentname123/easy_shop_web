@@ -5031,14 +5031,16 @@ def test_full_group_claim_grace_window_and_clicked_support_routing(tmp_path, mon
     assert "满员" in str(no_click_err.value)
 
     # 场景3：真实生产流——老用户点击带卡团后，团被人标满触发退卡清零 reward_per_helper，30分钟宽限期内回来仍可补扣领卡；
-    # 伪造客户端 clicked_at 无服务端点击记录不得进宽限期；团长把卡全花光则 Fail-Closed 转客服
+    # 游客先点后注册/重启丢内存/手机时钟偏差场景（团有 click_count>0 且在 30 分钟宽限期内）同样放行；
+    # 从未有人点过的团(click_count==0)以及团长余额归零则 Fail-Closed 转客服
     from models.group_help import format_group_doc
 
     h_exp = user_svc.register_or_login("13900007105", "pass1234", mode="register")["user"]
-    h_spoof = user_svc.register_or_login("13900007106", "pass1234", mode="register")["user"]
-    for _u in (h_exp, h_spoof):
+    h_guest = user_svc.register_or_login("13900007106", "pass1234", mode="register")["user"]
+    h_starter_guest = user_svc.register_or_login("13900007108", "pass1234", mode="register")["user"]
+    for _u in (h_exp, h_guest):
         user_repo.col.update_one({"uid": _u["uid"]}, {"$set": {"has_used_help_card": True}})
-    user_repo.grant_help_cards(owner["uid"], 2)
+    user_repo.grant_help_cards(owner["uid"], 3)
     repo.upsert_parsed_group(
         {
             "group_order_id": "tok_GraceReal1",
@@ -5067,17 +5069,81 @@ def test_full_group_claim_grace_window_and_clicked_support_routing(tmp_path, mon
     assert fmt_grace["help_reward_cards"] == 0
 
     now_box[0] = base_ts + 120.0
-    # 仅传客户端 clicked_at 无服务端点击记录不得放行宽限期
-    with pytest.raises(GroupHelpInputError) as spoof_err:
-        service.submit_help_claim("tok_GraceReal1", viewer_uid=h_spoof["uid"], pdd_nick="伪造时间戳", clicked_at=base_ts + 10.0)
-    assert spoof_err.value.error_code == "claim_needs_support"
+    # 游客先点后注册（无内存 _jump_click_ts，即便手机时钟偏差导致 clicked_at 晚于 closed_at+120，只要团在 30 分钟宽限期内且 click_count>0 仍放行 pending）
+    guest_claim = service.submit_help_claim(
+        "tok_GraceReal1",
+        viewer_uid=h_guest["uid"],
+        pdd_nick="游客先点后注",
+        clicked_at=base_ts + 30.0 + 300.0,
+    )
+    assert guest_claim["claim"]["status"] == CLAIM_STATUS_PENDING
+    assert guest_claim["claim"]["is_starter_bonus"] is False
+    assert guest_claim["claim"]["reward_cards"] == 1
+    assert repo.get_by_group_order_id("tok_GraceReal1")["escrow_cards"] == 1
+
+    # 新手 0 托管团：复现「啊夭夭」场景——游客先点(click_count=1, 内存无 uid) -> 巡检标满 -> 回来才注册，30 分钟内直接放行 pending
+    repo.upsert_parsed_group(
+        {
+            "group_order_id": "tok_GraceStarter1",
+            "goods_name": "大宝人参维生素E乳300ml",
+            "group_price": 15.5,
+            "remain_people": 1,
+            "total_people": 3,
+            "source": "user_text",
+            "owner_uid": "",
+            "created_at": base_ts - 60.0,
+            "expires_at": base_ts + 86400.0,
+        }
+    )
+    service.record_jump_click("tok_GraceStarter1", viewer_uid=None)
+    repo.col.update_one(
+        {"group_order_id": "tok_GraceStarter1"},
+        {"$set": {"group_status": GROUP_STATUS_FULL, "remain_people": 0, "closed_at": base_ts + 30.0}},
+    )
+    st_claim = service.submit_help_claim(
+        "tok_GraceStarter1",
+        viewer_uid=h_starter_guest["uid"],
+        pdd_nick="啊夭夭",
+        clicked_at=base_ts + 10.0,
+    )
+    assert st_claim["claim"]["status"] == CLAIM_STATUS_PENDING
+    assert st_claim["claim"]["is_starter_bonus"] is True
+    assert st_claim["claim"]["reward_cards"] == 1
+
+    # 站内从未被任何人点击过的团（click_count==0 且无服务端记录）即使伪造 clicked_at 也不放行宽限期
+    repo.upsert_parsed_group(
+        {
+            "group_order_id": "tok_GraceZeroClick",
+            "goods_name": "零点击满员团",
+            "group_price": 9.9,
+            "remain_people": 1,
+            "total_people": 2,
+            "source": "user_text",
+            "owner_uid": "",
+            "created_at": base_ts - 60.0,
+            "expires_at": base_ts + 86400.0,
+        }
+    )
+    repo.col.update_one(
+        {"group_order_id": "tok_GraceZeroClick"},
+        {"$set": {"group_status": GROUP_STATUS_FULL, "remain_people": 0, "closed_at": base_ts + 30.0, "click_count": 0}},
+    )
+    h_zero = user_svc.register_or_login("13900007109", "pass1234", mode="register")["user"]
+    with pytest.raises(GroupHelpInputError) as zero_click_err:
+        service.submit_help_claim(
+            "tok_GraceZeroClick",
+            viewer_uid=h_zero["uid"],
+            pdd_nick="零点击伪造",
+            clicked_at=base_ts + 10.0,
+        )
+    assert zero_click_err.value.error_code == "claim_needs_support"
 
     # 有真实服务端点击记录的老用户可成功进入宽限期并重冻结团长 1 张卡
     exp_claim = service.submit_help_claim("tok_GraceReal1", viewer_uid=h_exp["uid"], pdd_nick="真实补满老用户")
     assert exp_claim["claim"]["status"] == CLAIM_STATUS_PENDING
     assert exp_claim["claim"]["is_starter_bonus"] is False
     assert exp_claim["claim"]["reward_cards"] == 1
-    assert repo.get_by_group_order_id("tok_GraceReal1")["escrow_cards"] == 1
+    assert repo.get_by_group_order_id("tok_GraceReal1")["escrow_cards"] == 2
 
     # 若团长已把余额花成 0，另一个老用户即使有点击也严格 Fail-Closed 引导客服
     user_repo.col.update_one({"uid": owner["uid"]}, {"$set": {"help_card_balance": 0}})

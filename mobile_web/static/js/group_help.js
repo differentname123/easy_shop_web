@@ -3417,17 +3417,21 @@
               }
             }
             const pendingGroupSnapshot = authModal.value.pendingGroup ? { ...authModal.value.pendingGroup } : null;
-            const pendingTargetGid = pendingGroupSnapshot && pendingGroupSnapshot.group_order_id
-              ? String(pendingGroupSnapshot.group_order_id)
-              : '';
-            const carriedClickTs = pendingTargetGid ? Number(clickedGroupIds.value[pendingTargetGid] || 0) : 0;
+            const guestClickedSnapshot = { ...clickedGroupIds.value };
             session.saveUser(u);
             session.clearPendingInvite();
             reloadScopedState(true);
-            if (pendingTargetGid && carriedClickTs > 0) {
-              const nextClicked = { ...clickedGroupIds.value, [pendingTargetGid]: carriedClickTs };
-              clickedGroupIds.value = nextClicked;
-              persistClickedGroups(nextClicked);
+            const mergedClicked = { ...clickedGroupIds.value };
+            let clickedChanged = false;
+            Object.keys(guestClickedSnapshot).forEach(k => {
+              if (guestClickedSnapshot[k] && !mergedClicked[k]) {
+                mergedClicked[k] = Number(guestClickedSnapshot[k]) || 1;
+                clickedChanged = true;
+              }
+            });
+            if (clickedChanged) {
+              clickedGroupIds.value = mergedClicked;
+              persistClickedGroups(mergedClicked);
             }
             const nextAction = authModal.value.pendingAction;
             const nextRemain = authModal.value.pendingRemain;
