@@ -66,6 +66,11 @@ class SeoStaticPagesTests(unittest.TestCase):
     def test_push_seo_urls_dry_run_reads_all_16_sitemap_urls(self):
         urls = push_seo_urls.load_urls_from_sitemap(push_seo_urls.DEFAULT_SITEMAP)
         self.assertEqual(len(urls), 16)
+        baidu_dry = push_seo_urls.push_baidu(urls, "tok", dry_run=True, limit=10, offset=0)
+        self.assertIn("site=https://www.shop.easyeverything.cn&token=tok", baidu_dry["endpoint"])
+        self.assertNotIn("https%3A%2F%2F", baidu_dry["endpoint"])
+        baidu_tail = push_seo_urls.push_baidu(urls, "tok", dry_run=True, limit=10, offset=10)
+        self.assertEqual(baidu_tail["count"], 6)
         rc = push_seo_urls.main(["--dry-run", "--engine", "all"])
         self.assertEqual(rc, 0)
         skipped_sm = push_seo_urls.push_shenma(urls, "", dry_run=False)

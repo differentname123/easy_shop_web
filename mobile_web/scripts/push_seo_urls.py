@@ -83,14 +83,16 @@ def push_baidu(
     *,
     dry_run: bool = False,
     limit: int = 10,
+    offset: int = 0,
 ) -> Dict[str, Any]:
     """向百度搜索资源平台普通收录接口推送（新站每日配额常为 10 条）。"""
-    batch = urls[: max(1, int(limit))]
+    start = max(0, int(offset))
+    batch = urls[start : start + max(1, int(limit))]
     if not token and not dry_run:
         return {"engine": "baidu", "skipped": True, "reason": "缺少 BAIDU_PUSH_TOKEN"}
-    endpoint = f"http://data.zz.baidu.com/urls?site={urllib.parse.quote(SITE_ORIGIN, safe='')}&token={urllib.parse.quote(token or '<TOKEN>', safe='')}"
+    endpoint = f"http://data.zz.baidu.com/urls?site={urllib.parse.quote(SITE_ORIGIN, safe=':/')}&token={urllib.parse.quote(token or '<TOKEN>', safe='')}"
     if dry_run:
-        return {"engine": "baidu", "dry_run": True, "count": len(batch), "urls": batch}
+        return {"engine": "baidu", "dry_run": True, "count": len(batch), "endpoint": endpoint, "urls": batch}
     res = _http_post(endpoint, ("\n".join(batch)).encode("utf-8"), "text/plain; charset=utf-8")
     return {"engine": "baidu", "count": len(batch), **res}
 
@@ -128,6 +130,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--sitemap", type=Path, default=DEFAULT_SITEMAP, help="sitemap.xml 路径")
     parser.add_argument("--engine", choices=("all", "indexnow", "baidu", "shenma"), default="all", help="推送目标引擎")
     parser.add_argument("--baidu-limit", type=int, default=10, help="百度单次推送上限（默认 10）")
+    parser.add_argument("--baidu-offset", type=int, default=0, help="百度推送起始偏移（默认 0）")
     parser.add_argument("--indexnow-key", default=os.environ.get("INDEXNOW_KEY", ""), help="IndexNow 32位密钥")
     parser.add_argument("--baidu-token", default=os.environ.get("BAIDU_PUSH_TOKEN", ""), help="百度推送 Token")
     parser.add_argument("--shenma-url", default=os.environ.get("SHENMA_PUSH_URL", ""), help="神马/夸克站长后台完整数据推送 URL")
@@ -139,7 +142,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.engine in ("all", "indexnow"):
         results.append(push_indexnow(urls, args.indexnow_key, dry_run=args.dry_run))
     if args.engine in ("all", "baidu"):
-        results.append(push_baidu(urls, args.baidu_token, dry_run=args.dry_run, limit=args.baidu_limit))
+        results.append(push_baidu(urls, args.baidu_token, dry_run=args.dry_run, limit=args.baidu_limit, offset=args.baidu_offset))
     if args.engine in ("all", "shenma"):
         results.append(push_shenma(urls, args.shenma_url, dry_run=args.dry_run))
 
