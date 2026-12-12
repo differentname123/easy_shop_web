@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""读取 sitemap.xml 并主动推送 URL 至 Bing IndexNow、百度普通收录 API 与神马站长平台。"""
+"""读取动态 Sitemap URL 并主动推送至 Bing IndexNow、百度普通收录 API 与神马站长平台。"""
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import os
 import sys
@@ -11,19 +12,25 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Union
+
+MOBILE_WEB_DIR = Path(__file__).resolve().parent.parent
+if str(MOBILE_WEB_DIR) not in sys.path:
+    sys.path.insert(0, str(MOBILE_WEB_DIR))
 
 SITE_HOST = "www.shop.easyeverything.cn"
 SITE_ORIGIN = f"https://{SITE_HOST}"
-DEFAULT_SITEMAP = Path(__file__).resolve().parent.parent / "static" / "seo" / "sitemap.xml"
 
 
-def load_urls_from_sitemap(sitemap_path: Path) -> List[str]:
-    """从标准 sitemap.xml 提取去重后的合法 URL 列表。"""
-    if not sitemap_path.is_file():
-        raise FileNotFoundError(f"sitemap 不存在: {sitemap_path}")
-    tree = ET.parse(sitemap_path)
-    root = tree.getroot()
+def load_default_sitemap_urls() -> List[str]:
+    """单一真源：直接读取 services.seo_ssr 的全站规范 URL 列表。"""
+    from services.seo_ssr import get_all_sitemap_urls
+
+    return get_all_sitemap_urls()
+
+
+def _parse_sitemap_xml_text(xml_text: str) -> List[str]:
+    root = ET.fromstring(xml_text)
     urls: List[str] = []
     seen = set()
     for elem in root.iter():
@@ -33,6 +40,21 @@ def load_urls_from_sitemap(sitemap_path: Path) -> List[str]:
                 seen.add(url)
                 urls.append(url)
     return urls
+
+
+def load_urls_from_sitemap(sitemap_source: Optional[Union[Path, str]] = None) -> List[str]:
+    """从默认 SSOT、本地 sitemap.xml 或远程 sitemap URL 提取去重后的合法 URL 列表。"""
+    if sitemap_source is None or not str(sitemap_source).strip():
+        return load_default_sitemap_urls()
+    raw = str(sitemap_source).strip()
+    if raw.startswith(("http://", "https://")):
+        req = urllib.request.Request(raw, headers={"User-Agent": "EasyShop-SEO-Push/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return _parse_sitemap_xml_text(resp.read().decode("utf-8", errors="replace"))
+    sitemap_path = Path(raw)
+    if not sitemap_path.is_file():
+        raise FileNotFoundError(f"sitemap 不存在: {sitemap_path}")
+    return _parse_sitemap_xml_text(sitemap_path.read_text(encoding="utf-8"))
 
 
 def _http_post(url: str, body: bytes, content_type: str, timeout: int = 15) -> Dict[str, Any]:
@@ -77,17 +99,41 @@ def push_indexnow(
     return {"engine": "indexnow", "count": len(urls), **res}
 
 
+def select_baidu_batch(
+    urls: Sequence[str],
+    *,
+    limit: int = 10,
+    offset: Union[int, str] = 0,
+    now: Optional[datetime] = None,
+) -> List[str]:
+    """选取本次推送给百度的 URL 批次；offset='auto' 时按年内天数自动轮换并支持跨尾回绕。"""
+    if not urls:
+        return []
+    batch_size = max(1, min(int(limit), len(urls)))
+    raw_offset = str(offset).strip().lower()
+    if raw_offset == "auto":
+        current_dt = now or datetime.now()
+        day_of_year = current_dt.timetuple().tm_yday
+        start = (day_of_year * batch_size) % len(urls)
+        picked: List[str] = []
+        for idx in range(batch_size):
+            picked.append(urls[(start + idx) % len(urls)])
+        return picked
+    start = max(0, int(raw_offset or 0))
+    return list(urls[start : start + batch_size])
+
+
 def push_baidu(
     urls: List[str],
     token: str,
     *,
     dry_run: bool = False,
     limit: int = 10,
-    offset: int = 0,
+    offset: Union[int, str] = 0,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """向百度搜索资源平台普通收录接口推送（新站每日配额常为 10 条）。"""
-    start = max(0, int(offset))
-    batch = urls[start : start + max(1, int(limit))]
+    batch = select_baidu_batch(urls, limit=limit, offset=offset, now=now)
     if not token and not dry_run:
         return {"engine": "baidu", "skipped": True, "reason": "缺少 BAIDU_PUSH_TOKEN"}
     endpoint = f"http://data.zz.baidu.com/urls?site={urllib.parse.quote(SITE_ORIGIN, safe=':/')}&token={urllib.parse.quote(token or '<TOKEN>', safe='')}"
@@ -127,10 +173,10 @@ def push_shenma(
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="向搜索引擎主动推送好价商品 sitemap URL")
-    parser.add_argument("--sitemap", type=Path, default=DEFAULT_SITEMAP, help="sitemap.xml 路径")
+    parser.add_argument("--sitemap", default="", help="可选：自定义本地 sitemap.xml 路径或 URL；留空直接读取全站动态清单")
     parser.add_argument("--engine", choices=("all", "indexnow", "baidu", "shenma"), default="all", help="推送目标引擎")
     parser.add_argument("--baidu-limit", type=int, default=10, help="百度单次推送上限（默认 10）")
-    parser.add_argument("--baidu-offset", type=int, default=0, help="百度推送起始偏移（默认 0）")
+    parser.add_argument("--baidu-offset", default="0", help="百度推送起始偏移（支持整数或 auto 自动按天轮推）")
     parser.add_argument("--indexnow-key", default=os.environ.get("INDEXNOW_KEY", ""), help="IndexNow 32位密钥")
     parser.add_argument("--baidu-token", default=os.environ.get("BAIDU_PUSH_TOKEN", ""), help="百度推送 Token")
     parser.add_argument("--shenma-url", default=os.environ.get("SHENMA_PUSH_URL", ""), help="神马/夸克站长后台完整数据推送 URL")

@@ -17,6 +17,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
+from services.seo_ssr import (
+    has_topic_slug,
+    render_deal_topic_html,
+    render_deals_index_html,
+    render_group_help_page_html,
+    render_sitemap_xml,
+)
 from infrastructure.api_governance import GLOBAL_UPSTREAM_HEALTH, set_process_role
 from infrastructure.logging_utils import configure_logging, format_exc_summary
 from infrastructure.mongo import close_shared_db
@@ -206,6 +213,28 @@ def _html_page(filename: str, fallback: str):
     return HTMLResponse(f"<h2>{fallback}</h2>")
 
 
+_TEMPLATE_CACHE_LOCK = threading.Lock()
+_TEMPLATE_CACHE = {}
+
+
+def _read_static_text_cached(filename: str):
+    path = os.path.join(STATIC_DIR, filename)
+    if not os.path.isfile(path):
+        return None
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    with _TEMPLATE_CACHE_LOCK:
+        cached = _TEMPLATE_CACHE.get(filename)
+        if cached is not None and cached[0] == mtime:
+            return cached[1]
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        _TEMPLATE_CACHE[filename] = (mtime, text)
+        return text
+
+
 _SAFE_GUIDE_FILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*\.(?:html|css)$")
 _SAFE_DEAL_FILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*\.html$")
 
@@ -318,39 +347,48 @@ def create_app() -> FastAPI:
             return FileResponse(manifest_path, media_type="application/manifest+json", headers={"Cache-Control": "no-cache"})
         return JSONResponse(content={})
 
-    @application.get("/sitemap.xml")
+    @application.api_route("/sitemap.xml", methods=["GET", "HEAD"])
     def sitemap_xml():
-        sitemap_path = os.path.join(STATIC_DIR, "seo", "sitemap.xml")
-        if os.path.isfile(sitemap_path):
-            return FileResponse(sitemap_path, media_type="application/xml", headers={"Cache-Control": "public, max-age=1800"})
-        return Response(status_code=404)
+        return Response(
+            content=render_sitemap_xml(),
+            media_type="application/xml; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=1800"},
+        )
 
-    @application.get("/guide/{filename}")
+    @application.api_route("/guide/{filename}", methods=["GET", "HEAD"])
     def guide_static_page(filename: str):
         if not _SAFE_GUIDE_FILE_RE.fullmatch(filename or ""):
             return Response(status_code=404)
         file_path = os.path.join(STATIC_DIR, "guide", filename)
         if not os.path.isfile(file_path):
             return Response(status_code=404)
-        media = "text/css" if filename.endswith(".css") else "text/html"
+        media = "text/css; charset=utf-8" if filename.endswith(".css") else "text/html; charset=utf-8"
         return FileResponse(file_path, media_type=media, headers={"Cache-Control": "public, max-age=3600"})
 
-    @application.get("/deals", response_class=HTMLResponse)
-    @application.get("/deals/", response_class=HTMLResponse)
+    @application.api_route("/deals", methods=["GET", "HEAD"], response_class=HTMLResponse)
+    @application.api_route("/deals/", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def deals_index_page():
-        index_path = os.path.join(STATIC_DIR, "deals", "index.html")
-        if os.path.isfile(index_path):
-            return FileResponse(index_path, media_type="text/html", headers={"Cache-Control": "public, max-age=1800"})
-        return Response(status_code=404)
+        return HTMLResponse(
+            content=render_deals_index_html(),
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=1800"},
+        )
 
-    @application.get("/deals/{filename}", response_class=HTMLResponse)
+    @application.api_route("/deals/{filename}", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def deals_hub_page(filename: str):
         if not _SAFE_DEAL_FILE_RE.fullmatch(filename or ""):
             return Response(status_code=404)
-        file_path = os.path.join(STATIC_DIR, "deals", filename)
-        if os.path.isfile(file_path):
-            return FileResponse(file_path, media_type="text/html", headers={"Cache-Control": "public, max-age=1800"})
-        return Response(status_code=404)
+        slug = filename[:-5]
+        if not has_topic_slug(slug):
+            return Response(status_code=404)
+        rendered = render_deal_topic_html(slug)
+        if rendered is None:
+            return Response(status_code=404)
+        return HTMLResponse(
+            content=rendered,
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=1800"},
+        )
 
     @application.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def index_page():
@@ -371,7 +409,14 @@ def create_app() -> FastAPI:
     if GROUP_HELP_ENABLED:
         @application.api_route("/group_help", methods=["GET", "HEAD"], response_class=HTMLResponse)
         def group_help_page():
-            return _html_page("group_help.html", "多人团互助页面正在构建中...")
+            base_html = _read_static_text_cached("group_help.html")
+            if base_html is None:
+                return HTMLResponse("<h2>多人团互助页面正在构建中...</h2>")
+            return HTMLResponse(
+                content=render_group_help_page_html(base_html),
+                media_type="text/html; charset=utf-8",
+                headers={"Cache-Control": "no-cache"},
+            )
 
     @application.api_route("/health", methods=["GET", "HEAD"])
     def health_check():

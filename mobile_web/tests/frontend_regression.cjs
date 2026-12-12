@@ -1921,7 +1921,7 @@ test('desktop icon tags, manifest and add-to-home-screen guide work without logi
     assert.ok(html.includes('/manifest.json'), `${page} links manifest.json`);
   }
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
-  assert.ok(indexHtml.includes('<title>好价商品 - 隐藏券、算单价、攒次拼团</title>'), 'index.html uses updated brand title');
+  assert.ok(indexHtml.includes('<title>好价商品 - 淘宝京东拼多多隐藏优惠券、算单价与多人团互助</title>'), 'index.html uses updated brand title');
   assert.ok(indexHtml.includes('内部') && indexHtml.includes('隐藏') && indexHtml.includes('实时爆料'), 'index.html hero guide highlights internal, hidden and live deals');
   assert.equal(/专挖三平台|普通页面难刷到的真低价/.test(indexHtml), false, 'index.html removes generic 3-platform phrasing');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'static', 'manifest.json'), 'utf8'));

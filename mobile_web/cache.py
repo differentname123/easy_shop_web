@@ -3,6 +3,7 @@
 全局线程安全有界 LRU-TTL 缓存容器与分域管理
 """
 import math
+import sys
 import threading
 import time
 from copy import deepcopy
@@ -308,3 +309,6 @@ def clear_all_caches():
     OFF_PROMOTION_CACHE.clear()
     DEAL_TIP_CACHE.clear()
     UNIVERSAL_COLLECT_DEDUP.clear()
+    seo_mod = sys.modules.get("services.seo_ssr")
+    if seo_mod is not None and hasattr(seo_mod, "clear_seo_ssr_caches"):
+        seo_mod.clear_seo_ssr_caches()
