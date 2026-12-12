@@ -373,6 +373,7 @@ def build_default_tasks(
                 fatal_exit_codes={},
                 soft_skip_exit_codes={
                     3: "佩奇拼团触发今日上限或限频，跳过本轮，下周期自动重试",
+                    4: "已有另一个佩奇发布进程正在运行，跳过本轮避免并发写状态",
                 },
             )
         )
@@ -677,12 +678,13 @@ class IsolatedTaskScheduler:
                 changed = True
             elif rc in rt.spec.soft_skip_exit_codes:
                 reason = rt.spec.soft_skip_exit_codes[rc]
-                rt.last_summary = reason
+                detail = f"{reason} | {tail_summary}" if (tail_summary and tail_summary != f"exit={rc}") else reason
+                rt.last_summary = detail
                 rt.next_run_mono = now_mono + rt.spec.interval_sec
                 rt.next_run_epoch = now_wall + rt.spec.interval_sec
                 self._emit(
                     "warning",
-                    f"[{rt.spec.label}] 跳过本轮 (退出码={rc}) | {reason}",
+                    f"[{rt.spec.label}] 跳过本轮 (退出码={rc}) | {detail}",
                 )
                 changed = True
             else:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
@@ -282,3 +283,281 @@ def test_fetch_online_local_groups_uses_active_filter_and_stops_at_external_pref
     items = mod.fetch_online_local_groups("https://www.shop.easyeverything.cn", _PagedSess())  # type: ignore[arg-type]
     assert len(items) == 1
     assert len(calls) == 1  # 第 1 页末尾已进外部团区，绝不再拉第 2~10 页
+
+
+def test_ensure_session_pool_migrates_legacy_and_deduplicates(tmp_path: Path) -> None:
+    rt_dir = tmp_path / "peiqi_rt"
+    rt_dir.mkdir(parents=True)
+    legacy_file = rt_dir / "session.json"
+    sessions_file = rt_dir / "sessions.json"
+    legacy_file.write_text(json.dumps({"token": "tok_0", "userNo": "WEB000"}), encoding="utf-8")
+
+    issued = iter([
+        {"token": "tok_1", "userNo": "WEB001"},
+        {"token": "tok_2", "userNo": "WEB002"},
+        {"token": "tok_3", "userNo": "WEB003"},
+        {"token": "tok_4", "userNo": "WEB004"},
+    ])
+    clear_calls = {"n": 0}
+
+    class _Cookies:
+        def clear(self) -> None:
+            clear_calls["n"] += 1
+
+    class _PoolSess:
+        def __init__(self) -> None:
+            self.cookies = _Cookies()
+
+        def post(self, url: str, *, json: Dict[str, Any], **_kw: Any) -> _Resp:
+            assert url.endswith("/api/web/session")
+            assert json["token"] == ""
+            return _Resp(200, {"success": True, "data": next(issued)})
+
+    accounts, next_idx = mod.ensure_session_pool(
+        _PoolSess(),  # type: ignore[arg-type]
+        "https://zz.peiqixianbao.cn",
+        sessions_file,
+        pool_size=5,
+        legacy_session_file=legacy_file,
+    )
+    assert next_idx == 0
+    assert clear_calls["n"] == 4
+    assert [a["userNo"] for a in accounts] == ["WEB000", "WEB001", "WEB002", "WEB003", "WEB004"]
+    persisted = json.loads(sessions_file.read_text(encoding="utf-8"))
+    assert len(persisted["accounts"]) == 5
+
+    # 服务端返回重复 token 时立即中止补齐，绝不死循环
+    rt_dup = tmp_path / "peiqi_dup"
+    rt_dup.mkdir(parents=True)
+    dup_sessions = rt_dup / "sessions.json"
+
+    class _DupSess:
+        def __init__(self) -> None:
+            self.cookies = _Cookies()
+
+        def post(self, *_a: Any, **_kw: Any) -> _Resp:
+            return _Resp(200, {"success": True, "data": {"token": "tok_same", "userNo": "WEBSAME"}})
+
+    dup_accs, _ = mod.ensure_session_pool(_DupSess(), "https://zz.peiqixianbao.cn", dup_sessions, pool_size=5)  # type: ignore[arg-type]
+    assert len(dup_accs) == 1
+    assert dup_accs[0]["userNo"] == "WEBSAME"
+
+
+def test_run_batch_publish_round_robin_failover_and_all_saturated(tmp_path: Path) -> None:
+    now_ts = 1_800_000_000.0
+    pdd_dir = tmp_path / "pdd"
+    rt_dir = tmp_path / "peiqi_rt"
+    (pdd_dir / "records").mkdir(parents=True)
+    rt_dir.mkdir(parents=True)
+
+    for idx in (1, 2):
+        (pdd_dir / "records" / f"tok_G{idx}.json").write_text(json.dumps({
+            "ok": True,
+            "status": "active",
+            "pdd_group_order_id": f"352500000000000000{idx}",
+            "hd_thumb_url": f"https://img.pddpic.com/goods/g{idx}.jpg",
+            "share_text": f"1:/⇥G{idx}⇤\nhttps://file-link.pinduoduo.com/shortG{idx}",
+            "goods_name": f"测试商品{idx}",
+            "group_price": 9.9,
+            "total_people": 3,
+            "remain_people": 2,
+        }), encoding="utf-8")
+
+    (rt_dir / "sessions.json").write_text(json.dumps({
+        "updated_at": int(now_ts),
+        "next_index": 0,
+        "accounts": [
+            {"token": f"tok_{i}", "userNo": f"WEB00{i}"}
+            for i in range(5)
+        ],
+    }), encoding="utf-8")
+
+    cloud_items = [
+        {"group_order_id": "tok_G1", "is_local_user": True, "group_status": "active", "remain_people": 2, "remaining_seconds": 3600},
+        {"group_order_id": "tok_G2", "is_local_user": True, "group_status": "active", "remain_people": 2, "remaining_seconds": 3600},
+    ]
+
+    class _ListSess:
+        def get(self, *_a: Any, **_kw: Any) -> _Resp:
+            return _Resp(200, {"status": "success", "data": {"items": cloud_items, "total": 2}})
+
+    attempts: List[Tuple[str, str]] = []
+
+    def _fake_pub(_img: bytes, link: str, **kw: Any) -> Dict[str, Any]:
+        uno = str(kw.get("user_no") or "")
+        attempts.append((link, uno))
+        # WEB000 已满额，自动故障转移到 WEB001；下一条轮询从 WEB002 开始
+        if uno == "WEB000":
+            return {"ok": False, "status": "limit_reached", "user_no": uno, "message": "单账号最多同时保留 5 个队伍"}
+        return {"ok": True, "status": "published", "team_id": f"pt-{uno}", "user_no": uno}
+
+    res = mod.run_batch_publish(
+        pdd_data_dir=pdd_dir,
+        runtime_dir=rt_dir,
+        session=_ListSess(),  # type: ignore[arg-type]
+        publish_fn=_fake_pub,
+        image_fetcher=lambda _u: b"\x89PNG\r\n\x1a\n" + b"0" * 120,
+        now_ts=now_ts,
+    )
+    assert res["ok"] is True
+    assert res["exit_code"] == 0
+    assert res["published"] == 2
+    assert res["used_accounts"] == ["WEB001", "WEB002"]
+    assert attempts == [
+        ("https://file-link.pinduoduo.com/shortG1", "WEB000"),
+        ("https://file-link.pinduoduo.com/shortG1", "WEB001"),
+        ("https://file-link.pinduoduo.com/shortG2", "WEB002"),
+    ]
+    pool_after = json.loads((rt_dir / "sessions.json").read_text(encoding="utf-8"))
+    assert pool_after["next_index"] == 3
+    saved_state = json.loads((rt_dir / "state.json").read_text(encoding="utf-8"))["items"]
+    assert saved_state["tok_G1"]["user_no"] == "WEB001"
+    assert saved_state["tok_G2"]["user_no"] == "WEB002"
+
+    # 当 5 个账号全部满额时返回 exit_code=3 及汇总原因
+    (pdd_dir / "records" / "tok_G3.json").write_text(json.dumps({
+        "ok": True, "status": "active", "pdd_group_order_id": "3525000000000000003",
+        "hd_thumb_url": "https://img.pddpic.com/goods/g3.jpg",
+        "share_text": "1:/⇥G3⇤\nhttps://file-link.pinduoduo.com/shortG3",
+        "goods_name": "测试商品3", "group_price": 9.9, "total_people": 3, "remain_people": 2,
+    }), encoding="utf-8")
+    cloud_items.append({"group_order_id": "tok_G3", "is_local_user": True, "group_status": "active", "remain_people": 2, "remaining_seconds": 3600})
+
+    res_full = mod.run_batch_publish(
+        pdd_data_dir=pdd_dir,
+        runtime_dir=rt_dir,
+        session=_ListSess(),  # type: ignore[arg-type]
+        publish_fn=lambda *_a, **_kw: {"ok": False, "status": "limit_reached", "message": "单账号最多同时保留 5 个队伍"},
+        image_fetcher=lambda _u: b"\x89PNG\r\n\x1a\n" + b"0" * 120,
+        now_ts=now_ts,
+    )
+    assert res_full["exit_code"] == 3
+    assert "账号池(5个)均已满额" in res_full["stopped_reason"]
+
+
+def test_run_batch_publish_reclaims_stale_teams_skips_saturated_upload_and_idle_zero_requests(tmp_path: Path) -> None:
+    now_ts = 1_800_000_000.0
+    pdd_dir = tmp_path / "pdd"
+    rt_dir = tmp_path / "peiqi_rt"
+    (pdd_dir / "records").mkdir(parents=True)
+    rt_dir.mkdir(parents=True)
+
+    # 1. 新待发商品
+    (pdd_dir / "records" / "tok_NEW1.json").write_text(json.dumps({
+        "ok": True, "status": "active", "pdd_group_order_id": "3525000000000000010",
+        "hd_thumb_url": "https://img.pddpic.com/goods/new1.jpg",
+        "share_text": "1:/⇥NEW1⇤\nhttps://file-link.pinduoduo.com/shortNEW1",
+        "goods_name": "乐事薯片5袋", "group_price": 12.5, "total_people": 3, "remain_people": 2,
+    }), encoding="utf-8")
+
+    # 2. 历史状态：
+    # - tok_FULL1: 我们发过但已不在云端活跃列表 -> 必须下架
+    # - tok_ACT1: 我们发过且仍在云端活跃列表 -> 绝不能下架
+    # - pt-unknown: 佩奇账号名下非我们 state.json 记录的团队 -> Fail-Closed 绝不能下架
+    (rt_dir / "state.json").write_text(json.dumps({
+        "updated_at": int(now_ts - 600),
+        "items": {
+            "tok_FULL1": {"status": "published", "team_id": "pt-full-1", "user_no": "WEB000", "at": int(now_ts - 600)},
+            "tok_ACT1": {"status": "published", "team_id": "pt-act-1", "user_no": "WEB000", "at": int(now_ts - 600)},
+        },
+    }), encoding="utf-8")
+    (rt_dir / "sessions.json").write_text(json.dumps({
+        "updated_at": int(now_ts),
+        "next_index": 0,
+        "accounts": [
+            {"token": "tok_0", "userNo": "WEB000"},
+            {"token": "tok_1", "userNo": "WEB001"},
+        ],
+    }), encoding="utf-8")
+
+    cloud_items = [
+        {"group_order_id": "tok_ACT1", "is_local_user": True, "group_status": "active", "remain_people": 2, "remaining_seconds": 3600},
+        {"group_order_id": "tok_NEW1", "is_local_user": True, "group_status": "active", "remain_people": 2, "remaining_seconds": 3600},
+    ]
+
+    takedowns: List[Tuple[str, str]] = []
+    uploads: List[str] = []
+    creates: List[str] = []
+    peiqi_calls: List[str] = []
+
+    class _FullHttpSess:
+        def __init__(self) -> None:
+            self.cookies: Dict[str, str] = {}
+
+        def get(self, url: str, *, params: Dict[str, Any] | None = None, headers: Dict[str, str] | None = None, **_kw: Any) -> _Resp:
+            if "/api/group_help/list" in url:
+                return _Resp(200, {"status": "success", "data": {"items": cloud_items, "total": len(cloud_items)}})
+            peiqi_calls.append(f"GET {url}")
+            assert url.endswith("/api/mobile/mine")
+            tok = (headers or {}).get("x-web-token")
+            if tok == "tok_0":
+                # WEB000 有 6 个 open 团：1 个已满(pt-full-1)，1 个活跃(pt-act-1)，4 个未知团 -> 下架 1 个后仍剩 5 个，应直接跳过上传！
+                return _Resp(200, {"success": True, "data": {"published": [
+                    {"id": "pt-full-1", "status": "open"},
+                    {"id": "pt-act-1", "status": "open"},
+                    {"id": "pt-unknown-1", "status": "open"},
+                    {"id": "pt-unknown-2", "status": "open"},
+                    {"id": "pt-unknown-3", "status": "open"},
+                    {"id": "pt-unknown-4", "status": "open"},
+                ]}})
+            return _Resp(200, {"success": True, "data": {"published": []}})
+
+        def post(self, url: str, *, json: Dict[str, Any] | None = None, headers: Dict[str, str] | None = None, **_kw: Any) -> _Resp:
+            peiqi_calls.append(f"POST {url}")
+            tok = (headers or {}).get("x-web-token", "")
+            payload = json or {}
+            if url.endswith("/api/mobile/teams/take-down"):
+                takedowns.append((tok, str(payload.get("teamId") or "")))
+                return _Resp(200, {"success": True, "data": {"message": "已下架"}})
+            if url.endswith("/api/mobile/upload"):
+                uploads.append(tok)
+                return _Resp(200, {"success": True, "data": {"url": "/api/uploads/new1.jpg", "key": "k1"}})
+            if url.endswith("/api/mobile/teams/create"):
+                creates.append(tok)
+                return _Resp(200, {"success": True, "data": {"team": {"id": "pt-new-1"}}})
+            raise AssertionError(url)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (200, 200), color=(240, 80, 70)).save(buf, format="PNG")
+    real_png_bytes = buf.getvalue()
+
+    sess = _FullHttpSess()
+    res = mod.run_batch_publish(
+        pdd_data_dir=pdd_dir,
+        runtime_dir=rt_dir,
+        account_pool_size=2,
+        session=sess,  # type: ignore[arg-type]
+        image_fetcher=lambda _u: real_png_bytes,
+        now_ts=now_ts,
+    )
+    assert res["exit_code"] == 0
+    assert res["taken_down"] == 1
+    assert takedowns == [("tok_0", "pt-full-1")]  # 绝不误下架 pt-act-1 或 pt-unknown-*
+    assert uploads == ["tok_1"]  # WEB000 前置短路，0 次无效传图！
+    assert creates == ["tok_1"]
+    assert res["published"] == 1
+    saved = json.loads((rt_dir / "state.json").read_text(encoding="utf-8"))["items"]
+    assert saved["tok_FULL1"]["taken_down"] is True
+    assert saved["tok_NEW1"]["user_no"] == "WEB001"
+
+    # 再次空转：无新团且所有过期旧团均已标记 taken_down -> 0 次请求佩奇
+    peiqi_calls.clear()
+    res_idle = mod.run_batch_publish(
+        pdd_data_dir=pdd_dir,
+        runtime_dir=rt_dir,
+        account_pool_size=2,
+        session=sess,  # type: ignore[arg-type]
+        image_fetcher=lambda _u: real_png_bytes,
+        now_ts=now_ts,
+    )
+    assert res_idle["exit_code"] == 0
+    assert res_idle["actionable"] == 0
+    assert peiqi_calls == []
+
+
+def test_acquire_peiqi_lock_is_mutually_exclusive(tmp_path: Path) -> None:
+    rt_dir = tmp_path / "peiqi_lock"
+    with mod.acquire_peiqi_lock(rt_dir) as locked1:
+        assert locked1 is True
+        with mod.acquire_peiqi_lock(rt_dir) as locked2:
+            assert locked2 is False

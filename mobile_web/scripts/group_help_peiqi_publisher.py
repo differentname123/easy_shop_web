@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -25,8 +26,13 @@ from pathlib import Path
 import re
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 import urllib.parse
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from PIL import Image
 import requests
@@ -37,6 +43,11 @@ DEFAULT_API_BASE = "https://www.shop.easyeverything.cn"
 DEFAULT_PDD_DATA_DIR = _MOBILE_WEB_DIR / "runtime" / "group_help_pdd"
 DEFAULT_RUNTIME_DIR = _MOBILE_WEB_DIR / "runtime" / "group_help_peiqi"
 DEFAULT_SESSION_FILE = DEFAULT_RUNTIME_DIR / "session.json"
+DEFAULT_SESSIONS_FILE = DEFAULT_RUNTIME_DIR / "sessions.json"
+DEFAULT_ACCOUNT_POOL_SIZE = 5
+MAX_ACCOUNT_POOL_SIZE = 10
+_ACCOUNT_ACTIVE_LIMIT = 5
+_STALE_CHECK_WINDOW_SECONDS = 36 * 3600
 VALID_GROUP_SIZES = (2, 3, 4, 5, 6, 8, 10)
 VALID_CATEGORIES = ("milk", "paper", "snack", "fresh")
 _CATEGORY_LABEL_MAP = {"牛奶乳品": "milk", "纸品洗护": "paper", "零食饮料": "snack", "生鲜果蔬": "fresh"}
@@ -138,6 +149,300 @@ def _atomic_write_json(path: Path, data: Any) -> None:
                 pass
 
 
+@contextmanager
+def acquire_peiqi_lock(runtime_dir: Path | str) -> Generator[bool, None, None]:
+    """佩奇发布单实例非阻塞文件锁，防止并发轮次或手动初始化同时写状态文件。"""
+    root = Path(runtime_dir).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / "publisher.lock"
+    lock_file = None
+    locked = False
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+        lock_file = os.fdopen(fd, "r+b")
+        if os.fstat(lock_file.fileno()).st_size == 0:
+            lock_file.write(b"0")
+            lock_file.flush()
+        try:
+            lock_file.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            locked = False
+        yield locked
+    finally:
+        if locked and lock_file is not None:
+            try:
+                lock_file.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        if lock_file is not None:
+            try:
+                lock_file.close()
+            except Exception:
+                pass
+
+
+def _load_session_pool_file(
+    sessions_file: Path,
+    legacy_session_file: Optional[Path] = None,
+) -> Tuple[List[Dict[str, str]], int]:
+    accounts: List[Dict[str, str]] = []
+    seen_tokens: set[str] = set()
+    next_index = 0
+
+    if sessions_file.is_file():
+        try:
+            raw = json.loads(sessions_file.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+        if isinstance(raw, dict):
+            try:
+                next_index = max(0, int(raw.get("next_index") or 0))
+            except (TypeError, ValueError):
+                next_index = 0
+            raw_accounts = raw.get("accounts")
+            if isinstance(raw_accounts, list):
+                for entry in raw_accounts:
+                    if not isinstance(entry, dict):
+                        continue
+                    tok = str(entry.get("token") or "").strip()
+                    if not tok or tok in seen_tokens:
+                        continue
+                    seen_tokens.add(tok)
+                    accounts.append({"token": tok, "userNo": str(entry.get("userNo") or "").strip()})
+
+    if not accounts and legacy_session_file and legacy_session_file.is_file():
+        try:
+            old = json.loads(legacy_session_file.read_text(encoding="utf-8"))
+        except Exception:
+            old = {}
+        if isinstance(old, dict):
+            tok = str(old.get("token") or "").strip()
+            if tok:
+                accounts.append({"token": tok, "userNo": str(old.get("userNo") or "").strip()})
+
+    if accounts:
+        next_index %= len(accounts)
+    else:
+        next_index = 0
+    return accounts, next_index
+
+
+def _save_session_pool_file(
+    sessions_file: Path,
+    accounts: List[Dict[str, str]],
+    next_index: int,
+    now_ts: Optional[float] = None,
+) -> None:
+    norm_idx = (int(next_index) % len(accounts)) if accounts else 0
+    _atomic_write_json(
+        sessions_file,
+        {
+            "updated_at": int(now_ts if now_ts is not None else time.time()),
+            "next_index": norm_idx,
+            "accounts": accounts,
+        },
+    )
+
+
+def ensure_session_pool(
+    sess: requests.Session,
+    base_url: str,
+    sessions_file: Path,
+    *,
+    pool_size: int = DEFAULT_ACCOUNT_POOL_SIZE,
+    legacy_session_file: Optional[Path] = None,
+    timeout: int = 15,
+) -> Tuple[List[Dict[str, str]], int]:
+    """加载或补齐固定规模的佩奇持久化多账号会话池，并自动迁移旧 session.json。"""
+    target = max(1, min(int(pool_size), MAX_ACCOUNT_POOL_SIZE))
+    base = base_url.rstrip("/")
+    accounts, next_index = _load_session_pool_file(sessions_file, legacy_session_file=legacy_session_file)
+    dirty = (not sessions_file.is_file()) and bool(accounts)
+    seen_tokens = {a["token"] for a in accounts}
+
+    for acc in accounts:
+        if acc.get("userNo"):
+            continue
+        try:
+            resp = sess.post(
+                f"{base}/api/web/session",
+                json={"token": acc["token"]},
+                headers={"User-Agent": _UA},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            body = _safe_json(resp)
+            data = body.get("data") if isinstance(body.get("data"), dict) else {}
+            user_no = str(data.get("userNo") or "").strip()
+            if user_no:
+                acc["userNo"] = user_no
+                dirty = True
+        except Exception:
+            pass
+
+    while len(accounts) < target:
+        cookies = getattr(sess, "cookies", None)
+        if cookies is not None and callable(getattr(cookies, "clear", None)):
+            cookies.clear()
+        try:
+            resp = sess.post(
+                f"{base}/api/web/session",
+                json={"token": ""},
+                headers={"User-Agent": _UA},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            body = _safe_json(resp)
+        except Exception:
+            break
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        new_token = str(data.get("token") or "").strip()
+        new_user_no = str(data.get("userNo") or "").strip()
+        if not new_token or new_token in seen_tokens:
+            break
+        seen_tokens.add(new_token)
+        accounts.append({"token": new_token, "userNo": new_user_no})
+        dirty = True
+
+    if dirty and accounts:
+        _save_session_pool_file(sessions_file, accounts, next_index)
+
+    norm_idx = (next_index % len(accounts)) if accounts else 0
+    return accounts, norm_idx
+
+
+def fetch_account_open_teams(
+    sess: requests.Session,
+    base_url: str,
+    token: str,
+    user_no: str,
+    *,
+    timeout: int = 15,
+) -> Optional[List[Dict[str, Any]]]:
+    """查询指定佩奇账号当前在架（status=open）的自建拼团列表；异常时返回 None。"""
+    if not token:
+        return None
+    base = base_url.rstrip("/")
+    headers = {"User-Agent": _UA, "x-web-token": token}
+    try:
+        resp = sess.get(
+            f"{base}/api/mobile/mine",
+            params={"kind": "pdd", "userId": user_no},
+            headers=headers,
+            timeout=timeout,
+        )
+        if not getattr(resp, "ok", False):
+            return None
+        body = _safe_json(resp)
+        if body.get("success") is False or body.get("ok") is False:
+            return None
+        data = body.get("data") if isinstance(body.get("data"), dict) else body
+        published = data.get("published") if isinstance(data, dict) else None
+        if not isinstance(published, list):
+            return []
+        return [
+            item
+            for item in published
+            if isinstance(item, dict) and str(item.get("status") or "").strip().lower() == "open"
+        ]
+    except Exception:
+        return None
+
+
+def takedown_peiqi_team(
+    sess: requests.Session,
+    base_url: str,
+    token: str,
+    user_no: str,
+    team_id: str,
+    *,
+    timeout: int = 15,
+) -> bool:
+    """调用佩奇官方下架接口下架指定队伍；已下架或已结束也视为幂等成功。"""
+    if not token or not team_id:
+        return False
+    base = base_url.rstrip("/")
+    headers = {"User-Agent": _UA, "x-web-token": token}
+    try:
+        resp = sess.post(
+            f"{base}/api/mobile/teams/take-down",
+            json={"teamId": team_id, "userId": user_no},
+            headers=headers,
+            timeout=timeout,
+        )
+        body = _safe_json(resp)
+        if getattr(resp, "ok", False) and body.get("success") is not False and body.get("ok") is not False:
+            return True
+        msg = str(body.get("message") or body.get("error") or "")
+        return bool(re.search(r"已(?:经)?下架|不存在或已结束", msg))
+    except Exception:
+        return False
+
+
+def _reclaim_account_stale_teams(
+    sess: requests.Session,
+    base_url: str,
+    acc: Dict[str, str],
+    state: Dict[str, Dict[str, Any]],
+    team_id_to_gid: Dict[str, str],
+    online_gids: set[str],
+    now_ts: float,
+    *,
+    slot_index: int = 0,
+    timeout: int = 15,
+) -> Tuple[Optional[int], int, bool]:
+    """Fail-Closed 清理账号名下已满员/已下架的旧团（仅下架 state.json 明确记录且已离线的团）。"""
+    token = str(acc.get("token") or "").strip()
+    user_no = str(acc.get("userNo") or "").strip()
+    open_teams = fetch_account_open_teams(sess, base_url, token, user_no, timeout=timeout)
+    if open_teams is None:
+        return None, 0, False
+
+    open_count = len(open_teams)
+    open_ids = {str(t.get("id") or "").strip() for t in open_teams if isinstance(t, dict) and t.get("id")}
+    taken_down_count = 0
+    state_dirty = False
+
+    for team in open_teams:
+        tid = str(team.get("id") or "").strip()
+        if not tid or tid not in team_id_to_gid:
+            continue
+        gid = team_id_to_gid[tid]
+        if gid in online_gids:
+            continue
+        if takedown_peiqi_team(sess, base_url, token, user_no, tid, timeout=timeout):
+            state[gid]["taken_down"] = True
+            state[gid]["taken_down_at"] = int(now_ts)
+            open_count = max(0, open_count - 1)
+            taken_down_count += 1
+            state_dirty = True
+
+    for gid, entry in state.items():
+        if str(entry.get("status") or "") != "published" or entry.get("taken_down"):
+            continue
+        if gid in online_gids:
+            continue
+        tid = str(entry.get("team_id") or "").strip()
+        if not tid or tid in open_ids:
+            continue
+        entry_user = str(entry.get("user_no") or "").strip()
+        if entry_user == user_no or (slot_index == 0 and not entry_user):
+            entry["taken_down"] = True
+            entry["taken_down_at"] = int(now_ts)
+            state_dirty = True
+
+    return open_count, taken_down_count, state_dirty
+
+
 def _load_or_init_session(
     sess: requests.Session,
     base_url: str,
@@ -189,6 +494,8 @@ def publish_to_peiqi(
     category: str = "",
     base_url: str = DEFAULT_BASE_URL,
     session_file: Optional[Path | str] = DEFAULT_SESSION_FILE,
+    token: str = "",
+    user_no: str = "",
     timeout: int = 15,
     session: Optional[requests.Session] = None,
 ) -> Dict[str, Any]:
@@ -208,16 +515,21 @@ def publish_to_peiqi(
     base = base_url.rstrip("/")
 
     try:
-        try:
-            token, user_no = _load_or_init_session(sess, base, session_file, timeout)
-        except requests.RequestException as exc:
-            return {"ok": False, "status": "network_error", "http_status": 0, "error_code": "", "message": f"初始化会话网络异常: {exc}"}
-        except Exception as exc:
-            return {"ok": False, "status": "session_error", "http_status": 0, "error_code": "", "message": f"初始化会话失败: {exc}"}
+        explicit_token = str(token or "").strip()
+        if explicit_token:
+            eff_token = explicit_token
+            eff_user_no = str(user_no or "").strip()
+        else:
+            try:
+                eff_token, eff_user_no = _load_or_init_session(sess, base, session_file, timeout)
+            except requests.RequestException as exc:
+                return {"ok": False, "status": "network_error", "http_status": 0, "error_code": "", "message": f"初始化会话网络异常: {exc}"}
+            except Exception as exc:
+                return {"ok": False, "status": "session_error", "http_status": 0, "error_code": "", "message": f"初始化会话失败: {exc}"}
 
         headers = {"User-Agent": _UA}
-        if token:
-            headers["x-web-token"] = token
+        if eff_token:
+            headers["x-web-token"] = eff_token
 
         up_resp = sess.post(f"{base}/api/mobile/upload", json={"data": data_url}, headers=headers, timeout=timeout)
         up_json = _safe_json(up_resp)
@@ -231,7 +543,7 @@ def publish_to_peiqi(
                 "http_status": up_resp.status_code,
                 "error_code": str(up_json.get("code") or ""),
                 "message": str(up_json.get("message") or up_json.get("error") or f"图片上传失败 HTTP {up_resp.status_code}"),
-                "user_no": user_no,
+                "user_no": eff_user_no,
                 "raw": up_json,
             }
 
@@ -287,7 +599,7 @@ def publish_to_peiqi(
             "groupSize": eff_size,
             "memberCount": eff_mc,
             "category": eff_cat,
-            "userId": user_no,
+            "userId": eff_user_no,
         }
         cr_resp = sess.post(f"{base}/api/mobile/teams/create", json=payload, headers=headers, timeout=timeout)
         cr_json = _safe_json(cr_resp)
@@ -299,7 +611,7 @@ def publish_to_peiqi(
                 "http_status": cr_resp.status_code,
                 "error_code": str(cr_json.get("code") or ""),
                 "message": err_msg,
-                "user_no": user_no,
+                "user_no": eff_user_no,
                 "raw": cr_json,
             }
 
@@ -310,7 +622,7 @@ def publish_to_peiqi(
             "status": "published",
             "http_status": cr_resp.status_code,
             "team_id": str(team_obj.get("id") or cr_data.get("id") or ""),
-            "user_no": user_no,
+            "user_no": eff_user_no,
             "image_url": image_url,
             "message": "发布成功",
             "raw": cr_json,
@@ -510,6 +822,30 @@ def fetch_online_local_groups(
     return out
 
 
+def _record_terminal_state(
+    state: Dict[str, Dict[str, Any]],
+    job: Dict[str, Any],
+    res: Dict[str, Any],
+    st: str,
+    now: float,
+    *,
+    user_no: str = "",
+) -> None:
+    if res.get("ok") is True or st == "duplicate":
+        entry: Dict[str, Any] = {
+            "status": "published" if res.get("ok") else "duplicate",
+            "team_id": str(res.get("team_id") or ""),
+            "goods_name": job["goods_name"][:40],
+            "at": int(now),
+        }
+        eff_user = str(user_no or res.get("user_no") or "").strip()
+        if eff_user:
+            entry["user_no"] = eff_user
+        state[job["gid"]] = entry
+    elif st == "invalid_link":
+        state[job["gid"]] = {"status": "invalid_link", "goods_name": job["goods_name"][:40], "at": int(now)}
+
+
 def run_batch_publish(
     *,
     api_base: str = DEFAULT_API_BASE,
@@ -518,18 +854,20 @@ def run_batch_publish(
     base_url: str = DEFAULT_BASE_URL,
     dry_run: bool = False,
     limit: int = 10,
+    account_pool_size: int = DEFAULT_ACCOUNT_POOL_SIZE,
     session: Optional[requests.Session] = None,
     publish_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     image_fetcher: Optional[Callable[[str], bytes]] = None,
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """独立批量补发在线本平台团到佩奇拼团（直接传官方商品主图或云端海报与直跳链接）。"""
+    """独立批量补发在线本平台团到佩奇拼团（5账号轮询容错 + 官方接口自动下架已满旧团）。"""
     now = float(now_ts if now_ts is not None else time.time())
     pdd_root = Path(pdd_data_dir).expanduser().resolve()
     records_dir = pdd_root / "records"
     rt_root = Path(runtime_dir).expanduser().resolve()
     state_file = rt_root / "state.json"
     sess_file = rt_root / "session.json"
+    sessions_file = rt_root / "sessions.json"
 
     own_sess = session is None
     sess = session or requests.Session()
@@ -546,6 +884,9 @@ def run_batch_publish(
         "published": 0,
         "duplicate": 0,
         "failed": 0,
+        "taken_down": 0,
+        "account_pool_size": 0,
+        "used_accounts": [],
         "stopped_reason": "",
         "items": [],
     }
@@ -613,66 +954,245 @@ def run_batch_publish(
 
         ready_jobs = ready_jobs[: max(1, int(limit))]
         summary["actionable"] = len(ready_jobs)
-        if dry_run or not ready_jobs:
+        if dry_run:
             summary["items"] = [
                 {"gid": j["gid"], "goods_name": j["goods_name"], "join_link": j["join_link"], "image_url": j["image_url"]}
                 for j in ready_jobs
             ]
             return summary
 
+        online_gids = {str(it["group_order_id"]).strip() for it in online_items}
+        team_id_to_gid: Dict[str, str] = {}
+        has_stale_local = False
+        for gid, entry in state.items():
+            if str(entry.get("status") or "") != "published":
+                continue
+            tid = str(entry.get("team_id") or "").strip()
+            if not tid:
+                continue
+            team_id_to_gid[tid] = gid
+            if not entry.get("taken_down") and gid not in online_gids:
+                if (now - float(entry.get("at") or 0)) <= _STALE_CHECK_WINDOW_SECONDS:
+                    has_stale_local = True
+
+        if not ready_jobs and not has_stale_local:
+            return summary
+
         pub_callable = publish_fn or publish_to_peiqi
         fetcher = image_fetcher or (lambda url: _download_image_bytes(sess, url))
         state_dirty = False
+        use_pool = (publish_fn is None) or sessions_file.is_file() or callable(getattr(sess, "post", None))
+
+        if not use_pool:
+            for job in ready_jobs:
+                img_bytes = fetcher(job["image_url"])
+                if not img_bytes:
+                    summary["items"].append({"gid": job["gid"], "status": "image_download_failed", "team_id": "", "message": "商品主图下载失败"})
+                    summary["failed"] += 1
+                    continue
+                res = pub_callable(
+                    img_bytes,
+                    job["join_link"],
+                    product_name=job["goods_name"],
+                    price=job["price"],
+                    group_size=job["group_size"],
+                    member_count=job["member_count"],
+                    category=job["category"],
+                    base_url=base_url,
+                    session_file=sess_file,
+                    session=sess,
+                )
+                st = str(res.get("status") or "")
+                summary["items"].append({"gid": job["gid"], "status": st, "team_id": res.get("team_id", ""), "message": res.get("message", "")})
+                if res.get("ok") is True or st in ("duplicate", "invalid_link"):
+                    _record_terminal_state(state, job, res, st, now)
+                    state_dirty = True
+                    if res.get("ok"):
+                        summary["published"] += 1
+                    elif st == "duplicate":
+                        summary["duplicate"] += 1
+                    else:
+                        summary["failed"] += 1
+                elif st == "limit_reached":
+                    summary["stopped_reason"] = str(res.get("message") or "触发佩奇发布上限")
+                    summary["exit_code"] = 3
+                    break
+                elif st == "banned_or_restricted":
+                    summary["ok"] = False
+                    summary["stopped_reason"] = str(res.get("message") or "佩奇账号被限制或封禁")
+                    summary["exit_code"] = 1
+                    break
+                else:
+                    summary["failed"] += 1
+
+            if state_dirty:
+                _save_batch_state(state_file, state, now)
+            return summary
+
+        if callable(getattr(sess, "post", None)):
+            accounts, next_index = ensure_session_pool(
+                sess,
+                base_url,
+                sessions_file,
+                pool_size=account_pool_size,
+                legacy_session_file=sess_file,
+            )
+        else:
+            accounts, next_index = _load_session_pool_file(sessions_file, legacy_session_file=sess_file)
+
+        if not accounts:
+            summary["ok"] = False
+            summary["exit_code"] = 1
+            summary["stopped_reason"] = "初始化佩奇账号池失败"
+            return summary
+
+        summary["account_pool_size"] = len(accounts)
+        inspected_open_counts: Dict[int, Optional[int]] = {}
+        saturated: set[int] = set()
+        restricted: set[int] = set()
+        pool_dirty = False
+        can_inspect_mine = (publish_fn is None) and callable(getattr(sess, "get", None))
+
+        if has_stale_local and can_inspect_mine:
+            user_to_idx = {str(a.get("userNo") or "").strip(): i for i, a in enumerate(accounts) if a.get("userNo")}
+            stale_indices: set[int] = set()
+            for gid, entry in state.items():
+                if str(entry.get("status") or "") != "published" or entry.get("taken_down") or gid in online_gids:
+                    continue
+                if not entry.get("team_id") or (now - float(entry.get("at") or 0)) > _STALE_CHECK_WINDOW_SECONDS:
+                    continue
+                entry_user = str(entry.get("user_no") or "").strip()
+                if not entry_user:
+                    stale_indices.add(0)
+                elif entry_user in user_to_idx:
+                    stale_indices.add(user_to_idx[entry_user])
+
+            for idx in sorted(stale_indices):
+                open_cnt, td_cnt, dirty = _reclaim_account_stale_teams(
+                    sess, base_url, accounts[idx], state, team_id_to_gid, online_gids, now, slot_index=idx,
+                )
+                inspected_open_counts[idx] = open_cnt
+                summary["taken_down"] += td_cnt
+                if dirty:
+                    state_dirty = True
+                if open_cnt is not None and open_cnt >= _ACCOUNT_ACTIVE_LIMIT:
+                    saturated.add(idx)
+
+        if not ready_jobs:
+            if state_dirty:
+                _save_batch_state(state_file, state, now)
+            return summary
+
         for job in ready_jobs:
             img_bytes = fetcher(job["image_url"])
             if not img_bytes:
                 summary["items"].append({"gid": job["gid"], "status": "image_download_failed", "team_id": "", "message": "商品主图下载失败"})
                 summary["failed"] += 1
                 continue
-            res = pub_callable(
-                img_bytes,
-                job["join_link"],
-                product_name=job["goods_name"],
-                price=job["price"],
-                group_size=job["group_size"],
-                member_count=job["member_count"],
-                category=job["category"],
-                base_url=base_url,
-                session_file=sess_file,
-                session=sess,
-            )
-            st = str(res.get("status") or "")
-            summary["items"].append({"gid": job["gid"], "status": st, "team_id": res.get("team_id", ""), "message": res.get("message", "")})
-            if res.get("ok") is True or st == "duplicate":
-                state[job["gid"]] = {
-                    "status": "published" if res.get("ok") else "duplicate",
-                    "team_id": str(res.get("team_id") or ""),
-                    "goods_name": job["goods_name"][:40],
-                    "at": int(now),
-                }
-                state_dirty = True
-                if res.get("ok"):
+
+            order = [(next_index + k) % len(accounts) for k in range(len(accounts))]
+            handled = False
+            last_limit_msg = ""
+            last_ban_msg = ""
+
+            for acc_idx in order:
+                if acc_idx in saturated or acc_idx in restricted:
+                    continue
+                acc = accounts[acc_idx]
+                acc_user = str(acc.get("userNo") or "").strip()
+
+                if can_inspect_mine and acc_idx not in inspected_open_counts:
+                    open_cnt, td_cnt, dirty = _reclaim_account_stale_teams(
+                        sess, base_url, acc, state, team_id_to_gid, online_gids, now, slot_index=acc_idx,
+                    )
+                    inspected_open_counts[acc_idx] = open_cnt
+                    summary["taken_down"] += td_cnt
+                    if dirty:
+                        state_dirty = True
+                    if open_cnt is not None and open_cnt >= _ACCOUNT_ACTIVE_LIMIT:
+                        saturated.add(acc_idx)
+                        last_limit_msg = f"账号 {acc_user or acc_idx} 在架已满 {open_cnt} 个"
+                        continue
+
+                res = pub_callable(
+                    img_bytes,
+                    job["join_link"],
+                    product_name=job["goods_name"],
+                    price=job["price"],
+                    group_size=job["group_size"],
+                    member_count=job["member_count"],
+                    category=job["category"],
+                    base_url=base_url,
+                    session_file=None,
+                    token=acc["token"],
+                    user_no=acc_user,
+                    session=sess,
+                )
+                st = str(res.get("status") or "")
+                eff_user = str(res.get("user_no") or acc_user).strip()
+                if res.get("ok") is True:
+                    summary["items"].append({
+                        "gid": job["gid"],
+                        "status": st,
+                        "team_id": res.get("team_id", ""),
+                        "user_no": eff_user,
+                        "message": res.get("message", ""),
+                    })
+                    _record_terminal_state(state, job, res, st, now, user_no=eff_user)
+                    state_dirty = True
                     summary["published"] += 1
+                    if eff_user:
+                        summary["used_accounts"].append(eff_user)
+                    next_index = (acc_idx + 1) % len(accounts)
+                    pool_dirty = True
+                    cur_open = inspected_open_counts.get(acc_idx)
+                    if isinstance(cur_open, int):
+                        inspected_open_counts[acc_idx] = cur_open + 1
+                        if cur_open + 1 >= _ACCOUNT_ACTIVE_LIMIT:
+                            saturated.add(acc_idx)
+                    handled = True
+                    break
+                if st in ("duplicate", "invalid_link"):
+                    summary["items"].append({"gid": job["gid"], "status": st, "team_id": res.get("team_id", ""), "message": res.get("message", "")})
+                    _record_terminal_state(state, job, res, st, now, user_no=eff_user)
+                    state_dirty = True
+                    if st == "duplicate":
+                        summary["duplicate"] += 1
+                    else:
+                        summary["failed"] += 1
+                    handled = True
+                    break
+                if st == "limit_reached":
+                    saturated.add(acc_idx)
+                    last_limit_msg = str(res.get("message") or last_limit_msg)
+                    continue
+                if st == "banned_or_restricted":
+                    restricted.add(acc_idx)
+                    last_ban_msg = str(res.get("message") or last_ban_msg)
+                    continue
+
+                summary["items"].append({"gid": job["gid"], "status": st, "team_id": res.get("team_id", ""), "user_no": eff_user, "message": res.get("message", "")})
+                summary["failed"] += 1
+                handled = True
+                break
+
+            if not handled:
+                if len(restricted) == len(accounts):
+                    summary["items"].append({"gid": job["gid"], "status": "banned_or_restricted", "team_id": "", "message": last_ban_msg or "佩奇账号池全部受限"})
+                    summary["ok"] = False
+                    summary["exit_code"] = 1
+                    summary["stopped_reason"] = last_ban_msg or "佩奇账号池全部受限"
                 else:
-                    summary["duplicate"] += 1
-            elif st == "invalid_link":
-                state[job["gid"]] = {"status": "invalid_link", "goods_name": job["goods_name"][:40], "at": int(now)}
-                state_dirty = True
-                summary["failed"] += 1
-            elif st == "limit_reached":
-                summary["stopped_reason"] = str(res.get("message") or "触发佩奇发布上限")
-                summary["exit_code"] = 3
+                    msg = f"账号池({len(accounts)}个)均已满额: {last_limit_msg}" if last_limit_msg else f"账号池({len(accounts)}个)均已达在架上限"
+                    summary["items"].append({"gid": job["gid"], "status": "limit_reached", "team_id": "", "message": msg})
+                    summary["exit_code"] = 3
+                    summary["stopped_reason"] = msg
                 break
-            elif st == "banned_or_restricted":
-                summary["ok"] = False
-                summary["stopped_reason"] = str(res.get("message") or "佩奇账号被限制或封禁")
-                summary["exit_code"] = 1
-                break
-            else:
-                summary["failed"] += 1
 
         if state_dirty:
             _save_batch_state(state_file, state, now)
+        if pool_dirty:
+            _save_session_pool_file(sessions_file, accounts, next_index, now)
         return summary
     finally:
         if own_sess:
@@ -691,14 +1211,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--group-size", type=int, default=None, help="可选几人团 (2/3/4/5/6/8/10)")
     parser.add_argument("--member-count", type=int, default=None, help="可选当前已参团人数（含团长）")
     parser.add_argument("--category", default="", help="可选分类 (milk/paper/snack/fresh)")
-    parser.add_argument("--session-file", default=str(DEFAULT_SESSION_FILE), help="匿名会话缓存文件")
+    parser.add_argument("--session-file", default=str(DEFAULT_SESSION_FILE), help="单条模式：匿名会话缓存文件")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="目标站点根地址")
     parser.add_argument("--api-base", default=DEFAULT_API_BASE, help="批量模式：云端商城服务地址")
     parser.add_argument("--data-dir", default=str(DEFAULT_PDD_DATA_DIR), help="批量模式：本地巡检记录目录（含 records/）")
     parser.add_argument("--runtime-dir", default=str(DEFAULT_RUNTIME_DIR), help="批量模式：佩奇发布状态目录")
     parser.add_argument("--limit", type=int, default=10, help="批量模式：单轮最多发布条数")
+    parser.add_argument("--account-pool-size", type=int, default=DEFAULT_ACCOUNT_POOL_SIZE, help="批量模式：持久化随机账号池大小（默认 5）")
+    parser.add_argument("--init-accounts", action="store_true", help="初始化并持久化指定数量的佩奇账号池")
     parser.add_argument("--dry-run", action="store_true", help="批量模式：仅预览可发清单，不实际发帖")
-    parser.add_argument("--status", action="store_true", help="查看本地已发佩奇记录并退出")
+    parser.add_argument("--status", action="store_true", help="查看本地账号池与已发佩奇记录并退出")
     args = parser.parse_args(argv)
 
     if args.image or args.link:
@@ -721,23 +1243,61 @@ def main(argv: Optional[List[str]] = None) -> int:
     rt_root = Path(args.runtime_dir).expanduser().resolve()
     if args.status:
         st_items = _load_batch_state(rt_root / "state.json", time.time())
-        print(json.dumps({"count": len(st_items), "items": st_items}, ensure_ascii=False, indent=2))
+        accounts, next_index = _load_session_pool_file(rt_root / "sessions.json", legacy_session_file=rt_root / "session.json")
+        masked_accounts = [
+            {"userNo": a.get("userNo", ""), "token_prefix": (a.get("token") or "")[:10]}
+            for a in accounts
+        ]
+        print(json.dumps({
+            "account_pool_size": len(masked_accounts),
+            "next_index": next_index,
+            "accounts": masked_accounts,
+            "count": len(st_items),
+            "items": st_items,
+        }, ensure_ascii=False, indent=2))
         return 0
 
-    summary = run_batch_publish(
-        api_base=args.api_base,
-        pdd_data_dir=args.data_dir,
-        runtime_dir=rt_root,
-        base_url=args.base_url,
-        dry_run=bool(args.dry_run),
-        limit=args.limit,
-    )
+    with acquire_peiqi_lock(rt_root) as locked:
+        if not locked:
+            print(f"[{time.strftime('%H:%M:%S')}] [佩奇自动发布] 已有另一个佩奇发布进程正在运行，跳过本轮。")
+            return 4
+
+        if args.init_accounts:
+            sess = requests.Session()
+            sess.trust_env = False
+            try:
+                accounts, next_index = ensure_session_pool(
+                    sess,
+                    args.base_url,
+                    rt_root / "sessions.json",
+                    pool_size=args.account_pool_size,
+                    legacy_session_file=rt_root / "session.json",
+                )
+            finally:
+                sess.close()
+            masked = [
+                {"userNo": a.get("userNo", ""), "token_prefix": (a.get("token") or "")[:10]}
+                for a in accounts
+            ]
+            print(json.dumps({"count": len(masked), "next_index": next_index, "accounts": masked}, ensure_ascii=False, indent=2))
+            return 0 if accounts else 1
+
+        summary = run_batch_publish(
+            api_base=args.api_base,
+            pdd_data_dir=args.data_dir,
+            runtime_dir=rt_root,
+            base_url=args.base_url,
+            dry_run=bool(args.dry_run),
+            limit=args.limit,
+            account_pool_size=args.account_pool_size,
+        )
     tag = "[佩奇演练 dry-run]" if args.dry_run else "[佩奇自动发布]"
     stop_note = f" | 提前终止={summary['stopped_reason']}" if summary.get("stopped_reason") else ""
+    pool_note = f" | 账号池 {summary['account_pool_size']} | 自动下架 {summary['taken_down']}" if not args.dry_run else ""
     print(
         f"[{time.strftime('%H:%M:%S')}] {tag} 在线本平台团 {summary['online_local']} | "
         f"已发跳过 {summary['skipped_done']} | 缺图/缺链等待 {summary['skipped_unready']} | "
-        f"本次可发 {summary['actionable']} | 成功 {summary['published']} | 重复 {summary['duplicate']} | 失败 {summary['failed']}{stop_note}"
+        f"本次可发 {summary['actionable']} | 成功 {summary['published']} | 重复 {summary['duplicate']} | 失败 {summary['failed']}{pool_note}{stop_note}"
     )
     return int(summary.get("exit_code") or 0)
 

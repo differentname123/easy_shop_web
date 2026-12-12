@@ -282,7 +282,7 @@ def test_scheduler_independent_intervals_and_crash_isolation(tmp_path: Path) -> 
     assert status["tasks"]["b"]["run_count"] == 2
 
 
-def test_scheduler_fatal_risk_and_soft_skip_isolation(tmp_path: Path) -> None:
+def test_scheduler_fatal_risk_and_soft_skip_isolation(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     clock = _VirtualClock()
     stop_evt = threading.Event()
     insp_calls = {"n": 0}
@@ -337,6 +337,7 @@ def test_scheduler_fatal_risk_and_soft_skip_isolation(tmp_path: Path) -> None:
     assert pub_calls["n"] == 5
     assert sched.runtimes[1].paused is False
     assert sched.runtimes[1].consecutive_errors == 0
+    assert "窗口未开 | pub rc=3" in capsys.readouterr().out
 
 
 def test_scheduler_timeout_and_spawn_error_isolation(tmp_path: Path) -> None:
@@ -460,6 +461,8 @@ def test_scheduler_cli_once_dry_run_status_and_lock(
         "peiqi_publisher": 60,
     }
     assert defaults["peiqi_publisher"].mutex_group == ""
+    assert 3 in defaults["peiqi_publisher"].soft_skip_exit_codes
+    assert 4 in defaults["peiqi_publisher"].soft_skip_exit_codes
 
     # 单实例锁验证：已被占用时返回 4
     with sched_mod.acquire_scheduler_lock(data_dir) as locked1:
