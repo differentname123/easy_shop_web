@@ -1921,7 +1921,7 @@ test('desktop icon tags, manifest and add-to-home-screen guide work without logi
     assert.ok(html.includes('/manifest.json'), `${page} links manifest.json`);
   }
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
-  assert.ok(indexHtml.includes('<title>好价商品 - 隐藏优惠券、单价对比与拼多多多人团互助</title>'), 'index.html uses updated brand title');
+  assert.ok(indexHtml.includes('<title>好价商品 - 隐藏券、算单价、攒次拼团</title>'), 'index.html uses updated brand title');
   assert.ok(indexHtml.includes('内部') && indexHtml.includes('隐藏') && indexHtml.includes('实时爆料'), 'index.html hero guide highlights internal, hidden and live deals');
   assert.equal(/专挖三平台|普通页面难刷到的真低价/.test(indexHtml), false, 'index.html removes generic 3-platform phrasing');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'static', 'manifest.json'), 'utf8'));
@@ -2292,7 +2292,7 @@ test('viral sharing & deep-linking: ?gid= auto-open and full-group retention, de
     },
   });
   assert.equal(hActive.page.selectedGroup.value.group_order_id, '3495229659187300088');
-  assert.equal(hActive.context.document.title, '【差2人 ¥26.9】维达超韧抽纸24包整箱 - 多人团互助');
+  assert.equal(hActive.context.document.title, '【差2人 ¥26.9】维达超韧抽纸24包整箱 - 攒次拼团');
   assert.equal(
     hActive.context.location.href,
     'https://shop.test/group_help?gid=3495229659187300088&invite_code=INV_FROM_FRIEND',
@@ -2301,7 +2301,7 @@ test('viral sharing & deep-linking: ?gid= auto-open and full-group retention, de
   await hActive.page.shareGroup(hActive.page.selectedGroup.value);
   assert.ok(hActive.copied.at(-1).includes('https://shop.test/group_help?gid=3495229659187300088&invite_code=INV_MY_SELF'));
   hActive.page.closeDetail();
-  assert.equal(hActive.context.document.title, '拼多多多人团互助');
+  assert.equal(hActive.context.document.title, '多人团 · 帮拼攒次数');
 
   // 2. 多人团分享直达链接已拼满或已结束时：优雅留存在互助大厅并弹出友好提示，绝不白屏或报错劝退
   const hFull = harness({ url: 'https://shop.test/group_help?gid=3495229659187300099' });
@@ -4454,7 +4454,7 @@ test('group_help simplified buyer UX focuses detail on copying token and opening
   assert.ok(groupHelpHtml.includes('传分享海报图发团'));
   assert.ok(groupHelpHtml.includes('多人团怎么用？'));
   assert.ok(groupHelpHtml.includes('gh-search-first-banner'));
-  assert.ok(groupHelpHtml.includes('公平互助'));
+  assert.ok(groupHelpHtml.includes('帮拼存次'));
   assert.ok(groupHelpHtml.includes('你帮别人拼 1 单存 1 张卡，自己发团必有人帮你拼成'));
   assert.ok(groupHelpHtml.includes('怎么用'));
   assert.ok(groupHelpHtml.includes('openHelpGuide(null)'));

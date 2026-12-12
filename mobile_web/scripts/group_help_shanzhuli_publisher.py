@@ -59,7 +59,12 @@ DEFAULT_RUNTIME_DIR = _MOBILE_WEB_DIR / "runtime" / "group_help_shanzhuli"
 DEFAULT_WINDOW_REGEX = "闪助力"
 SUCCESS_PHRASES = ("已发布到多人团列表", "发布成功")
 INVALID_PHRASES = ("请到某夕夕拼团页重新复制口令", "无效的拼团口令", "口令无效")
-LINK_PHRASES = ("请补充", "补填商品名", "商品链接")
+# 弹窗里那句「复制不到口令时，可以粘贴分享链接并补填商品名」是常驻帮助文案，
+# 不能当判据用；口令识别不出来时发布按钮会变灰，靠按钮状态判断才准。
+SHEET_HINT_WORDS = ("未识别", "待识别", "未获取", "剩余名额")
+# failed / unverified 允许跨轮自动重试；成功和明确被拒的状态才永久跳过。
+AUTO_RETRY_STATUSES = ("failed", "unverified")
+MAX_AUTO_RETRIES = 2
 
 _LOG_PATH: Optional[Path] = None
 
@@ -77,6 +82,10 @@ def _log(message: str) -> None:
 
 class ShanZhuliError(RuntimeError):
     """发布流程里的可读错误。"""
+
+
+class ShanZhuliUnusable(ShanZhuliError):
+    """口令贴进去也发不出去（小程序没识别出团信息，发布按钮是灰的）。重试同一个内容没有意义。"""
 
 
 class ShanZhuliPublisher:
@@ -270,43 +279,63 @@ class ShanZhuliPublisher:
                 names.append(name)
         return names
 
-    def in_sheet(self) -> bool:
-        return any("分享我的拼团" in text for text in self.texts())
+    def in_sheet(self, texts: Optional[Sequence[str]] = None) -> bool:
+        """弹窗是否打开。
+
+        文字判据（标题「分享我的拼团」）优先，再退到结构判据：弹窗里独有的
+        「粘贴」按钮和输入框容器。Chromium 重绘时 UIA 偶尔抓不到文字，
+        只看文字会把"已经打开"判成"没打开"，进而整条被记成失败。
+        """
+        names = self.texts() if texts is None else texts
+        if any("分享我的拼团" in text for text in names):
+            return True
+        return self._find("pin-paste-btn") is not None or self._find("pin-textarea") is not None
 
     # ------------------------------------------------------------------ 弹窗
+    def _dismiss_mask(self) -> None:
+        """收起上一轮可能残留的全屏遮罩——它会把下一次「发布拼团」点击吃掉。"""
+        close_btn = self._find("pin-sheet__close")
+        if close_btn is not None:
+            self._click(close_btn)
+        elif self.win is not None:
+            rect = self.win.BoundingRectangle
+            auto.Click(rect.left + rect.width() // 2, rect.top + int(rect.height() * 0.25))
+        time.sleep(0.6)
+
     def open_sheet(self) -> None:
         self.bring_to_front()
         if self.in_sheet():
-            time.sleep(0.5)
+            time.sleep(0.4)
             return
-        for _ in range(3):
+        last_problem = "没找到「发布拼团」按钮"
+        for attempt in range(3):
             self.bring_to_front()
+            if self._find("pin-sheet-mask") is not None and not self.in_sheet():
+                self._dismiss_mask()
             fab = self._find("pin-fab", "发布拼团") or self._find("pin-fab")
-            if fab is not None:
-                self._click(fab)
-            else:
-                rect = self.win.BoundingRectangle
-                auto.Click(rect.left + rect.width() // 2, rect.top + int(rect.height() * 0.83))
-            deadline = time.time() + 4
+            if fab is None:
+                # 找不到入口时绝不按坐标瞎点：那会误触列表卡片，把页面带到拼多多。
+                last_problem = f"页面上没有「发布拼团」浮动按钮（第 {attempt + 1} 次）"
+                time.sleep(1.0)
+                continue
+            self._click(fab)
+            deadline = time.time() + 6
             while time.time() < deadline:
-                if self.in_sheet():
+                if self.in_sheet() and self._find_edit() is not None:
                     time.sleep(0.6)  # 等弹窗展开动画结束，控件句柄才稳定
                     return
                 time.sleep(0.3)
-        raise ShanZhuliError("没能打开「分享我的拼团」弹窗")
+            last_problem = f"点了「发布拼团」但弹窗没出来（第 {attempt + 1} 次）"
+        raise ShanZhuliError(f"没能打开「分享我的拼团」弹窗：{last_problem}")
 
     def close_sheet(self) -> None:
         for _ in range(2):
             if not self.in_sheet():
+                # 弹窗内容已消失，但遮罩可能还挂着，顺手收一下。
+                if self._find("pin-sheet-mask") is not None:
+                    self._dismiss_mask()
                 return
-            close_btn = self._find("pin-sheet__close")
-            if close_btn is not None:
-                self._click(close_btn)
-            else:
-                self.bring_to_front()
-                rect = self.win.BoundingRectangle
-                auto.Click(rect.left + rect.width() - 24, rect.top + 512)
-            time.sleep(0.6)
+            self._dismiss_mask()
 
     def _find_edit(self):
         """找到真正承载文本的 EditControl。
@@ -372,18 +401,38 @@ class ShanZhuliPublisher:
                     value = ""
         if not value.strip():
             raise ShanZhuliError("口令没有成功粘贴到输入框")
-        _log(f"    输入框已填入：{value[:28]}")
+        _log(f"    输入框已填入（{len(value)} 字）：{value}")
 
     def click_publish(self) -> None:
         publish_btn = self._find("pin-btn--p", "发布拼团")
         if publish_btn is None:
             raise ShanZhuliError("弹窗里没找到「发布拼团」按钮")
+        try:
+            enabled = bool(publish_btn.IsEnabled)
+        except Exception:  # noqa: BLE001
+            enabled = True
+        if not enabled:
+            # 按钮灰掉说明口令没被识别成有效拼团，点了也不会发出去。
+            hint = self.sheet_hint()
+            raise ShanZhuliUnusable(f"口令没被识别，发布按钮不可点{hint}")
         self._click(publish_btn)
 
+    def sheet_hint(self) -> str:
+        """弹窗里解释「为什么发不出去」的那行字，用于日志留痕。"""
+        for text in self.texts():
+            if any(word in text for word in SHEET_HINT_WORDS):
+                return f"（{text[:36]}）"
+        return ""
+
     def wait_result(self) -> Tuple[str, str]:
-        """返回 (status, message)：success / invalid_token / needs_product_link / failed。"""
+        """返回 (status, message)：success / invalid_token / unverified / failed。
+
+        判定顺序很关键：先找有没有明确的成功提示，再找明确的拒绝提示，最后才看
+        "弹窗是不是已经关了"。反过来的话，弹窗一消失就记成功，失败会被写成成功。
+        """
         deadline = time.time() + self.timeout
         last_texts: List[str] = []
+        saw_sheet = False
         while time.time() < deadline:
             time.sleep(0.35)
             if not self.win or not self.win.Exists(0, 0):
@@ -391,15 +440,18 @@ class ShanZhuliPublisher:
             texts = self.texts()
             last_texts = texts
             joined = "\n".join(texts)
+            opened = self.in_sheet(texts)
+            if opened:
+                saw_sheet = True
 
-            if not self.in_sheet():
-                if any(phrase in joined for phrase in SUCCESS_PHRASES):
-                    return "success", "已发布到多人团列表"
-                return "success", "弹窗已关闭，视为发布成功"
+            if any(phrase in joined for phrase in SUCCESS_PHRASES):
+                return "success", "已发布到多人团列表"
             if any(phrase in joined for phrase in INVALID_PHRASES):
                 return "invalid_token", "小程序提示：请重新复制口令或分享链接"
-            if any(phrase in joined for phrase in LINK_PHRASES):
-                return "needs_product_link", "小程序要求补填商品链接或商品名"
+            if saw_sheet and not opened:
+                # 弹窗自己关了却始终没抓到成功提示：可能只是渲染太快，也可能静默失败。
+                # 不直接算成功，交给下一轮复核。
+                return "unverified", "弹窗已关闭但没看到成功提示，下一轮复核"
         tail = " / ".join(last_texts[-3:]) if last_texts else "无文本"
         return "failed", f"等待 {self.timeout:.0f} 秒无明确结果（当前提示：{tail}）"
 
@@ -426,43 +478,66 @@ class Runner:
                 self.app.fill(share_text)
                 self.app.click_publish()
                 status, message = self.app.wait_result()
+            except ShanZhuliUnusable as exc:
+                # 内容本身发不出去，重试同一个口令只是白费时间。
+                self.app.close_sheet()
+                return "invalid_token", self._with_attempts(str(exc), attempts)
             except ShanZhuliError as exc:
                 last_status, last_message = "failed", str(exc)
                 time.sleep(1.0)
                 self.app.close_sheet()
                 continue
             last_status, last_message = status, message
-            if status in ("success", "invalid_token", "needs_product_link"):
+            if status in ("success", "invalid_token"):
                 self.app.close_sheet()
-                return status, f"{message}（尝试 {attempts} 次）"
+                return status, self._with_attempts(message, attempts)
+            # unverified / failed 都再试一次：服务端去重，多试不会有副作用。
             time.sleep(2.0 + attempts * 2)
             self.app.close_sheet()
-        return last_status, f"{last_message}（重试 {attempts} 次）"
+        return last_status, self._with_attempts(last_message, attempts, retries=True)
+
+    @staticmethod
+    def _with_attempts(message: str, attempts: int, retries: bool = False) -> str:
+        word = "重试" if retries else "尝试"
+        return f"{message}（{word} {attempts} 次）"
 
     def run(self, items: Sequence[Dict[str, Any]], force: bool = False, retry_failed: bool = False) -> Dict[str, int]:
-        stats = {"success": 0, "invalid_token": 0, "needs_product_link": 0, "failed": 0, "skipped": 0}
+        stats = {"success": 0, "invalid_token": 0, "unverified": 0, "failed": 0, "skipped": 0}
         total = len(items)
         for index, item in enumerate(items, 1):
             key = self.state.key(item)
-            old = self.state.status(key)
-            if not force:
-                if old in ("success", "duplicate"):
-                    stats["skipped"] += 1
-                    _log(f"[{index}/{total}] 跳过 {key}：已处理（{old}）")
-                    continue
-                if old and not retry_failed:
-                    stats["skipped"] += 1
-                    _log(f"[{index}/{total}] 跳过 {key}：状态 {old}，如需重试请加 --retry-failed")
-                    continue
+            skip_reason = skip_reason_for(self.state.get(key), force=force, retry_failed=retry_failed)
+            if skip_reason:
+                stats["skipped"] += 1
+                _log(f"[{index}/{total}] 跳过 {key}：{skip_reason}")
+                continue
             title = str(item.get("goods_name") or "")[:22]
             _log(f"[{index}/{total}] 发布 {key}  ¥{item.get('group_price')}  {title}")
             status, message = self.share_one(item)
-            self.state.mark(key, status, item, message, 1)
+            prev_attempts = int(self.state.get(key).get("attempts") or 0)
+            self.state.mark(key, status, item, message, prev_attempts + 1)
             stats[status] = stats.get(status, 0) + 1
             _log(f"[{index}/{total}] -> {status}：{message}")
             if index < total:
                 time.sleep(self.interval)
         return stats
+
+
+def skip_reason_for(row: Dict[str, Any], *, force: bool, retry_failed: bool) -> str:
+    """这条记录该不该跳过。发布前的预筛和发布中的复筛共用这一处判定。"""
+    if force:
+        return ""
+    status = str(row.get("status") or "")
+    if not status:
+        return ""
+    if status in ("success", "duplicate"):
+        return f"已处理（{status}）"
+    if retry_failed:
+        return ""
+    attempts = int(row.get("attempts") or 0)
+    if status in AUTO_RETRY_STATUSES and attempts < MAX_AUTO_RETRIES:
+        return ""  # 失败/待复核的自动再给几次机会，不用手加参数
+    return f"状态 {status}，已重试 {attempts} 次仍不行"
 
 
 def filter_actionable_items(
@@ -477,14 +552,11 @@ def filter_actionable_items(
     skipped: List[Tuple[str, str]] = []
     for item in items:
         key = state.key(item)
-        old_status = state.status(key)
-        if not force:
-            if old_status in ("success", "duplicate"):
-                skipped.append((key, old_status))
-                continue
-            if old_status and not retry_failed:
-                skipped.append((key, old_status))
-                continue
+        row = state.get(key)
+        reason = skip_reason_for(row, force=force, retry_failed=retry_failed)
+        if reason:
+            skipped.append((key, str(row.get("status") or "")))
+            continue
         actionable.append(item)
     return actionable, skipped
 
@@ -575,7 +647,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     )
     if not actionable_items:
         _log(
-            f"本次没有待发布的新口令（跳过 {len(skipped_rows)} 条已处理/失败记录，如需重试失败请加 --retry-failed），不碰小程序窗口。"
+            f"本次没有待发布的新口令（跳过 {len(skipped_rows)} 条已处理记录），不碰小程序窗口。"
         )
         return 0
 
@@ -607,11 +679,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     total_skipped = stats.get("skipped", 0) + len(skipped_rows)
     print(
-        "本次完成：成功 {success}，口令无效 {invalid_token}，需补信息 {needs_product_link}，"
+        "本次完成：成功 {success}，待复核 {unverified}，口令不可发 {invalid_token}，"
         "失败 {failed}，跳过 {skipped}".format(
             success=stats.get("success", 0),
+            unverified=stats.get("unverified", 0),
             invalid_token=stats.get("invalid_token", 0),
-            needs_product_link=stats.get("needs_product_link", 0),
             failed=stats.get("failed", 0),
             skipped=total_skipped,
         )

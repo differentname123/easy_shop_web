@@ -40,7 +40,7 @@
     );
   const RETURN_GROUP_TTL_MS = 10 * 60 * 1000;
   const APP_WAKE_FALLBACK_MS = 800;
-  const DEFAULT_PAGE_TITLE = '拼多多多人团互助';
+  const DEFAULT_PAGE_TITLE = '多人团 · 帮拼攒次数';
   const MAX_LOCAL_MY_GROUPS = 30;
   const REC_DEALS_LIMIT = 6;
   const REC_SEARCH_FETCH_LIMIT = 12;
@@ -141,7 +141,7 @@
       if (/^[A-Za-z0-9_-]{3,32}$/.test(myInv)) qs.set('invite_code', myInv);
       const query = qs.toString();
       const shareUrl = `${origin}/group_help${query ? `?${query}` : ''}`;
-      return `推荐一个免费拼多多多人团互助大厅（微信搜公众号「好价商品」也能进），搜同款或发团凑人都很快，顺手存一个备用 👉 ${shareUrl}`;
+      return `多人团凑人：帮人拼攒次数，自己开团必有人帮拼成（公众号「好价商品」）👉 ${shareUrl}`;
     };
 
     const open = (publishedGroup = null) => {
@@ -1124,7 +1124,7 @@
             : '';
           const price = group.group_price ? `¥${group.group_price}` : '好价';
           const shortName = String(group.goods_name).trim().slice(0, 26);
-          global.document.title = `【${rem}${price}】${shortName} - 多人团互助`;
+          global.document.title = `【${rem}${price}】${shortName} - 攒次拼团`;
         } else {
           global.document.title = DEFAULT_PAGE_TITLE;
         }
