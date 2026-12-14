@@ -85,6 +85,7 @@ ST_WEB="❌ 未运行"
 ST_GH_IMP="⏭️ 未启用"
 ST_GH_EXP="⏭️ 未启用"
 ST_SEO_DIR="⏭️ 未同步"
+ST_SEO_PUSH="⏭️ 未配置"
 ST_NGINX="⚠️ 未检测"
 ST_HTTPS="⚠️ 未配置"
 ST_LOCAL_HTTP="❌ 未检测"
@@ -520,6 +521,170 @@ sync_public_seo_assets || ST_SEO_DIR="⚠️ 同步失败"
 echo "ℹ️ SEO 静态目录: ${ST_SEO_DIR}"
 
 # ------------------------------------------------------------------------------
+# 5d. 管理搜索引擎自动推送定时任务 (seo_url_push.timer，凭证统一读自 config.local.json)
+# ------------------------------------------------------------------------------
+log_step "5d. 管理搜索引擎自动推送定时任务 (seo_url_push.timer)"
+sync_seo_url_push_timer() {
+  local svc_file="/etc/systemd/system/seo_url_push.service"
+  local timer_file="/etc/systemd/system/seo_url_push.timer"
+  local meta_raw=""
+  meta_raw="$("${VENV_PY}" - "${CONFIG_FILE}" "${PUBLIC_VERIFY_DIR}" << 'PYEOF'
+import json, os, re, sys
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+verify_dir = Path(sys.argv[2])
+try:
+    data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+except Exception:
+    data = {}
+block = data.get("seo_push") if isinstance(data, dict) else None
+if not isinstance(block, dict):
+    print("enabled=true|engines=|schedule=*-*-* 03:15:00|verify=none")
+    raise SystemExit(0)
+
+raw_en = block.get("enabled", True)
+if isinstance(raw_en, bool):
+    enabled = raw_en
+else:
+    enabled = str(raw_en).strip().lower() not in {"0", "false", "no", "off"}
+
+baidu = str(block.get("baidu_token") or "").strip()
+indexnow = str(block.get("indexnow_key") or "").strip()
+shenma = str(block.get("shenma_push_url") or "").strip()
+engines = []
+if baidu:
+    engines.append("百度")
+if indexnow:
+    engines.append("IndexNow")
+if shenma:
+    engines.append("神马")
+
+raw_sched = str(block.get("schedule") or "*-*-* 03:15:00").strip()
+if not raw_sched or not re.fullmatch(r"[A-Za-z0-9:* ,./_-]{3,64}", raw_sched):
+    raw_sched = "*-*-* 03:15:00"
+
+verify_state = "none"
+if enabled and indexnow:
+    if re.fullmatch(r"[A-Za-z0-9_-]{8,64}", indexnow):
+        verify_dir.mkdir(parents=True, exist_ok=True)
+        target = verify_dir / f"{indexnow}.txt"
+        if not target.is_file() or target.read_text(encoding="utf-8", errors="ignore").strip() != indexnow:
+            tmp = verify_dir / f".{indexnow}.txt.tmp.{os.getpid()}"
+            tmp.write_text(indexnow, encoding="utf-8")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, target)
+            verify_state = "synced"
+        else:
+            verify_state = "ok"
+    else:
+        verify_state = "invalid_key"
+
+print(f"enabled={'true' if enabled else 'false'}|engines={'/'.join(engines)}|schedule={raw_sched}|verify={verify_state}")
+PYEOF
+  )" || meta_raw=""
+
+  local seo_enabled="true"
+  local seo_engines=""
+  local seo_schedule="*-*-* 03:15:00"
+  local seo_verify="none"
+  local old_ifs="${IFS}"
+  IFS='|'
+  for kv in ${meta_raw}; do
+    case "${kv}" in
+      enabled=*) seo_enabled="${kv#enabled=}" ;;
+      engines=*) seo_engines="${kv#engines=}" ;;
+      schedule=*) seo_schedule="${kv#schedule=}" ;;
+      verify=*) seo_verify="${kv#verify=}" ;;
+    esac
+  done
+  IFS="${old_ifs}"
+
+  if [[ "${seo_enabled}" != "true" ]]; then
+    if [[ -f "${timer_file}" || -f "${svc_file}" ]]; then
+      systemctl disable --now seo_url_push.timer >/dev/null 2>&1 || systemctl stop seo_url_push.timer >/dev/null 2>&1 || true
+    fi
+    ST_SEO_PUSH="⏭️ 已按配置停用 (seo_push.enabled=false)"
+    return 0
+  fi
+
+  if [[ -z "${seo_engines}" ]]; then
+    if [[ -f "${timer_file}" || -f "${svc_file}" ]]; then
+      systemctl disable --now seo_url_push.timer >/dev/null 2>&1 || systemctl stop seo_url_push.timer >/dev/null 2>&1 || true
+    fi
+    ST_SEO_PUSH="⏭️ 未配置推送凭证 (在 config.local.json 的 seo_push 填入后重跑 deploy.sh 自动启用)"
+    return 0
+  fi
+
+  if command -v systemd-analyze >/dev/null 2>&1; then
+    if ! systemd-analyze calendar "${seo_schedule}" >/dev/null 2>&1; then
+      echo "⚠️ seo_push.schedule (${seo_schedule}) 格式无效，自动回退为 *-*-* 03:15:00"
+      seo_schedule="*-*-* 03:15:00"
+    fi
+  fi
+
+  local tmp_svc tmp_timer need_reload=0
+  tmp_svc="$(mktemp /tmp/seo_push_svc.XXXXXX)"
+  tmp_timer="$(mktemp /tmp/seo_push_timer.XXXXXX)"
+  cat > "${tmp_svc}" << EOF
+[Unit]
+Description=EasyShop Daily SEO URL Push (credentials from config.local.json)
+After=network-online.target mobile_web.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=${APP_DIR}
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=${VENV_PY} ${APP_DIR}/scripts/push_seo_urls.py --engine all --baidu-offset auto
+StandardOutput=journal
+StandardError=journal
+EOF
+  cat > "${tmp_timer}" << EOF
+[Unit]
+Description=Daily timer for EasyShop SEO URL Push
+
+[Timer]
+OnCalendar=${seo_schedule}
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  chmod 644 "${tmp_svc}" "${tmp_timer}"
+  if [[ ! -f "${svc_file}" ]] || ! cmp -s "${tmp_svc}" "${svc_file}"; then
+    mv -f "${tmp_svc}" "${svc_file}"
+    need_reload=1
+  else
+    rm -f "${tmp_svc}"
+  fi
+  if [[ ! -f "${timer_file}" ]] || ! cmp -s "${tmp_timer}" "${timer_file}"; then
+    mv -f "${tmp_timer}" "${timer_file}"
+    need_reload=1
+  else
+    rm -f "${tmp_timer}"
+  fi
+  if [[ "${need_reload}" -eq 1 ]]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+
+  if systemctl enable --now seo_url_push.timer >/dev/null 2>&1 && systemctl is-active --quiet seo_url_push.timer; then
+    local extra=""
+    if [[ "${seo_verify}" == "invalid_key" ]]; then
+      extra=" | ⚠️ IndexNow密钥格式需8~64位字母数字"
+    fi
+    ST_SEO_PUSH="✅ active (timer) [已配: ${seo_engines} | 计划: ${seo_schedule}${extra}]"
+  else
+    ST_SEO_PUSH="⚠️ 定时任务启用失败 (不影响商城主站，可查 systemctl status seo_url_push.timer)"
+  fi
+}
+
+sync_seo_url_push_timer
+echo "ℹ️ SEO 定时推送: ${ST_SEO_PUSH}"
+
+# ------------------------------------------------------------------------------
 # 6. 配置 Nginx 与可选 HTTPS 证书（不覆盖已配好的 443 证书）
 # ------------------------------------------------------------------------------
 log_step "6. 检查 / 部署 Nginx 规则与 HTTPS"
@@ -632,6 +797,7 @@ echo "  商城后端服务     : ${ST_WEB}"
 echo "  拼团外部采集     : ${ST_GH_IMP}"
 echo "  拼团自动外发     : ${ST_GH_EXP}"
 echo "  SEO 静态直出     : ${ST_SEO_DIR}"
+echo "  SEO 定时推送     : ${ST_SEO_PUSH}"
 echo "  后端健康接口     : ${ST_LOCAL_HTTP}"
 echo "  Nginx 服务       : ${ST_NGINX}"
 echo "  HTTPS 证书       : ${ST_HTTPS}"

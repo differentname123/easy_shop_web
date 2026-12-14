@@ -20,6 +20,76 @@ if str(MOBILE_WEB_DIR) not in sys.path:
 
 SITE_HOST = "www.shop.easyeverything.cn"
 SITE_ORIGIN = f"https://{SITE_HOST}"
+DEFAULT_CONFIG_FILE = MOBILE_WEB_DIR / "config.local.json"
+DEFAULT_SEO_PUSH_SCHEDULE = "*-*-* 03:15:00"
+
+
+def _parse_bool(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (str, int)):
+        low = str(value).strip().lower()
+        if low in {"1", "true", "yes", "on"}:
+            return True
+        if low in {"0", "false", "no", "off"}:
+            return False
+    return default
+
+
+def resolve_config_file(config_file: Optional[Union[Path, str]] = None) -> Path:
+    """解析私有配置路径：显式参数 > WEB_CONFIG_FILE > mobile_web/config.local.json。"""
+    raw = config_file if config_file not in (None, "") else os.environ.get("WEB_CONFIG_FILE")
+    if raw:
+        p = Path(str(raw)).expanduser()
+        return (p if p.is_absolute() else MOBILE_WEB_DIR / p).resolve()
+    return DEFAULT_CONFIG_FILE.resolve()
+
+
+def load_seo_push_config(config_file: Optional[Union[Path, str]] = None) -> Dict[str, Any]:
+    """从 config.local.json 的 seo_push 段读取推送配置（单真源，绝不把凭证暴露到命令行）。"""
+    explicit = config_file not in (None, "")
+    path = resolve_config_file(config_file)
+    if not path.is_file():
+        if explicit:
+            raise FileNotFoundError(f"指定的配置文件不存在: {path}")
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, UnicodeError) as exc:
+        if explicit:
+            raise ValueError(f"配置文件不是有效 JSON: {path}") from exc
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    raw_block = data.get("seo_push")
+    if not isinstance(raw_block, dict):
+        return {}
+
+    raw_limit = raw_block.get("baidu_limit", 10)
+    try:
+        baidu_limit = max(1, int(raw_limit))
+    except (TypeError, ValueError):
+        baidu_limit = 10
+
+    return {
+        "enabled": _parse_bool(raw_block.get("enabled"), default=True),
+        "baidu_token": str(raw_block.get("baidu_token") or "").strip(),
+        "baidu_limit": baidu_limit,
+        "indexnow_key": str(raw_block.get("indexnow_key") or "").strip(),
+        "shenma_push_url": str(raw_block.get("shenma_push_url") or "").strip(),
+        "schedule": str(raw_block.get("schedule") or DEFAULT_SEO_PUSH_SCHEDULE).strip() or DEFAULT_SEO_PUSH_SCHEDULE,
+    }
+
+
+def _redact_secrets(text: str, secrets: Sequence[str]) -> str:
+    redacted = str(text or "")
+    for secret in secrets:
+        s = str(secret or "").strip()
+        if len(s) >= 4 and s in redacted:
+            redacted = redacted.replace(s, "***")
+    return redacted
 
 
 def load_default_sitemap_urls() -> List[str]:
@@ -86,7 +156,7 @@ def push_indexnow(
 ) -> Dict[str, Any]:
     """向 IndexNow 推送（同步通知必应、Yandex、Naver 等）。"""
     if not key and not dry_run:
-        return {"engine": "indexnow", "skipped": True, "reason": "缺少 INDEXNOW_KEY"}
+        return {"engine": "indexnow", "skipped": True, "reason": "未配置 seo_push.indexnow_key"}
     payload = {
         "host": SITE_HOST,
         "key": key or "<INDEXNOW_KEY>",
@@ -96,6 +166,7 @@ def push_indexnow(
     if dry_run:
         return {"engine": "indexnow", "dry_run": True, "count": len(urls), "endpoint": endpoint, "payload": payload}
     res = _http_post(endpoint, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+    res["body"] = _redact_secrets(res.get("body", ""), (key,))
     return {"engine": "indexnow", "count": len(urls), **res}
 
 
@@ -135,11 +206,12 @@ def push_baidu(
     """向百度搜索资源平台普通收录接口推送（新站每日配额常为 10 条）。"""
     batch = select_baidu_batch(urls, limit=limit, offset=offset, now=now)
     if not token and not dry_run:
-        return {"engine": "baidu", "skipped": True, "reason": "缺少 BAIDU_PUSH_TOKEN"}
+        return {"engine": "baidu", "skipped": True, "reason": "未配置 seo_push.baidu_token"}
     endpoint = f"http://data.zz.baidu.com/urls?site={urllib.parse.quote(SITE_ORIGIN, safe=':/')}&token={urllib.parse.quote(token or '<TOKEN>', safe='')}"
     if dry_run:
         return {"engine": "baidu", "dry_run": True, "count": len(batch), "endpoint": endpoint, "urls": batch}
     res = _http_post(endpoint, ("\n".join(batch)).encode("utf-8"), "text/plain; charset=utf-8")
+    res["body"] = _redact_secrets(res.get("body", ""), (token,))
     return {"engine": "baidu", "count": len(batch), **res}
 
 
@@ -155,7 +227,7 @@ def push_shenma(
         return {
             "engine": "shenma",
             "skipped": True,
-            "reason": "请在神马/夸克站长后台复制完整数据推送 URL，并传入 --shenma-url 或 SHENMA_PUSH_URL",
+            "reason": "未配置 seo_push.shenma_push_url（请在 config.local.json 中填写神马/夸克站长后台完整推送地址）",
         }
     if dry_run:
         return {
@@ -166,31 +238,67 @@ def push_shenma(
             "urls": urls,
         }
     if not (endpoint.startswith("https://") or endpoint.startswith("http://")):
-        return {"engine": "shenma", "ok": False, "error": "SHENMA_PUSH_URL 必须以 http(s):// 开头"}
+        return {"engine": "shenma", "ok": False, "error": "shenma_push_url 必须以 http(s):// 开头"}
     res = _http_post(endpoint, ("\n".join(urls)).encode("utf-8"), "text/plain; charset=utf-8")
+    res["body"] = _redact_secrets(res.get("body", ""), (endpoint,))
     return {"engine": "shenma", "count": len(urls), **res}
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="向搜索引擎主动推送好价商品 sitemap URL")
+    parser = argparse.ArgumentParser(description="向搜索引擎主动推送好价商品 sitemap URL（默认读取 config.local.json 中的 seo_push 配置）")
+    parser.add_argument("--config", default="", help="可选：私有配置文件路径（默认读取 mobile_web/config.local.json）")
     parser.add_argument("--sitemap", default="", help="可选：自定义本地 sitemap.xml 路径或 URL；留空直接读取全站动态清单")
     parser.add_argument("--engine", choices=("all", "indexnow", "baidu", "shenma"), default="all", help="推送目标引擎")
-    parser.add_argument("--baidu-limit", type=int, default=10, help="百度单次推送上限（默认 10）")
+    parser.add_argument("--baidu-limit", type=int, default=None, help="百度单次推送上限（默认读配置 seo_push.baidu_limit 或 10）")
     parser.add_argument("--baidu-offset", default="0", help="百度推送起始偏移（支持整数或 auto 自动按天轮推）")
-    parser.add_argument("--indexnow-key", default=os.environ.get("INDEXNOW_KEY", ""), help="IndexNow 32位密钥")
-    parser.add_argument("--baidu-token", default=os.environ.get("BAIDU_PUSH_TOKEN", ""), help="百度推送 Token")
-    parser.add_argument("--shenma-url", default=os.environ.get("SHENMA_PUSH_URL", ""), help="神马/夸克站长后台完整数据推送 URL")
+    parser.add_argument("--indexnow-key", default=None, help="可选覆盖：IndexNow 密钥（推荐写在 config.local.json）")
+    parser.add_argument("--baidu-token", default=None, help="可选覆盖：百度推送 Token（推荐写在 config.local.json）")
+    parser.add_argument("--shenma-url", default=None, help="可选覆盖：神马/夸克推送 URL（推荐写在 config.local.json）")
     parser.add_argument("--dry-run", action="store_true", help="仅预演解析与载荷，不发出网络请求")
     args = parser.parse_args(argv)
+
+    cfg = load_seo_push_config(args.config or None)
+    has_cli_override = any(v is not None for v in (args.indexnow_key, args.baidu_token, args.shenma_url))
+
+    if not args.dry_run and not has_cli_override and cfg and not cfg.get("enabled", True):
+        print(json.dumps({
+            "total_sitemap_urls": 0,
+            "skipped": True,
+            "reason": "config.local.json 中 seo_push.enabled=false，已跳过本次推送",
+            "results": [],
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    indexnow_key = (
+        str(args.indexnow_key).strip()
+        if args.indexnow_key is not None
+        else (cfg.get("indexnow_key") or os.environ.get("INDEXNOW_KEY", "").strip())
+    )
+    baidu_token = (
+        str(args.baidu_token).strip()
+        if args.baidu_token is not None
+        else (cfg.get("baidu_token") or os.environ.get("BAIDU_PUSH_TOKEN", "").strip())
+    )
+    shenma_url = (
+        str(args.shenma_url).strip()
+        if args.shenma_url is not None
+        else (cfg.get("shenma_push_url") or os.environ.get("SHENMA_PUSH_URL", "").strip())
+    )
+    baidu_limit = args.baidu_limit if args.baidu_limit is not None else int(cfg.get("baidu_limit", 10))
+
+    # dry-run 下若凭证来自私有配置文件，打印载荷时打码防止终端泄露真实密钥
+    dry_indexnow_key = "<CONFIGURED>" if (args.dry_run and args.indexnow_key is None and indexnow_key) else indexnow_key
+    dry_baidu_token = "<CONFIGURED>" if (args.dry_run and args.baidu_token is None and baidu_token) else baidu_token
+    dry_shenma_url = "<CONFIGURED>" if (args.dry_run and args.shenma_url is None and shenma_url) else shenma_url
 
     urls = load_urls_from_sitemap(args.sitemap)
     results: List[Dict[str, Any]] = []
     if args.engine in ("all", "indexnow"):
-        results.append(push_indexnow(urls, args.indexnow_key, dry_run=args.dry_run))
+        results.append(push_indexnow(urls, dry_indexnow_key if args.dry_run else indexnow_key, dry_run=args.dry_run))
     if args.engine in ("all", "baidu"):
-        results.append(push_baidu(urls, args.baidu_token, dry_run=args.dry_run, limit=args.baidu_limit, offset=args.baidu_offset))
+        results.append(push_baidu(urls, dry_baidu_token if args.dry_run else baidu_token, dry_run=args.dry_run, limit=baidu_limit, offset=args.baidu_offset))
     if args.engine in ("all", "shenma"):
-        results.append(push_shenma(urls, args.shenma_url, dry_run=args.dry_run))
+        results.append(push_shenma(urls, dry_shenma_url if args.dry_run else shenma_url, dry_run=args.dry_run))
 
     print(json.dumps({"total_sitemap_urls": len(urls), "results": results}, ensure_ascii=False, indent=2))
     failed = any(not r.get("dry_run") and not r.get("skipped") and not r.get("ok") for r in results)

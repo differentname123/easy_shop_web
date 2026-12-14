@@ -50,5 +50,13 @@
     "api_keys": [],
     "proxy_url": "",
     "models": []
+  },
+  "seo_push": {
+    "enabled": true,
+    "baidu_token": "",
+    "baidu_limit": 10,
+    "indexnow_key": "",
+    "shenma_push_url": "",
+    "schedule": "*-*-* 03:15:00"
   }
 }

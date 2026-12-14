@@ -84,6 +84,7 @@ def main(argv=None):
         "local_api_url",
         "local_api_key",
         "cloud_ai",
+        "seo_push",
         "hdk_tb_name",
     ):
         val = source.get(opt_key)

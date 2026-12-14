@@ -265,6 +265,26 @@ cd /root/easy_shop_web && git pull origin main && systemctl restart mobile_web.s
     systemctl disable --now group_help_importer.service group_help_exporter.service
     ```
 
+### 5. 搜索引擎每日自动推送（`seo_url_push.timer`，凭证统一收口在 `config.local.json`）
+* 所有搜索引擎推送凭证全部写在 `mobile_web/config.local.json` 的 `"seo_push"` 段内（严禁手工往 `crontab` 命令行明文写 token），上传覆盖 `config.local.json` 后跑一次 `bash /root/easy_shop_web/mobile_web/deploy/deploy.sh` 即可自动创建并启用 `seo_url_push.timer`（同时若填写了 `indexnow_key`，`deploy.sh` 还会自动在 `/var/www/easyshop_verify/` 生成对应校验 `.txt` 文件）：
+```json
+  "seo_push": {
+    "enabled": true,
+    "baidu_token": "百度搜索资源平台普通收录 Token（可留空）",
+    "baidu_limit": 10,
+    "indexnow_key": "32位 IndexNow 密钥（可留空，填后 deploy.sh 自动生成验证文件）",
+    "shenma_push_url": "神马/夸克站长平台完整推送 URL（可留空）",
+    "schedule": "*-*-* 03:15:00"
+  }
+```
+* **全未填或 `"enabled": false` 时**：`deploy.sh` 自动保持停用，不跑空任务；
+* **日常查看日志 / 手动立刻试跑一次**：
+  ```bash
+  systemctl list-timers seo_url_push.timer --no-pager
+  systemctl start seo_url_push.service
+  journalctl -u seo_url_push.service -n 50 --no-pager
+  ```
+
 ---
 
 ## 五、 本地 MongoDB 数据库服务运维

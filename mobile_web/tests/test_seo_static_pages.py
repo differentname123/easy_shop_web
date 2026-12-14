@@ -348,6 +348,78 @@ class SeoSsrAndRoutingTests(unittest.TestCase):
         skipped_sm = push_seo_urls.push_shenma(urls, "", dry_run=False)
         self.assertTrue(skipped_sm["skipped"])
 
+    def test_push_seo_urls_reads_credentials_from_config_local_json_without_cli_leaks(self):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.local.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "seo_push": {
+                            "enabled": True,
+                            "baidu_token": "secret-baidu-tok-999",
+                            "baidu_limit": 7,
+                            "indexnow_key": "secretindexnowkey12345678",
+                            "shenma_push_url": "https://data.zhanzhang.sm.cn/push?site=demo&token=smsecret777",
+                            "schedule": "*-*-* 03:15:00",
+                        }
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. dry-run 读取 config.local.json 时对密钥打码，绝不打印真实 token 到终端
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = push_seo_urls.main(["--config", str(cfg_path), "--dry-run", "--engine", "all", "--baidu-offset", "auto"])
+            self.assertEqual(rc, 0)
+            out_text = buf.getvalue()
+            self.assertNotIn("secret-baidu-tok-999", out_text)
+            self.assertNotIn("secretindexnowkey12345678", out_text)
+            self.assertNotIn("smsecret777", out_text)
+            payload = json.loads(out_text)
+            baidu_res = next(r for r in payload["results"] if r["engine"] == "baidu")
+            self.assertEqual(baidu_res["count"], 7)
+
+            # 2. 真实推送路径使用 config.local.json 里的真实凭证，且异常/响应中的密钥自动脱敏
+            seen_posts = []
+
+            def fake_http_post(url, body, content_type, timeout=15):
+                seen_posts.append((url, body.decode("utf-8")))
+                return {"ok": True, "status": 200, "body": f"ok echo {url}"}
+
+            buf2 = io.StringIO()
+            with patch.object(push_seo_urls, "_http_post", side_effect=fake_http_post):
+                with redirect_stdout(buf2):
+                    rc2 = push_seo_urls.main(["--config", str(cfg_path), "--engine", "all", "--baidu-offset", "auto"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(seen_posts), 3)
+            self.assertTrue(any("secret-baidu-tok-999" in u for u, _ in seen_posts))
+            self.assertTrue(any("secretindexnowkey12345678" in b for _, b in seen_posts))
+            self.assertTrue(any("smsecret777" in u for u, _ in seen_posts))
+            live_out = buf2.getvalue()
+            self.assertNotIn("secret-baidu-tok-999", live_out)
+            self.assertNotIn("secretindexnowkey12345678", live_out)
+            self.assertNotIn("smsecret777", live_out)
+
+            # 3. enabled=false 时定时推送干净跳过、零网络请求
+            cfg_path.write_text(
+                json.dumps({"seo_push": {"enabled": False, "baidu_token": "secret-baidu-tok-999"}}),
+                encoding="utf-8",
+            )
+            seen_posts.clear()
+            buf3 = io.StringIO()
+            with patch.object(push_seo_urls, "_http_post", side_effect=fake_http_post):
+                with redirect_stdout(buf3):
+                    rc3 = push_seo_urls.main(["--config", str(cfg_path), "--engine", "all", "--baidu-offset", "auto"])
+            self.assertEqual(rc3, 0)
+            self.assertEqual(seen_posts, [])
+            self.assertTrue(json.loads(buf3.getvalue())["skipped"])
+
 
 if __name__ == "__main__":
     unittest.main()
