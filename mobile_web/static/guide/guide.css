@@ -307,6 +307,33 @@ a:hover {
   color: var(--sub);
 }
 
+.g-footer-records {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 4px 12px;
+  margin-top: 4px;
+}
+
+.g-footer-records a {
+  white-space: nowrap;
+}
+
+.mps-beian-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.mps-beian-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
 /* 动态 SSR 实时比价表与元信息样式 */
 .seo-meta-bar {
   font-size: 13px;

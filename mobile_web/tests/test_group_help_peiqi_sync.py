@@ -43,10 +43,15 @@ class _FakeRepo:
     def expire_outdated_groups(self, *, now: Optional[float] = None) -> int:
         return 0
 
+    def count_active_hall_groups(self, *, now: Optional[float] = None) -> int:
+        return self.col.count_documents({})
+
     def upsert_parsed_group(self, doc_input: Dict[str, Any], **_kw: Any) -> Tuple[Dict[str, Any], bool, None]:
         gid = str(doc_input["group_order_id"])
         is_new = gid not in self.docs
         existing = self.docs.get(gid) or {}
+        if existing and bool(existing.get("user_takedown")):
+            return existing, False, None
         if existing and is_local_group_source(existing.get("source")):
             return existing, False, None
         stored = {**existing, **doc_input, "group_status": GROUP_STATUS_ACTIVE, "offline_reason": ""}

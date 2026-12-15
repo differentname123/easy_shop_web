@@ -165,7 +165,7 @@
             await feeds.refreshGoods();
           } else if (currentTab.value === 'user') {
             await restoreAccount();
-            if (account.isLoggedIn.value) await account.syncAndQueryOrders(false);
+            if (account.isLoggedIn.value && account.isPromoterMode.value) await account.syncAndQueryOrders(false);
           }
           pullStatus.value = 'success';
         } catch (_) {

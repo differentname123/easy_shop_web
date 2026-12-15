@@ -11,6 +11,7 @@
       promoterMode: 'easy_shop_promoter_mode',
     };
     const pendingInviteKey = 'easy_shop_pending_invite';
+    const legacyGuestTokenKey = 'pdd_gh_account_token_v1';
     let generation = 0;
     let pendingRestore = null;
     const fallbackMap = new Map();
@@ -27,7 +28,27 @@
       fallbackMap.delete(key);
       try { if (storage) storage.removeItem(key); } catch (_) {}
     };
-    const token = () => safeGet(keys.token) || '';
+    const token = () => {
+      const current = safeGet(keys.token) || '';
+      if (current) return current;
+      const legacy = safeGet(legacyGuestTokenKey) || '';
+      if (legacy) {
+        safeSet(keys.token, legacy);
+        safeRemove(legacyGuestTokenKey);
+        return legacy;
+      }
+      return '';
+    };
+    const saveToken = nextToken => {
+      const clean = String(nextToken || '').trim();
+      if (!clean) return capture();
+      if (clean !== token()) forgetPendingAuthorization();
+      generation += 1;
+      safeSet(keys.token, clean);
+      safeRemove(legacyGuestTokenKey);
+      pendingRestore = null;
+      return capture();
+    };
     const myInviteCode = () => safeGet(keys.myInvite) || '';
     const promoterMode = () => safeGet(keys.promoterMode) === '1';
     const setPromoterMode = enabled => safeSet(keys.promoterMode, enabled ? '1' : '0');
@@ -43,6 +64,7 @@
     const clear = () => {
       generation += 1;
       Object.values(keys).forEach(key => safeRemove(key));
+      safeRemove(legacyGuestTokenKey);
       forgetPendingAuthorization();
       pendingRestore = null;
     };
@@ -53,7 +75,10 @@
       safeSet(keys.phone, user.phone || '');
       setPromoterMode(Boolean(user.promoter_mode));
       if (user.invite_code) safeSet(keys.myInvite, user.invite_code);
-      if (user.auth_token) safeSet(keys.token, user.auth_token);
+      if (user.auth_token) {
+        safeSet(keys.token, user.auth_token);
+        safeRemove(legacyGuestTokenKey);
+      }
       pendingRestore = null;
       return capture();
     };
@@ -80,10 +105,14 @@
       }).catch(() => {});
       return promise;
     };
-    // Stable across page navigation, but never put the bearer credential itself in cache keys.
+    // Stable across phone binding / token renewal / same-account relogin, without storing the bearer credential.
     const scope = () => {
       const value = token();
       if (!value) return 'guest';
+      const uidPart = String(value).split('.')[0].trim();
+      if (/^u_[A-Za-z0-9_-]{4,40}$/.test(uidPart)) {
+        return `uid-${uidPart}`;
+      }
       let left = 2166136261, right = 5381;
       for (let index = 0; index < value.length; index += 1) {
         left = Math.imul(left ^ value.charCodeAt(index), 16777619);
@@ -119,7 +148,7 @@
       } catch (_) { forgetPendingAuthorization(); return ''; }
     };
     return {
-      token, myInviteCode, promoterMode, setPromoterMode, savePendingInvite, pendingInvite, clearPendingInvite,
+      token, saveToken, myInviteCode, promoterMode, setPromoterMode, savePendingInvite, pendingInvite, clearPendingInvite,
       capture, isCurrent, clear, saveUser, restore, scope,
       rememberAuthorization, consumePendingAuthorization, forgetPendingAuthorization,
     };

@@ -5,6 +5,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
 from pymongo import ASCENDING, DESCENDING, ReturnDocument
+from pymongo.errors import DuplicateKeyError
 from repositories.base_repo import BaseRepository
 from models.group_help import (
     CLAIM_STATUS_CLOSED,
@@ -18,10 +19,12 @@ from models.group_help import (
     EXPORT_STATUS_SUCCESS,
     EXPORT_TARGET_MIAOZHULI,
     EXTERNAL_GROUP_SOURCES,
+    FULL_CLAIM_GRACE_SECONDS,
     GROUP_STATUS_ACTIVE,
     GROUP_STATUS_EXPIRED,
     GROUP_STATUS_FULL,
     GROUP_STATUS_PENDING_CONFIRM,
+    GroupHelpInputError,
     HELPER_SOURCE_AUTO_SETTLE,
     HELPER_SOURCE_OWNER_CONFIRM,
     HELPER_SOURCE_PDD_AUTO_REJECT,
@@ -41,6 +44,9 @@ from models.group_help import (
     is_local_group_source,
     validate_and_normalize_parsed_poster,
     extract_pdd_share_token,
+)
+from repositories.group_help_ledger import (
+    record_confirmed_helper as _ledger_record_confirmed_helper,
 )
 
 
@@ -79,7 +85,43 @@ class GroupHelpRepository(BaseRepository):
         )
         col.create_index([("owner_uid", ASCENDING), ("created_at", DESCENDING)], name="idx_owner_created")
         col.create_index([("reward_per_helper", DESCENDING)], name="idx_reward_per_helper")
+        col.create_index(
+            [("creator_ip", ASCENDING), ("group_status", ASCENDING), ("expires_at", ASCENDING)],
+            name="idx_creator_ip_status_expires",
+            sparse=True,
+        )
         return True
+
+    def count_active_by_creator_ip(self, creator_ip: str, now: Optional[float] = None) -> int:
+        """统计指定公网 IP 当前同时在架（含待审核/待确认）的有效拼团数量。"""
+        clean_ip = str(creator_ip or "").strip()
+        if not clean_ip:
+            return 0
+        current_ts = float(now if now is not None else time.time())
+        return int(
+            self.col.count_documents(
+                {
+                    "creator_ip": clean_ip,
+                    "group_status": {"$in": [GROUP_STATUS_ACTIVE, GROUP_STATUS_PENDING_CONFIRM]},
+                    "expires_at": {"$gt": current_ts},
+                    "remain_people": {"$gt": 0},
+                }
+            )
+        )
+
+    def count_active_hall_groups(self, now: Optional[float] = None) -> int:
+        """只读统计当前大厅可见活跃拼团总数。"""
+        current_ts = float(now if now is not None else time.time())
+        return int(
+            self.col.count_documents(
+                {
+                    "parse_status": PARSE_STATUS_PARSED,
+                    "group_status": GROUP_STATUS_ACTIVE,
+                    "expires_at": {"$gt": current_ts},
+                    "remain_people": {"$gt": 0},
+                }
+            )
+        )
 
     def get_by_group_order_id(self, group_order_id: str) -> Optional[Dict[str, Any]]:
         gid = str(group_order_id or "").strip()
@@ -120,6 +162,8 @@ class GroupHelpRepository(BaseRepository):
                 set_fields["owner_token"] = str(data["owner_token"]).strip()
             if not str(existing.get("owner_uid") or "").strip() and str(data.get("owner_uid") or "").strip():
                 set_fields["owner_uid"] = str(data["owner_uid"]).strip()
+            if not str(existing.get("creator_ip") or "").strip() and str(data.get("creator_ip") or "").strip():
+                set_fields["creator_ip"] = str(data["creator_ip"]).strip()
             if str(data.get("share_text") or "").strip():
                 set_fields["share_text"] = str(data.get("share_text") or "").strip()
                 set_fields["share_code"] = str(data.get("share_code") or "")
@@ -151,7 +195,9 @@ class GroupHelpRepository(BaseRepository):
             "publisher_nick": str(data.get("publisher_nick") or ""),
             "owner_token": str(data.get("owner_token") or ""),
             "owner_uid": str(data.get("owner_uid") or ""),
+            "creator_ip": str(data.get("creator_ip") or "").strip(),
             "last_takedown_uid": "",
+            "last_takedown_ip": "",
             "user_takedown": False,
             "offline_reason": "",
             "parse_status": PARSE_STATUS_PENDING,
@@ -505,6 +551,7 @@ class GroupHelpRepository(BaseRepository):
         remain_people: Optional[int] = None,
         now: Optional[float] = None,
         operator_uid: str = "",
+        operator_ip: str = "",
         is_owner: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """用户共创维护多人团状态：支持标记已满、标记已失效、我已参团(-1)、修改还差几人、确认继续上架自己的团。"""
@@ -607,7 +654,11 @@ class GroupHelpRepository(BaseRepository):
         now_offline = target_status in (GROUP_STATUS_FULL, GROUP_STATUS_EXPIRED)
 
         if was_active and now_offline:
-            update_fields["last_takedown_uid"] = "" if is_owner else clean_op_uid
+            is_explicit_takedown = act in ("mark_full", "mark_expired")
+            update_fields["last_takedown_uid"] = "" if (is_owner or not is_explicit_takedown) else clean_op_uid
+            update_fields["last_takedown_ip"] = (
+                "" if (is_owner or not is_explicit_takedown) else str(operator_ip or "").strip()
+            )
             update_fields["user_takedown"] = True
             update_fields["user_takedown_at"] = current_ts
 
@@ -625,22 +676,36 @@ class GroupHelpRepository(BaseRepository):
             return_document=ReturnDocument.AFTER,
         )
 
-    def pop_last_takedown_uid(self, group_order_id: str, exclude_uid: str = "") -> str:
-        """原子取出并清空最近一次下架该团的非团长用户 UID（单次下架最多追责一次，且不罚团长本人）。"""
+    def pop_last_takedown_info(self, group_order_id: str, exclude_uid: str = "") -> Tuple[str, str]:
+        """原子取出并清空最近一次下架该团的非团长用户 UID 与公网 IP（单次下架最多追责一次，且不罚团长本人）。"""
         gid = str(group_order_id or "").strip()
         existing = self.get_by_group_order_id(gid)
         if not existing:
-            return ""
+            return "", ""
         by_uid = str(existing.get("last_takedown_uid") or "").strip()
-        if not by_uid or (exclude_uid and by_uid == str(exclude_uid).strip()):
-            return ""
+        by_ip = str(existing.get("last_takedown_ip") or "").strip()
+        clean_exclude = str(exclude_uid or "").strip()
+        if by_uid and clean_exclude and by_uid == clean_exclude:
+            return "", ""
+        if not by_uid and not by_ip:
+            return "", ""
+        match_filter: Dict[str, Any] = {"group_order_id": gid}
+        if by_uid:
+            match_filter["last_takedown_uid"] = by_uid
+        if by_ip:
+            match_filter["last_takedown_ip"] = by_ip
         updated = self.col.find_one_and_update(
-            {"group_order_id": gid, "last_takedown_uid": by_uid},
-            {"$set": {"last_takedown_uid": ""}},
+            match_filter,
+            {"$set": {"last_takedown_uid": "", "last_takedown_ip": ""}},
             projection={"_id": 0},
             return_document=ReturnDocument.AFTER,
         )
-        return by_uid if updated else ""
+        return (by_uid, by_ip) if updated else ("", "")
+
+    def pop_last_takedown_uid(self, group_order_id: str, exclude_uid: str = "") -> str:
+        """原子取出并清空最近一次下架该团的非团长用户 UID（兼容旧调用入口）。"""
+        uid, _ip = self.pop_last_takedown_info(group_order_id, exclude_uid=exclude_uid)
+        return uid
 
     def upsert_parsed_group(
         self,
@@ -731,6 +796,8 @@ class GroupHelpRepository(BaseRepository):
                     update_fields["owner_token"] = str(data["owner_token"]).strip()
                 if not str(existing.get("owner_uid") or "").strip() and str(data.get("owner_uid") or "").strip():
                     update_fields["owner_uid"] = str(data["owner_uid"]).strip()
+                if not str(existing.get("creator_ip") or "").strip() and str(data.get("creator_ip") or "").strip():
+                    update_fields["creator_ip"] = str(data["creator_ip"]).strip()
             if should_relist:
                 update_fields["group_status"] = GROUP_STATUS_ACTIVE
                 update_fields["offline_reason"] = ""
@@ -800,7 +867,9 @@ class GroupHelpRepository(BaseRepository):
             "publisher_nick": str(data.get("publisher_nick") or "")[:40],
             "owner_token": str(data.get("owner_token") or ""),
             "owner_uid": str(data.get("owner_uid") or ""),
+            "creator_ip": str(data.get("creator_ip") or "").strip(),
             "last_takedown_uid": "",
+            "last_takedown_ip": "",
             "user_takedown": False,
             "offline_reason": "",
             "parse_status": PARSE_STATUS_PARSED,
@@ -919,9 +988,8 @@ class GroupHelpRepository(BaseRepository):
         limit: int = 50,
         now: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
-        """获取处于在架且可导出的真实海报拼团列表（供外挂导出脚本轮询）。"""
+        """纯只读获取处于在架且可导出的真实海报拼团列表（供外挂导出脚本轮询）。"""
         current_ts = float(now if now is not None else time.time())
-        self.expire_outdated_groups(now=current_ts)
         safe_limit = max(1, min(int(limit), 200))
         target_source = str(source or SOURCE_USER_UPLOAD).strip()
         cursor = (
@@ -956,9 +1024,8 @@ class GroupHelpRepository(BaseRepository):
         limit: int = 30,
         now: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
-        """获取符合向外部平台同步条件的站内在架记录（仅限真实用户上传/提交，避免循环反刍）。"""
+        """纯只读获取符合向外部平台同步条件的站内在架记录（仅限真实用户上传/提交，避免循环反刍）。"""
         current_ts = float(now if now is not None else time.time())
-        self.expire_outdated_groups(now=current_ts)
         safe_limit = max(1, min(int(limit), 100))
         target_name = str(target or EXPORT_TARGET_MIAOZHULI).strip()
 
@@ -1049,17 +1116,6 @@ class GroupHelpRepository(BaseRepository):
             return_document=ReturnDocument.AFTER,
         )
 
-    def set_pending_claim_count(self, group_order_id: str, count: int) -> Optional[Dict[str, Any]]:
-        gid = str(group_order_id or "").strip()
-        if not gid:
-            return None
-        return self.col.find_one_and_update(
-            {"group_order_id": gid},
-            {"$set": {"pending_claim_count": max(0, int(count))}},
-            projection={"_id": 0},
-            return_document=ReturnDocument.AFTER,
-        )
-
     def set_reward_escrow(
         self,
         group_order_id: str,
@@ -1069,66 +1125,33 @@ class GroupHelpRepository(BaseRepository):
         owner_uid: str = "",
         now: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
-        """更新团的每人帮拼卡档位并追加托管卡数。"""
+        """更新活跃团的每人帮拼卡档位并追加团卡池（reward_per_helper 设档后绝不清零）。"""
         gid = str(group_order_id or "").strip()
         if not gid:
             return None
+        existing = self.get_by_group_order_id(gid)
+        if not existing or str(existing.get("group_status") or "") != GROUP_STATUS_ACTIVE:
+            return None
         current_ts = float(now if now is not None else time.time())
+        cur_escrow = max(0, int(existing.get("escrow_cards") or 0))
+        new_escrow = max(0, cur_escrow + int(add_escrow))
+        cur_budget = max(0, int(existing.get("reward_budget_cards") or 0))
         set_fields: Dict[str, Any] = {
             "reward_per_helper": max(0, int(reward_per_helper)),
+            "reward_budget_cards": max(cur_budget, new_escrow),
             "updated_at": current_ts,
         }
-        if int(reward_per_helper) > 0:
-            set_fields["last_reward_per_helper"] = int(reward_per_helper)
-        existing = self.get_by_group_order_id(gid)
-        if not existing:
-            return None
         if owner_uid and not str(existing.get("owner_uid") or "").strip():
             set_fields["owner_uid"] = str(owner_uid).strip()
         update_doc: Dict[str, Any] = {"$set": set_fields}
         if int(add_escrow) != 0:
             update_doc["$inc"] = {"escrow_cards": int(add_escrow)}
         return self.col.find_one_and_update(
-            {"group_order_id": gid},
+            {"group_order_id": gid, "group_status": GROUP_STATUS_ACTIVE},
             update_doc,
             projection={"_id": 0},
             return_document=ReturnDocument.AFTER,
         )
-
-    def consume_group_escrow(
-        self,
-        group_order_id: str,
-        amount: int,
-        now: Optional[float] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """原子扣减团内托管卡数；余量不足下一次档位时同步将 reward_per_helper 归 0。"""
-        gid = str(group_order_id or "").strip()
-        amt = int(amount or 0)
-        if not gid or amt <= 0:
-            return None
-        current_ts = float(now if now is not None else time.time())
-        updated = self.col.find_one_and_update(
-            {"group_order_id": gid, "escrow_cards": {"$gte": amt}},
-            {"$inc": {"escrow_cards": -amt}, "$set": {"updated_at": current_ts}},
-            projection={"_id": 0},
-            return_document=ReturnDocument.AFTER,
-        )
-        if not updated:
-            return None
-        rem_escrow = max(0, int(updated.get("escrow_cards") or 0))
-        rph = max(0, int(updated.get("reward_per_helper") or 0))
-        rem_people = int(updated.get("remain_people") if updated.get("remain_people") is not None else 1)
-        if rph > 0 and (rem_escrow < rph or rem_people <= 0):
-            updated = (
-                self.col.find_one_and_update(
-                    {"group_order_id": gid},
-                    {"$set": {"reward_per_helper": 0, "updated_at": current_ts}},
-                    projection={"_id": 0},
-                    return_document=ReturnDocument.AFTER,
-                )
-                or updated
-            )
-        return updated
 
     def delete_pending_confirm_draft(self, group_order_id: str) -> bool:
         """清理同款二选一放弃发布的待确认草稿，允许用户后续重贴同口令。"""
@@ -1140,59 +1163,22 @@ class GroupHelpRepository(BaseRepository):
         )
         return int(getattr(res, "deleted_count", 0) or 0) > 0
 
-    def release_remaining_escrow(
-        self,
-        group_order_id: str,
-        keep_reserved: int = 0,
-        now: Optional[float] = None,
-    ) -> Tuple[int, str]:
-        """原子退回团内未发出的多余托管卡，同时保留待核对申请所需的托管额度。"""
-        gid = str(group_order_id or "").strip()
-        if not gid:
-            return 0, ""
-        existing = self.get_by_group_order_id(gid)
-        if not existing:
-            return 0, ""
-        current_ts = float(now if now is not None else time.time())
-        remaining = max(0, int(existing.get("escrow_cards") or 0))
-        reserved = min(remaining, max(0, int(keep_reserved or 0)))
-        releasable = max(0, remaining - reserved)
-        owner_uid = str(existing.get("owner_uid") or "").strip()
-        if releasable <= 0:
-            cur_rph = int(existing.get("reward_per_helper") or 0)
-            if cur_rph > 0:
-                last_rph = max(cur_rph, int(existing.get("last_reward_per_helper") or 0))
-                self.col.find_one_and_update(
-                    {"group_order_id": gid},
-                    {"$set": {"reward_per_helper": 0, "last_reward_per_helper": last_rph, "updated_at": current_ts}},
-                    projection={"_id": 0},
-                )
-            return 0, owner_uid
-        cur_rph = max(
-            int(existing.get("reward_per_helper") or 0),
-            int(existing.get("last_reward_per_helper") or 0),
-        )
-        release_set: Dict[str, Any] = {"escrow_cards": reserved, "reward_per_helper": 0, "updated_at": current_ts}
-        if cur_rph > 0:
-            release_set["last_reward_per_helper"] = cur_rph
-        updated = self.col.find_one_and_update(
-            {"group_order_id": gid, "escrow_cards": remaining},
-            {"$set": release_set},
-            projection={"_id": 0},
-            return_document=ReturnDocument.AFTER,
-        )
-        if not updated:
-            return 0, ""
-        return releasable, owner_uid
-
     def list_outdated_with_escrow(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
-        """查出已到期但仍有未退回托管卡的拼团列表。"""
+        """查出已到期、已失效，或满员已超过 30 分钟宽限期且仍有未退回托管卡的拼团列表。"""
         current_ts = float(now if now is not None else time.time())
+        grace_cutoff = current_ts - FULL_CLAIM_GRACE_SECONDS
         return list(
             self.col.find(
                 {
-                    "expires_at": {"$lte": current_ts},
                     "escrow_cards": {"$gt": 0},
+                    "$or": [
+                        {"expires_at": {"$lte": current_ts}},
+                        {"group_status": GROUP_STATUS_EXPIRED},
+                        {
+                            "group_status": GROUP_STATUS_FULL,
+                            "closed_at": {"$gt": 0, "$lte": grace_cutoff},
+                        },
+                    ],
                 },
                 {"_id": 0},
             )
@@ -1206,72 +1192,19 @@ class GroupHelpRepository(BaseRepository):
         helper_uid: str = "",
         source: str = HELPER_SOURCE_OWNER_CONFIRM,
         decrement_remain: bool = False,
+        pay_time: int = 0,
         now: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
-        """独立高内聚方法：向团的 confirmed_helpers 列表写入已拼人员名称，供团长确认与后台脚本共用。"""
-        gid = str(group_order_id or "").strip()
-        clean_nick = str(pdd_nick or "").strip()
-        if not gid or not clean_nick:
-            return None
-        existing = self.get_by_group_order_id(gid)
-        if not existing:
-            return None
-
-        current_ts = float(now if now is not None else time.time())
-        clean_uid = str(helper_uid or "").strip()
-        clean_source = str(source or HELPER_SOURCE_OWNER_CONFIRM).strip()
-
-        raw_list = existing.get("confirmed_helpers") or []
-        helpers: List[Dict[str, Any]] = []
-        already_exists = False
-        for item in raw_list:
-            if not isinstance(item, dict):
-                continue
-            helpers.append(dict(item))
-            item_uid = str(item.get("uid") or item.get("helper_uid") or "").strip()
-            item_nick = str(item.get("pdd_nick") or "").strip()
-            item_src = str(item.get("source") or "").strip()
-            if clean_uid and item_uid == clean_uid:
-                already_exists = True
-            elif not clean_uid and item_nick == clean_nick and item_src == clean_source:
-                already_exists = True
-
-        if not already_exists:
-            helpers.append(
-                {
-                    "pdd_nick": clean_nick,
-                    "uid": clean_uid,
-                    "source": clean_source,
-                    "confirmed_at": int(current_ts),
-                }
-            )
-
-        set_fields: Dict[str, Any] = {
-            "confirmed_helpers": helpers,
-            "updated_at": current_ts,
-        }
-        if decrement_remain and existing.get("group_status") == GROUP_STATUS_ACTIVE:
-            cur_rem = int(existing.get("remain_people") if existing.get("remain_people") is not None else 1)
-            if cur_rem > 0:
-                new_rem = max(0, cur_rem - 1)
-                set_fields["remain_people"] = new_rem
-                if new_rem == 0:
-                    set_fields["group_status"] = GROUP_STATUS_FULL
-                    cur_rph = max(
-                        int(existing.get("reward_per_helper") or 0),
-                        int(existing.get("last_reward_per_helper") or 0),
-                    )
-                    if cur_rph > 0:
-                        set_fields["last_reward_per_helper"] = cur_rph
-                    set_fields["reward_per_helper"] = 0
-                    set_fields["pre_takedown_remain"] = max(1, cur_rem)
-                    set_fields["closed_at"] = current_ts
-
-        return self.col.find_one_and_update(
-            {"group_order_id": gid},
-            {"$set": set_fields},
-            projection={"_id": 0},
-            return_document=ReturnDocument.AFTER,
+        """统一委托 `group_help_ledger.record_confirmed_helper` 写入已拼人员并按需递减剩余人数。"""
+        return _ledger_record_confirmed_helper(
+            self.col,
+            group_order_id,
+            pdd_nick=pdd_nick,
+            helper_uid=helper_uid,
+            source=source,
+            decrement_remain=decrement_remain,
+            pay_time=pay_time,
+            now=now,
         )
 
 
@@ -1293,8 +1226,6 @@ def format_claim_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
         "resubmit_count": resubmit_count,
         "nick_edit_count": nick_edit_count,
         "can_edit_nick": bool(status == CLAIM_STATUS_PENDING and nick_edit_count < MAX_PENDING_NICK_EDITS),
-        "auto_check_hint": str(doc.get("auto_check_hint") or ""),
-        "auto_checked_at": int(doc.get("auto_checked_at") or 0),
         "resolve_source": resolve_source,
         "auto_settled": resolve_source == HELPER_SOURCE_AUTO_SETTLE,
         "auto_verified": resolve_source == HELPER_SOURCE_PDD_AUTO_VERIFY,
@@ -1332,6 +1263,11 @@ class GroupHelpClaimRepository(BaseRepository):
             [("group_order_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)],
             name="idx_group_status_created",
         )
+        col.create_index(
+            [("helper_ip", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)],
+            name="idx_helper_ip_status_created",
+            sparse=True,
+        )
         return True
 
     def get_by_claim_id(self, claim_id: str) -> Optional[Dict[str, Any]]:
@@ -1353,7 +1289,7 @@ class GroupHelpClaimRepository(BaseRepository):
         if not gid or not uid:
             raise ValueError("缺少拼团单号或用户信息")
         if self.get_by_group_and_helper(gid, uid) is not None:
-            raise ValueError("您已提交过该拼团的帮拼申请，请等待团长核对确认")
+            raise GroupHelpInputError("您已提交过该拼团的帮拼申请，请等待团长核对确认", error_code="already_claimed")
         now = float(data.get("created_at") or time.time())
         doc = {
             "claim_id": f"ghc_{uuid.uuid4().hex[:16]}",
@@ -1369,8 +1305,6 @@ class GroupHelpClaimRepository(BaseRepository):
             "status": CLAIM_STATUS_PENDING,
             "resubmit_count": 0,
             "nick_edit_count": 0,
-            "auto_check_hint": "",
-            "auto_checked_at": 0.0,
             "clicked_at": float(data.get("clicked_at") or 0.0),
             "server_clicked_at": float(data.get("server_clicked_at") or 0.0),
             "first_created_at": float(data.get("first_created_at") or now),
@@ -1380,7 +1314,10 @@ class GroupHelpClaimRepository(BaseRepository):
             "resolve_by_uid": "",
             "resolve_source": "",
         }
-        self.col.insert_one(dict(doc))
+        try:
+            self.col.insert_one(dict(doc))
+        except DuplicateKeyError:
+            raise GroupHelpInputError("您已提交过该拼团的帮拼申请，请等待团长核对确认", error_code="already_claimed")
         return doc
 
     def list_pending_by_group_ids(
@@ -1411,6 +1348,24 @@ class GroupHelpClaimRepository(BaseRepository):
                 {"group_order_id": {"$in": clean_gids}, "status": CLAIM_STATUS_PENDING}
             )
         )
+
+    def count_pending_grouped_by_group_ids(self, group_order_ids: List[str]) -> Dict[str, int]:
+        """单次批量查询各团待核对申请数，彻底消除团表上的影子计数同步。"""
+        clean_gids = list(dict.fromkeys(str(g).strip() for g in (group_order_ids or []) if str(g).strip()))
+        if not clean_gids:
+            return {}
+        counts: Dict[str, int] = {}
+        cursor = self.col.find(
+            {"group_order_id": {"$in": clean_gids}, "status": CLAIM_STATUS_PENDING},
+            {"_id": 0, "group_order_id": 1},
+        )
+        for doc in cursor:
+            if not isinstance(doc, dict):
+                continue
+            gid = str(doc.get("group_order_id") or "").strip()
+            if gid:
+                counts[gid] = counts.get(gid, 0) + 1
+        return counts
 
     def count_pending_for_owner(self, owner_uid: str) -> int:
         clean_uid = str(owner_uid or "").strip()
@@ -1459,8 +1414,6 @@ class GroupHelpClaimRepository(BaseRepository):
             "resolved_at": 0.0,
             "resolve_by_uid": "",
             "resolve_source": "",
-            "auto_check_hint": "",
-            "auto_checked_at": 0.0,
         }
         if weekly_distinct_nicks_count is not None:
             set_fields["weekly_distinct_nicks_count"] = max(1, int(weekly_distinct_nicks_count))
@@ -1499,8 +1452,6 @@ class GroupHelpClaimRepository(BaseRepository):
         current_ts = float(now if now is not None else time.time())
         set_fields: Dict[str, Any] = {
             "helper_pdd_nick": clean_nick,
-            "auto_check_hint": "",
-            "auto_checked_at": 0.0,
             "updated_at": current_ts,
         }
         if weekly_distinct_nicks_count is not None:
@@ -1533,6 +1484,7 @@ class GroupHelpClaimRepository(BaseRepository):
         clean_nick = str(helper_pdd_nick or "").strip()
         if not clean_uid or not clean_nick:
             return 0
+        # 按「当前账号 + 拼多多昵称」限频，避免全站普通重名陌生人互相占额度（换号防刷由公网 IP 与账号周上限兜底）
         return int(
             self.col.count_documents(
                 {
@@ -1583,6 +1535,30 @@ class GroupHelpClaimRepository(BaseRepository):
         return int(
             self.col.count_documents(
                 {"helper_uid": clean_uid, "status": CLAIM_STATUS_REJECTED, "resolved_at": {"$gte": float(week_start_ts)}}
+            )
+        )
+
+    def count_pending_by_ip(self, helper_ip: str) -> int:
+        clean_ip = str(helper_ip or "").strip()
+        if not clean_ip:
+            return 0
+        return int(
+            self.col.count_documents(
+                {"helper_ip": clean_ip, "status": CLAIM_STATUS_PENDING}
+            )
+        )
+
+    def count_recent_by_ip(self, helper_ip: str, since_ts: float) -> int:
+        clean_ip = str(helper_ip or "").strip()
+        if not clean_ip:
+            return 0
+        return int(
+            self.col.count_documents(
+                {
+                    "helper_ip": clean_ip,
+                    "status": {"$in": [CLAIM_STATUS_PENDING, CLAIM_STATUS_CONFIRMED]},
+                    "created_at": {"$gte": float(since_ts)},
+                }
             )
         )
 

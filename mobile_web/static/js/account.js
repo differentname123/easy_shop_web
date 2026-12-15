@@ -5,17 +5,18 @@
   const DEFAULT_AVATAR = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="32" fill="%23f0f2f5"/><circle cx="32" cy="24" r="12" fill="%23cbd5e1"/><path d="M14 54c0-10 8-18 18-18s18 8 18 18" fill="%23cbd5e1"/></svg>';
   const DEFAULT_ORDER_THUMB = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="%23f1f5f9"/><path d="M20 22h24l-2 22H22L20 22zm7 0v-2a5 5 0 0 1 10 0v2" fill="none" stroke="%2394a3b8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   shop.createAccount = function ({ ref, api, session, getPlatforms = () => [], copyText = () => {}, showToast, onSearchKeyword = null, shouldBlockDirectJump = () => false, onLoginSuccess = null, onAuthorizedSuccess = null }) {
-    const emptyProfile = () => ({ uid: '', phone: '', nickname: '未登录', avatar: DEFAULT_AVATAR,
+    const emptyProfile = () => ({ uid: '', phone: '', has_phone: false, help_card_balance: 0, pending_owner_claims_count: 0, nickname: '未登录', avatar: DEFAULT_AVATAR,
       invite_code: '', promoter_mode: false, auth_status: {} });
     const emptyOrders = () => ({ total_commission: 0, settled_commission: 0, refund_commission: 0, refund_count: 0, order_list: [] });
-    const isLoggedIn = ref(false), uid = ref(''), userProfile = ref(emptyProfile());
+    const isLoggedIn = ref(false), hasPhone = ref(false), uid = ref(''), userProfile = ref(emptyProfile());
     const isPromoterMode = ref(session.promoterMode ? session.promoterMode() : false);
     const isTogglingPromoterMode = ref(false);
-    const isRegisterMode = ref(false), showInviteField = ref(false), formPhone = ref(''), formPassword = ref(''), formNickname = ref(''), formInviteCode = ref('');
+    const isRegisterMode = ref(false), showInviteField = ref(false), switchConfirmPending = ref(false), formPhone = ref(''), formPassword = ref(''), formNickname = ref(''), formInviteCode = ref('');
     const isSubmittingAuth = ref(false), isAuthModalOpen = ref(false), currentAuthInfo = ref(null), isCheckingAuth = ref(false);
     const orderPlatform = ref('pdd'), orderDays = ref(7), isSyncingOrders = ref(false), userOrdersData = ref(emptyOrders());
     const orderMessage = ref('');
     let orderGeneration = 0, authGeneration = 0, universalGeneration = 0, disposed = false, authSnapshot = null, orderPollTimer = null;
+    let knownToken = session.token();
     let universalSuggestedPlatform = '';
     const universalInput = ref(''), universalPlatform = ref('auto'), universalLoading = ref(false);
     const universalResult = ref(null), universalError = ref(''), universalSuggestedKeyword = ref('');
@@ -42,8 +43,19 @@
     const orderTimeText = order => order.order_time_str || (order.order_time_basis !== 'created' && order.order_pay_time_str) || '未提供';
     const applyUser = user => {
       const promoterEnabled = Boolean(user?.promoter_mode);
-      userProfile.value = { ...emptyProfile(), ...user, promoter_mode: promoterEnabled, avatar: user.avatar || DEFAULT_AVATAR };
-      uid.value = user.uid; isLoggedIn.value = true;
+      const boundPhone = Boolean(user?.has_phone || String(user?.phone || '').trim());
+      userProfile.value = {
+        ...emptyProfile(),
+        ...user,
+        has_phone: boundPhone,
+        help_card_balance: Math.max(0, Number(user?.help_card_balance || 0)),
+        pending_owner_claims_count: Math.max(0, Number(user?.pending_owner_claims_count || 0)),
+        promoter_mode: promoterEnabled,
+        avatar: user.avatar || DEFAULT_AVATAR,
+      };
+      uid.value = user.uid; isLoggedIn.value = true; hasPhone.value = boundPhone;
+      if (!boundPhone && !formPhone.value.trim()) isRegisterMode.value = true;
+      knownToken = session.token();
       isPromoterMode.value = promoterEnabled;
       if (session.setPromoterMode) session.setPromoterMode(promoterEnabled);
     };
@@ -64,14 +76,14 @@
     };
     const handleLogout = (notify = true) => {
       const wasLoggedIn = isLoggedIn.value;
-      session.clear(); orderGeneration += 1; stopOrderPoll(); closeAccountAuth();
-      isLoggedIn.value = false; uid.value = ''; userProfile.value = emptyProfile();
+      session.clear(); knownToken = ''; orderGeneration += 1; stopOrderPoll(); closeAccountAuth();
+      isLoggedIn.value = false; hasPhone.value = false; uid.value = ''; userProfile.value = emptyProfile();
       isPromoterMode.value = false; isTogglingPromoterMode.value = false;
       userOrdersData.value = emptyOrders(); isSyncingOrders.value = false; orderMessage.value = '';
       if (notify || wasLoggedIn) {
         clearUniversalConvert();
         formPassword.value = ''; formNickname.value = ''; formInviteCode.value = '';
-        isRegisterMode.value = false; showInviteField.value = false;
+        isRegisterMode.value = false; showInviteField.value = false; switchConfirmPending.value = false;
       }
       if (notify && !disposed) showToast('已安全退出登录');
     };
@@ -157,19 +169,46 @@
       if (!phone) return showToast('请输入手机号');
       if (!/^1[3-9]\d{9}$/.test(phone)) return showToast('请输入有效的11位中国大陆手机号');
       if (!password || password.length < 6) return showToast('密码长度不能少于6位');
+      const liveTok = session.token();
+      if (liveTok && liveTok !== knownToken) {
+        isSubmittingAuth.value = true;
+        try {
+          await fetchUserInfo();
+        } finally {
+          isSubmittingAuth.value = false;
+        }
+        knownToken = session.token();
+        if (disposed) return;
+      }
+      const wasUnboundInitial = isLoggedIn.value && !hasPhone.value;
+      if (wasUnboundInitial && !isRegisterMode.value && !switchConfirmPending.value) {
+        switchConfirmPending.value = true;
+        return showToast('当前账号还没绑手机号，切换后本机正在拼的团和必成卡都会找不回（要保留请改点绑定新手机号）。再次点击确认切换', 4200);
+      }
       const snapshot = session.capture(); isSubmittingAuth.value = true;
       try {
+        const curTok = session.token();
+        const postOpts = (wasUnboundInitial && isRegisterMode.value && curTok) ? { token: curTok } : undefined;
         const response = await api.post('/api/user/register_or_login', {
           phone, password, nickname: formNickname.value.trim() || null, invite_code: formInviteCode.value.trim() || null,
           mode: isRegisterMode.value ? 'register' : 'login',
-        });
+        }, postOpts);
         if (disposed || !session.isCurrent(snapshot)) return;
         const data = response.data;
         if (response.ok && data.status === 'success' && data.user) {
+          switchConfirmPending.value = false;
           orderGeneration += 1; closeAccountAuth(); userOrdersData.value = emptyOrders();
           session.saveUser(data.user); applyUser(data.user);
           if (session.clearPendingInvite) session.clearPendingInvite();
-          showToast(isRegisterMode.value ? '注册并登录成功！' : '登录成功！'); formPassword.value = '';
+          const act = data.action || (isRegisterMode.value ? 'registered' : 'logged_in');
+          showToast(
+            act === 'bound'
+              ? '手机号绑定成功，必成卡与拼团记录已保留！'
+              : act === 'registered'
+                ? '注册并登录成功！'
+                : (wasUnboundInitial ? '已切换至该手机号账号！' : '登录成功！')
+          );
+          formPassword.value = '';
           if (typeof onLoginSuccess === 'function' && onLoginSuccess(data.user)) return;
           if (isPromoterMode.value) syncAndQueryOrders(false);
         } else showToast(data.detail || data.error_msg || '操作失败');
@@ -358,8 +397,8 @@
       if (el.src !== DEFAULT_ORDER_THUMB) el.src = DEFAULT_ORDER_THUMB;
     };
     return {
-      isLoggedIn, uid, userProfile, isPromoterMode, isTogglingPromoterMode, togglePromoterMode, syncPromoterModeFromSession,
-      isRegisterMode, showInviteField, formPhone, formPassword, formNickname, formInviteCode,
+      isLoggedIn, hasPhone, uid, userProfile, isPromoterMode, isTogglingPromoterMode, togglePromoterMode, syncPromoterModeFromSession,
+      isRegisterMode, showInviteField, switchConfirmPending, formPhone, formPassword, formNickname, formInviteCode,
       isSubmittingAuth, handleRegisterOrLogin, handleLogout, fetchUserInfo, shareSiteInvite,
       isAuthModalOpen, currentAuthInfo, isCheckingAuth, handleCheckAndGetAuth, handleRecheckAuth, closeAccountAuth, openAccountAuth,
       refreshAuthorization: recheck.refresh, resumePendingAuthorization, supportsPlatform, requiresAuthorization,

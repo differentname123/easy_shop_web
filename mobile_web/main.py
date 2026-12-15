@@ -182,6 +182,8 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(order_service.wait_for_sync_threads)
         if gh_worker_started:
             await asyncio.to_thread(group_help_worker.stop)
+        from services.group_help_service import close_pdd_link_session
+        close_pdd_link_session()
         if prefetcher is not None:
             # stop 先封 admission/set Event/丢排队项，再完整 join；同步 I/O 由自身超时返回。
             await asyncio.to_thread(prefetcher.stop)

@@ -35,6 +35,10 @@ URL_RE = re.compile(r"https?://[^\s，。；、）)]+")
 _STATIC_ERR = ""
 
 _MOBILE_WEB_DIR = Path(__file__).resolve().parent.parent
+if str(_MOBILE_WEB_DIR) not in sys.path:
+    sys.path.insert(0, str(_MOBILE_WEB_DIR))
+from infrastructure.runtime_io import atomic_write_json
+
 DEFAULT_OUTPUT = _MOBILE_WEB_DIR / "runtime" / "group_help_wechat" / "queue.json"
 
 
@@ -46,11 +50,20 @@ def _now() -> float:
     return time.time()
 
 
-def _request_json(api_base: str, path: str, params: Dict[str, Any], timeout: int = 20) -> Dict[str, Any]:
+def _request_json(
+    api_base: str,
+    path: str,
+    params: Dict[str, Any],
+    timeout: int = 20,
+    *,
+    session: Optional[requests.Session] = None,
+) -> Dict[str, Any]:
     url = api_base.rstrip("/") + path
     last_err = ""
-    sess = requests.Session()
-    sess.trust_env = False
+    own_sess = session is None
+    sess = session or requests.Session()
+    if own_sess:
+        sess.trust_env = False
     try:
         for attempt in range(3):
             try:
@@ -74,10 +87,11 @@ def _request_json(api_base: str, path: str, params: Dict[str, Any], timeout: int
                 if attempt < 2:
                     time.sleep(1.5 + attempt * 2)
     finally:
-        try:
-            sess.close()
-        except Exception:
-            pass
+        if own_sess:
+            try:
+                sess.close()
+            except Exception:
+                pass
     raise CloudPullError(f"拉取云端列表失败：{last_err}")
 
 
@@ -235,58 +249,75 @@ def pull_cloud_groups(
     offset = 0
     total = 0
 
-    while True:
-        payload = _request_json(
-            api_base,
-            "/api/group_help/list",
-            {"filter_mode": "active", "offset": offset, "limit": DEFAULT_PAGE_SIZE},
-        )
-        data = payload.get("data") or {}
-        page_items = data.get("items") or []
-        total = int(data.get("total") or total or 0)
-        stats["total_reported"] = total
-        stats["pages"] += 1
-        if not page_items:
-            break
+    sess = requests.Session()
+    sess.trust_env = False
+    try:
+        while True:
+            payload = _request_json(
+                api_base,
+                "/api/group_help/list",
+                {"filter_mode": "active", "offset": offset, "limit": DEFAULT_PAGE_SIZE},
+                session=sess,
+            )
+            data = payload.get("data") or {}
+            page_items = data.get("items") or []
+            total = int(data.get("total") or total or 0)
+            stats["total_reported"] = total
+            stats["pages"] += 1
+            if not page_items:
+                break
 
-        now = _now()
-        for raw in page_items:
-            stats["scanned"] += 1
-            if is_local_record(raw):
+            now = _now()
+            for raw in page_items:
+                stats["scanned"] += 1
+                if not isinstance(raw, dict):
+                    stats["reasons"]["bad_item"] += 1
+                    continue
+                if not is_local_record(raw):
+                    stats["reasons"]["external"] += 1
+                    continue
+
                 stats["local_user"] += 1
                 if str(raw.get("entry_type") or "") == "token" or _has_share_token(raw):
                     stats["local_token"] += 1
 
-            reason = skip_reason(raw, now, min_remaining=min_remaining)
-            if reason:
-                stats["reasons"][reason] += 1
-                continue
+                reason = skip_reason(raw, now, min_remaining=min_remaining)
+                if reason:
+                    stats["reasons"][reason] += 1
+                    continue
 
-            queue_item = to_queue_item(raw)
-            key = queue_item["share_code"] or queue_item["group_order_id"]
-            if not key or key in seen:
-                stats["skipped_duplicate"] += 1
-                continue
-            if key in exclude_keys:
-                stats["skipped_done"] += 1
-                continue
-            seen.add(key)
-            items.append(queue_item)
-            stats["accepted"] += 1
+                queue_item = to_queue_item(raw)
+                key = queue_item["share_code"] or queue_item["group_order_id"]
+                if not key or key in seen:
+                    stats["skipped_duplicate"] += 1
+                    continue
+                if key in exclude_keys:
+                    stats["skipped_done"] += 1
+                    continue
+                seen.add(key)
+                items.append(queue_item)
+                stats["accepted"] += 1
+                if limit and len(items) >= limit:
+                    break
+
+            offset += len(page_items)
             if limit and len(items) >= limit:
                 break
-
-        offset += len(page_items)
-        if limit and len(items) >= limit:
-            break
-        # 一直翻到服务端报的总数（或 has_more 为假）为止：
-        # 「云端一共有多少条、真人有多少条」必须是真实全量数字，不能靠“提前止损”猜。
-        if total and offset >= total:
-            break
-        if offset >= max_scan_items:
-            break
-        if data.get("has_more") is False:
-            break
+            # filter_mode=active 下服务端严格按 _source_rank 升序返回（本平台真人团全部排在外部采集团之前）；
+            # 一旦页尾进入外部源区域即说明真人团已扫完，无需继续无效翻页拉取上千条外部团。
+            if isinstance(page_items[-1], dict) and page_items[-1].get("is_local_user") is False:
+                break
+            if total and offset >= total:
+                break
+            if offset >= max_scan_items:
+                break
+            if data.get("has_more") is False:
+                break
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
 
     if sort == "urgent":
         items.sort(key=lambda x: (int(x.get("remain_people") or 99), int(x.get("remaining_seconds") or 0)))
@@ -347,18 +378,13 @@ def _counts_text(state_counts: Dict[str, int]) -> str:
 
 
 def write_queue(path: Path, items: List[Dict[str, Any]], stats: Dict[str, Any], api_base: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "generated_at": int(_now()),
         "api_base": api_base,
         "stats": {key: value for key, value in stats.items() if key != "decisions"},
         "items": items,
     }
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)
+    atomic_write_json(path, payload)
 
 
 def load_done_keys(state_path: Path) -> Set[str]:

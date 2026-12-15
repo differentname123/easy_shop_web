@@ -24,7 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
+import sys
 import time
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 import urllib.parse
@@ -38,6 +38,10 @@ from PIL import Image
 import requests
 
 _MOBILE_WEB_DIR = Path(__file__).resolve().parents[1]
+if str(_MOBILE_WEB_DIR) not in sys.path:
+    sys.path.insert(0, str(_MOBILE_WEB_DIR))
+from infrastructure.runtime_io import atomic_write_json as _atomic_write_json
+
 DEFAULT_BASE_URL = "https://zz.peiqixianbao.cn"
 DEFAULT_API_BASE = "https://www.shop.easyeverything.cn"
 DEFAULT_PDD_DATA_DIR = _MOBILE_WEB_DIR / "runtime" / "group_help_pdd"
@@ -131,22 +135,6 @@ def _classify_api_error(http_status: int, payload: Dict[str, Any], message: str)
     if http_status == 401 or "登录" in msg or "会话" in msg:
         return "auth_error"
     return "api_error"
-
-
-def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
 
 
 @contextmanager
@@ -660,7 +648,7 @@ def _infer_category(goods_name: str) -> str:
 def _extract_image_url(item: Dict[str, Any], rec: Dict[str, Any], api_base: str) -> str:
     pdd_raw = rec.get("pdd_raw") if isinstance(rec.get("pdd_raw"), dict) else {}
     goods_info = pdd_raw.get("goodsInfo") if isinstance(pdd_raw.get("goodsInfo"), dict) else {}
-    for raw in (rec.get("hd_thumb_url"), goods_info.get("hdThumbUrl"), goods_info.get("thumbUrl")):
+    for raw in (item.get("hd_thumb_url"), rec.get("hd_thumb_url"), goods_info.get("hdThumbUrl"), goods_info.get("thumbUrl")):
         url = str(raw or "").strip()
         if url.lower().startswith(("http://", "https://")):
             return url
@@ -709,24 +697,24 @@ def _load_local_record(records_dir: Path, gid: str) -> Dict[str, Any]:
 
 
 def _extract_join_link(item: Dict[str, Any], rec: Dict[str, Any]) -> str:
-    """按 短链 -> 完整 h5_join_url -> 数字团号 canonical URL 优先级提取拼多多直跳链接。"""
+    """按 短链 -> 完整 h5_join_url -> 数字团号 canonical URL 优先级提取拼多多直跳链接（优先读云端 API 实证元数据）。"""
     pdd_gid = next(
         (
             str(c).strip()
-            for c in (rec.get("pdd_group_order_id"), item.get("pdd_group_order_id"), item.get("group_order_id"))
+            for c in (item.get("pdd_group_order_id"), item.get("group_order_id"), rec.get("pdd_group_order_id"))
             if _GROUP_ID_RE.fullmatch(str(c or "").strip())
         ),
         "",
     )
     if pdd_gid:
-        for raw in (item.get("short_url"), rec.get("short_url"), rec.get("share_text"), item.get("share_text")):
+        for raw in (item.get("short_url"), rec.get("short_url"), item.get("share_text"), rec.get("share_text")):
             m = _SHORT_PDD_URL_RE.search(str(raw or "").strip())
             if m:
                 url = m.group(0)
                 scheme, rest = url.split("://", 1)
                 host, _, path = rest.partition("/")
                 return f"{scheme.lower()}://{host.lower()}/{path}"
-    for h5_raw in (rec.get("h5_join_url"), item.get("h5_join_url")):
+    for h5_raw in (item.get("h5_join_url"), rec.get("h5_join_url")):
         h5 = str(h5_raw or "").strip()
         if h5.startswith(("http://", "https://")) and "group_order_id=" in h5 and validate_pdd_link(h5):
             return h5

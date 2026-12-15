@@ -2473,6 +2473,36 @@ body {
   opacity: 0.7;
 }
 
+.site-icp-org {
+  margin-bottom: 3px;
+}
+
+.site-icp-records {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 3px 12px;
+}
+
+.site-icp-records a {
+  white-space: nowrap;
+}
+
+.mps-beian-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.mps-beian-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
 .site-icp-footer.site-footer-outer {
   width: 100%;
   max-width: 540px;

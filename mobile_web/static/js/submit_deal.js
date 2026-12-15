@@ -288,7 +288,7 @@
       try {
         const info = await api.get('/api/user/info', { token });
         if (disposed) return;
-        if (info.status === 401) {
+        if (info.status === 401 || info.status === 404) {
           session.clear();
           isLoggedIn.value = false;
           checkingAuth.value = false;

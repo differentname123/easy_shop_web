@@ -34,9 +34,9 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261211-1">
+  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261216-4">
   <!-- 离线本地 Vue 3，彻底消除境外 CDN 延迟阻塞，实现 0ms 瞬间加载 -->
-  <script src="/static/js/vue.global.prod.js?v=ux-20261211-1"></script>
+  <script src="/static/js/vue.global.prod.js?v=ux-20261216-4"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -294,14 +294,15 @@
       </div>
     </div>
     
-    <!-- 头部身份卡片 (已登录展示) -->
+    <!-- 头部身份卡片 (已登录或已有初始账号展示) -->
     <div class="user-profile-header" v-if="isLoggedIn">
       <div class="user-info-row">
         <img :src="userProfile.avatar || defaultAvatar" @error="handleAvatarError" class="user-avatar" alt="用户头像" />
         <div class="user-meta">
-          <h3>{{ userProfile.nickname }}</h3>
+          <h3>{{ hasPhone ? userProfile.nickname : (userProfile.nickname || '本机初始账号') }}</h3>
           <div class="phone-text" v-if="userProfile.phone">手机号: {{ formatPhone(userProfile.phone) }}</div>
-          <div class="phone-text" v-if="!isPromoterMode" style="opacity:0.88;margin-top:3px">当前为纯净买家模式 · 下单直连官方免备案</div>
+          <div class="phone-text" v-else style="opacity:0.92;margin-top:3px">免登录使用中 · 必成卡 {{ userProfile.help_card_balance || 0 }} 张（下方可绑定手机号防丢失）</div>
+          <div class="phone-text" v-if="hasPhone && !isPromoterMode" style="opacity:0.88;margin-top:3px">当前为纯净买家模式 · 下单直连官方免备案</div>
           <div class="badges-wrap" v-if="isPromoterMode">
             <div class="uid-badge" @click="copyText(userProfile.uid, '账号 UID 已复制')">
               UID: {{ userProfile.uid }} <span>[复制]</span>
@@ -323,8 +324,24 @@
         <div class="user-avatar" style="display:flex;align-items:center;justify-content:center;background:#fff;color:var(--primary-color);font-size:24px">👛</div>
         <div class="user-meta">
           <h3>个人中心 (未登录)</h3>
-          <p style="font-size:12px;opacity:0.92;margin-top:3px">不登录也能直接领券下单；登录后可保存收藏、拼多多凑团发帖，并随时查看降价通知</p>
+          <p style="font-size:12px;opacity:0.92;margin-top:3px">不登录也能直接领券下单、发拼多多多人团；绑定手机号可同步收藏与防丢必成卡</p>
         </div>
+      </div>
+    </div>
+
+    <!-- 头部下方首屏快捷入口（多人团 / 收藏 / 爆料，随时直达） -->
+    <div class="menu-list" style="margin-top:10px;margin-bottom:10px;">
+      <div class="menu-item" onclick="window.location.href='/group_help?tab=mine'">
+        <span>🎫 我的多人团 <small style="color:#d4380d;font-weight:600;margin-left:4px;" v-if="isLoggedIn">必成卡 {{ userProfile.help_card_balance || 0 }} 张</small><small style="color:#cf1322;background:#fff1f0;border:1px solid #ffccc7;border-radius:99px;padding:1px 6px;font-weight:700;margin-left:6px;font-size:11px;" v-if="isLoggedIn && (userProfile.pending_owner_claims_count || 0) > 0">有 {{ userProfile.pending_owner_claims_count }} 人待核对</small></span>
+        <span style="color:var(--text-muted)">›</span>
+      </div>
+      <div class="menu-item" v-if="isLoggedIn" onclick="window.location.href='/favorites'">
+        <span>⭐ 我的收藏</span>
+        <span style="color:var(--text-muted)">›</span>
+      </div>
+      <div class="menu-item" v-if="isLoggedIn" onclick="window.location.href='/submit_deal'">
+        <span>📝 我的爆料 <small style="color:var(--text-muted);font-weight:400;margin-left:4px;">{{ isPromoterMode ? '含爆料佣金明细' : '含奖励记录' }}</small></span>
+        <span style="color:var(--text-muted)">›</span>
       </div>
     </div>
 
@@ -468,11 +485,17 @@
       </div>
     </div>
 
-    <!-- 手机号快速登记注册/登录卡片 (未登录时展示) -->
-    <div class="auth-reg-card" v-if="!isLoggedIn">
-      <div class="reg-title">{{ isRegisterMode ? '注册账号' : '账号登录' }}</div>
+    <!-- 手机号绑定 / 账号登录卡片 (未绑定手机号时展示) -->
+    <div class="auth-reg-card" v-if="!isLoggedIn || !hasPhone">
+      <div class="reg-title">
+        {{ isLoggedIn && !hasPhone
+          ? (isRegisterMode ? '绑定新手机号与密码' : '切换登录已有手机号')
+          : (isRegisterMode ? '注册账号' : '账号登录') }}
+      </div>
       <div class="reg-subtitle">
-        {{ isRegisterMode ? '仅需手机号即可注册，用于保存收藏、发拼多多凑团贴与管理爆料' : '登录后可查看我的收藏、拼多多凑团与我的爆料进度' }}
+        {{ isLoggedIn && !hasPhone
+          ? (isRegisterMode ? '给当前本机账号绑定未注册过的新手机号，当前必成卡与拼团 100% 原地保留' : '切换到你之前注册过的老手机号账号（不会合并两个账号的卡与拼团；如需保存当前卡请改点下方绑定新手机号）')
+          : (isRegisterMode ? '仅需手机号即可注册，用于保存收藏、发拼多多凑团贴与管理爆料' : '登录后可查看我的收藏、拼多多凑团与我的爆料进度') }}
       </div>
 
       <div class="form-group">
@@ -483,6 +506,7 @@
           class="form-input" 
           placeholder="请输入11位中国大陆手机号" 
           v-model="formPhone"
+          @input="switchConfirmPending = false"
           @keyup.enter="handleRegisterOrLogin"
         />
       </div>
@@ -494,6 +518,7 @@
           class="form-input" 
           placeholder="请输入密码 (至少6位)" 
           v-model="formPassword"
+          @input="switchConfirmPending = false"
           @keyup.enter="handleRegisterOrLogin"
         />
       </div>
@@ -524,16 +549,22 @@
       </div>
 
       <button class="form-btn-submit" @click="handleRegisterOrLogin" :disabled="isSubmittingAuth">
-        {{ isSubmittingAuth ? '提交中...' : (isRegisterMode ? '立即注册并登录' : '立即登录') }}
+        {{ isSubmittingAuth
+          ? '提交中...'
+          : (isLoggedIn && !hasPhone
+            ? (isRegisterMode ? '确认绑定手机号' : (switchConfirmPending ? '确认切换（不合并本机卡）' : '切换登录已有账号'))
+            : (isRegisterMode ? '立即注册并登录' : '立即登录')) }}
       </button>
 
-      <div class="form-toggle-link" @click="isRegisterMode = !isRegisterMode">
-        {{ isRegisterMode ? '已有账号？切换密码登录' : '新用户？免费注册账号' }}
+      <div class="form-toggle-link" @click="isRegisterMode = !isRegisterMode; switchConfirmPending = false">
+        {{ isLoggedIn && !hasPhone
+          ? (isRegisterMode ? '已有注册过的手机号？点此切换登录老账号' : '想保存当前本机必成卡？点此绑定新手机号')
+          : (isRegisterMode ? '已有账号？切换密码登录' : '新用户？免费注册账号') }}
       </div>
     </div>
 
-    <!-- 推手模式显式开关 (已登录展示，默认关闭) -->
-    <div class="promoter-mode-card" :class="{ 'is-active': isPromoterMode }" v-if="isLoggedIn">
+    <!-- 推手模式显式开关 (已绑定手机号展示，默认关闭) -->
+    <div class="promoter-mode-card" :class="{ 'is-active': isPromoterMode }" v-if="isLoggedIn && hasPhone">
       <div class="promoter-mode-main">
         <div class="promoter-mode-head">
           <span class="promoter-mode-title">{{ isPromoterMode ? '推手模式' : '推广合作模式（普通买东西无需开启）' }}</span>
@@ -673,14 +704,6 @@
 
     <!-- 菜单说明列表 -->
     <div class="menu-list">
-      <div class="menu-item" v-if="isLoggedIn" onclick="window.location.href='/favorites'">
-        <span>⭐ 我的收藏</span>
-        <span style="color:var(--text-muted)">›</span>
-      </div>
-      <div class="menu-item" v-if="isLoggedIn" onclick="window.location.href='/submit_deal'">
-        <span>📝 我的爆料 <small style="color:var(--text-muted);font-weight:400;margin-left:4px;">{{ isPromoterMode ? '含爆料佣金明细' : '含奖励记录' }}</small></span>
-        <span style="color:var(--text-muted)">›</span>
-      </div>
       <div class="menu-item" v-if="!isStandalone" @click="triggerAddToDesktop">
         <span style="display:flex;align-items:center;gap:6px;">
           <span>📲 添加到手机桌面</span>
@@ -705,7 +728,7 @@
         <span>我的专属邀请码</span>
         <span style="color:var(--text-sub);font-size:12px;font-weight:600">{{ userProfile.invite_code }} [复制]</span>
       </div>
-      <div class="menu-item" v-if="isLoggedIn" @click="handleLogout" style="color:#f5222d;">
+      <div class="menu-item" v-if="isLoggedIn && hasPhone" @click="handleLogout" style="color:#f5222d;">
         <span>切换账号 / 退出登录</span>
         <span style="color:var(--text-muted)">›</span>
       </div>
@@ -897,20 +920,20 @@
     <a href="/guide/unit-price-guide.html">单价对比</a>
     <a href="/guide/manjian-coudan.html">满减计算</a>
   </nav>
-  <div>
-    <span>成都东部新区便易屋信息技术咨询经营部</span>
-    <span class="icp-sep">·</span>
+  <div class="site-icp-org">成都东部新区便易屋信息技术咨询经营部</div>
+  <div class="site-icp-records">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">蜀ICP备2026073570号-1</a>
+    <a class="mps-beian-link" href="https://beian.mps.gov.cn/#/query/webSearch?code=51010002000104" rel="noreferrer" target="_blank"><img class="mps-beian-icon" src="/static/icons/mps-beian.png?v=20261111-1" alt="公安联网备案图标" width="14" height="14">川公网安备51010002000104号</a>
   </div>
 </footer>
 
 <!-- 引入前端核心驱动脚本 -->
-<script src="/static/js/api.js?v=ux-20261211-1"></script>
-<script src="/static/js/session.js?v=ux-20261211-1"></script>
-<script src="/static/js/format.js?v=ux-20261211-1"></script>
-<script src="/static/js/browser.js?v=ux-20261211-1"></script>
-<script src="/static/js/feeds.js?v=ux-20261211-1"></script>
-<script src="/static/js/account.js?v=ux-20261211-1"></script>
-<script src="/static/js/app.js?v=ux-20261211-1"></script>
+<script src="/static/js/api.js?v=ux-20261216-4"></script>
+<script src="/static/js/session.js?v=ux-20261216-4"></script>
+<script src="/static/js/format.js?v=ux-20261216-4"></script>
+<script src="/static/js/browser.js?v=ux-20261216-4"></script>
+<script src="/static/js/feeds.js?v=ux-20261216-4"></script>
+<script src="/static/js/account.js?v=ux-20261216-4"></script>
+<script src="/static/js/app.js?v=ux-20261216-4"></script>
 </body>
 </html>

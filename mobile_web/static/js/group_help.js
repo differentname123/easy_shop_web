@@ -8,12 +8,11 @@
   const CREDIT_WARN_ACK_KEY = 'pdd_gh_credit_ack_v1';
   const JOINED_GROUPS_KEY = 'pdd_gh_joined_gids_v1';
   const CLICKED_GROUPS_KEY = 'pdd_gh_clicked_gids_v1';
-  const CLAIMED_GROUPS_KEY = 'pdd_gh_claimed_gids_v1';
-  const PDD_NICK_STORAGE_KEY = 'pdd_gh_pdd_nick_v1';
-  const HELP_CARD_INTRO_ACK_KEY = 'pdd_gh_card_intro_v1';
+  const REMOVED_GROUPS_KEY = 'pdd_gh_removed_gids_v1';
   const ONBOARDING_ACK_KEY = 'pdd_gh_onboarding_v1';
   const ONBOARDING_ACK_VERSION = '20261209-v4';
   const ONBOARDING_TOTAL_STEPS = 1;
+  const FIRST_CARD_MAX_BONUS = 4;
   const RETURN_GROUP_SESSION_KEY = 'pdd_gh_return_group_v1';
   const ACKED_CLAIMS_STORAGE_KEY = 'pdd_gh_ack_claims_v1';
   const DISMISSED_CLAIMS_STORAGE_KEY = 'pdd_gh_dismissed_claims_v1';
@@ -22,14 +21,6 @@
   const ECO_SHARE_MIN_GAP_SEC = 3600;
   const RETURN_GROUP_LOCAL_TTL_MS = 2 * 60 * 60 * 1000;
   const RETURN_POPUP_MIN_AWAY_MS = 8000;
-  const PLACEHOLDER_PDD_NICKS = new Set([
-    '已拼', '拼了', '拼好', '拼好了', '拼完', '拼完了',
-    '已参团', '参团', '参团了', '帮拼', '帮拼了',
-    '完成', '已完成', '好了', '好的', 'ok', 'yes',
-    '领卡', '必成卡', '谢谢', '测试', 'test',
-    '随便', '无', '没有', '不知道',
-    '123', '1234', '666', '888',
-  ]);
   const DEAL_FALLBACK_IMG =
     'data:image/svg+xml;charset=UTF-8,' +
     encodeURIComponent(
@@ -42,24 +33,12 @@
   const APP_WAKE_FALLBACK_MS = 800;
   const DEFAULT_PAGE_TITLE = '多人团 · 帮拼攒次数';
   const MAX_LOCAL_MY_GROUPS = 30;
-  const REC_DEALS_LIMIT = 6;
-  const REC_SEARCH_FETCH_LIMIT = 12;
-  const SIMILAR_DEALS_LIMIT = 3;
-  const LOCAL_MATCH_FETCH_LIMIT = 20;
-  const MAX_SIMILAR_CACHE = 30;
-  const PDD_FALLBACK_PAGE_SIZE = 10;
-  const MAX_PDD_RP_PROBES = 5;
 
   const formatMoneySafe = shop.formatMoney || (v => {
     const n = Number(v);
     return (Number.isFinite(n) ? n : 0).toFixed(2);
   });
-  const itemCodeSafe = shop.itemCode || (g => String((typeof g === 'string' ? g : g && g.item_code) || '').trim());
-  const goodsKeySafe = shop.goodsKey || (g => itemCodeSafe(g));
-  const buildDetailUrlSafe = shop.buildDetailUrl || (g => {
-    const code = itemCodeSafe(g);
-    return code ? `/detail?item=${encodeURIComponent(code)}` : '';
-  });
+  const goodsKeySafe = shop.goodsKey || (g => String((typeof g === 'string' ? g : g && g.item_code) || '').trim());
 
   // 独立子控制器 1：二次成功发团（>= 1 小时）生态分享弹窗
   function createEcoShareController({ ref, computed, global, session, copyText, onViewGroup }) {
@@ -213,467 +192,6 @@
     };
   }
 
-  // 独立子控制器 2：搜索与拼团详情站内同款单买好价推荐（有界缓存 + 故障隔离，失败静默降级）
-  const INVALID_GROUP_NAME_RE = /正在识别|未识别|上传未成功|拼多多多人团商品|拼多多拼团商品|未知商品/;
-  const PROMO_NOISE_RE = /拼多多|百亿补贴|多人团|官方正品|官方旗舰店|旗舰店|假一赔十|限时秒杀|限时特惠|秒杀|特惠|包邮|整箱|实惠装|家庭装|家用|热卖|爆款|正品保障|新品/gi;
-  const SPEC_CHUNK_RE = /\d+(?:\.\d+)?\s*(?:[*×xX]\s*\d+(?:\.\d+)?\s*)?(?:(?:kg|ml|cm|mm|mah|g|l|w)(?![a-z])|[层抽包卷片支瓶罐盒袋桶斤两克升件个组箱提张米寸枚粒颗双条套只本节块]|毫升|英寸)/gi;
-  const GENERIC_QUERY_STOP = new Set([
-    '商品', '好物', '拼团', '拼多多', '百亿补贴', '零食', '食品',
-    '水果', '日用品', '家居', '服饰', '数码', '家电', '美妆', '母婴',
-  ]);
-
-  function createRecommendedDealsController({ ref, computed, api, session, global }) {
-    const list = ref([]);
-    const loading = ref(false);
-    const similarList = ref([]);
-    const similarGroupId = ref('');
-    const similarQuery = ref('');
-    const similarSource = ref(''); // 'local' | 'pdd_exact' | 'pdd_exact_rp' | 'pdd_top' | 'pdd_top_rp' | ''
-    const similarGroupPrice = ref(0);
-    const similarBanner = computed(() => {
-      const groupPrice = Number(similarGroupPrice.value || 0);
-      const minDealPrice = Array.isArray(similarList.value) && similarList.value.length > 0
-        ? Math.min(...similarList.value.map(d => Number(d && d.price) || Infinity))
-        : Infinity;
-      const isMarkedlyHigher =
-        groupPrice > 0 && Number.isFinite(minDealPrice) && minDealPrice > groupPrice * 1.15;
-      if (similarSource.value === 'pdd_exact_rp') {
-        return {
-          badge: '隐藏红包',
-          title: '拼多多同款，不用拼团',
-          sub: '点开领隐藏红包，',
-          subHighlight: '实际付款比标价更便宜',
-          isRp: true,
-        };
-      }
-      if (similarSource.value === 'pdd_top_rp') {
-        return {
-          badge: '隐藏红包',
-          title: '拼多多单买，不用拼团',
-          sub: '点开领隐藏红包，',
-          subHighlight: '实际付款比标价更便宜',
-          isRp: true,
-        };
-      }
-      if (isMarkedlyHigher) {
-        return {
-          badge: '单买备选',
-          title: '同款/相关好物 · 可直接领券单买',
-          sub: '不想等拼团，也可点开直接领券单买',
-          subHighlight: '',
-          isRp: false,
-        };
-      }
-      if (similarSource.value === 'pdd_exact') {
-        return { badge: '同款不用拼', title: '拼多多有同款，不用拼团', sub: '点开直接领券单买，不用等凑人', subHighlight: '', isRp: false };
-      }
-      if (similarSource.value === 'pdd_top') {
-        return { badge: '单买推荐', title: '拼多多相关单买，不用拼团', sub: '点开直接领券单买，不用等凑人', subHighlight: '', isRp: false };
-      }
-      return { badge: '同款不用拼', title: '站内有同款商品，不用拼团', sub: '以下为同款单买优惠，点开直接领券买，不用等凑人', subHighlight: '', isRp: false };
-    });
-    const similarCache = new Map();
-    let generation = 0;
-    let lastKeyword = '';
-    let similarGeneration = 0;
-
-    const isSearchableKeyword = kw => {
-      const s = String(kw || '').trim();
-      if (!s || s.length > 60) return false;
-      if (/[⇥⇤]|https?:\/\//i.test(s)) return false;
-      if (/^(?:tok_[A-Za-z0-9]{6,28}|\d{15,24})$/i.test(s)) return false;
-      return true;
-    };
-
-    const cleanGroupTitle = raw => {
-      const s = String(raw || '').trim();
-      if (!s || INVALID_GROUP_NAME_RE.test(s)) return '';
-      return s
-        .replace(/[【\[（(][^】\]）)]{1,24}[】\]）)]/g, ' ')
-        .replace(PROMO_NOISE_RE, ' ')
-        .replace(/[*×+＋/／,，、。·|]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-    };
-
-    const stripSpecs = text =>
-      String(text || '')
-        .replace(SPEC_CHUNK_RE, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-
-    const truncateQuery = (text, maxLen = 20) => {
-      const s = String(text || '').trim();
-      if (s.length <= maxLen) return s;
-      let cut = s.slice(0, maxLen);
-      if (/[a-z0-9]/i.test(s[maxLen - 1] || '') && /[a-z0-9]/i.test(s[maxLen] || '')) {
-        const lastSpace = cut.lastIndexOf(' ');
-        if (lastSpace > 0) cut = cut.slice(0, lastSpace);
-      }
-      return cut.trim();
-    };
-
-    const isValidSimilarQuery = q => {
-      if (!isSearchableKeyword(q)) return false;
-      if (q.replace(/[^a-zA-Z\u4e00-\u9fff]/g, '').length < 2) return false;
-      return !GENERIC_QUERY_STOP.has(q.toLowerCase());
-    };
-
-    const buildGroupSearchCandidates = groupData => {
-      if (!groupData || typeof groupData !== 'object') return [];
-      const rawKeywords = Array.isArray(groupData.keywords) ? groupData.keywords : [];
-      const cleanKeywords = [];
-      const seenKw = new Set();
-      rawKeywords.forEach(raw => {
-        const cleaned = String(raw || '')
-          .replace(PROMO_NOISE_RE, ' ')
-          .replace(/[*×+＋/／,，、。·|]+/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (!cleaned || /^\d+$/.test(cleaned) || !isValidSimilarQuery(cleaned)) return;
-        const key = cleaned.toLowerCase();
-        if (!seenKw.has(key)) {
-          seenKw.add(key);
-          cleanKeywords.push(cleaned);
-        }
-      });
-
-      const cleanName = cleanGroupTitle(groupData.goods_name);
-      let primary = '';
-      let usedKeywordsPrimary = false;
-      if (cleanKeywords.length >= 2) {
-        const k0 = cleanKeywords[0].toLowerCase();
-        const k1 = cleanKeywords[1].toLowerCase();
-        if (!k0.includes(k1) && !k1.includes(k0)) {
-          primary = truncateQuery(`${cleanKeywords[0]} ${cleanKeywords[1]}`, 24);
-          usedKeywordsPrimary = true;
-        }
-      }
-      if (!primary && cleanName) {
-        primary = cleanName.length <= 14 ? cleanName : truncateQuery(stripSpecs(cleanName) || cleanName, 20);
-      }
-      if (!primary && cleanKeywords.length >= 1) {
-        primary = truncateQuery(cleanKeywords[0], 20);
-        usedKeywordsPrimary = true;
-      }
-
-      const candidates = [];
-      const seenCand = new Set();
-      const pushCand = rawCand => {
-        const c = String(rawCand || '').trim();
-        if (!c || !isValidSimilarQuery(c)) return;
-        const k = c.toLowerCase();
-        if (!seenCand.has(k)) {
-          seenCand.add(k);
-          candidates.push(c);
-        }
-      };
-
-      pushCand(primary);
-      if (primary) {
-        const strippedPrimary = truncateQuery(stripSpecs(primary), 20);
-        if (strippedPrimary && strippedPrimary.toLowerCase() !== primary.toLowerCase()) {
-          pushCand(strippedPrimary);
-        } else if (usedKeywordsPrimary && cleanName) {
-          const strippedName = truncateQuery(stripSpecs(cleanName), 20);
-          if (strippedName) pushCand(strippedName);
-        }
-      }
-      return candidates.slice(0, 2);
-    };
-
-    const extractCoreFilterTokens = text => {
-      const matches = String(text || '').toLowerCase().match(/[\u4e00-\u9fff]+|[a-z0-9]+/g) || [];
-      return matches.filter(tok => !/^\d+$/.test(tok) && tok.length >= 2);
-    };
-
-    const isSimilarDeal = (query, deal) => {
-      if (!itemCodeSafe(deal)) return false;
-      const dealText = `${deal.name || ''} ${deal.brand || ''}`.toLowerCase().trim();
-      if (!dealText) return false;
-      const tokens = extractCoreFilterTokens(query);
-      if (tokens.length === 0) return false;
-      return tokens.every(
-        tok =>
-          dealText.includes(tok) ||
-          (/^[\u4e00-\u9fff]{4,}$/.test(tok) &&
-            dealText.includes(tok.slice(0, 2)) &&
-            dealText.includes(tok.slice(-2)))
-      );
-    };
-
-    const isEligibleGroupHelpDeal = deal => {
-      if (!itemCodeSafe(deal)) return false;
-      const plat = String((deal && deal.platform) || '').trim().toLowerCase();
-      if (plat === 'pdd') return deal.has_super_rp === true;
-      return true;
-    };
-
-    const setSimilarCache = (key, val) => {
-      if (!key) return;
-      if (!similarCache.has(key) && similarCache.size >= MAX_SIMILAR_CACHE) {
-        const oldestKey = similarCache.keys().next().value;
-        if (oldestKey !== undefined) similarCache.delete(oldestKey);
-      }
-      similarCache.set(key, val);
-    };
-
-    const fetchGoodsList = async (kw, limit) => {
-      try {
-        const params = new URLSearchParams({
-          platform: 'all',
-          keyword: kw,
-          sort_by: 'cost_performance',
-          page: '1',
-          page_size: String(limit),
-        });
-        const res = await api.get(`/api/goods/list?${params}`);
-        const json = res && res.data ? res.data : {};
-        if (res && res.ok && json.status === 'success' && Array.isArray(json.data)) {
-          return { ok: true, items: json.data.filter(it => Boolean(itemCodeSafe(it))) };
-        }
-      } catch (_) {}
-      return { ok: false, items: [] };
-    };
-
-    const fetchPddSearch = async kw => {
-      try {
-        const params = new URLSearchParams({
-          platform: 'pdd',
-          keyword: kw,
-          page: '1',
-          page_size: String(PDD_FALLBACK_PAGE_SIZE),
-        });
-        const res = await api.get(`/api/home/search?${params}`);
-        const json = res && res.data ? res.data : {};
-        if (res && res.ok && json.status === 'success' && Array.isArray(json.data)) {
-          return { ok: true, items: json.data.filter(it => Boolean(itemCodeSafe(it))) };
-        }
-      } catch (_) {}
-      return { ok: false, items: [] };
-    };
-
-    const probePddConvert = async deal => {
-      const code = itemCodeSafe(deal);
-      if (!code) return 'rejected';
-      try {
-        const res = await api.post('/api/promote/convert', { item_code: code });
-        const json = res && res.data ? res.data : {};
-        if (res && res.ok && json.status === 'success') {
-          if (!json.is_fallback && String(json.link_type || '').includes('超级红包')) {
-            return 'super_rp';
-          }
-          return 'normal';
-        }
-        if (res && res.status >= 400 && res.status < 500) {
-          return 'rejected';
-        }
-      } catch (_) {}
-      return 'error';
-    };
-
-    const pickFastestSuperRp = (probeList, gen) =>
-      new Promise(resolve => {
-        if (!probeList.length) {
-          resolve(null);
-          return;
-        }
-        let settled = false;
-        let remaining = probeList.length;
-        const normalResults = new Array(probeList.length).fill(null);
-        let sawReachableNonRp = false;
-
-        const finish = result => {
-          if (settled) return;
-          settled = true;
-          resolve(result);
-        };
-
-        probeList.forEach((candItem, idx) => {
-          probePddConvert(candItem).then(probeStatus => {
-            if (settled) return;
-            if (gen !== similarGeneration) {
-              finish(null);
-              return;
-            }
-            if (probeStatus === 'super_rp') {
-              finish({ item: candItem, isSuperRp: true, cacheable: true });
-              return;
-            }
-            if (probeStatus === 'normal') {
-              normalResults[idx] = candItem;
-              sawReachableNonRp = true;
-            } else if (probeStatus === 'rejected') {
-              sawReachableNonRp = true;
-            }
-            remaining -= 1;
-            if (remaining <= 0) {
-              finish({ item: normalResults.find(Boolean) || probeList[0], isSuperRp: false, cacheable: sawReachableNonRp });
-            }
-          });
-        });
-      });
-
-    const clear = () => {
-      generation += 1;
-      lastKeyword = '';
-      list.value = [];
-      loading.value = false;
-    };
-
-    const clearSimilar = () => {
-      similarGeneration += 1;
-      similarGroupId.value = '';
-      similarQuery.value = '';
-      similarSource.value = '';
-      similarGroupPrice.value = 0;
-      similarList.value = [];
-    };
-
-    const search = async rawKeyword => {
-      const kw = String(rawKeyword || '').trim();
-      if (!isSearchableKeyword(kw)) {
-        clear();
-        return;
-      }
-      if (kw === lastKeyword && list.value.length > 0) return;
-
-      const gen = ++generation;
-      lastKeyword = kw;
-      loading.value = true;
-      try {
-        const { items } = await fetchGoodsList(kw, REC_SEARCH_FETCH_LIMIT);
-        if (gen !== generation) return;
-        list.value = items.filter(isEligibleGroupHelpDeal).slice(0, REC_DEALS_LIMIT);
-      } finally {
-        if (gen === generation) {
-          loading.value = false;
-        }
-      }
-    };
-
-    const matchForGroup = async groupData => {
-      const ps = String((groupData && groupData.parse_status) || '').trim();
-      if (!groupData || !groupData.group_order_id || ps === 'pending' || ps === 'uploading' || ps === 'failed') {
-        return;
-      }
-      const gid = String(groupData.group_order_id).trim();
-      if (!gid) return;
-
-      const candidates = buildGroupSearchCandidates(groupData);
-      const gen = ++similarGeneration;
-      similarGroupId.value = gid;
-      similarGroupPrice.value = Math.max(0, Number(groupData.group_price) || 0);
-      if (candidates.length === 0) {
-        similarQuery.value = '';
-        similarSource.value = '';
-        similarList.value = [];
-        return;
-      }
-
-      const cacheKey = candidates[0].toLowerCase();
-      if (similarCache.has(cacheKey)) {
-        const cached = similarCache.get(cacheKey);
-        similarList.value = cached.items;
-        similarQuery.value = cached.query;
-        similarSource.value = cached.source || '';
-        return;
-      }
-
-      similarQuery.value = '';
-      similarSource.value = '';
-      similarList.value = [];
-      let allOk = true;
-      for (let i = 0; i < candidates.length; i += 1) {
-        const cand = candidates[i];
-        const { ok, items: rawItems } = await fetchGoodsList(cand, LOCAL_MATCH_FETCH_LIMIT);
-        if (gen !== similarGeneration) return;
-        allOk = allOk && ok;
-        const matched = rawItems
-          .filter(it => isEligibleGroupHelpDeal(it) && isSimilarDeal(cand, it))
-          .slice(0, SIMILAR_DEALS_LIMIT);
-        if (matched.length > 0) {
-          setSimilarCache(cacheKey, { query: cand, items: matched, source: 'local' });
-          similarList.value = matched;
-          similarQuery.value = cand;
-          similarSource.value = 'local';
-          return;
-        }
-      }
-      if (!allOk) return;
-
-      const pddQuery = candidates[0];
-      const { ok: pddOk, items: pddItems } = await fetchPddSearch(pddQuery);
-      if (gen !== similarGeneration) return;
-      if (pddOk && pddItems.length > 0) {
-        const exactSet = new Set(pddItems.filter(it => candidates.some(c => isSimilarDeal(c, it))));
-        const probeList = [
-          ...pddItems.filter(it => exactSet.has(it)),
-          ...pddItems.filter(it => !exactSet.has(it)),
-        ].slice(0, MAX_PDD_RP_PROBES);
-        const raceRes = await pickFastestSuperRp(probeList, gen);
-        if (gen !== similarGeneration || !raceRes || !raceRes.item) return;
-        const isExact = exactSet.has(raceRes.item);
-        const src = isExact
-          ? raceRes.isSuperRp
-            ? 'pdd_exact_rp'
-            : 'pdd_exact'
-          : raceRes.isSuperRp
-            ? 'pdd_top_rp'
-            : 'pdd_top';
-        const displayItem = raceRes.isSuperRp ? { ...raceRes.item, has_super_rp: true } : raceRes.item;
-        if (raceRes.cacheable) {
-          setSimilarCache(cacheKey, { query: pddQuery, items: [displayItem], source: src });
-        }
-        similarList.value = [displayItem];
-        similarQuery.value = pddQuery;
-        similarSource.value = src;
-        return;
-      }
-      if (pddOk) {
-        setSimilarCache(cacheKey, { query: '', items: [], source: '' });
-      }
-    };
-
-    const openDeal = deal => {
-      const code = itemCodeSafe(deal);
-      if (!code) return;
-      try {
-        if (global.sessionStorage) {
-          global.sessionStorage.setItem(
-            `current_goods_summary:${session.scope()}:${code}`,
-            JSON.stringify(deal)
-          );
-        }
-      } catch (_) {}
-      const targetUrl = buildDetailUrlSafe(code, { inviteCode: session.myInviteCode() });
-      if (targetUrl && global.location) {
-        global.location.href = targetUrl;
-      }
-    };
-
-    const buildHomeSearchUrl = kw => {
-      const clean = String(kw || '').trim();
-      return clean ? `/?tab=home&keyword=${encodeURIComponent(clean)}` : '/?tab=home';
-    };
-
-    return {
-      list,
-      loading,
-      search,
-      clear,
-      similarList,
-      similarGroupId,
-      similarQuery,
-      similarSource,
-      similarBanner,
-      matchForGroup,
-      clearSimilar,
-      openDeal,
-      buildHomeSearchUrl,
-    };
-  }
-
   createApp({
     setup() {
       const api = shop.createApi();
@@ -687,28 +205,29 @@
       const items = ref([]);
       const hasMore = ref(false);
       const loading = ref(false);
+      const listError = ref('');
+      const failedThumbUrls = ref({});
       const submittingFeedback = ref(false);
 
       const myGroups = ref([]);
       const joinedGroupIds = ref({});
       const clickedGroupIds = ref({});
-      const claimedGroupIds = ref({});
       const dismissedRejectedClaims = ref({});
       const pendingClaimsByGroup = ref({});
       const mySubmittedClaims = ref([]);
       const mineSubTab = ref('claims'); // 'claims' | 'groups'
       let mineSubTabUserTouched = false;
-      const showAllMyClaims = ref(false);
       const submittingReward = ref(false);
       const selectedGroup = ref(null);
       const copiedGroupId = ref('');
+      const manualCopyPendingGid = ref('');
       const showRawToken = ref(false);
       const fullPosterUrl = ref('');
       const toastMsg = browser.toastMessage;
       const fileInputRef = ref(null);
       const searchInputRef = ref(null);
 
-      const viewerGuard = ref({
+      const createEmptyViewerGuard = () => ({
         logged_in: false,
         uid: '',
         phone: '',
@@ -717,11 +236,13 @@
         help_card_balance: 0,
         help_card_frozen: 0,
         has_used_help_card: false,
+        first_card_boost_eligible: true,
         pdd_nick: '',
         can_claim_help_card: true,
         pending_owner_claims_count: 0,
         reason: '',
       });
+      const viewerGuard = ref(createEmptyViewerGuard());
 
       const pendingOwnerClaimsCount = computed(() => {
         let mapTotal = 0;
@@ -839,13 +360,23 @@
         return mySubmittedClaims.value.find(c => c && c.group_order_id === gid) || null;
       };
 
+      const mergeSubmittedClaim = cl => {
+        if (!cl || !cl.group_order_id) return;
+        const cid = String(cl.claim_id || '').trim();
+        const gid = String(cl.group_order_id).trim();
+        mySubmittedClaims.value = [
+          cl,
+          ...mySubmittedClaims.value.filter(
+            c => c && (cid ? c.claim_id !== cid : c.group_order_id !== gid) && c.group_order_id !== gid
+          ),
+        ];
+      };
+
       const hasClaimedGroup = gid => {
         const cl = myClaimForGroup(gid);
-        if (cl) {
-          const st = getClaimStatus(cl);
-          return st === 'pending' || st === 'confirmed';
-        }
-        return Boolean(gid && claimedGroupIds.value[gid]);
+        if (!cl) return false;
+        const st = getClaimStatus(cl);
+        return st === 'pending' || st === 'confirmed';
       };
 
       const persistKeyMap = (storageKey, mapObj, valSelector) => {
@@ -875,45 +406,80 @@
       const persistClickedGroups = mapObj =>
         persistKeyMap(CLICKED_GROUPS_KEY, mapObj, v => Number(v) || 1);
       const loadClickedGroupsFromStorage = () => loadKeyMap(CLICKED_GROUPS_KEY);
-      const persistClaimedGroups = mapObj => persistKeyMap(CLAIMED_GROUPS_KEY, mapObj);
-      const loadClaimedGroupsFromStorage = () => loadKeyMap(CLAIMED_GROUPS_KEY);
       const persistDismissedClaims = mapObj =>
         persistKeyMap(DISMISSED_CLAIMS_STORAGE_KEY, mapObj, v => String(v));
       const loadDismissedClaimsFromStorage = () => loadKeyMap(DISMISSED_CLAIMS_STORAGE_KEY);
-
-      const loadSavedPddNick = () => {
-        try {
-          return String((global.localStorage && global.localStorage.getItem(scopedStorageKey(PDD_NICK_STORAGE_KEY))) || '').trim();
-        } catch (_) {
-          return '';
-        }
+      const persistRemovedGroups = setObj => {
+        const obj = {};
+        Array.from(setObj).slice(-80).forEach(gid => {
+          if (gid) obj[gid] = 1;
+        });
+        persistKeyMap(REMOVED_GROUPS_KEY, obj);
       };
-
-      const savePddNickToStorage = nick => {
-        try {
-          if (global.localStorage && nick) {
-            global.localStorage.setItem(scopedStorageKey(PDD_NICK_STORAGE_KEY), String(nick).trim());
-          }
-        } catch (_) {}
+      const loadRemovedGroupsFromStorage = () => {
+        const map = loadKeyMap(REMOVED_GROUPS_KEY);
+        return new Set(Object.keys(map || {}).filter(k => map[k]));
       };
 
       const currentToken = () => String(session.token() || '').trim();
 
+      const migrateUnscopedGuestStorageToCurrentScope = () => {
+        [
+          MY_GROUPS_STORAGE_KEY,
+          CREDIT_WARN_ACK_KEY,
+          JOINED_GROUPS_KEY,
+          CLICKED_GROUPS_KEY,
+          REMOVED_GROUPS_KEY,
+          ACKED_CLAIMS_STORAGE_KEY,
+          DISMISSED_CLAIMS_STORAGE_KEY,
+          ECO_SHARE_STATE_KEY,
+        ].forEach(baseKey => {
+          try {
+            const scoped = scopedStorageKey(baseKey);
+            if (scoped !== baseKey && !global.localStorage.getItem(scoped)) {
+              const legacyVal = global.localStorage.getItem(baseKey);
+              if (legacyVal) {
+                global.localStorage.setItem(scoped, legacyVal);
+                global.localStorage.removeItem(baseKey);
+              }
+            }
+          } catch (_) {}
+        });
+      };
+
+      const captureAccountToken = json => {
+        const tok = String((json && json.auth_token) || '').trim();
+        if (tok && !session.token()) {
+          if (typeof session.saveToken === 'function') {
+            session.saveToken(tok);
+          } else {
+            session.saveUser({ auth_token: tok });
+          }
+          migrateUnscopedGuestStorageToCurrentScope();
+          activeScope = String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest');
+          if (myGroups.value.some(it => it && it.owner_token)) {
+            refreshMyCenter(false);
+          }
+        }
+      };
+
+      let activeScope = '';
       let seenOwnerClaimIds = new Set();
       let prevSubmittedClaimStates = new Map();
       let centerHydrated = false;
-      let pendingGuestOwnerTokens = {};
+      let lastSuccessfulKeyword = '';
 
       const reloadScopedState = (resetCenter = true) => {
+        activeScope = String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest');
         removedLocalGids.clear();
+        loadRemovedGroupsFromStorage().forEach(gid => removedLocalGids.add(gid));
         seenOwnerClaimIds = new Set();
         prevSubmittedClaimStates = new Map();
         centerHydrated = false;
         mineSubTabUserTouched = false;
-        clearFastVerifyBurst();
+        clearCenterPoll();
         joinedGroupIds.value = loadJoinedGroupsFromStorage();
         clickedGroupIds.value = loadClickedGroupsFromStorage();
-        claimedGroupIds.value = loadClaimedGroupsFromStorage();
         dismissedRejectedClaims.value = loadDismissedClaimsFromStorage();
         myGroups.value = loadMyGroupsFromStorage();
         ecoShare.seedFromMyGroups(myGroups.value);
@@ -922,7 +488,61 @@
           mySubmittedClaims.value = [];
           liveClaimBanner.value = null;
           claimResultModal.value = { visible: false, kind: '', claim: null };
+          publishChoiceVisible.value = false;
+          creditWarnModal.value.visible = false;
+          claimModal.value = {
+            ...claimModal.value,
+            visible: false,
+            group: null,
+            claim_id: '',
+            submitting: false,
+            errorMsg: '',
+          };
+          returnClaimModal.value = { visible: false, group: null };
+          nickModal.value = { ...nickModal.value, visible: false, submitting: false, errorMsg: '' };
+          rewardConfirmModal.value = {
+            ...rewardConfirmModal.value,
+            visible: false,
+            group: null,
+            submitting: false,
+          };
+          resolveClaimModal.value = {
+            ...resolveClaimModal.value,
+            visible: false,
+            claim: null,
+            submitting: false,
+          };
+          uploadResultModal.value = { visible: false, mode: '', ownGroup: null, matchedGroup: null };
+          textSubmitModal.value = {
+            ...textSubmitModal.value,
+            visible: false,
+            submitting: false,
+            errorMsg: '',
+            errorCode: '',
+          };
+          actionDialog.value = { ...actionDialog.value, visible: false, submitting: false };
         }
+      };
+
+      const syncScopeTransition = () => {
+        const nextScope = String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest');
+        if (!activeScope) {
+          activeScope = nextScope;
+          return false;
+        }
+        if (nextScope === activeScope) return false;
+        const wasGuest = activeScope === 'guest';
+        activeScope = nextScope;
+        if (wasGuest && nextScope !== 'guest') {
+          migrateUnscopedGuestStorageToCurrentScope();
+        }
+        consumeReturnGroup();
+        if (!wasGuest && selectedGroup.value) {
+          clearSelectedGroup({ popHistory: false, clearUrl: true });
+        }
+        viewerGuard.value = createEmptyViewerGuard();
+        reloadScopedState(true);
+        return true;
       };
 
       const clearExpiredAuth = () => {
@@ -960,47 +580,6 @@
         pendingRemain: null,
       });
 
-      // 下架他人拼团未登录时的 10 秒快捷登录/注册弹窗（与主站账号完全互通）
-      const authModal = ref({
-        visible: false,
-        isRegister: false,
-        phone: '',
-        password: '',
-        submitting: false,
-        errorMsg: '',
-        pendingAction: '',
-        pendingRemain: null,
-        pendingReason: '', // 'takedown' | 'claim' | 'center' | 'boost'
-        pendingGroup: null,
-      });
-
-      const authModalTitle = computed(() => {
-        const reason = authModal.value.pendingReason;
-        if (reason === 'claim') return '登录 / 注册后领必成卡';
-        if (reason === 'boost' || reason === 'center') return '登录 / 注册账号';
-        return '登录后提交状态';
-      });
-
-      const authModalDesc = computed(() => {
-        const reason = authModal.value.pendingReason;
-        if (reason === 'claim') {
-          return '登录后保存必成卡（换手机不丢），以后自己发团用上大家抢着帮你拼：';
-        }
-        if (reason === 'boost' || reason === 'center') {
-          return '登录后可保存必成卡，发团与帮拼记录换手机不丢：';
-        }
-        return '为防误标下架他人拼团，请先登录：';
-      });
-
-      const authModalSubmitText = computed(() => {
-        if (authModal.value.submitting) return '提交中...';
-        const reason = authModal.value.pendingReason;
-        const reg = authModal.value.isRegister;
-        if (reason === 'claim') return reg ? '注册并去领卡' : '登录并去领卡';
-        if (reason === 'boost' || reason === 'center') return reg ? '新用户注册' : '立即登录';
-        return reg ? '注册并提交' : '登录并提交';
-      });
-
       const claimModal = ref({
         visible: false,
         group: null,
@@ -1020,7 +599,7 @@
 
       const claimResultModal = ref({
         visible: false,
-        kind: '', // 'confirmed' | 'rejected' | 'hint_not_found'
+        kind: '', // 'confirmed' | 'rejected'
         claim: null,
       });
 
@@ -1037,6 +616,8 @@
         tier: 1,
         needCards: 1,
         remainPeople: 1,
+        fromPublish: false,
+        isFirstBoost: false,
         submitting: false,
       });
 
@@ -1065,10 +646,6 @@
         submitting: false,
       });
 
-      const helpCardIntroModal = ref({
-        visible: false,
-      });
-
       // 审核完成反馈 / 发现相同在拼商品选择弹窗
       const uploadResultModal = ref({
         visible: false,
@@ -1078,8 +655,7 @@
       });
 
       // 无图口令 / 官方链接直接发布弹窗
-      const emptyAutoFilled = () => ({ goods_name: '', group_price: '', remain_people: null, total_people: '' });
-      let lastAutoFilled = emptyAutoFilled();
+      let lastParsedShareText = '';
       const textSubmitModal = ref({
         visible: false,
         step: 'input', // 'input' | 'confirm' | 'supplement'
@@ -1088,7 +664,7 @@
         share_text: '',
         goods_name: '',
         group_price: '',
-        remain_people: 1,
+        remain_people: '',
         total_people: '',
         boostExpanded: false,
         extra_link: '',
@@ -1104,8 +680,8 @@
 
       let pollTimer = null;
       let centerPollTimer = null;
+      let fastBurstQueue = [];
       let focusSearchTimer = null;
-      let fastBurstTimers = [];
       let lastHiddenAt = 0;
       let listGeneration = 0;
       let pushedHistoryCount = 0;
@@ -1165,7 +741,7 @@
       });
       const ecoShareModal = ecoShare.modal;
       const isWeChatEnv = ecoShare.isWeChatEnv;
-      const recDeals = createRecommendedDealsController({ ref, computed, api, session, global });
+      const recDeals = shop.createGroupHelpRecsController({ ref, computed, api, session, global });
 
       // ==================== 手机返回键历史栈管理 (打开详情时同步 ?gid= 链接供微信右上角直接转发，返回时留在互助大厅) ====================
       const pushModalHistory = (gid = '') => {
@@ -1191,52 +767,76 @@
         }
       };
 
+      // 统一弹窗互斥检查（替代 4 处各写一套的可见性判断）
+      const hasBlockingModalOpen = () =>
+        Boolean(
+          fullPosterUrl.value ||
+          (helpModal.value.visible && helpModal.value.mandatory) ||
+          claimResultModal.value.visible ||
+          actionDialog.value.visible ||
+          claimModal.value.visible ||
+          nickModal.value.visible ||
+          textSubmitModal.value.visible ||
+          uploadResultModal.value.visible ||
+          ecoShareModal.value.visible
+        );
+
+      // 严格按 HTML CSS z-index 从高到低关闭最顶层弹窗（300 -> 200）
       const closeTopmostModal = () => {
         if (fullPosterUrl.value) {
           fullPosterUrl.value = '';
           return 'history';
         }
+        if (helpModal.value.visible && helpModal.value.mandatory) {
+          return 'local';
+        }
         if (claimResultModal.value.visible) {
           return 'local';
         }
-        if (authModal.value.visible) {
-          authModal.value.visible = false;
+        if (actionDialog.value.visible) {
+          if (!actionDialog.value.submitting) {
+            closeActionDialog();
+          }
           return 'local';
         }
         if (returnClaimModal.value.visible) {
           returnClaimModal.value.visible = false;
           return 'local';
         }
-        if (actionDialog.value.visible && !actionDialog.value.submitting) {
-          actionDialog.value.visible = false;
-          return 'local';
-        }
-        if (resolveClaimModal.value.visible && !resolveClaimModal.value.submitting) {
-          resolveClaimModal.value.visible = false;
+        if (resolveClaimModal.value.visible) {
+          if (!resolveClaimModal.value.submitting) {
+            resolveClaimModal.value.visible = false;
+          }
           return 'local';
         }
         if (ecoShareModal.value.visible) {
           ecoShare.close();
           return 'local';
         }
-        if (nickModal.value.visible && !nickModal.value.submitting) {
-          nickModal.value.visible = false;
+        if (nickModal.value.visible) {
+          if (!nickModal.value.submitting) {
+            nickModal.value.visible = false;
+          }
           return 'local';
         }
-        if (rewardConfirmModal.value.visible && !rewardConfirmModal.value.submitting) {
-          rewardConfirmModal.value.visible = false;
+        if (rewardConfirmModal.value.visible) {
+          if (!rewardConfirmModal.value.submitting) {
+            rewardConfirmModal.value.visible = false;
+          }
           return 'local';
         }
-        if (claimModal.value.visible && !claimModal.value.submitting) {
-          claimModal.value.visible = false;
-          return 'history';
+        if (claimModal.value.visible) {
+          if (!claimModal.value.submitting) {
+            claimModal.value.visible = false;
+            return 'history';
+          }
+          return 'local';
         }
-        if (textSubmitModal.value.visible && !textSubmitModal.value.submitting) {
-          textSubmitModal.value.visible = false;
-          return 'history';
-        }
-        if (helpCardIntroModal.value.visible) {
-          helpCardIntroModal.value.visible = false;
+        if (textSubmitModal.value.visible) {
+          if (!textSubmitModal.value.submitting) {
+            textSubmitModal.value.visible = false;
+            return 'history';
+          }
           return 'local';
         }
         if (uploadResultModal.value.visible) {
@@ -1247,7 +847,7 @@
           creditWarnModal.value.visible = false;
           return 'local';
         }
-        if (helpModal.value.visible && !helpModal.value.mandatory) {
+        if (helpModal.value.visible) {
           helpModal.value.visible = false;
           helpModal.value.failedItem = null;
           helpModal.value.step = 0;
@@ -1394,10 +994,11 @@
         if (!key) return;
         if (item && item.group_order_id) {
           removedLocalGids.add(String(item.group_order_id));
+          persistRemovedGroups(removedLocalGids);
         }
         myGroups.value = myGroups.value.filter(it => getRecordKey(it) !== key);
         saveMyGroupsToStorage(myGroups.value);
-        showToast('已删除该条本地记录');
+        showToast('已隐藏该条记录（仅本机隐藏，不删云端历史）');
       };
 
       const isMyOwnGroup = (gid, item = null) => {
@@ -1440,8 +1041,15 @@
         return Boolean(viewerGuard.value.logged_in && viewerGuard.value.can_takedown === false);
       });
 
+      const hasNotClickedSelected = computed(() => {
+        if (!selectedGroup.value) return false;
+        if (isMyOwnGroup(selectedGroup.value.group_order_id, selectedGroup.value)) return false;
+        return !hasClickedGroup(selectedGroup.value.group_order_id);
+      });
+
       const isJoinedBtnDisabled = group => {
         if (!group || submittingFeedback.value) return true;
+        if (!isMyOwnGroup(group.group_order_id, group) && !hasClickedGroup(group.group_order_id)) return true;
         if (hasJoinedGroup(group.group_order_id)) return true;
         if (Number(group.remain_people) <= 1 && isTakedownBlockedForSelected.value) return true;
         return false;
@@ -1466,7 +1074,9 @@
         await Promise.all(
           targets.map(async item => {
             try {
-              const res = await api.get(`/api/group_help/detail/${encodeURIComponent(item.group_order_id)}`);
+              const res = await api.get(`/api/group_help/detail/${encodeURIComponent(item.group_order_id)}`, {
+                token: currentToken(),
+              });
               if (!res.ok) return;
               const json = res.data || {};
               if (json.status === 'success' && json.data) {
@@ -1482,36 +1092,33 @@
           })
         );
 
-          if (newlyParsedGroup) {
-            const canShowModal =
-              !textSubmitModal.value.visible &&
-              !authModal.value.visible &&
-              !uploadResultModal.value.visible;
-            if (
-              !(
-                newlyParsedGroup.group_status === 'active' &&
-                ecoShare.checkOnPublish(newlyParsedGroup, canShowModal)
-              )
-            ) {
-              openUploadResultModal(newlyParsedGroup);
-            }
-            if (newlyParsedGroup.group_status === 'active' && filterMode.value !== 'mine') {
-              fetchGroups(true);
-            }
-          } else if (newlyFailedGroup) {
-            if (!textSubmitModal.value.visible && !authModal.value.visible && !uploadResultModal.value.visible) {
-              openHelpGuide(newlyFailedGroup);
-            } else {
-              showToast('⚠️ 拼团图片未能通过核验，请点【我的团】查看原因', 3500);
-            }
-          } else if (showNotice) {
+        if (newlyParsedGroup) {
+          const canShowModal = !hasBlockingModalOpen();
+          if (
+            !(
+              newlyParsedGroup.group_status === 'active' &&
+              ecoShare.checkOnPublish(newlyParsedGroup, canShowModal)
+            )
+          ) {
+            openUploadResultModal(newlyParsedGroup);
+          }
+          if (newlyParsedGroup.group_status === 'active' && filterMode.value !== 'mine') {
+            fetchGroups(true);
+          }
+        } else if (newlyFailedGroup) {
+          if (!hasBlockingModalOpen()) {
+            openHelpGuide(newlyFailedGroup);
+          } else {
+            showToast('⚠️ 拼团图片未能通过核验，请点【我的团】查看原因', 3500);
+          }
+        } else if (showNotice) {
           showToast('已同步最新状态');
         }
         managePendingPoll();
       };
 
       const buildOwnerTokensMap = () => {
-        const map = { ...pendingGuestOwnerTokens };
+        const map = {};
         myGroups.value.forEach(it => {
           if (it && it.group_order_id && it.owner_token) {
             map[String(it.group_order_id)] = String(it.owner_token);
@@ -1520,20 +1127,12 @@
         return map;
       };
 
-      const clearMigratedGuestGroups = migratedGids => {
-        try {
-          if (!global.localStorage || !Array.isArray(migratedGids) || migratedGids.length === 0) return;
-          const raw = global.localStorage.getItem(MY_GROUPS_STORAGE_KEY);
-          if (!raw) return;
-          const parsed = JSON.parse(raw);
-          if (!Array.isArray(parsed)) return;
-          const dropSet = new Set(migratedGids.map(x => String(x || '')));
-          const kept = parsed.filter(it => !it || !dropSet.has(String(it.group_order_id || '')));
-          global.localStorage.setItem(MY_GROUPS_STORAGE_KEY, JSON.stringify(kept));
-        } catch (_) {}
-      };
-
       const refreshMyCenter = async (fromPoll = false) => {
+        const scopeChanged = syncScopeTransition();
+        if (scopeChanged) {
+          fetchGroups(true);
+        }
+        const curScope = activeScope;
         const ownerTokens = buildOwnerTokensMap();
         const hasTokens = Object.keys(ownerTokens).length > 0;
         if (!currentToken() && !hasTokens) return;
@@ -1543,16 +1142,14 @@
             { owner_tokens: ownerTokens },
             { token: currentToken() }
           );
+          if (String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest') !== curScope) {
+            return;
+          }
           const json = res.data || {};
           if (res.ok && json.status === 'success' && json.data) {
             const d = json.data;
-            const snapshotGuestTokens = { ...pendingGuestOwnerTokens };
-            const guestKeys = Object.keys(snapshotGuestTokens);
             if (d.viewer_guard) {
               applyViewerGuard(d.viewer_guard);
-              if (d.viewer_guard.pdd_nick) {
-                savePddNickToStorage(d.viewer_guard.pdd_nick);
-              }
             }
             const nextPendingMap = d.pending_claims_by_group || {};
             pendingClaimsByGroup.value = nextPendingMap;
@@ -1626,7 +1223,6 @@
                     status: getClaimStatus(cl),
                     resubmit_count: Number(cl.resubmit_count || 0),
                     nick_edit_count: Number(cl.nick_edit_count || 0),
-                    auto_check_hint: String(cl.auto_check_hint || ''),
                   });
                 }
               });
@@ -1636,35 +1232,27 @@
                 mineSubTab.value = resolveDefaultMineSubTab();
               }
               checkUnseenClaimResults(d.my_submitted_claims, oldPrevStates);
-              const nextClaimed = { ...claimedGroupIds.value };
-              d.my_submitted_claims.forEach(cl => {
-                if (cl && cl.group_order_id) nextClaimed[cl.group_order_id] = 1;
-              });
-              claimedGroupIds.value = nextClaimed;
-              persistClaimedGroups(nextClaimed);
             }
             if (Array.isArray(d.owner_groups)) {
               const existingGids = new Set(myGroups.value.map(it => it && it.group_order_id).filter(Boolean));
-              d.owner_groups.forEach(og => {
-                if (!og || !og.group_order_id) return;
-                const guestOw = snapshotGuestTokens[og.group_order_id];
-                const mergedOg = guestOw && !og.owner_token ? { ...og, owner_token: guestOw } : og;
-                if (existingGids.has(og.group_order_id)) {
-                  upsertMyGroup(mergedOg, false);
-                } else if (
-                  !removedLocalGids.has(og.group_order_id) &&
-                  (Number(og.remaining_seconds || 0) > 0 ||
-                    (nextPendingMap[og.group_order_id] &&
-                      Array.isArray(nextPendingMap[og.group_order_id]) &&
-                      nextPendingMap[og.group_order_id].length > 0))
-                ) {
-                  upsertMyGroup(mergedOg, false);
-                }
-              });
-            }
-            if (guestKeys.length > 0 && currentToken()) {
-              clearMigratedGuestGroups(guestKeys);
-              pendingGuestOwnerTokens = {};
+              // 逆序头插保持服务端原始「最新优先」顺序，不再把旧团顶到新团上方
+              d.owner_groups
+                .slice()
+                .reverse()
+                .forEach(og => {
+                  if (!og || !og.group_order_id) return;
+                  if (existingGids.has(og.group_order_id)) {
+                    upsertMyGroup(og, false);
+                  } else if (
+                    !removedLocalGids.has(og.group_order_id) &&
+                    (Number(og.remaining_seconds || 0) > 0 ||
+                      (nextPendingMap[og.group_order_id] &&
+                        Array.isArray(nextPendingMap[og.group_order_id]) &&
+                        nextPendingMap[og.group_order_id].length > 0))
+                  ) {
+                    upsertMyGroup(og, false);
+                  }
+                });
             }
             centerHydrated = true;
             managePendingPoll();
@@ -1739,12 +1327,16 @@
       const fetchGroups = async (reset = true) => {
         if (!reset && loading.value) return;
         const generation = ++listGeneration;
+        const reqKw = activeKeyword.value;
         loading.value = true;
+        if (reset) {
+          listError.value = '';
+        }
         try {
           const offset = reset ? 0 : items.value.length;
           const apiFilter = filterMode.value === 'almost' ? 'almost' : 'active';
           const params = new URLSearchParams({
-            keyword: activeKeyword.value,
+            keyword: reqKw,
             filter_mode: apiFilter,
             offset: String(offset),
             limit: '20',
@@ -1756,23 +1348,34 @@
             const list = json.data.items || [];
             items.value = reset ? list : items.value.concat(list);
             hasMore.value = Boolean(json.data.has_more);
+            listError.value = '';
+            lastSuccessfulKeyword = reqKw;
             if (json.data.viewer_guard) {
               applyViewerGuard(json.data.viewer_guard);
             }
             syncSelectedGroup();
             managePendingPoll();
             if (reset) {
-              if (activeKeyword.value) {
-                recDeals.search(activeKeyword.value);
+              if (reqKw) {
+                recDeals.search(reqKw);
               } else {
                 recDeals.clear();
               }
             }
           } else {
-            showToast(json.error_msg || '加载列表失败');
+            const msg = json.error_msg || '加载列表失败';
+            if (reset) {
+              if (reqKw !== lastSuccessfulKeyword) items.value = [];
+              listError.value = msg;
+            }
+            showToast(msg);
           }
         } catch (_) {
           if (generation === listGeneration) {
+            if (reset) {
+              if (reqKw !== lastSuccessfulKeyword) items.value = [];
+              listError.value = '网络异常，暂未加载到拼团列表';
+            }
             showToast('网络异常，请稍后重试');
           }
         } finally {
@@ -1797,7 +1400,31 @@
       const hasLocalPending = () =>
         myGroups.value.some(it => it.parse_status === 'pending' && it.group_order_id);
 
-      const managePendingPoll = () => {
+      const clearCenterPoll = () => {
+        if (centerPollTimer) {
+          global.clearTimeout(centerPollTimer);
+          centerPollTimer = null;
+        }
+        fastBurstQueue = [];
+      };
+
+      const hasPendingCenterWatch = () => {
+        const hasOwnerWatch = myGroups.value.some(
+          it =>
+            it &&
+            it.group_order_id &&
+            ((it.group_status === 'active' &&
+              Number(it.remaining_seconds || 0) > 0 &&
+              (Number(it.reward_per_helper || 0) > 0 || isLocalUserGroup(it))) ||
+              pendingClaimsForGroup(it.group_order_id).length > 0)
+        );
+        const hasHelperPendingWatch = mySubmittedClaims.value.some(
+          cl => cl && getClaimStatus(cl) === 'pending'
+        );
+        return Boolean(hasOwnerWatch || hasHelperPendingWatch || pendingOwnerClaimsCount.value > 0);
+      };
+
+      const managePendingPoll = (forceRescheduleCenter = false) => {
         const isHidden = Boolean(global.document && global.document.hidden);
         const shouldPoll = !isHidden && hasLocalPending();
         if (shouldPoll && !pollTimer) {
@@ -1825,33 +1452,29 @@
           pollTimer = null;
         }
 
-        const hasOwnerWatch = myGroups.value.some(
-          it =>
-            it &&
-            it.group_order_id &&
-            ((it.group_status === 'active' &&
-              Number(it.remaining_seconds || 0) > 0 &&
-              Number(it.reward_per_helper || 0) > 0) ||
-              pendingClaimsForGroup(it.group_order_id).length > 0)
-        );
-        const hasHelperPendingWatch = mySubmittedClaims.value.some(
-          cl => cl && getClaimStatus(cl) === 'pending'
-        );
-        const shouldPollCenter =
-          !isHidden &&
-          (hasOwnerWatch || hasHelperPendingWatch || pendingOwnerClaimsCount.value > 0);
-        if (shouldPollCenter && !centerPollTimer) {
-          centerPollTimer = global.setInterval(() => {
+        const shouldPollCenter = !isHidden && hasPendingCenterWatch();
+        if (!shouldPollCenter) {
+          clearCenterPoll();
+          return;
+        }
+        if (forceRescheduleCenter && centerPollTimer) {
+          global.clearTimeout(centerPollTimer);
+          centerPollTimer = null;
+        }
+        if (!centerPollTimer) {
+          const delayMs = fastBurstQueue.length > 0 ? fastBurstQueue.shift() : 12000;
+          centerPollTimer = global.setTimeout(async () => {
+            centerPollTimer = null;
             if (global.document && global.document.hidden) {
-              global.clearInterval(centerPollTimer);
-              centerPollTimer = null;
+              fastBurstQueue = [];
               return;
             }
-            refreshMyCenter(true);
-          }, 12000);
-        } else if (!shouldPollCenter && centerPollTimer) {
-          global.clearInterval(centerPollTimer);
-          centerPollTimer = null;
+            if (!mySubmittedClaims.value.some(c => c && getClaimStatus(c) === 'pending')) {
+              fastBurstQueue = [];
+            }
+            await refreshMyCenter(true);
+            managePendingPoll();
+          }, delayMs);
         }
       };
 
@@ -1912,13 +1535,16 @@
         if (filterMode.value === mode) return;
         clearDetailUrlIfNeeded();
         filterMode.value = mode;
+        syncSsrSnapshotVisibility();
         if (mode === 'mine') {
           liveClaimBanner.value = null;
           recDeals.clear();
           mineSubTabUserTouched = false;
           mineSubTab.value = resolveDefaultMineSubTab();
-          refreshMyGroups(false, false);
           refreshMyCenter();
+          if (hasLocalPending()) {
+            refreshMyGroups(false, true);
+          }
         } else {
           fetchGroups(true);
         }
@@ -2013,6 +1639,8 @@
             const res = await api.post('/api/group_help/upload', { image_base64: uploadDataUrl }, { token: currentToken() });
             const json = res.data || null;
             if (res.ok && json && json.status === 'success' && json.data) {
+              captureAccountToken(json);
+              if (json.viewer_guard) applyViewerGuard(json.viewer_guard);
               const ownerPatch = json.owner_token ? { owner_token: String(json.owner_token) } : {};
               upsertMyGroup(
                 {
@@ -2051,7 +1679,7 @@
                 false,
                 localId
               );
-              if (!textSubmitModal.value.visible && !authModal.value.visible && !uploadResultModal.value.visible) {
+              if (!hasBlockingModalOpen()) {
                 openHelpGuide({
                   ...initialRecord,
                   goods_name: '上传未成功',
@@ -2091,9 +1719,24 @@
         } catch (_) {}
       };
 
+      const syncSsrSnapshotVisibility = () => {
+        try {
+          const el =
+            global.document && typeof global.document.getElementById === 'function'
+              ? global.document.getElementById('ghSsrSnapshot')
+              : null;
+          if (el && el.style) {
+            el.style.display = filterMode.value === 'mine' ? 'none' : '';
+          }
+        } catch (_) {}
+      };
+
       if (typeof watch === 'function') {
         watch(selectedGroup, val => {
           setBodyScrollLock(Boolean(val));
+        });
+        watch(filterMode, () => {
+          syncSsrSnapshotVisibility();
         });
       }
 
@@ -2104,6 +1747,7 @@
         }
         selectedGroup.value = null;
         copiedGroupId.value = '';
+        manualCopyPendingGid.value = '';
         showRawToken.value = false;
         setBodyScrollLock(false);
         syncGroupPageTitle(null);
@@ -2114,13 +1758,24 @@
         }
       };
 
-      const openDetail = item => {
+      const openDetail = (item, { replaceHistory = false } = {}) => {
         if (!item) return;
+        const gid = item.group_order_id || '';
         if (!selectedGroup.value) {
-          pushModalHistory(item.group_order_id || '');
+          if (replaceHistory && pushedHistoryCount > 0) {
+            try {
+              if (global.history && typeof global.history.replaceState === 'function') {
+                const nextUrl = gid ? `/group_help?gid=${encodeURIComponent(gid)}` : undefined;
+                global.history.replaceState({ ghModal: true, gid }, '', nextUrl);
+              }
+            } catch (_) {}
+          } else {
+            pushModalHistory(gid);
+          }
         }
         if (!selectedGroup.value || selectedGroup.value.group_order_id !== item.group_order_id) {
           copiedGroupId.value = '';
+          manualCopyPendingGid.value = '';
           showRawToken.value = false;
         }
         selectedGroup.value = { ...item };
@@ -2130,6 +1785,9 @@
           recDeals.matchForGroup(selectedGroup.value);
         } else {
           recDeals.clearSimilar();
+        }
+        if (gid && item.parse_status !== 'uploading' && item.parse_status !== 'pending' && item.parse_status !== 'failed') {
+          refreshSingleGroupSilently(gid);
         }
       };
 
@@ -2173,8 +1831,8 @@
           res.group_price = priceM[1] || priceM[2] || '';
         }
 
-        // 2. 还差人数：支持 "仅剩 1 个名额" / "还差 2 人" / "剩 1 人"
-        const remainM = text.match(/(?:仅剩|还差|剩)\s*([0-9]{1,2})\s*(?:个名额|人)/);
+        // 2. 还差人数：与后端保持一致，支持 "仅剩 1 个名额" / "还差 2 人" / "差 1 人" / "剩 1 人"
+        const remainM = text.match(/(?:仅剩|还差|差|剩)\s*([0-9]{1,2})\s*(?:个名额|人)/);
         if (remainM) {
           const num = parseInt(remainM[1], 10);
           if (Number.isInteger(num) && num >= 1 && num <= 20) {
@@ -2192,7 +1850,7 @@
         }
 
         // 4. 商品名称：支持截断在省略号、价格分隔符（,¥ / ，¥ / 拼团价 / 实付 / 元）及人数说明之前
-        const buyM = text.match(/拼团购买\s*(.*?)(?:\.\.\.|…|[,，。\s]+(?:¥|￥|拼团价|实付|[0-9]+(?:\.[0-9]{1,2})?\s*元|[0-9]{1,2}\s*人团|仅剩|还差|剩)|$)/);
+        const buyM = text.match(/拼团购买\s*(.*?)(?:\.\.\.|…|[,，。\s]+(?:¥|￥|拼团价|实付|[0-9]+(?:\.[0-9]{1,2})?\s*元|[0-9]{1,2}\s*人团|仅剩|还差|差|剩)|$)/);
         if (buyM && buyM[1].trim()) {
           let title = buyM[1].replace(/[，,。.\s]+$/, '').trim();
           const suffixM = text.match(/仅剩\s*\d+\s*个名额[。，、\s]+(.+?)$/);
@@ -2352,8 +2010,12 @@
       });
 
       const openTextSubmitModal = (expandGuide = false) => {
+        if (pendingOwnerClaimsCount.value > 0) {
+          openPendingBlockModal(pendingOwnerClaimsCount.value);
+          return;
+        }
         const wasVisible = textSubmitModal.value.visible;
-        lastAutoFilled = emptyAutoFilled();
+        lastParsedShareText = '';
         textSubmitModal.value = {
           visible: true,
           step: 'input',
@@ -2362,7 +2024,7 @@
           share_text: '',
           goods_name: '',
           group_price: '',
-          remain_people: 1,
+          remain_people: '',
           total_people: '',
           boostExpanded: false,
           extra_link: '',
@@ -2395,7 +2057,7 @@
       };
 
       const clearTextShareInput = () => {
-        lastAutoFilled = emptyAutoFilled();
+        lastParsedShareText = '';
         const m = textSubmitModal.value;
         m.share_text = '';
         m.step = 'input';
@@ -2403,7 +2065,7 @@
         m.supplementTip = '';
         m.goods_name = '';
         m.group_price = '';
-        m.remain_people = 1;
+        m.remain_people = '';
         m.total_people = '';
         m.boostExpanded = false;
         m.extra_link = '';
@@ -2417,7 +2079,10 @@
 
       const switchTextModalToPoster = () => {
         if (textSubmitModal.value.submitting) return;
-        textSubmitModal.value.visible = false;
+        if (textSubmitModal.value.visible) {
+          textSubmitModal.value.visible = false;
+          popModalHistorySilently();
+        }
         triggerUpload();
       };
 
@@ -2448,12 +2113,6 @@
         }, 50);
       };
 
-      const goSearchBeforeSubmit = () => {
-        if (textSubmitModal.value.submitting) return;
-        textSubmitModal.value.visible = false;
-        focusHallSearch();
-      };
-
       const openActionDialog = opts => {
         const hasCancelText = Boolean(opts && Object.prototype.hasOwnProperty.call(opts, 'cancelText'));
         actionDialog.value = {
@@ -2473,13 +2132,14 @@
         };
       };
 
-      const closeActionDialog = () => {
+      const closeActionDialog = (fromCancelBtn = false) => {
         if (actionDialog.value.submitting || !actionDialog.value.visible) return;
         const kind = actionDialog.value.kind;
         actionDialog.value.visible = false;
-        if (kind === 'claim_success') {
+        if (fromCancelBtn === true && kind === 'claim_success') {
           goToHallForCards();
         }
+        checkUnseenClaimResults(mySubmittedClaims.value, prevSubmittedClaimStates);
       };
 
       const copyActionDialogValue = () => {
@@ -2500,7 +2160,7 @@
         const d = actionDialog.value;
         if (d.submitting) return;
         if (d.kind === 'support_appeal') {
-          copyActionDialogValue();
+          closeActionDialog();
           return;
         }
         if (d.kind === 'takedown_confirm' && d.payload) {
@@ -2519,6 +2179,11 @@
             scrollToEveryoneHall();
           } else {
             goToHallForCards();
+            if (hallOwnGroups.value.length > 0) {
+              global.setTimeout(() => scrollToEveryoneHall(), 80);
+            } else {
+              showToast('👇 认准大厅带「必成卡」标志的团，帮拼 1 单即可赚卡', 3200);
+            }
           }
           return;
         }
@@ -2574,6 +2239,10 @@
       };
 
       const openPublishChoiceModal = () => {
+        if (pendingOwnerClaimsCount.value > 0) {
+          openPendingBlockModal(pendingOwnerClaimsCount.value);
+          return;
+        }
         publishChoiceVisible.value = true;
       };
 
@@ -2614,13 +2283,13 @@
         m.errorCode = '';
         const raw = String(m.share_text || '').trim();
         if (!raw) {
-          lastAutoFilled = emptyAutoFilled();
+          lastParsedShareText = '';
           m.step = 'input';
           m.editingFields = false;
           m.supplementTip = '';
           m.goods_name = '';
           m.group_price = '';
-          m.remain_people = 1;
+          m.remain_people = '';
           m.total_people = '';
           m.boostExpanded = false;
           m.extra_link = '';
@@ -2630,6 +2299,10 @@
           m.warningMsg = '';
           return;
         }
+        if (raw === lastParsedShareText) {
+          return;
+        }
+        lastParsedShareText = raw;
         m.warningMsg = detectLikelyWrongPddShare(raw);
         if (
           /⇥\s*[A-Za-z0-9]{6,28}\s*⇤/.test(raw) ||
@@ -2639,35 +2312,37 @@
           m.showGuide = false;
         }
         const parsed = smartParsePddShareText(raw);
-        let filledCount = 0;
-        [
-          ['goods_name', parsed.goods_name || '', ''],
-          ['group_price', parsed.group_price || '', ''],
-          ['remain_people', parsed.remain_people || null, 1],
-          ['total_people', parsed.total_people || '', ''],
-        ].forEach(([key, parsedVal, defaultVal]) => {
-          const cur = m[key];
-          if (!cur || cur === defaultVal || cur === lastAutoFilled[key]) {
-            m[key] = parsedVal || defaultVal;
-            lastAutoFilled[key] = parsedVal;
-            if (parsedVal) filledCount++;
-          }
-        });
+        // 口令一变动即彻底重解析覆盖（并清掉上一团的附带链接），绝不串商品、不留旧草稿
+        m.goods_name = parsed.goods_name || '';
+        m.group_price = parsed.group_price || '';
+        m.remain_people = parsed.remain_people || '';
+        m.total_people = parsed.total_people || '';
+        m.boostExpanded = false;
+        m.extra_link = '';
+        m.extraLinkStatus = 'empty';
+        m.extraLinkHint = '';
 
         const priceNum = Number(m.group_price);
-        const hasValidNameAndPrice =
+        const remainNum = Number(m.remain_people);
+        const hasValidAllFields =
           isValidGoodsTitle(m.goods_name) &&
           Number.isFinite(priceNum) &&
-          priceNum > 0;
-        if (m.step === 'confirm' && !hasValidNameAndPrice) {
+          Math.round(priceNum * 100) >= 1 &&
+          priceNum <= 50000 &&
+          String(m.remain_people ?? '').trim() !== '' &&
+          Number.isInteger(remainNum) &&
+          remainNum >= 1 &&
+          remainNum <= 20;
+        if (m.step === 'confirm' && !hasValidAllFields) {
           m.step = 'input';
           m.editingFields = false;
         }
 
-        if (filledCount > 0 || (m.goods_name && m.group_price)) {
+        if (m.goods_name || m.group_price) {
           const priceDisplay = m.group_price ? `¥${m.group_price}` : '';
           const remainDisplay = m.remain_people ? `差${m.remain_people}人` : '';
-          m.autoFilledTip = `✨ 已为您自动识别商品信息${priceDisplay ? `（${priceDisplay}，${remainDisplay}）` : ''}，可直接核验上架！`;
+          const parts = [priceDisplay, remainDisplay].filter(Boolean).join('，');
+          m.autoFilledTip = `✨ 已为您自动识别商品信息${parts ? `（${parts}）` : ''}，可直接核验上架！`;
         } else {
           m.autoFilledTip = '';
         }
@@ -2716,21 +2391,26 @@
         f.errorCode = '';
         const hasName = isValidGoodsTitle(f.goods_name);
         const priceNum = Number(f.group_price);
-        const hasPrice = Number.isFinite(priceNum) && priceNum > 0 && priceNum <= 50000;
-        if (hasName && hasPrice) {
+        const hasPrice = Number.isFinite(priceNum) && Math.round(priceNum * 100) >= 1 && priceNum <= 50000;
+        const remainStr = String(f.remain_people ?? '').trim();
+        const remainNum = Number(remainStr);
+        const hasRemain = Boolean(remainStr) && Number.isInteger(remainNum) && remainNum >= 1 && remainNum <= 20;
+        if (hasName && hasPrice && hasRemain) {
           f.step = 'confirm';
           f.editingFields = false;
           f.supplementTip = '';
         } else {
           const hasLink = /https?:\/\//i.test(f.share_text);
+          const missing = [];
+          if (!hasName) missing.push('商品名');
+          if (!hasPrice) missing.push('拼团价');
+          if (!hasRemain) missing.push('还差几人');
           f.step = 'supplement';
           f.editingFields = true;
           f.supplementTip =
-            !hasName && !hasPrice
-              ? (hasLink ? '链接不含商品名和价格，补填即可发布：' : '这条口令没带全商品名和价格，补填即可发布：')
-              : !hasName
-                ? '已识别价格，补填商品名称即可发布：'
-                : '已识别商品名，补填拼团价即可发布：';
+            missing.length === 1
+              ? `补填${missing[0]}即可发布：`
+              : (hasLink ? `链接不含${missing.join('、')}，补填即可发布：` : `这条口令没带全${missing.join('、')}，补填即可发布：`);
         }
         return true;
       };
@@ -2754,8 +2434,7 @@
       const canOfferBoostLink = computed(() => {
         const f = textSubmitModal.value;
         return (
-          f.step === 'confirm' &&
-          !f.editingFields &&
+          (f.step === 'confirm' || f.step === 'supplement') &&
           hasPddShareToken(f.share_text) &&
           !hasPddInviteUrl(f.share_text)
         );
@@ -2789,15 +2468,16 @@
           return;
         }
         const priceNum = Number(f.group_price);
-        if (!Number.isFinite(priceNum) || priceNum <= 0 || priceNum > 50000) {
+        if (!Number.isFinite(priceNum) || Math.round(priceNum * 100) < 1 || priceNum > 50000) {
           f.step = 'supplement';
           f.editingFields = true;
           f.errorCode = 'invalid_field';
-          f.errorMsg = '请填写正确的拼团价';
+          f.errorMsg = '请填写正确的拼团价（最低 0.01 元）';
           return;
         }
-        const remainNum = Number(f.remain_people);
-        if (!Number.isInteger(remainNum) || remainNum < 1 || remainNum > 20) {
+        const remainStr = String(f.remain_people ?? '').trim();
+        const remainNum = Number(remainStr);
+        if (!remainStr || !Number.isInteger(remainNum) || remainNum < 1 || remainNum > 20) {
           f.step = 'supplement';
           f.editingFields = true;
           f.errorCode = 'invalid_field';
@@ -2806,6 +2486,16 @@
         }
         const totalNum = f.total_people ? Number(f.total_people) : 0;
 
+        const curScope = String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest');
+        if (activeScope && activeScope !== 'guest' && curScope !== activeScope) {
+          syncScopeIfChanged();
+          showToast('账号已切换，请用当前账号重新操作', 3200);
+          return;
+        }
+        if (activeScope !== curScope) {
+          activeScope = curScope;
+        }
+        const reqScope = curScope;
         f.submitting = true;
         f.errorMsg = '';
         f.errorCode = '';
@@ -2817,21 +2507,37 @@
             remain_people: remainNum,
             total_people: Number.isInteger(totalNum) && totalNum >= 0 ? totalNum : 0,
           }, { token: currentToken() });
+          const postScope = String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest');
+          if (postScope !== reqScope) {
+            syncScopeIfChanged();
+            return;
+          }
           const json = res.data || {};
           if (res.ok && json.status === 'success' && json.data) {
+            captureAccountToken(json);
+            if (json.viewer_guard) applyViewerGuard(json.viewer_guard);
             const ownerPatch = json.owner_token ? { owner_token: String(json.owner_token) } : {};
             upsertMyGroup({ ...json.data, ...ownerPatch }, true);
             f.visible = false;
             if (filterMode.value !== 'mine') {
               fetchGroups(true);
             }
-            if (json.data.group_status === 'pending_confirm' && json.data.matched_group) {
+            if (json.data.group_status === 'pending_confirm') {
+              popModalHistorySilently();
               showToast(json.message || '发布成功！', 3400);
               openUploadResultModal(json.data);
-            } else if (!ecoShare.checkOnPublish(json.data)) {
+            } else if (ecoShare.checkOnPublish(json.data)) {
+              popModalHistorySilently();
+            } else {
               showToast(json.message || '发布成功！', 3400);
-              openDetail(json.data);
-              maybeShowHelpCardIntro();
+              openDetail(json.data, { replaceHistory: true });
+              if (
+                !viewerGuard.value.has_used_help_card &&
+                json.data.group_status === 'active' &&
+                !json.data.has_custom_reward
+              ) {
+                requestSetGroupReward(json.data, 1, { fromPublish: true });
+              }
             }
             managePendingPoll();
           } else if (res.status === 403 && json && json.error_code === 'owner_has_pending_claims') {
@@ -2895,31 +2601,10 @@
         };
       };
 
-      const nextOnboardingStep = () => {
-        const cur = Number(helpModal.value.step || 0);
-        if (cur < ONBOARDING_TOTAL_STEPS - 1) {
-          helpModal.value.step = cur + 1;
-        }
-      };
-
-      const prevOnboardingStep = () => {
-        const cur = Number(helpModal.value.step || 0);
-        if (cur > 0) {
-          helpModal.value.step = cur - 1;
-        }
-      };
-
-      const goOnboardingStep = idx => {
-        const target = Math.max(0, Math.min(ONBOARDING_TOTAL_STEPS - 1, Number(idx) || 0));
-        if (helpModal.value.mandatory && target > Number(helpModal.value.step || 0)) {
-          return;
-        }
-        helpModal.value.step = target;
-      };
-
       const completeOnboardingGuide = () => {
+        const wasMandatory = Boolean(helpModal.value.mandatory);
         if (
-          helpModal.value.mandatory &&
+          wasMandatory &&
           Number(helpModal.value.step || 0) < ONBOARDING_TOTAL_STEPS - 1
         ) {
           return;
@@ -2935,10 +2620,12 @@
           step: 0,
           mandatory: false,
         };
-        if (filterMode.value !== 'active') {
+        if (wasMandatory && filterMode.value !== 'active') {
           filterMode.value = 'active';
+          syncSsrSnapshotVisibility();
           fetchGroups(true);
         }
+        checkUnseenClaimResults(mySubmittedClaims.value, prevSubmittedClaimStates);
       };
 
       const firstPosterExampleUrl = computed(() => {
@@ -2965,12 +2652,12 @@
       const openUploadResultModal = item => {
         if (!item || item.parse_status !== 'parsed') return;
         recDeals.matchForGroup(item);
-        if (item.group_status === 'pending_confirm' && item.matched_group) {
+        if (item.group_status === 'pending_confirm') {
           uploadResultModal.value = {
             visible: true,
             mode: 'matched',
             ownGroup: { ...item },
-            matchedGroup: { ...item.matched_group },
+            matchedGroup: item.matched_group ? { ...item.matched_group } : null,
           };
         } else {
           uploadResultModal.value = {
@@ -3058,7 +2745,13 @@
             if (!ecoShare.checkOnPublish(json.data)) {
               showToast('🎉 您的拼团已上架互助大厅！', 3200);
               openDetail(json.data);
-              maybeShowHelpCardIntro();
+              if (
+                !viewerGuard.value.has_used_help_card &&
+                json.data.group_status === 'active' &&
+                !json.data.has_custom_reward
+              ) {
+                requestSetGroupReward(json.data, 1, { fromPublish: true });
+              }
             }
             managePendingPoll();
           } else {
@@ -3099,11 +2792,31 @@
         }
       };
 
-      const isNumericGroupId = gid => /^[0-9]{10,28}$/.test(String(gid || ''));
+      const isNumericGroupId = gid => /^\d{15,24}$/.test(String(gid || ''));
+
+      const isSafePddHttpsUrl = raw => {
+        const s = String(raw || '').trim();
+        if (!s) return false;
+        try {
+          const u = new URL(s);
+          const host = String(u.hostname || '').toLowerCase();
+          return (
+            u.protocol === 'https:' &&
+            (host === 'yangkeduo.com' ||
+              host.endsWith('.yangkeduo.com') ||
+              host === 'pinduoduo.com' ||
+              host.endsWith('.pinduoduo.com'))
+          );
+        } catch (_) {
+          return false;
+        }
+      };
+
+      const isSafePddAppUrl = raw => /^pinduoduo:\/\/[^\s"'<>]+$/i.test(String(raw || '').trim());
 
       const resolveH5JoinUrl = item => {
         if (!item) return '';
-        if (item.h5_join_url) return String(item.h5_join_url);
+        if (isSafePddHttpsUrl(item.h5_join_url)) return String(item.h5_join_url).trim();
         if (isNumericGroupId(item.group_order_id)) {
           return `https://mobile.yangkeduo.com/group7.html?group_order_id=${encodeURIComponent(String(item.group_order_id))}`;
         }
@@ -3112,7 +2825,7 @@
 
       const resolveAppWakeUrl = item => {
         if (!item) return '';
-        if (item.app_wake_url) return String(item.app_wake_url);
+        if (isSafePddAppUrl(item.app_wake_url)) return String(item.app_wake_url).trim();
         if (isNumericGroupId(item.group_order_id)) {
           return `pinduoduo://com.xunmeng.pinduoduo/group7.html?group_order_id=${encodeURIComponent(String(item.group_order_id))}`;
         }
@@ -3120,65 +2833,85 @@
       };
 
       const copyGroupToken = item => {
-        if (!item) return null;
+        if (!item) return false;
+        const gid = String(item.group_order_id || '');
         const tokenText = String(item.share_text || (item.share_code ? `⇥${item.share_code}⇤` : '')).trim();
         if (!tokenText) {
           showToast('该拼团暂无可复制口令');
-          return null;
+          return false;
         }
-        recordClick(item.group_order_id);
+        const markCopyFailed = () => {
+          showRawToken.value = true;
+          manualCopyPendingGid.value = gid;
+          showToast('自动复制受限，请长按上方口令复制后点「我已手动复制，去拼多多」', 3600);
+          return false;
+        };
+        const markCopied = ok => {
+          if (ok === false) {
+            return markCopyFailed();
+          }
+          manualCopyPendingGid.value = '';
+          recordClick(gid);
+          if (
+            !isMyOwnGroup(gid, item) &&
+            item.group_status === 'active' &&
+            Number(item.remaining_seconds || 0) > 0
+          ) {
+            rememberReturnGroup(item);
+          }
+          copiedGroupId.value = gid;
+          return true;
+        };
+        const res = copyShareText(tokenText, '口令已复制，打开拼多多 App 即可自动参团');
+        if (res && typeof res.then === 'function') {
+          return res.then(
+            val => markCopied(val),
+            () => markCopyFailed()
+          );
+        }
+        return markCopied(res);
+      };
+
+      const launchPddAppNow = () => {
+        if (!(global.document && global.document.hidden)) {
+          global.location.href = 'pinduoduo://com.xunmeng.pinduoduo/index.html';
+        }
+      };
+
+      const openPddHomeApp = item => {
+        if (!item) return false;
+        clearAppFallbackTimer();
+        const onCopyDone = ok => {
+          if (!ok) return false;
+          rememberReturnGroup(item);
+          launchPddAppNow();
+          return true;
+        };
+        const copyRes = copyGroupToken(item);
+        if (copyRes && typeof copyRes.then === 'function') {
+          return copyRes.then(onCopyDone, () => false);
+        }
+        return onCopyDone(copyRes);
+      };
+
+      const confirmManualCopyAndGo = item => {
+        if (!item) return;
+        const gid = String(item.group_order_id || '');
+        manualCopyPendingGid.value = '';
+        copiedGroupId.value = gid;
+        recordClick(gid);
         if (
-          !isMyOwnGroup(item.group_order_id, item) &&
+          !isMyOwnGroup(gid, item) &&
           item.group_status === 'active' &&
           Number(item.remaining_seconds || 0) > 0
         ) {
           rememberReturnGroup(item);
         }
-        copiedGroupId.value = String(item.group_order_id || '');
-        const revealIfCopyFailed = () => {
-          if (String(toastMsg.value || '').includes('复制失败')) {
-            showRawToken.value = true;
-          }
-        };
-        const res = copyShareText(tokenText, '口令已复制，打开拼多多 App 即可自动参团');
-        if (res && typeof res.then === 'function') {
-          return res.then(
-            val => {
-              revealIfCopyFailed();
-              return val;
-            },
-            err => {
-              showRawToken.value = true;
-              throw err;
-            }
-          );
-        }
-        revealIfCopyFailed();
-        return res;
-      };
-
-      const openPddHomeApp = item => {
-        if (!item) return;
-        clearAppFallbackTimer();
-        const copyPromise = copyGroupToken(item);
-        rememberReturnGroup(item);
-        let launched = false;
-        const launchPdd = () => {
-          if (launched) return;
-          launched = true;
-          if (pddAppWakeTimer) {
-            global.clearTimeout(pddAppWakeTimer);
-            pddAppWakeTimer = null;
-          }
-          if (!(global.document && global.document.hidden)) {
-            global.location.href = 'pinduoduo://com.xunmeng.pinduoduo/index.html';
-          }
-        };
-        if (copyPromise && typeof copyPromise.then === 'function') {
-          pddAppWakeTimer = global.setTimeout(launchPdd, 150);
-          copyPromise.then(launchPdd, launchPdd);
+        if (canWakeNativeApp.value) {
+          clearAppFallbackTimer();
+          launchPddAppNow();
         } else {
-          launchPdd();
+          showToast('已确认复制，请打开拼多多 App 粘贴参团，拼完回来即可领卡', 3400);
         }
       };
 
@@ -3279,6 +3012,26 @@
         } catch (_) {}
       };
 
+      const navigateExternalGroupUrls = (h5Url, appUrl, { allowAppWake = true } = {}) => {
+        if (allowAppWake && isMobileNonWeChat() && appUrl) {
+          global.location.href = appUrl;
+          if (h5Url) {
+            appFallbackTimer = global.setTimeout(() => {
+              appFallbackTimer = null;
+              if (!(global.document && global.document.hidden)) {
+                global.location.href = h5Url;
+              }
+            }, APP_WAKE_FALLBACK_MS);
+          }
+          return true;
+        }
+        if (h5Url) {
+          global.location.href = h5Url;
+          return true;
+        }
+        return false;
+      };
+
       const jumpToGroup = (item, options = {}) => {
         if (!item) return;
         const userGesture = options.userGesture !== false;
@@ -3294,28 +3047,8 @@
 
         clearAppFallbackTimer();
         recordClick(item.group_order_id);
-
-        const mobileBrowser = isMobileNonWeChat();
         rememberReturnGroup(item);
-
-        // 1. 手机系统浏览器（非微信等内置 WebView）且由点击触发：优先唤醒拼多多 App，若未安装则在 800ms 后自动兜底直达 H5 参团页（无需二次点击）
-        if (!preferH5Only && userGesture && mobileBrowser && appUrl) {
-          global.location.href = appUrl;
-          if (h5Url) {
-            appFallbackTimer = global.setTimeout(() => {
-              appFallbackTimer = null;
-              if (!(global.document && global.document.hidden)) {
-                global.location.href = h5Url;
-              }
-            }, APP_WAKE_FALLBACK_MS);
-          }
-          return;
-        }
-
-        // 2. 微信内置浏览器、其他内置 WebView 或降级直达：直接当前页访问拼团 H5 链接
-        if (h5Url) {
-          global.location.href = h5Url;
-        }
+        navigateExternalGroupUrls(h5Url, appUrl, { allowAppWake: !preferH5Only && userGesture });
       };
 
       const directJoinGroup = (item, options = {}) => {
@@ -3337,215 +3070,8 @@
         jumpToGroup(item, { userGesture: true, preferH5Only: false });
       };
 
-      const jumpToH5 = item => {
-        jumpToGroup(item, { userGesture: true, preferH5Only: true });
-      };
-
-      // ==================== 10秒内联快捷登录/注册弹窗（与主站账号互通） ====================
-      const openAuthModal = (action = '', remainPeople = null, reason = '', targetGroup = null) => {
-        let resolvedReason = reason;
-        if (!resolvedReason) {
-          if (action === 'boost_group') resolvedReason = 'boost';
-          else if (action === 'claim_card') resolvedReason = 'claim';
-          else if (action === 'center') resolvedReason = 'center';
-          else resolvedReason = 'takedown';
-        }
-        authModal.value = {
-          visible: true,
-          isRegister: resolvedReason === 'claim' || resolvedReason === 'center' || resolvedReason === 'boost',
-          phone: '',
-          password: '',
-          submitting: false,
-          errorMsg: '',
-          pendingAction: action,
-          pendingRemain: remainPeople,
-          pendingReason: resolvedReason,
-          pendingGroup: targetGroup ? { ...targetGroup } : null,
-        };
-      };
-
-      const closeAuthModal = () => {
-        authModal.value = {
-          ...authModal.value,
-          visible: false,
-          submitting: false,
-          errorMsg: '',
-          pendingGroup: null,
-        };
-        checkUnseenClaimResults(mySubmittedClaims.value, prevSubmittedClaimStates);
-      };
-
-      const submitInlineAuth = async () => {
-        if (authModal.value.submitting) return;
-        const phone = String(authModal.value.phone || '').trim();
-        const password = String(authModal.value.password || '').trim();
-        if (!/^1[3-9]\d{9}$/.test(phone)) {
-          authModal.value.errorMsg = '请输入有效的11位中国大陆手机号';
-          return;
-        }
-        if (password.length < 6) {
-          authModal.value.errorMsg = '密码长度不能少于6位';
-          return;
-        }
-        authModal.value.errorMsg = '';
-        authModal.value.submitting = true;
-        try {
-          const reqPayload = {
-            phone,
-            password,
-            mode: authModal.value.isRegister ? 'register' : 'login',
-          };
-          if (authModal.value.isRegister) {
-            const pendingInv = String(session.pendingInvite() || '').trim();
-            if (/^[A-Za-z0-9_-]{3,32}$/.test(pendingInv)) {
-              reqPayload.invite_code = pendingInv;
-            }
-          }
-          const res = await api.post('/api/user/register_or_login', reqPayload);
-          const json = res.data || {};
-          if (res.ok && json.status === 'success' && json.user && json.user.auth_token) {
-            const u = json.user;
-            if (!currentToken()) {
-              const guestMap = {};
-              myGroups.value.forEach(it => {
-                if (it && it.group_order_id && it.owner_token) {
-                  guestMap[String(it.group_order_id)] = String(it.owner_token);
-                }
-              });
-              if (Object.keys(guestMap).length > 0) {
-                pendingGuestOwnerTokens = { ...pendingGuestOwnerTokens, ...guestMap };
-              }
-            }
-            const pendingGroupSnapshot = authModal.value.pendingGroup ? { ...authModal.value.pendingGroup } : null;
-            const guestClickedSnapshot = { ...clickedGroupIds.value };
-            session.saveUser(u);
-            session.clearPendingInvite();
-            reloadScopedState(true);
-            const mergedClicked = { ...clickedGroupIds.value };
-            let clickedChanged = false;
-            Object.keys(guestClickedSnapshot).forEach(k => {
-              if (guestClickedSnapshot[k] && !mergedClicked[k]) {
-                mergedClicked[k] = Number(guestClickedSnapshot[k]) || 1;
-                clickedChanged = true;
-              }
-            });
-            if (clickedChanged) {
-              clickedGroupIds.value = mergedClicked;
-              persistClickedGroups(mergedClicked);
-            }
-            const nextAction = authModal.value.pendingAction;
-            const nextRemain = authModal.value.pendingRemain;
-            closeAuthModal();
-            try {
-              const gRes = await api.get('/api/group_help/list?limit=1', { token: currentToken() });
-              const gJson = gRes.data || {};
-              if (gJson && gJson.data && gJson.data.viewer_guard) {
-                applyViewerGuard(gJson.data.viewer_guard);
-              }
-            } catch (_) {}
-            managePendingPoll();
-            if (nextAction === 'claim_card') {
-              await refreshMyCenter(false);
-              const claimTarget = pendingGroupSnapshot || selectedGroup.value;
-              if (claimTarget) {
-                const gid = claimTarget.group_order_id;
-                if (
-                  gid &&
-                  claimTarget.is_starter_reward &&
-                  !claimTarget.has_custom_reward &&
-                  viewerGuard.value.has_used_help_card
-                ) {
-                  try {
-                    const dRes = await api.get(`/api/group_help/detail/${encodeURIComponent(gid)}`, {
-                      token: currentToken(),
-                    });
-                    if (dRes && dRes.ok && dRes.data && dRes.data.data) {
-                      if (selectedGroup.value && selectedGroup.value.group_order_id === gid) {
-                        selectedGroup.value = dRes.data.data;
-                        syncGroupPageTitle(selectedGroup.value);
-                      }
-                    }
-                  } catch (_) {}
-                  showToast('你已用过必成卡，请认准带「必成卡」置顶标志的团帮拼领卡', 3600);
-                } else {
-                  openClaimModal(claimTarget);
-                }
-              } else {
-                showToast('登录成功！');
-              }
-            } else if (nextAction === 'boost_group') {
-              await refreshMyCenter(false);
-              const boostTargetGid =
-                (pendingGroupSnapshot && pendingGroupSnapshot.group_order_id) ||
-                (selectedGroup.value && selectedGroup.value.group_order_id) ||
-                '';
-              const synced = boostTargetGid
-                ? myGroups.value.find(g => g && g.group_order_id === boostTargetGid)
-                : null;
-              if (selectedGroup.value && synced && selectedGroup.value.group_order_id === synced.group_order_id) {
-                selectedGroup.value = { ...synced };
-                syncGroupPageTitle(selectedGroup.value);
-              }
-              const boostTarget = synced || pendingGroupSnapshot || selectedGroup.value;
-              const bal = Number(viewerGuard.value.help_card_balance || 0);
-              const nextTier =
-                boostTarget &&
-                boostTarget.group_status === 'active' &&
-                Number(boostTarget.remain_people || 0) > 0
-                  ? nextBoostTier(boostTarget)
-                  : 0;
-              if (boostTarget && nextTier > 0 && bal > 0) {
-                requestSetGroupReward(boostTarget, nextTier);
-              } else {
-                showToast(
-                  bal > 0
-                    ? `🎉 登录成功！当前有 ${bal} 张必成卡可用`
-                    : '登录成功！去大厅帮带「必成卡」的团拼 1 单即可免费领卡',
-                  3400
-                );
-              }
-            } else if (nextAction === 'center') {
-              await refreshMyCenter(false);
-              showToast('登录成功！');
-            } else if (nextAction) {
-              refreshMyCenter(false);
-              requestFeedback(nextAction, nextRemain);
-            } else {
-              await refreshMyCenter(false);
-              showToast('登录成功！');
-            }
-          } else {
-            authModal.value.errorMsg =
-              (json && (json.detail || json.error_msg)) || '登录失败，请核对手机号与密码';
-          }
-        } catch (_) {
-          authModal.value.errorMsg = '网络异常，请稍后重试';
-        } finally {
-          authModal.value.submitting = false;
-        }
-      };
-
-      // ==================== 必成卡互助闭环交互（申请领卡、改昵称、固定档位放卡、团长核对红点、初次引导） ====================
-      const maybeShowHelpCardIntro = () => {
-        if (ecoShareModal.value.visible || uploadResultModal.value.visible) return;
-        const introKey = scopedStorageKey(HELP_CARD_INTRO_ACK_KEY);
-        try {
-          if (global.localStorage && global.localStorage.getItem(introKey) === '1') {
-            return;
-          }
-          if (global.localStorage) {
-            global.localStorage.setItem(introKey, '1');
-          }
-        } catch (_) {}
-        helpCardIntroModal.value.visible = true;
-      };
-
-      const closeHelpCardIntroModal = () => {
-        helpCardIntroModal.value.visible = false;
-      };
-
+      // ==================== 必成卡互助闭环交互（申请领卡、改昵称、固定档位放卡、团长核对红点） ====================
       const goToHallForCards = () => {
-        helpCardIntroModal.value.visible = false;
         actionDialog.value.visible = false;
         keyword.value = '';
         activeKeyword.value = '';
@@ -3554,38 +3080,6 @@
           filterMode.value = 'active';
         }
         fetchGroups(true);
-      };
-
-      const goToMineFromIntro = () => {
-        helpCardIntroModal.value.visible = false;
-        clearSelectedGroup({ popHistory: true, clearUrl: true });
-        if (filterMode.value !== 'mine') {
-          switchFilter('mine');
-        } else {
-          refreshMyCenter(false);
-        }
-      };
-
-      const goEarnHelpCardsFromIntro = goToMineFromIntro;
-
-      const handleHelpCardIntroPrimary = () => {
-        helpCardIntroModal.value.visible = false;
-        if (!viewerGuard.value.logged_in || Number(viewerGuard.value.help_card_balance || 0) <= 0) {
-          goToHallForCards();
-          return;
-        }
-        if (selectedGroup.value) {
-          if (isMyOwnGroup(selectedGroup.value.group_order_id, selectedGroup.value) && !selectedGroup.value.has_custom_reward) {
-            requestSetGroupReward(selectedGroup.value, 1);
-          }
-          return;
-        }
-        if (activeUnboostedOwnGroup.value) {
-          openDetail(activeUnboostedOwnGroup.value);
-          requestSetGroupReward(activeUnboostedOwnGroup.value, 1);
-          return;
-        }
-        goToMineFromIntro();
       };
 
       const goToMineFromDetailBoost = () => {
@@ -3597,6 +3091,7 @@
         }
       };
 
+      // 客户端仅做基本结构格式检查，占位词/4位尾号等业务校验统一收口在后端 validate_pdd_nick
       const validatePddNickClient = raw => {
         const clean = String(raw || '').replace(/\s+/g, ' ').trim();
         if (!clean || clean.length > 32) {
@@ -3605,15 +3100,8 @@
         if (/https?:\/\//i.test(clean)) {
           return { ok: false, errorMsg: '拼多多名字里不能包含网址链接' };
         }
-        if (/⇥\s*[A-Za-z0-9]{6,28}\s*⇤/.test(clean) || (/拼团购买/.test(clean) && /(?:仅剩|还差|人团)/.test(clean))) {
+        if (/⇥\s*[A-Za-z0-9]{6,28}\s*⇤/.test(clean) || (/拼团购买/.test(clean) && /(?:仅剩|还差|差|人团)/.test(clean))) {
           return { ok: false, errorMsg: '你贴成了拼团口令！这里请填你自己的拼多多名字（个人中心头像旁）' };
-        }
-        const lowered = clean.toLowerCase();
-        if (PLACEHOLDER_PDD_NICKS.has(lowered)) {
-          return { ok: false, errorMsg: `不能填「${clean}」，请去拼多多右下角【个人中心】看头像旁的名字原样填进来` };
-        }
-        if (/^\d{4}$/.test(clean)) {
-          return { ok: false, errorMsg: '不要只填手机后4位！如果拼多多显示 187****4039，请填完整 187****4039 或完整 11 位手机号' };
         }
         return { ok: true, nick: clean };
       };
@@ -3637,9 +3125,6 @@
         if (st === 'rejected') {
           return `rejected:${Number(cl.resubmit_count || 0)}:${cl.can_resubmit ? 1 : 0}`;
         }
-        if (st === 'pending' && cl.auto_check_hint === 'not_found_in_pdd') {
-          return `hint_not_found:${Number(cl.nick_edit_count || 0)}`;
-        }
         return '';
       };
 
@@ -3662,13 +3147,7 @@
       };
 
       const checkUnseenClaimResults = (claimsList, oldPrevStates = null) => {
-        if (
-          claimResultModal.value.visible ||
-          authModal.value.visible ||
-          textSubmitModal.value.visible ||
-          claimModal.value.visible ||
-          nickModal.value.visible
-        ) {
+        if (hasBlockingModalOpen()) {
           return;
         }
         if (!Array.isArray(claimsList) || claimsList.length === 0) return;
@@ -3685,12 +3164,6 @@
           const st = getClaimStatus(cl);
           const prev = prevMap ? prevMap.get(cl.claim_id) : null;
           const wasPending = Boolean(prev && prev.status === 'pending');
-          const hintAppeared = Boolean(
-            prev &&
-              prev.status === 'pending' &&
-              prev.auto_check_hint !== 'not_found_in_pdd' &&
-              cl.auto_check_hint === 'not_found_in_pdd'
-          );
           if (st === 'confirmed' || st === 'rejected') {
             const resAt = Number(cl.resolved_at || 0);
             const isRecentOffline = resAt > 0 && nowSec - resAt <= 7 * 86400;
@@ -3698,15 +3171,6 @@
             candidates.push({
               priority: st === 'rejected' ? 0 : 2,
               kind: st,
-              claim: cl,
-            });
-          } else if (st === 'pending' && cl.auto_check_hint === 'not_found_in_pdd') {
-            const chkAt = Number(cl.auto_checked_at || 0);
-            const isRecentOffline = chkAt > 0 && nowSec - chkAt <= 7 * 86400;
-            if (!hintAppeared && !isRecentOffline) return;
-            candidates.push({
-              priority: 1,
-              kind: 'hint_not_found',
               claim: cl,
             });
           }
@@ -3761,6 +3225,7 @@
         acknowledgeClaimResultModal();
         if (target) {
           openDetail(target);
+          requestSetGroupReward(target, 1);
         } else {
           switchFilter('mine');
           mineSubTabUserTouched = true;
@@ -3788,10 +3253,6 @@
         }
         markClaimAcked(cl);
         claimResultModal.value = { visible: false, kind: '', claim: null };
-        if (kind === 'hint_not_found') {
-          openPendingNickEditModal(cl);
-          return;
-        }
         if (kind === 'rejected') {
           if (cl.can_resubmit) {
             resubmitRejectedClaimFromCenter(cl);
@@ -3801,27 +3262,9 @@
         }
       };
 
-      const clearFastVerifyBurst = () => {
-        if (fastBurstTimers.length > 0) {
-          fastBurstTimers.forEach(id => global.clearTimeout(id));
-          fastBurstTimers = [];
-        }
-      };
-
       const scheduleFastVerifyBurst = () => {
-        clearFastVerifyBurst();
-        [8000, 18000, 30000, 45000].forEach(delayMs => {
-          const tid = global.setTimeout(() => {
-            if (global.document && global.document.hidden) return;
-            const hasPend = mySubmittedClaims.value.some(c => c && getClaimStatus(c) === 'pending');
-            if (!hasPend) {
-              clearFastVerifyBurst();
-              return;
-            }
-            refreshMyCenter(true);
-          }, delayMs);
-          fastBurstTimers.push(tid);
-        });
+        fastBurstQueue = [8000, 10000, 12000, 15000];
+        managePendingPoll(true);
       };
 
       const openClaimModal = (group, existingClaim = null, explicitMode = '') => {
@@ -3834,7 +3277,7 @@
           : '';
         const presetNick = mode === 'edit_pending'
           ? fallbackNick
-          : String(viewerGuard.value.pdd_nick || fallbackNick || loadSavedPddNick() || '').trim();
+          : String(viewerGuard.value.pdd_nick || fallbackNick || '').trim();
         claimModal.value = {
           visible: true,
           group: { ...group },
@@ -3853,10 +3296,6 @@
 
       const openPendingNickEditModal = cl => {
         if (!cl || !cl.claim_id) return;
-        if (!currentToken()) {
-          openAuthModal('center', null, 'center');
-          return;
-        }
         if (!cl.can_edit_nick) {
           openSupportAppealModal(cl);
           return;
@@ -3944,8 +3383,8 @@
             `如确认已真实参团，请添加官方客服微信 ${OFFICIAL_SUPPORT_WECHAT} 并发送拼单截图，客服会为您核实补卡`,
           copyValue: OFFICIAL_SUPPORT_WECHAT,
           appealSummary: buildAppealSummaryText(claimOrGroup),
-          cancelText: '我知道了',
-          confirmText: '一键复制微信号',
+          cancelText: '',
+          confirmText: '我知道了',
           payload: claimOrGroup || null,
         });
       };
@@ -3975,10 +3414,6 @@
         if (existingClaim) {
           const exSt = getClaimStatus(existingClaim);
           if (exSt === 'rejected') {
-            if (!currentToken()) {
-              openAuthModal('claim_card', null, 'claim');
-              return;
-            }
             if (existingClaim.can_resubmit) {
               openClaimModal(target, existingClaim, 'resubmit');
             } else {
@@ -4002,11 +3437,7 @@
           return;
         }
         if (!hasClickedGroup(gid)) {
-          showToast('请先点击上方按钮去拼多多参团，拼完回来即可领必成卡', 3200);
-          return;
-        }
-        if (!currentToken()) {
-          openAuthModal('claim_card', null, 'claim', target);
+          showToast('请先点击底部按钮去拼多多参团，拼完回来即可领必成卡', 3200);
           return;
         }
         openClaimModal(target);
@@ -4021,6 +3452,16 @@
           return;
         }
         const cleanNick = check.nick;
+        const curScope = String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest');
+        if (activeScope && activeScope !== 'guest' && curScope !== activeScope) {
+          syncScopeIfChanged();
+          showToast('账号已切换，请用当前账号重新操作', 3200);
+          return;
+        }
+        if (activeScope !== curScope) {
+          activeScope = curScope;
+        }
+        const reqScope = curScope;
         m.errorMsg = '';
         m.submitting = true;
         const gid = m.group.group_order_id;
@@ -4032,11 +3473,16 @@
               { pdd_nick: cleanNick },
               { token: currentToken() }
             );
+            const postEditScope = String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest');
+            if (postEditScope !== reqScope) {
+              syncScopeIfChanged();
+              return;
+            }
             const json = res.data || {};
             if (res.status === 401 || (json && json.error_code === 'auth_required')) {
-              hideClaimModal(true);
               clearExpiredAuth();
-              openAuthModal('center', null, 'center');
+              m.step = 'input';
+              m.errorMsg = '当前身份已失效，请刷新页面后重试';
               return;
             }
             if (json && json.error_code === 'claim_needs_support') {
@@ -4045,7 +3491,6 @@
               return;
             }
             if (res.ok && json.status === 'success') {
-              savePddNickToStorage(cleanNick);
               if (json.viewer_guard) applyViewerGuard(json.viewer_guard);
               if (json.claim) {
                 clearClaimAcked(json.claim.claim_id);
@@ -4056,19 +3501,17 @@
                   status: getClaimStatus(json.claim) || 'pending',
                   resubmit_count: Number(json.claim.resubmit_count || 0),
                   nick_edit_count: Number(json.claim.nick_edit_count || 0),
-                  auto_check_hint: '',
                 });
               }
               hideClaimModal(true);
               scheduleFastVerifyBurst();
-              managePendingPoll();
               openActionDialog({
                 kind: 'claim_success',
-                title: '✅ 名字已修改，正在重新查账',
-                body: `已按「${cleanNick}」重新查账，你可以先自由逛大厅。`,
-                note: '结果出来会自动弹窗！也能随时点顶部「我的」看状态或改名字。',
+                title: '✅ 名字已修改，正在重新核对拼单',
+                body: `已按「${cleanNick}」重新核对拼单，你可以先自由逛大厅。`,
+                note: '结果出来会自动弹窗！也能随时点顶部「我的拼团」看状态或改名字。',
                 cancelText: '继续逛大厅',
-                confirmText: '去「我的」看进度',
+                confirmText: '去「我的拼团」看进度',
               });
             } else {
               m.step = 'input';
@@ -4089,13 +3532,12 @@
             { pdd_nick: cleanNick, clicked_at: clickedAt },
             { token: currentToken() }
           );
-          const json = res.data || {};
-          if (res.status === 401 || (json && json.error_code === 'auth_required')) {
-            hideClaimModal(true);
-            clearExpiredAuth();
-            openAuthModal('claim_card', null, 'claim');
+          const postClaimScope = String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest');
+          if (postClaimScope !== reqScope) {
+            syncScopeIfChanged();
             return;
           }
+          const json = res.data || {};
           if (json && json.error_code === 'claim_needs_support') {
             hideClaimModal(true);
             openSupportAppealModal(
@@ -4105,31 +3547,31 @@
             return;
           }
           if (res.ok && json.status === 'success') {
-            savePddNickToStorage(cleanNick);
-            const nextClaimed = { ...claimedGroupIds.value, [gid]: 1 };
-            claimedGroupIds.value = nextClaimed;
-            persistClaimedGroups(nextClaimed);
+            captureAccountToken(json);
             if (json.viewer_guard) applyViewerGuard(json.viewer_guard);
-            if (json.claim) {
-              clearClaimAcked(json.claim.claim_id);
-              if (dismissedRejectedClaims.value[json.claim.claim_id]) {
+            const claimDoc = json.claim || {
+              claim_id: '',
+              group_order_id: gid,
+              helper_pdd_nick: cleanNick,
+              reward_cards: effectiveClaimRewardCards(m.group) || 1,
+              status: 'pending',
+            };
+            if (claimDoc.claim_id) {
+              clearClaimAcked(claimDoc.claim_id);
+              if (dismissedRejectedClaims.value[claimDoc.claim_id]) {
                 const nextDismissed = { ...dismissedRejectedClaims.value };
-                delete nextDismissed[json.claim.claim_id];
+                delete nextDismissed[claimDoc.claim_id];
                 dismissedRejectedClaims.value = nextDismissed;
                 persistDismissedClaims(nextDismissed);
               }
-              mySubmittedClaims.value = [
-                json.claim,
-                ...mySubmittedClaims.value.filter(c => c && c.claim_id !== json.claim.claim_id),
-              ];
-              prevSubmittedClaimStates.set(json.claim.claim_id, {
-                status: getClaimStatus(json.claim) || 'pending',
-                resubmit_count: Number(json.claim.resubmit_count || 0),
-                nick_edit_count: Number(json.claim.nick_edit_count || 0),
-                auto_check_hint: String(json.claim.auto_check_hint || ''),
+              prevSubmittedClaimStates.set(claimDoc.claim_id, {
+                status: getClaimStatus(claimDoc) || 'pending',
+                resubmit_count: Number(claimDoc.resubmit_count || 0),
+                nick_edit_count: Number(claimDoc.nick_edit_count || 0),
               });
               centerHydrated = true;
             }
+            mergeSubmittedClaim(claimDoc);
             if (json.data) {
               if (selectedGroup.value && selectedGroup.value.group_order_id === gid) {
                 selectedGroup.value = json.data;
@@ -4147,11 +3589,10 @@
               kind: 'claim_success',
               title: '✅ 已提交核对',
               body: `已按「${cleanNick}」登记领 ${rewardCards} 张必成卡，你可以先自由逛大厅。`,
-              note: '结果出来会自动弹窗！也能随时点顶部「我的」看状态或改名字。',
+              note: '结果出来会自动弹窗！也能随时点顶部「我的拼团」看状态或改名字。',
               cancelText: '继续逛大厅',
-              confirmText: '去「我的」看进度',
+              confirmText: '去「我的拼团」看进度',
             });
-            managePendingPoll();
           } else {
             m.step = 'input';
             m.errorMsg = (json && (json.error_msg || json.detail)) || '提交失败，请稍后重试';
@@ -4164,13 +3605,9 @@
       };
 
       const openNickModal = () => {
-        if (!currentToken()) {
-          openAuthModal('center', null, 'center');
-          return;
-        }
         nickModal.value = {
           visible: true,
-          pdd_nick: String(viewerGuard.value.pdd_nick || loadSavedPddNick() || '').trim(),
+          pdd_nick: String(viewerGuard.value.pdd_nick || '').trim(),
           submitting: false,
           errorMsg: '',
         };
@@ -4185,11 +3622,12 @@
       const submitNickModal = async () => {
         const m = nickModal.value;
         if (m.submitting) return;
-        const cleanNick = String(m.pdd_nick || '').replace(/\s+/g, ' ').trim();
-        if (!cleanNick || cleanNick.length > 32) {
-          m.errorMsg = '请填写 1~32 个字的拼多多昵称';
+        const check = validatePddNickClient(m.pdd_nick);
+        if (!check.ok) {
+          m.errorMsg = check.errorMsg;
           return;
         }
+        const cleanNick = check.nick;
         m.errorMsg = '';
         m.submitting = true;
         try {
@@ -4199,14 +3637,8 @@
             { token: currentToken() }
           );
           const json = res.data || {};
-          if (res.status === 401 || (json && json.error_code === 'auth_required')) {
-            m.visible = false;
-            clearExpiredAuth();
-            openAuthModal('center', null, 'center');
-            return;
-          }
           if (res.ok && json.status === 'success') {
-            savePddNickToStorage(cleanNick);
+            captureAccountToken(json);
             if (json.viewer_guard) applyViewerGuard(json.viewer_guard);
             m.visible = false;
             showToast('拼多多昵称已保存！');
@@ -4220,18 +3652,25 @@
         }
       };
 
+      const isFirstCardBoostEligible = (item, tier = 1) =>
+        Boolean(
+          Number(tier) === 1 &&
+          Number((item && item.reward_per_helper) || 0) <= 0 &&
+          !viewerGuard.value.has_used_help_card &&
+          viewerGuard.value.first_card_boost_eligible !== false
+        );
+
       const needCardsForTier = (item, tier) => {
         const rem = Math.max(1, Number((item && item.remain_people) || 1));
         const curEscrow = Math.max(0, Number((item && item.escrow_cards) || 0));
-        return Math.max(0, rem * Number(tier) - curEscrow);
+        const totalNeed = Math.max(0, rem * Number(tier) - curEscrow);
+        if (isFirstCardBoostEligible(item, tier)) {
+          const minOwn = Math.max(1, totalNeed - FIRST_CARD_MAX_BONUS);
+          const bal = Math.max(0, Number(viewerGuard.value.help_card_balance || 0));
+          return bal >= minOwn ? Math.min(bal, totalNeed) : minOwn;
+        }
+        return totalNeed;
       };
-
-      const canBoostTierOneNow = item =>
-        Boolean(
-          item &&
-            viewerGuard.value.logged_in &&
-            Number(viewerGuard.value.help_card_balance || 0) >= needCardsForTier(item, 1)
-        );
 
       const nextBoostTier = item => {
         if (!item) return 1;
@@ -4244,11 +3683,13 @@
         if (!nextTier) return null;
         const need = needCardsForTier(item, nextTier);
         if (nextTier === 1) {
+          const rem = Math.max(1, Number((item && item.remain_people) || 1));
+          const isFirstDiscount = isFirstCardBoostEligible(item, 1) && rem >= 2 && need < rem;
           return {
             tier: 1,
             need,
-            main: '⚡ 用必成卡 · 24小时100%拼成',
-            pill: `用${need}张 ›`,
+            main: '⚡ 用必成卡 · 24小时必成',
+            pill: isFirstDiscount ? `首单用${need}张 ›` : `用${need}张 ›`,
           };
         }
         if (nextTier === 2) {
@@ -4267,16 +3708,18 @@
         };
       };
 
-      const boostActionButtonText = item => {
-        const meta = boostActionMeta(item);
-        if (!meta) return '';
-        return `${meta.main}（${meta.pill.replace(/\s*›$/, '')}）`;
-      };
-
       const hallCardCtaText = item => {
         if (!item) return '去参团';
-        const rewardCards = Math.max(0, Number(item.help_reward_cards || 0));
         const isOwn = isMyOwnGroup(item.group_order_id, item);
+        if (!isOwn) {
+          const cl = myClaimForGroup(item.group_order_id);
+          if (cl) {
+            const st = getClaimStatus(cl);
+            if (st === 'confirmed') return '已领卡';
+            if (st === 'pending') return '待核对';
+          }
+        }
+        const rewardCards = Math.max(0, Number(item.help_reward_cards || 0));
         if (rewardCards > 0 && !isOwn && !item.is_starter_reward) {
           return rewardCards >= 2 ? `抢拼得${rewardCards}张卡` : '帮拼领卡';
         }
@@ -4294,26 +3737,7 @@
         return '🔥 已用必成卡 · 24小时必成';
       };
 
-      const isRewardTierDisabled = (item, tier) => {
-        if (!item || submittingReward.value) return true;
-        const curReward = Math.max(0, Number(item.reward_per_helper || 0));
-        if (Number(tier) <= curReward) return true;
-        if (!viewerGuard.value.logged_in) return true;
-        return Number(viewerGuard.value.help_card_balance || 0) < needCardsForTier(item, tier);
-      };
-
-      const canSuggestEarnMoreCards = item => {
-        if (!item || !viewerGuard.value.logged_in) return false;
-        if (item.group_status !== 'active' || Number(item.remaining_seconds || 0) <= 0 || Number(item.remain_people || 0) <= 0) {
-          return false;
-        }
-        const curReward = Math.max(0, Number(item.reward_per_helper || 0));
-        if (curReward >= 3) return false;
-        const nextTier = Math.min(3, curReward + 1);
-        return Number(viewerGuard.value.help_card_balance || 0) < needCardsForTier(item, nextTier);
-      };
-
-      const requestSetGroupReward = (item, tier) => {
+      const requestSetGroupReward = (item, tier, opts = {}) => {
         if (!item || submittingReward.value) return;
         const targetTier = Number(tier);
         const curReward = Math.max(0, Number(item.reward_per_helper || 0));
@@ -4329,6 +3753,8 @@
           tier: targetTier,
           needCards,
           remainPeople,
+          fromPublish: Boolean(opts && opts.fromPublish),
+          isFirstBoost: isFirstCardBoostEligible(item, targetTier),
           submitting: false,
         };
       };
@@ -4346,52 +3772,24 @@
           target;
         clearAppFallbackTimer();
         if (g) {
-          const h5Url = resolveH5JoinUrl(g);
-          const appUrl = resolveAppWakeUrl(g);
-          if (h5Url || appUrl) {
-            if (isMobileNonWeChat() && appUrl) {
-              global.location.href = appUrl;
-              if (h5Url) {
-                appFallbackTimer = global.setTimeout(() => {
-                  appFallbackTimer = null;
-                  if (!(global.document && global.document.hidden)) {
-                    global.location.href = h5Url;
-                  }
-                }, APP_WAKE_FALLBACK_MS);
-              }
-              return;
-            }
-            if (h5Url) {
-              global.location.href = h5Url;
-              return;
-            }
+          if (navigateExternalGroupUrls(resolveH5JoinUrl(g), resolveAppWakeUrl(g))) {
+            return;
           }
           const tokenText = String(g.share_text || (g.share_code ? `⇥${g.share_code}⇤` : '')).trim();
           if (tokenText) {
-            const copyPromise = copyShareText(
+            const copyRes = copyShareText(
               tokenText,
               isMobileNonWeChat()
                 ? '已复制本团口令，正在打开拼多多核对'
                 : '已复制本团口令，打开拼多多即可核对拼团成员'
             );
             if (isMobileNonWeChat()) {
-              let launched = false;
-              const launchPdd = () => {
-                if (launched) return;
-                launched = true;
-                if (pddAppWakeTimer) {
-                  global.clearTimeout(pddAppWakeTimer);
-                  pddAppWakeTimer = null;
-                }
-                if (!(global.document && global.document.hidden)) {
-                  global.location.href = 'pinduoduo://com.xunmeng.pinduoduo/index.html';
-                }
-              };
-              if (copyPromise && typeof copyPromise.then === 'function') {
-                pddAppWakeTimer = global.setTimeout(launchPdd, 150);
-                copyPromise.then(launchPdd, launchPdd);
-              } else {
-                launchPdd();
+              if (copyRes && typeof copyRes.then === 'function') {
+                copyRes.then(ok => {
+                  if (ok !== false) launchPddAppNow();
+                }, () => {});
+              } else if (copyRes !== false) {
+                launchPddAppNow();
               }
             }
             return;
@@ -4418,11 +3816,6 @@
         const m = rewardConfirmModal.value;
         if (m.submitting || !m.group) return;
         const needCards = Number(m.needCards || needCardsForTier(m.group, m.tier));
-        if (!viewerGuard.value.logged_in) {
-          m.visible = false;
-          openAuthModal('boost_group', null, 'boost', m.group);
-          return;
-        }
         const bal = Number(viewerGuard.value.help_card_balance || 0);
         if (bal < needCards) {
           const shortCards = Math.max(1, needCards - bal);
@@ -4430,8 +3823,10 @@
           openActionDialog({
             kind: 'insufficient_cards',
             title: `还差 ${shortCards} 张必成卡`,
-            body: '必成卡纯靠大家「你帮我、我帮你」拼单获得。',
-            note: `去大厅找带「必成卡」标志的团，帮拼 ${shortCards} 单马上凑够！`,
+            body: m.isFirstBoost
+              ? '必成卡不卖不充，纯靠大家「你帮我、我帮你」免费获得，新人首次开卡系统最多帮你补齐 4 张。'
+              : '必成卡纯靠大家「你帮我、我帮你」拼单获得。',
+            note: `去大厅找带「必成卡」标志的团，帮别人拼 ${shortCards} 单，回来填拼多多名字马上领卡！`,
             cancelText: '知道了',
             confirmText: '🔥 去大厅帮拼赚卡',
             payload: { tier: m.tier, needCards, shortCards, currentBalance: bal, item: m.group },
@@ -4477,7 +3872,7 @@
                 : tierUsed === 2
                   ? {
                       title: '🚀 已开启极速成团！',
-                      body: '每人拼成可得 2 张必成卡，提速约 3 倍，大家会抢着优先帮你拼！',
+                      body: '每人拼成可得 2 张必成卡，大家会抢着优先帮你拼！',
                       note: '万一未成团，全部必成卡自动退回你的账号！',
                     }
                   : {
@@ -4510,6 +3905,33 @@
         const list = pendingClaimsByGroup.value[gid];
         return Array.isArray(list) ? list : [];
       };
+
+      const myGroupSortPriority = item => {
+        if (!item) return 9;
+        if (item.group_order_id && pendingClaimsForGroup(item.group_order_id).length > 0) return 0;
+        if (item.parse_status === 'uploading' || item.parse_status === 'pending') return 1;
+        if (item.group_status === 'pending_confirm' && Number(item.remaining_seconds || 0) > 0) return 1;
+        if (
+          item.parse_status === 'parsed' &&
+          item.group_status === 'active' &&
+          Number(item.remaining_seconds || 0) > 0 &&
+          Number(item.remain_people || 0) > 0
+        ) {
+          return 1;
+        }
+        return 2;
+      };
+
+      const sortedMyGroups = computed(() =>
+        (Array.isArray(myGroups.value) ? myGroups.value : [])
+          .slice()
+          .sort((a, b) => {
+            const pa = myGroupSortPriority(a);
+            const pb = myGroupSortPriority(b);
+            if (pa !== pb) return pa - pb;
+            return Number((b && b.created_at) || 0) - Number((a && a.created_at) || 0);
+          })
+      );
 
       const formatClockTime = epochSec => {
         const ts = Number(epochSec) || 0;
@@ -4631,6 +4053,14 @@
           showToast('您已反馈过参团，无需重复点击');
           return;
         }
+        if (
+          !isMyOwnGroup(gid, selectedGroup.value) &&
+          (action === 'joined_one' || action === 'mark_full' || action === 'mark_expired') &&
+          !hasClickedGroup(gid)
+        ) {
+          showToast('请先点击底部按钮去拼多多查看，参团后再来反馈', 3200);
+          return;
+        }
         const isTakedown =
           action === 'mark_full' ||
           action === 'mark_expired' ||
@@ -4638,10 +4068,6 @@
           (action === 'joined_one' && Number(selectedGroup.value.remain_people) <= 1);
 
         if (isTakedown && !isMyOwnGroup(gid, selectedGroup.value)) {
-          if (!currentToken()) {
-            openAuthModal(action, remainPeople);
-            return;
-          }
           if (viewerGuard.value.logged_in && viewerGuard.value.can_takedown === false) {
             showToast(viewerGuard.value.reason || '暂不可标记他人拼团下架（参团和发团不受影响）', 3600);
             return;
@@ -4694,12 +4120,15 @@
             { token: currentToken() }
           );
           const json = res.data || {};
+          if (res.ok && json.status === 'success') {
+            captureAccountToken(json);
+          }
           if (json && json.viewer_guard) {
             applyViewerGuard(json.viewer_guard);
           }
           if (res.status === 401 || (json && json.error_code === 'auth_required')) {
             clearExpiredAuth();
-            openAuthModal(action, remainPeople);
+            showToast('状态同步异常，请刷新页面后重试', 3200);
             return;
           }
           if (res.ok && json.status === 'success' && json.data) {
@@ -4730,6 +4159,13 @@
             }
             if (json.penalized_saboteur) {
               showToast('✅ 已恢复上架大厅！系统已记录对方的误标行为', 3600);
+            } else if (action === 'mark_full' && Number(json.pending_refund_cards || 0) > 0) {
+              showToast(
+                `已标记满员，未发出的 ${Number(json.pending_refund_cards)} 张必成卡将在 30 分钟补领期后自动退回`,
+                3600
+              );
+            } else if (Number(json.refunded_cards || 0) > 0) {
+              showToast(`状态已更新，未发出的 ${Number(json.refunded_cards)} 张必成卡已自动退回`, 3400);
             } else {
               showToast(
                 action === 'set_remain'
@@ -4755,7 +4191,7 @@
         if (!item || !item.group_order_id) return;
         if (item.group_status === 'expired' || item.remaining_seconds <= 0) {
           showToast('该拼团已到期失效，无需下架');
-          refreshMyGroups(false, false);
+          refreshMyCenter(false);
           return;
         }
         const hasCardsOrPending =
@@ -4764,7 +4200,7 @@
           kind: 'takedown_confirm',
           title: '确认将该团设为已满下架？',
           body: hasCardsOrPending
-            ? '下架后大厅不再展示，没发完的必成卡会自动退回（待核对的会先帮你留着）。'
+            ? '下架后大厅不再展示，没发完的必成卡会先为刚拼单的拼友保留 30 分钟补领期，到期后自动退回。'
             : '下架后大厅不再展示，如未拼满 24 小时内可随时恢复。',
           cancelText: '先不下了',
           confirmText: '确认已满下架',
@@ -4776,7 +4212,7 @@
         if (!item || !item.group_order_id) return;
         if (item.group_status === 'expired' || item.remaining_seconds <= 0) {
           showToast('该拼团已到期失效，无需下架');
-          refreshMyGroups(false, false);
+          refreshMyCenter(false);
           return;
         }
         try {
@@ -4794,14 +4230,23 @@
             if (selectedGroup.value && selectedGroup.value.group_order_id === item.group_order_id) {
               closeDetail();
             }
-            if (Number(item.escrow_cards || 0) > 0 && Number(json.data.escrow_cards || 0) === 0) {
+            const refunded = Number(json.refunded_cards ?? -1);
+            const pendingRefund = Number(json.pending_refund_cards || 0);
+            if (refunded > 0) {
+              showToast(`已将该团下架，未发出的 ${refunded} 张必成卡已自动退回`);
+            } else if (pendingRefund > 0) {
+              showToast(
+                `已将该团下架，未发出的 ${pendingRefund} 张必成卡将在 30 分钟补领期后自动退回`,
+                3600
+              );
+            } else if (refunded < 0 && Number(item.escrow_cards || 0) > 0 && Number(json.data.escrow_cards || 0) === 0) {
               showToast('已将该团下架，未发出的必成卡已自动退回');
             } else {
               showToast('已将该团下架');
             }
           } else {
             showToast((json && json.error_msg) || '操作失败');
-            refreshMyGroups(false, false);
+            refreshMyCenter(false);
           }
         } catch (_) {
           showToast('操作失败');
@@ -4812,7 +4257,7 @@
         if (!item || !item.group_order_id) return;
         if (item.remaining_seconds <= 0) {
           showToast('该拼团已超过24小时有效期失效，无法重新上架');
-          refreshMyGroups(false, false);
+          refreshMyCenter(false);
           return;
         }
         const targetRemain =
@@ -4829,6 +4274,16 @@
           if (json && json.viewer_guard) applyViewerGuard(json.viewer_guard);
           if (res.ok && json.status === 'success' && json.data) {
             upsertMyGroup(json.data, false);
+            if (selectedGroup.value && selectedGroup.value.group_order_id === item.group_order_id) {
+              selectedGroup.value = json.data;
+              syncGroupPageTitle(selectedGroup.value);
+            }
+            const hallIdx = items.value.findIndex(it => it && it.group_order_id === item.group_order_id);
+            if (hallIdx !== -1) {
+              items.value[hallIdx] = json.data;
+            } else if (filterMode.value !== 'mine') {
+              fetchGroups(true);
+            }
             if (json.penalized_saboteur) {
               showToast(
                 `✅ 已恢复上架（差${json.data.remain_people}人），系统已记录对方的误标行为`,
@@ -4839,7 +4294,7 @@
             }
           } else {
             showToast((json && json.error_msg) || '该拼团已失效，无法恢复上架');
-            refreshMyGroups(false, false);
+            refreshMyCenter(false);
           }
         } catch (_) {
           showToast('操作失败');
@@ -4856,6 +4311,9 @@
           if (!res.ok) return;
           const json = res.data || {};
           if (json && json.status === 'success' && json.data) {
+            if (json.my_claim && json.my_claim.group_order_id) {
+              mergeSubmittedClaim(json.my_claim);
+            }
             if (selectedGroup.value && selectedGroup.value.group_order_id === gid) {
               selectedGroup.value = json.data;
               syncGroupPageTitle(selectedGroup.value);
@@ -4874,12 +4332,7 @@
 
       const maybePromptReturnClaim = returned => {
         if (!returned || !returned.gid) return false;
-        if (
-          claimModal.value.visible ||
-          claimResultModal.value.visible ||
-          authModal.value.visible ||
-          helpModal.value.visible
-        ) {
+        if (hasBlockingModalOpen() || helpModal.value.visible) {
           return false;
         }
         const g = returned.snapshot || items.value.find(it => it && it.group_order_id === returned.gid);
@@ -4921,9 +4374,7 @@
             const json = res.data || {};
             if (json && json.status === 'success' && json.data) {
               if (json.my_claim && json.my_claim.group_order_id) {
-                const nextClaimed = { ...claimedGroupIds.value, [json.my_claim.group_order_id]: 1 };
-                claimedGroupIds.value = nextClaimed;
-                persistClaimedGroups(nextClaimed);
+                mergeSubmittedClaim(json.my_claim);
               }
               latestGroup = json.data;
               openDetail(json.data);
@@ -4946,13 +4397,13 @@
           return;
         }
         consumeReturnGroup();
-        if (!fromModalHistory) {
+        const clearDeepLinkUrl = () => {
           try {
             if (global.history && typeof global.history.replaceState === 'function') {
               global.history.replaceState(null, '', '/group_help');
             }
           } catch (_) {}
-        }
+        };
         try {
           const res = await api.get(`/api/group_help/detail/${encodeURIComponent(gid)}`, {
             token: currentToken(),
@@ -4961,15 +4412,7 @@
           if (res.ok && json && json.status === 'success' && json.data) {
             const d = json.data;
             if (json.my_claim && json.my_claim.group_order_id) {
-              const nextClaimed = { ...claimedGroupIds.value, [json.my_claim.group_order_id]: 1 };
-              claimedGroupIds.value = nextClaimed;
-              persistClaimedGroups(nextClaimed);
-              if (
-                json.my_claim.claim_id &&
-                !mySubmittedClaims.value.some(c => c && c.claim_id === json.my_claim.claim_id)
-              ) {
-                mySubmittedClaims.value = [json.my_claim, ...mySubmittedClaims.value];
-              }
+              mergeSubmittedClaim(json.my_claim);
             }
             if (
               d.parse_status === 'parsed' &&
@@ -4990,20 +4433,57 @@
                   recDeals.clearSimilar();
                 }
               } else {
+                clearDeepLinkUrl();
                 openDetail(d);
               }
               return;
             }
+            clearDeepLinkUrl();
+            showToast('该拼团刚刚拼满或已结束，快看看大厅其他正在凑人的好价拼团吧！', 3800);
+            return;
           }
-          if (fromModalHistory) {
-            try {
-              if (global.history && typeof global.history.replaceState === 'function') {
-                global.history.replaceState(null, '', '/group_help');
-              }
-            } catch (_) {}
+          if (res.status === 404) {
+            clearDeepLinkUrl();
+            showToast('该拼团刚刚拼满或已结束，快看看大厅其他正在凑人的好价拼团吧！', 3800);
+            return;
           }
-          showToast('该拼团刚刚拼满或已结束，快看看大厅其他正在凑人的好价拼团吧！', 3800);
-        } catch (_) {}
+          showToast('网络波动，请刷新页面重试', 3600);
+        } catch (_) {
+          showToast('网络波动，请刷新页面重试', 3600);
+        }
+      };
+
+      const syncScopeIfChanged = () => {
+        if (!syncScopeTransition()) return false;
+        fetchGroups(true);
+        if (currentToken() || Object.keys(buildOwnerTokensMap()).length > 0) {
+          refreshMyCenter(false);
+        }
+        return true;
+      };
+
+      const refreshCurrentView = () => {
+        if (syncScopeIfChanged()) return;
+        if (!selectedGroup.value) {
+          try {
+            const params = new URLSearchParams((global.location && global.location.search) || '');
+            const pendingGid = String(params.get('gid') || '').trim();
+            if (pendingGid) {
+              openDeepLinkedGroup(pendingGid, false);
+            }
+          } catch (_) {}
+        }
+        if (filterMode.value === 'mine') {
+          refreshMyGroups(true);
+        } else {
+          fetchGroups(true);
+        }
+      };
+
+      const onWindowStorage = ev => {
+        if (!ev || !ev.key || ev.key === 'easy_shop_token' || ev.key === 'pdd_gh_account_token_v1') {
+          syncScopeIfChanged();
+        }
       };
 
       const onDocumentVisibilityChange = () => {
@@ -5011,6 +4491,10 @@
           lastHiddenAt = Date.now();
           clearAppFallbackTimer();
           managePendingPoll();
+          return;
+        }
+        if (syncScopeIfChanged()) {
+          lastHiddenAt = 0;
           return;
         }
         managePendingPoll();
@@ -5037,6 +4521,9 @@
       const onWindowPageShow = event => {
         clearAppFallbackTimer();
         if (event && event.persisted) {
+          if (syncScopeIfChanged()) {
+            return;
+          }
           const returned = consumeReturnGroup();
           if (returned && returned.gid) {
             restoreReturnedGroupDetail(returned);
@@ -5047,6 +4534,19 @@
             refreshMyCenter(true);
           }
         }
+      };
+
+      const resolveGroupThumbUrl = item => {
+        if (!item || typeof item !== 'object') return '';
+        const url = String(item.poster_url || item.hd_thumb_url || '').trim();
+        if (!url || failedThumbUrls.value[url]) return '';
+        return url;
+      };
+
+      const onGroupThumbError = url => {
+        const clean = String(url || '').trim();
+        if (!clean || failedThumbUrls.value[clean]) return;
+        failedThumbUrls.value = { ...failedThumbUrls.value, [clean]: true };
       };
 
       const onDealImageError = ev => {
@@ -5063,10 +4563,12 @@
         global.addEventListener('keydown', onWindowKeyDown);
         global.addEventListener('pagehide', clearAppFallbackTimer);
         global.addEventListener('pageshow', onWindowPageShow);
+        global.addEventListener('storage', onWindowStorage);
         if (global.document && typeof global.document.addEventListener === 'function') {
           global.document.addEventListener('visibilitychange', onDocumentVisibilityChange);
         }
         let deepGid = '';
+        let initialTab = '';
         let fromModalHistory = false;
         try {
           const params = new URLSearchParams((global.location && global.location.search) || '');
@@ -5075,10 +4577,26 @@
             session.savePendingInvite(inv);
           }
           deepGid = String(params.get('gid') || '').trim();
+          initialTab = String(params.get('tab') || '').trim();
           fromModalHistory = Boolean(global.history && global.history.state && global.history.state.ghModal);
         } catch (_) {}
+        let hadLegacyGuestToken = false;
+        try {
+          hadLegacyGuestToken = Boolean(
+            global.localStorage &&
+            !global.localStorage.getItem('easy_shop_token') &&
+            String(global.localStorage.getItem('pdd_gh_account_token_v1') || '').trim()
+          );
+        } catch (_) {}
         currentToken();
+        if (hadLegacyGuestToken) {
+          migrateUnscopedGuestStorageToCurrentScope();
+        }
         reloadScopedState(false);
+        if (initialTab === 'mine') {
+          filterMode.value = 'mine';
+        }
+        syncSsrSnapshotVisibility();
         fetchGroups(true);
         if (deepGid) {
           openDeepLinkedGroup(deepGid, fromModalHistory);
@@ -5086,14 +4604,14 @@
           const returned = consumeReturnGroup();
           if (returned && returned.gid) {
             restoreReturnedGroupDetail(returned);
-          } else if (!hasAckedOnboarding()) {
+          } else if (initialTab !== 'mine' && !hasAckedOnboarding()) {
             openMandatoryOnboarding();
           }
         }
-        if (myGroups.value.length > 0) {
-          refreshMyGroups(false, false);
+        if (hasLocalPending()) {
+          refreshMyGroups(false, true);
         }
-        if (currentToken()) {
+        if (currentToken() || Object.keys(buildOwnerTokensMap()).length > 0) {
           refreshMyCenter(false);
         }
       });
@@ -5103,17 +4621,17 @@
         global.removeEventListener('keydown', onWindowKeyDown);
         global.removeEventListener('pagehide', clearAppFallbackTimer);
         global.removeEventListener('pageshow', onWindowPageShow);
+        global.removeEventListener('storage', onWindowStorage);
         if (global.document && typeof global.document.removeEventListener === 'function') {
           global.document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
         }
         clearAppFallbackTimer();
-        clearFastVerifyBurst();
+        clearCenterPoll();
         if (focusSearchTimer) {
           global.clearTimeout(focusSearchTimer);
           focusSearchTimer = null;
         }
         if (pollTimer) global.clearInterval(pollTimer);
-        if (centerPollTimer) global.clearInterval(centerPollTimer);
         setBodyScrollLock(false);
         browser.dispose();
       });
@@ -5126,9 +4644,14 @@
         hasMore,
         localPendingCount,
         loading,
+        listError,
+        failedThumbUrls,
+        resolveGroupThumbUrl,
+        onGroupThumbError,
         submittingFeedback,
         submittingReward,
         myGroups,
+        sortedMyGroups,
         pendingClaimsByGroup,
         pendingOwnerClaimsList,
         mySubmittedClaims,
@@ -5143,11 +4666,10 @@
         isClaimSettledForView,
         dismissRejectedClaimAlert,
         dismissClaimFromResultModal,
-        canBoostTierOneNow,
-        showAllMyClaims,
         pendingOwnerClaimsCount,
         selectedGroup,
         copiedGroupId,
+        manualCopyPendingGid,
         showRawToken,
         toggleRawToken,
         fullPosterUrl,
@@ -5158,17 +4680,11 @@
         viewerGuard,
         isMyOwnGroup,
         isTakedownBlockedForSelected,
+        hasNotClickedSelected,
         isJoinedBtnDisabled,
         canWakeNativeApp,
         helpModal,
         creditWarnModal,
-        authModal,
-        authModalTitle,
-        authModalDesc,
-        authModalSubmitText,
-        openAuthModal,
-        closeAuthModal,
-        submitInlineAuth,
         DEAL_FALLBACK_IMG,
         claimModal,
         returnClaimModal,
@@ -5178,7 +4694,6 @@
         actionDialog,
         liveClaimBanner,
         resolveClaimModal,
-        helpCardIntroModal,
         openActionDialog,
         closeActionDialog,
         confirmActionDialog,
@@ -5206,18 +4721,15 @@
         closeNickModal,
         submitNickModal,
         needCardsForTier,
+        isFirstCardBoostEligible,
         nextBoostTier,
         boostActionMeta,
-        boostActionButtonText,
         hallCardCtaText,
         boostStatusText,
         effectiveClaimRewardCards,
-        isRewardTierDisabled,
-        canSuggestEarnMoreCards,
         requestSetGroupReward,
         openGroupInPddToVerify,
         goToHallForCards,
-        goToMineFromIntro,
         closeRewardConfirmModal,
         confirmSetGroupReward,
         pendingClaimsForGroup,
@@ -5226,10 +4738,6 @@
         requestResolveClaim,
         closeResolveClaimModal,
         confirmResolveClaim,
-        maybeShowHelpCardIntro,
-        closeHelpCardIntroModal,
-        goEarnHelpCardsFromIntro,
-        handleHelpCardIntroPrimary,
         goToMineFromDetailBoost,
         refreshMyCenter,
         uploadResultModal,
@@ -5244,6 +4752,7 @@
         myGroupStatusText,
         myGroupStatusClass,
         fetchGroups,
+        refreshCurrentView,
         refreshMyGroups,
         removeMyGroup,
         requestMyGroupTakedown,
@@ -5265,9 +4774,6 @@
         closeHelpGuide,
         ONBOARDING_TOTAL_STEPS,
         ONBOARDING_ACK_VERSION,
-        nextOnboardingStep,
-        prevOnboardingStep,
-        goOnboardingStep,
         completeOnboardingGuide,
         firstPosterExampleUrl,
         goSeeOthersExample,
@@ -5303,7 +4809,6 @@
         switchTextModalToPoster,
         openTextGuideFromPublish,
         switchHelpModalToText,
-        goSearchBeforeSubmit,
         posterUploadEnabled,
         openPublishEntry,
         publishChoiceVisible,
@@ -5325,6 +4830,7 @@
         copyShareText,
         copyGroupToken,
         openPddHomeApp,
+        confirmManualCopyAndGo,
         resolveH5JoinUrl,
         resolveAppWakeUrl,
         viewPublishedOwnGroup,
@@ -5335,7 +4841,6 @@
         choosePublishOwnGroup,
         onMyGroupCardClick,
         jumpToApp,
-        jumpToH5,
         requestFeedback,
         cancelCreditWarn,
         confirmCreditWarnAndSubmit,

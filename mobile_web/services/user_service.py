@@ -53,38 +53,80 @@ class UserService:
         nickname: Optional[str] = None,
         invite_code: Optional[str] = None,
         mode: Optional[str] = None,
+        current_uid: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         手机号注册或登录：
-        - 验证成功后自动签发带 30 天时效签名的 auth_token；
-        - 返回前对手机号进行掩码脱敏 (138****0000)，杜绝明文返回。
+        - 若当前持有未绑定手机号的初始账号且输入未注册的新手机号（非纯登录模式）：原地升级绑定，资产零搬家保留；
+        - 若登录已有手机号：纯净切换为该手机号账号，不做跨号合并；
+        - 验证成功后自动签发带 30 天时效签名的 auth_token，返回前对手机号脱敏。
         """
         try:
             valid_phone = self.validate_phone(phone)
             valid_pwd = self.validate_password(password)
-            repo_kwargs: Dict[str, Any] = {
-                "phone": valid_phone,
-                "password": valid_pwd,
-                "nickname": nickname,
-                "invite_code": invite_code,
-            }
-            if mode:
-                repo_kwargs["mode"] = mode
-            user = self.repo.register_or_login(**repo_kwargs)
+            clean_cur_uid = str(current_uid or "").strip()
+            unbound_initial_uid = ""
+            if clean_cur_uid:
+                cur_user = self.repo.get_user_by_uid(clean_cur_uid)
+                if cur_user and not str(cur_user.get("phone") or "").strip():
+                    unbound_initial_uid = clean_cur_uid
+
+            existing_by_phone = self.repo.get_user_by_phone(valid_phone)
+            user: Optional[Dict[str, Any]] = None
+            auth_action = ""
+            if unbound_initial_uid and mode != "login":
+                if existing_by_phone:
+                    raise ValueError(
+                        "该手机号已注册过账号，无法绑定到当前本机账号。请换一个未注册的新手机号绑定，或改点「切换登录已有手机号」"
+                    )
+                user = self.repo.bind_phone_to_initial_user(
+                    unbound_initial_uid,
+                    phone=valid_phone,
+                    password=valid_pwd,
+                    nickname=nickname,
+                    invite_code=invite_code,
+                )
+                if user is None:
+                    raise ValueError(
+                        "该手机号已注册过账号，无法绑定到当前本机账号。请换一个未注册的新手机号绑定，或改点「切换登录已有手机号」"
+                    )
+                auth_action = "bound"
+
+            if user is None:
+                repo_kwargs: Dict[str, Any] = {
+                    "phone": valid_phone,
+                    "password": valid_pwd,
+                    "nickname": nickname,
+                    "invite_code": invite_code,
+                }
+                if mode:
+                    repo_kwargs["mode"] = mode
+                user = self.repo.register_or_login(**repo_kwargs)
+
             auth_token = create_access_token(user["uid"])
             user_data = dict(user)
             is_new_user = bool(user_data.pop("_is_new_user", False))
+            if not auth_action:
+                auth_action = "registered" if is_new_user else "logged_in"
+            raw_phone = str(user_data.get("phone") or "").strip()
             user_data["auth_token"] = auth_token
-            user_data["phone"] = mask_phone(user_data.get("phone"))
+            user_data["has_phone"] = bool(raw_phone)
+            user_data["phone"] = mask_phone(raw_phone) if raw_phone else ""
+            user_data["help_card_balance"] = max(0, int(user_data.get("help_card_balance") or 0))
             user_data["promoter_mode"] = bool(user_data.get("promoter_mode", False))
+            action_label = {
+                "bound": "初始账号绑定手机号",
+                "registered": "新用户注册",
+                "logged_in": "手机号登录",
+            }.get(auth_action, "手机号登录")
             logger.info(
                 "【用户认证】操作[%s] 用户[%s] 手机[%s] 邀请码[%s] 结果[成功]",
-                "新用户注册" if is_new_user else "手机号登录",
+                action_label,
                 user["uid"],
                 user_data["phone"],
                 user_data.get("invite_code") or "-",
             )
-            return {"status": "success", "user": user_data}
+            return {"status": "success", "action": auth_action, "user": user_data}
         except ValueError as e:
             logger.warning(
                 "【用户认证拒绝】用户注册或登录校验未通过 | 手机[%s] 原因<%s>",
@@ -110,7 +152,21 @@ class UserService:
 
         user_data = dict(user)
         user_data.pop("password_hash", None)
-        user_data["phone"] = mask_phone(user_data.get("phone"))
+        raw_phone = str(user_data.get("phone") or "").strip()
+        user_data["has_phone"] = bool(raw_phone)
+        user_data["phone"] = mask_phone(raw_phone) if raw_phone else ""
+        user_data["help_card_balance"] = max(0, int(user_data.get("help_card_balance") or 0))
+        pending_owner_claims = 0
+        try:
+            db_ref = getattr(self.repo, "_db", None)
+            if db_ref is not None and hasattr(db_ref, "get_collection"):
+                claims_col = db_ref.get_collection("pdd_group_claims")
+                pending_owner_claims = int(
+                    claims_col.count_documents({"owner_uid": str(uid).strip(), "status": "pending"})
+                )
+        except Exception:
+            pending_owner_claims = 0
+        user_data["pending_owner_claims_count"] = max(0, pending_owner_claims)
         user_data["promoter_mode"] = bool(user_data.get("promoter_mode", False))
         return {"status": "success", "user": user_data}
 
@@ -131,6 +187,10 @@ class UserService:
         clean_uid = str(uid or "").strip()
         if not clean_uid:
             return {"status": "error", "error_msg": "uid 不能为空"}
+        if bool(enabled):
+            existing = self.repo.get_user_by_uid(clean_uid)
+            if existing and not str(existing.get("phone") or "").strip():
+                return {"status": "error", "error_msg": "请先绑定手机号登录后再开启推手模式"}
         try:
             saved = self.repo.set_promoter_mode(clean_uid, bool(enabled))
         except Exception as exc:

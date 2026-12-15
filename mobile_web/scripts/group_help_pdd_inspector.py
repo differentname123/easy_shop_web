@@ -79,6 +79,10 @@ PDD_GROUP_CARD_URL = "https://mobile.yangkeduo.com/pincard_ask.html"
 DEFAULT_API_BASE = "https://www.shop.easyeverything.cn"
 
 MOBILE_WEB_DIR = Path(__file__).resolve().parents[1]
+if str(MOBILE_WEB_DIR) not in sys.path:
+    sys.path.insert(0, str(MOBILE_WEB_DIR))
+from infrastructure.runtime_io import atomic_write_json
+
 DEFAULT_PROFILE_DIR = MOBILE_WEB_DIR / "runtime" / "pdd_browser_profile"
 DEFAULT_DATA_DIR = MOBILE_WEB_DIR / "runtime" / "group_help_pdd"
 DEFAULT_CONFIG_FILE = MOBILE_WEB_DIR / "config.local.json"
@@ -788,6 +792,9 @@ def _build_task_from_cloud_group_doc(
             "updated_at": raw.get("updated_at"),
             "expires_at": raw.get("expires_at"),
             "remaining_seconds": raw.get("remaining_seconds"),
+            "pdd_group_order_id": str(raw.get("pdd_group_order_id") or ""),
+            "hd_thumb_url": str(raw.get("hd_thumb_url") or ""),
+            "h5_join_url": str(raw.get("h5_join_url") or ""),
             "checked_at": now_ts if now_ts is not None else time.time(),
         },
     }
@@ -1252,23 +1259,6 @@ def parse_pdd_group_payload(
     }
 
 
-def atomic_write_json(path: Path | str, data: Any) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_path, target)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-
-
 def _safe_file_stem(group_order_id: str) -> str:
     clean = re.sub(r"[^A-Za-z0-9_-]", "", str(group_order_id or "").strip())
     return clean or f"tok_{hashlib.sha1(str(group_order_id).encode('utf-8')).hexdigest()[:10]}"
@@ -1591,6 +1581,11 @@ def inspect_single_token_on_page(
             shot_path = screenshots_dir / f"{stem}.png"
             page.screenshot(path=str(shot_path))
             shot_file_str = str(shot_path)
+        elif records_dir is not None:
+            prev_rec, _ = _load_local_record(records_dir, db_group_id)
+            prev_shot = str((prev_rec or {}).get("screenshot_file") or "").strip()
+            if prev_shot and Path(prev_shot).is_file():
+                shot_file_str = prev_shot
 
         return _persist_record({
             "ok": True,
@@ -1825,6 +1820,19 @@ def _load_auto_verify_helpers() -> Tuple[Any, Any]:
     return auto_verify_group_claims_from_pdd_members, refund_unreserved_escrow_on_close
 
 
+def _load_ledger_helpers() -> Tuple[Any, Any, Any]:
+    mw_str = str(MOBILE_WEB_DIR)
+    if mw_str not in sys.path:
+        sys.path.insert(0, mw_str)
+    from repositories.group_help_ledger import (
+        close_group_status,
+        save_verified_pdd_metadata,
+        sync_verified_remain_people,
+    )
+
+    return close_group_status, sync_verified_remain_people, save_verified_pdd_metadata
+
+
 def _resolve_aux_collection(db_obj: Any, col_name: str) -> Any:
     if isinstance(db_obj, dict):
         return db_obj.get(col_name)
@@ -1850,12 +1858,25 @@ def sync_cloud_takedowns(
     eligible: List[Tuple[Dict[str, Any], str, str]] = []
     remain_eligible: List[Tuple[Dict[str, Any], int]] = []
     verify_candidates: List[Dict[str, Any]] = []
+    metadata_candidates: List[Tuple[str, str, str, str]] = []
     for rec in records:
-        if auto_verify_claims and _has_verified_pdd_proof(rec):
+        verified_proof = _has_verified_pdd_proof(rec)
+        if auto_verify_claims and verified_proof:
             group_info = (rec.get("pdd_raw") or {}).get("groupInfo") or {}
             users_list = group_info.get("groupUserList") if isinstance(group_info, dict) else None
             if isinstance(users_list, list) and users_list:
                 verify_candidates.append(rec)
+        if not dry_run and verified_proof:
+            gid_meta = str(rec.get("group_order_id") or "").strip()
+            pdd_gid = str(rec.get("pdd_group_order_id") or "").strip()
+            hd_thumb = str(rec.get("hd_thumb_url") or "").strip()
+            h5_url = str(rec.get("h5_join_url") or "").strip()
+            cmeta = rec.get("cloud_meta") if isinstance(rec.get("cloud_meta"), dict) else {}
+            new_pdd_gid = pdd_gid if (pdd_gid and pdd_gid != str(cmeta.get("pdd_group_order_id") or "").strip()) else ""
+            new_thumb = hd_thumb if (hd_thumb and hd_thumb != str(cmeta.get("hd_thumb_url") or "").strip()) else ""
+            new_h5 = h5_url if (h5_url and h5_url != str(cmeta.get("h5_join_url") or "").strip()) else ""
+            if gid_meta and (new_pdd_gid or new_thumb or new_h5):
+                metadata_candidates.append((gid_meta, new_pdd_gid, new_thumb, new_h5))
         ok_cand, target_status, reason = is_verified_takedown_candidate(rec)
         if ok_cand:
             eligible.append((rec, target_status, reason))
@@ -1875,6 +1896,7 @@ def sync_cloud_takedowns(
         "remain_candidates": len(remain_eligible),
         "remain_updated": 0,
         "remain_would_update": 0,
+        "metadata_updated": 0,
         "auto_verify_candidates": len(verify_candidates),
         "auto_verify_verified": 0,
         "auto_verify_would_verify": 0,
@@ -1883,7 +1905,7 @@ def sync_cloud_takedowns(
         "auto_verify_details": [],
         "details": [],
     }
-    if not eligible and not remain_eligible and not verify_candidates:
+    if not eligible and not remain_eligible and not verify_candidates and not metadata_candidates:
         emit_info("云端同步检查: 本轮没有需要下架或更新剩余人数的拼团")
         return report
 
@@ -1904,6 +1926,7 @@ def sync_cloud_takedowns(
         col = db_obj[CLOUD_GROUP_COLLECTION]
         claims_col = _resolve_aux_collection(db_obj, CLOUD_CLAIMS_COLLECTION)
         users_col = _resolve_aux_collection(db_obj, CLOUD_USERS_COLLECTION)
+        close_group_status_fn, sync_remain_fn, save_meta_fn = _load_ledger_helpers()
         auto_verify_fn = None
         refund_escrow_fn = None
         if (verify_candidates or eligible) and claims_col is not None and users_col is not None:
@@ -1988,43 +2011,20 @@ def sync_cloud_takedowns(
                     report["already_offline"] += 1
             else:
                 now_ts = time.time()
-                res = col.update_one(
-                    {"group_order_id": gid, "group_status": "active"},
-                    {
-                        "$set": {
-                            "group_status": target_status,
-                            "remain_people": 0,
-                            "matched_group_order_id": "",
-                            "offline_reason": reason,
-                            "closed_at": now_ts,
-                            "updated_at": now_ts,
-                        }
-                    },
+                action, _refunded = close_group_status_fn(
+                    col,
+                    claims_col,
+                    users_col,
+                    group_order_id=gid,
+                    target_status=target_status,
+                    offline_reason=reason,
+                    now_ts=now_ts,
                 )
-                if int(getattr(res, "modified_count", 0) or 0) > 0:
-                    action = "updated"
+                if action == "updated":
                     report["updated"] += 1
-                    if refund_escrow_fn is not None and claims_col is not None and users_col is not None:
-                        try:
-                            refund_escrow_fn(
-                                col,
-                                claims_col,
-                                users_col,
-                                group_order_id=gid,
-                                now_ts=now_ts,
-                            )
-                        except Exception as exc:
-                            emit_warn(f"下架团单 {gid} 退回未用托管卡异常: {exc}")
-                elif int(getattr(res, "matched_count", 0) or 0) == 0:
-                    exists_doc = col.find_one({"group_order_id": gid}, {"_id": 0, "group_status": 1})
-                    if exists_doc is None:
-                        action = "not_found"
-                        report["not_found"] += 1
-                    else:
-                        action = "already_offline"
-                        report["already_offline"] += 1
+                elif action == "not_found":
+                    report["not_found"] += 1
                 else:
-                    action = "already_offline"
                     report["already_offline"] += 1
 
             takedown_info = {
@@ -2059,21 +2059,13 @@ def sync_cloud_takedowns(
                 else:
                     rem_action = "remain_unchanged"
             else:
-                res = col.update_one(
-                    {
-                        "group_order_id": gid,
-                        "group_status": "active",
-                        "remain_people": {"$ne": new_remain},
-                    },
-                    {
-                        "$set": {
-                            "remain_people": new_remain,
-                            "updated_at": time.time(),
-                        }
-                    },
+                rem_action = sync_remain_fn(
+                    col,
+                    group_order_id=gid,
+                    new_remain=new_remain,
+                    now_ts=time.time(),
                 )
-                if int(getattr(res, "modified_count", 0) or 0) > 0:
-                    rem_action = "remain_updated"
+                if rem_action == "remain_updated":
                     report["remain_updated"] += 1
                 else:
                     rem_action = "remain_unchanged"
@@ -2094,6 +2086,22 @@ def sync_cloud_takedowns(
                 "pdd_group_order_id": str(rec.get("pdd_group_order_id") or ""),
                 **rem_info,
             })
+
+        if not dry_run and metadata_candidates:
+            meta_now = time.time()
+            for gid_meta, new_pdd_gid, new_thumb, new_h5 in metadata_candidates:
+                try:
+                    if save_meta_fn(
+                        col,
+                        group_order_id=gid_meta,
+                        pdd_group_order_id=new_pdd_gid,
+                        hd_thumb_url=new_thumb,
+                        h5_join_url=new_h5,
+                        now_ts=meta_now,
+                    ):
+                        report["metadata_updated"] += 1
+                except Exception as exc_meta:
+                    emit_warn(f"回写团单 {gid_meta} 拼多多元数据异常: {exc_meta}")
     finally:
         close_fn = getattr(client, "close", None)
         if callable(close_fn):
@@ -2310,6 +2318,7 @@ def run_inspection(
     sync_takedown: bool = False,
     dry_run_takedown: bool = False,
     auto_verify_claims: bool = True,
+    write_summary: bool = True,
     config_file: Optional[Path | str] = None,
     cloud_mongo_uri: str = "",
     mongo_client_factory: Optional[Callable[[str], Any]] = None,
@@ -2322,7 +2331,7 @@ def run_inspection(
 
     target_profile = Path(profile_dir).expanduser().resolve()
     out_dir = Path(data_dir).expanduser().resolve() if data_dir is not None else None
-    summary_path = (out_dir / "latest_summary.json") if out_dir is not None else None
+    summary_path = (out_dir / "latest_summary.json") if (out_dir is not None and write_summary) else None
 
     def _finalize_summary(payload: Dict[str, Any]) -> Dict[str, Any]:
         if summary_path is not None:
@@ -2759,9 +2768,13 @@ class FastClaimAutoVerifier:
             if groups_col is None or claims_col is None:
                 return None
 
+            pending_cursor = claims_col.find({"status": "pending"}, {"_id": 0})
+            limit_fn = getattr(pending_cursor, "limit", None)
+            if callable(limit_fn):
+                pending_cursor = limit_fn(300)
             pending_rows = [
                 dict(doc)
-                for doc in list(claims_col.find({"status": "pending"}, {"_id": 0}))
+                for doc in list(pending_cursor)[:300]
                 if isinstance(doc, dict) and str(doc.get("group_order_id") or "").strip()
             ]
             if not pending_rows:
@@ -3416,6 +3429,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 headless=not bool(args.headed),
                 channel=args.channel,
                 save_screenshot=False,
+                write_summary=False,
                 interval_sec=min(1.5, float(args.interval)),
                 sync_takedown=True,
                 dry_run_takedown=bool(args.dry_run),

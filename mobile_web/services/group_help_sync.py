@@ -152,8 +152,10 @@ def _clean_external_goods_name(title_candidate: str, raw_text: str) -> str:
     smart_title = str(smart.get("goods_name") or "").strip()
     if not title:
         return smart_title
-    if smart_title and ("..." in title or "…" in title) and smart_title != title:
-        return smart_title
+    if smart_title and ("..." in title or "…" in title):
+        stripped_title = title.rstrip(".… ").strip()
+        if smart_title != title and smart_title != stripped_title and len(smart_title) > len(stripped_title):
+            return smart_title
     if "（" in smart_title and "）" in smart_title and "（" not in title:
         suffix_part = smart_title[smart_title.rfind("（") :]
         return f"{title}{suffix_part}"
@@ -389,6 +391,10 @@ class GroupHelpExporter:
     def run_once(self, now: Optional[float] = None) -> Dict[str, Any]:
         loop_t0 = time.perf_counter()
         current_ts = float(now if now is not None else time.time())
+        try:
+            self.repo.expire_outdated_groups(now=current_ts)
+        except Exception as exc:
+            self.log.warning("[EXPORTER-WARN] 清理站内过期拼团异常: %s", exc)
         self.pending_dir.mkdir(parents=True, exist_ok=True)
         state = self._load_state(current_ts)
 
@@ -711,17 +717,12 @@ class GroupHelpImporter:
             total_people=total_people,
             remain_people=remain_people,
             publisher_nick=publisher_nick,
+            allow_default_remain=True,
         )
         gid = str(parsed.get("group_order_id") or "").strip()
         if parsed["needs_url_resolve"] and not gid:
             stats["skipped_unresolved"] += 1
             return None
-
-        if gid:
-            existing = self.repo.get_by_group_order_id(gid)
-            if existing is not None and bool(existing.get("user_takedown")):
-                stats["skipped_user_takedown"] = stats.get("skipped_user_takedown", 0) + 1
-                return gid
 
         local_cap = now + self.external_ttl_seconds
         pdd_cap = created_at + DEFAULT_GROUP_TTL_SECONDS
@@ -734,6 +735,11 @@ class GroupHelpImporter:
             return None
 
         if self.dry_run:
+            if gid:
+                existing = self.repo.get_by_group_order_id(gid)
+                if existing is not None and bool(existing.get("user_takedown")):
+                    stats["skipped_user_takedown"] = stats.get("skipped_user_takedown", 0) + 1
+                    return gid
             stats["dry_run_ok"] += 1
             return gid
 
@@ -744,13 +750,16 @@ class GroupHelpImporter:
             "created_at": min(created_at, now),
             "expires_at": expires_at,
         }
-        _, is_new, _ = self.repo.upsert_parsed_group(
+        doc, is_new, _ = self.repo.upsert_parsed_group(
             doc_input,
             ttl_seconds=DEFAULT_GROUP_TTL_SECONDS,
             now=now,
             preserve_local_takedown=True,
             check_similar=False,
         )
+        if not is_new and isinstance(doc, dict) and bool(doc.get("user_takedown")):
+            stats["skipped_user_takedown"] = stats.get("skipped_user_takedown", 0) + 1
+            return gid
         if is_new:
             stats["upserted"] += 1
         else:
@@ -1054,24 +1063,26 @@ class GroupHelpImporter:
                 }
 
         for gid, doc_input in candidates.items():
-            existing = self.repo.get_by_group_order_id(gid)
-            if existing is not None and bool(existing.get("user_takedown")):
-                stats["skipped_user_takedown"] += 1
-                active_keys.add(gid)
-                continue
             if self.dry_run:
+                existing = self.repo.get_by_group_order_id(gid)
+                if existing is not None and bool(existing.get("user_takedown")):
+                    stats["skipped_user_takedown"] += 1
+                    active_keys.add(gid)
+                    continue
                 stats["dry_run_ok"] += 1
                 active_keys.add(gid)
                 continue
             try:
-                _, is_new, _ = self.repo.upsert_parsed_group(
+                doc, is_new, _ = self.repo.upsert_parsed_group(
                     doc_input,
                     ttl_seconds=DEFAULT_GROUP_TTL_SECONDS,
                     now=now,
                     preserve_local_takedown=True,
                     check_similar=False,
                 )
-                if is_new:
+                if not is_new and isinstance(doc, dict) and bool(doc.get("user_takedown")):
+                    stats["skipped_user_takedown"] += 1
+                elif is_new:
                     stats["upserted"] += 1
                 else:
                     stats["unchanged"] += 1
@@ -1162,12 +1173,7 @@ class GroupHelpImporter:
             return summary
 
         try:
-            active_in_hall = self.repo.col.count_documents({
-                "parse_status": "parsed",
-                "group_status": "active",
-                "expires_at": {"$gt": current_ts},
-                "remain_people": {"$gt": 0},
-            })
+            active_in_hall = self.repo.count_active_hall_groups(now=current_ts)
         except Exception:
             active_in_hall = -1
         hall_str = f"{active_in_hall} 款" if active_in_hall >= 0 else "未知"

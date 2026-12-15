@@ -561,3 +561,48 @@ def test_acquire_peiqi_lock_is_mutually_exclusive(tmp_path: Path) -> None:
         assert locked1 is True
         with mod.acquire_peiqi_lock(rt_dir) as locked2:
             assert locked2 is False
+
+
+def test_run_batch_publish_consumes_cloud_verified_metadata_without_local_records(tmp_path: Path) -> None:
+    """验证云端 API 直接返回巡检回写的 pdd_group_order_id/hd_thumb_url/h5_join_url 时，无需读取本地 records/*.json 即可发布。"""
+    now_ts = 1_800_000_000.0
+    empty_pdd_dir = tmp_path / "no_local_pdd"
+    rt_dir = tmp_path / "peiqi_rt_cloud_only"
+    cloud_items = [
+        {
+            "group_order_id": "tok_CLOUDMETA1",
+            "is_local_user": True,
+            "source": "user_text",
+            "group_status": "active",
+            "goods_name": "维达抽纸24包",
+            "group_price": 16.9,
+            "total_people": 3,
+            "remain_people": 1,
+            "remaining_seconds": 3600,
+            "pdd_group_order_id": "3525000000000000999",
+            "hd_thumb_url": "https://img.pddpic.com/goods/cloud_only.jpg",
+            "h5_join_url": "https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id=3525000000000000999",
+        }
+    ]
+
+    class _ListSess:
+        def get(self, *_a: Any, **_kw: Any) -> _Resp:
+            return _Resp(200, {"status": "success", "data": {"items": cloud_items, "total": 1}})
+
+    published: List[Tuple[str, str]] = []
+    fetched: List[str] = []
+
+    res = mod.run_batch_publish(
+        pdd_data_dir=empty_pdd_dir,
+        runtime_dir=rt_dir,
+        dry_run=False,
+        session=_ListSess(),  # type: ignore[arg-type]
+        image_fetcher=lambda u: fetched.append(u) or (b"\x89PNG\r\n\x1a\n" + b"0" * 120),
+        publish_fn=lambda _img, link, **kw: published.append((link, str(kw.get("category") or ""))) or {"ok": True, "status": "published", "team_id": "pt-cloud-1"},
+        now_ts=now_ts,
+    )
+    assert res["published"] == 1
+    assert fetched == ["https://img.pddpic.com/goods/cloud_only.jpg"]
+    assert published == [
+        ("https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id=3525000000000000999", "paper")
+    ]

@@ -24,6 +24,9 @@ OG_IMAGE_URL = f"{SITE_ORIGIN}/static/icons/icon-512.png?v=20261111-1"
 ICON_192_PATH = "/static/icons/icon-192.png?v=20261111-1"
 ICP_RECORD = "蜀ICP备2026073570号-1"
 ICP_URL = "https://beian.miit.gov.cn/"
+MPS_RECORD = "川公网安备51010002000104号"
+MPS_URL = "https://beian.mps.gov.cn/#/query/webSearch?code=51010002000104"
+MPS_ICON_PATH = "/static/icons/mps-beian.png?v=20261111-1"
 BRAND_NAME = "好价商品"
 MAX_TABLE_ITEMS = 15
 MAX_GROUP_HELP_ITEMS = 15
@@ -292,8 +295,11 @@ def _common_footer_html(extra_links: Sequence[Tuple[str, str]] = ()) -> str:
     return (
         '<footer class="g-footer">\n'
         f'  <nav class="g-footer-nav" aria-label="更多实用页面">{"".join(parts)}</nav>\n'
-        f'  <div>{BRAND_NAME}（微信公众号：{BRAND_NAME}） · 成都东部新区便易屋信息技术咨询经营部 · '
-        f'<a href="{ICP_URL}" target="_blank" rel="noopener noreferrer">{ICP_RECORD}</a></div>\n'
+        f'  <div>{BRAND_NAME}（微信公众号：{BRAND_NAME}） · 成都东部新区便易屋信息技术咨询经营部</div>\n'
+        '  <div class="g-footer-records">\n'
+        f'    <a href="{ICP_URL}" target="_blank" rel="noopener noreferrer">{ICP_RECORD}</a>\n'
+        f'    <a class="mps-beian-link" href="{MPS_URL}" rel="noreferrer" target="_blank"><img class="mps-beian-icon" src="{MPS_ICON_PATH}" alt="公安联网备案图标" width="14" height="14">{MPS_RECORD}</a>\n'
+        "  </div>\n"
         "</footer>"
     )
 
@@ -492,7 +498,7 @@ def _build_group_help_details(items: Sequence[Dict[str, Any]], now_ts: float) ->
         href = f"/group_help?gid={urllib.parse.quote(gid)}" if gid else "/group_help"
         rows.append(f'<li><a href="{html.escape(href, quote=True)}">{html.escape(name)}</a> <span>{html.escape(price_text)} · {html.escape(rem_text)}</span></li>')
 
-    summary_text = f"查看当前拼多多多人团文字速览（共 {len(rows)} 条 · 实时更新）" if rows else "查看当前拼多多多人团文字速览（实时更新）"
+    summary_text = "查看大厅拼团文字速览（实时更新）"
     list_html = f'<ul class="gh-ssr-list">{"".join(rows)}</ul>' if rows else "<p class=\"gh-ssr-empty\">正在同步最新活跃拼团名单。</p>"
     return (
         '<details id="ghSsrSnapshot" class="gh-ssr-details">\n'

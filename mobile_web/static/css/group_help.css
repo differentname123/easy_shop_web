@@ -566,11 +566,9 @@ body {
 
 @keyframes ghPageSlideIn {
   from {
-    opacity: 0.4;
     transform: translateX(calc(-50% + 24px));
   }
   to {
-    opacity: 1;
     transform: translateX(-50%);
   }
 }
@@ -1125,7 +1123,7 @@ body {
 /* Toast 提示 */
 .gh-toast {
   position: fixed;
-  top: 68px;
+  top: 108px;
   left: 50%;
   transform: translateX(-50%);
   background: rgba(0, 0, 0, 0.84);
@@ -2632,11 +2630,54 @@ body {
   opacity: 0.7;
 }
 
+.site-icp-org {
+  margin-bottom: 3px;
+}
+
+.site-icp-records {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 3px 12px;
+}
+
+.site-icp-records a {
+  white-space: nowrap;
+}
+
+.mps-beian-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.mps-beian-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
 .site-icp-footer.site-footer-gh {
   width: 100%;
   max-width: 540px;
   margin: 0 auto;
-  padding: 12px 12px calc(56px + env(safe-area-inset-bottom, 0px) + 18px);
+  padding: 12px 12px calc(68px + env(safe-area-inset-bottom, 0px) + 18px);
+}
+
+.gh-mc-limit-hint,
+.gh-fb-click-tip {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: #8f959e;
+  line-height: 1.45;
+}
+
+.gh-h5-fallback-hint {
+  font-size: 12px;
+  color: #8f959e;
 }
 
 .site-footer-links {
@@ -3278,6 +3319,8 @@ body {
   font-weight: 800;
   color: #0958d9;
   user-select: all;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .gh-support-copy-btn {
@@ -3289,6 +3332,31 @@ body {
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.gh-bind-phone-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: #fff7e6;
+  border: 1px solid #ffd591;
+  color: #ad4e00;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.gh-bind-phone-cta {
+  color: #d4380d;
+  font-weight: 800;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .gh-mc-status.is-closed {
@@ -4284,12 +4352,6 @@ body {
   color: #ad4e00;
 }
 
-.gh-mc-status-hero.is-pending.is-hint-warn {
-  background: #fff2e8;
-  border: 1.5px solid #ffbb96;
-  color: #cf1322;
-}
-
 .gh-mc-status-hero.is-confirmed {
   background: #f6ffed;
   border: 1.5px solid #95de64;
@@ -4686,8 +4748,7 @@ body {
 .gh-red-dot-badge,
 .gh-rejected-inbox,
 .gh-pending-inbox,
-.gh-mc-status-hero.is-rejected,
-.gh-mc-status-hero.is-hint-warn {
+.gh-mc-status-hero.is-rejected {
   animation: ghBreathe 2.2s ease-in-out infinite;
 }
 
@@ -4697,8 +4758,7 @@ body {
   .gh-rejected-inbox,
   .gh-pending-inbox,
   .gh-ho-boost-btn,
-  .gh-mc-status-hero.is-rejected,
-  .gh-mc-status-hero.is-hint-warn {
+  .gh-mc-status-hero.is-rejected {
     animation: none;
   }
 

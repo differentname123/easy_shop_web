@@ -29,22 +29,27 @@
         try { input.setSelectionRange(0, String(text).length); } catch (_) {}
       }
       try {
-        if (global.document.execCommand('copy')) showToast(successTip);
-        else showToast('复制失败，请长按手动复制');
+        if (global.document.execCommand('copy')) {
+          showToast(successTip);
+          return true;
+        }
+        showToast('复制失败，请长按手动复制');
+        return false;
       } catch (_) {
         showToast('复制失败，请长按手动复制');
+        return false;
       } finally {
         global.document.body.removeChild(input);
       }
     };
     const copyText = (text, successTip = '已复制到剪贴板') => {
-      if (!text) return;
+      if (!text) return false;
       if (global.navigator.clipboard && global.navigator.clipboard.writeText) {
         return global.navigator.clipboard.writeText(text)
-          .then(() => showToast(successTip))
+          .then(() => { showToast(successTip); return true; })
           .catch(() => fallbackCopy(text, successTip));
       }
-      fallbackCopy(text, successTip);
+      return fallbackCopy(text, successTip);
     };
     const stopSmartLoading = () => {
       smartLoading.value.visible = false;

@@ -21,8 +21,10 @@ from config import logger
 from models.product import normalize_platform
 from models.group_help import (
     INITIAL_HELP_CARD_BALANCE,
-    MAX_HELP_CARD_BALANCE,
-    PERMANENT_BAN_STRIKES,
+)
+from repositories.group_help_ledger import (
+    credit_user_help_cards,
+    debit_user_help_cards,
 )
 from models.deal_constants import DEFAULT_RELIABLE_SCORE
 
@@ -137,11 +139,13 @@ class UserRepository(BaseRepository):
         return f"INV_{uuid.uuid4().hex[:6].upper()}"
 
     def get_user_by_uid(self, uid: str) -> Optional[Dict[str, Any]]:
-        """按 uid 查询用户"""
+        """按 uid 查询用户。"""
         if not uid:
             return None
         doc = self.col.find_one({"uid": str(uid).strip()})
-        if doc and "_id" in doc:
+        if not doc:
+            return None
+        if "_id" in doc:
             doc["_id"] = str(doc["_id"])
         return doc
 
@@ -192,9 +196,7 @@ class UserRepository(BaseRepository):
             update_fields: Dict[str, Any] = {"last_login_at": now, "last_active_at": now}
             if existing.get("help_card_balance") is None:
                 update_fields["help_card_balance"] = INITIAL_HELP_CARD_BALANCE
-                update_fields["help_card_frozen"] = 0
                 existing["help_card_balance"] = INITIAL_HELP_CARD_BALANCE
-                existing["help_card_frozen"] = 0
             self.col.update_one({"phone": phone}, {"$set": update_fields})
             existing["last_login_at"] = now
             existing["last_active_at"] = now
@@ -227,7 +229,6 @@ class UserRepository(BaseRepository):
             "promoter_mode": False,
             "reliability_score": DEFAULT_RELIABLE_SCORE,
             "help_card_balance": INITIAL_HELP_CARD_BALANCE,
-            "help_card_frozen": 0,
             "has_used_help_card": False,
             "pdd_nick": "",
             "auth_status": {
@@ -258,6 +259,90 @@ class UserRepository(BaseRepository):
         user_doc.pop("password_hash", None)
         user_doc["_is_new_user"] = True
         return user_doc
+
+    def bind_phone_to_initial_user(
+        self,
+        uid: str,
+        *,
+        phone: str,
+        password: str,
+        nickname: Optional[str] = None,
+        invite_code: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """将未绑定手机号的初始账号原地升级绑定手机号与密码，必成卡与拼团资产零迁移无损保留。"""
+        clean_uid = str(uid or "").strip()
+        clean_phone = str(phone or "").strip()
+        if not clean_uid or not clean_phone:
+            return None
+        existing = self.get_user_by_uid(clean_uid)
+        if not existing or str(existing.get("phone") or "").strip():
+            return None
+
+        now = datetime.now(timezone.utc)
+        update_fields: Dict[str, Any] = {
+            "phone": clean_phone,
+            "password_hash": hash_password(password),
+            "last_login_at": now,
+            "last_active_at": now,
+        }
+        if not str(existing.get("invite_code") or "").strip():
+            update_fields["invite_code"] = self.generate_unique_invite_code()
+        if nickname and nickname.strip():
+            update_fields["nickname"] = nickname.strip()
+        elif not str(existing.get("nickname") or "").strip() or str(existing.get("nickname") or "").startswith("拼友_"):
+            update_fields["nickname"] = f"好价买家_{clean_phone[-4:]}"
+        if invite_code and invite_code.strip() and not existing.get("invited_by"):
+            inviter = self.get_user_by_invite_code(invite_code.strip())
+            if inviter and inviter.get("uid") != clean_uid:
+                update_fields["invited_by"] = inviter.get("uid")
+
+        try:
+            updated = self.col.find_one_and_update(
+                {
+                    "uid": clean_uid,
+                    "$or": [{"phone": {"$exists": False}}, {"phone": None}, {"phone": ""}],
+                },
+                {"$set": update_fields},
+                projection={"_id": 0, "password_hash": 0},
+                return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            return None
+        if not updated:
+            return None
+        updated["_is_new_user"] = True
+        return updated
+
+    def create_initial_user(self) -> Dict[str, Any]:
+        """创建未绑定手机号的初始账号（统一使用普通 uid，省略 phone/invite_code 以兼容稀疏唯一索引）。"""
+        now = datetime.now(timezone.utc)
+        for _ in range(5):
+            new_uid = self.generate_uid()
+            user_doc = {
+                "uid": new_uid,
+                "nickname": f"拼友_{new_uid[-4:]}",
+                "avatar": DEFAULT_AVATAR,
+                "created_at": now,
+                "last_login_at": now,
+                "last_active_at": now,
+                "promoter_mode": False,
+                "reliability_score": DEFAULT_RELIABLE_SCORE,
+                "help_card_balance": INITIAL_HELP_CARD_BALANCE,
+                "has_used_help_card": False,
+                "pdd_nick": "",
+                "auth_status": {
+                    "pdd": {"is_authorized": False, "bind": 0, "updated_at": None},
+                    "taobao": {"is_authorized": False, "bind": 0, "updated_at": None},
+                    "jd": {"is_authorized": False, "bind": 0, "updated_at": None},
+                },
+            }
+            try:
+                self.col.insert_one(user_doc)
+                user_doc.pop("_id", None)
+                return user_doc
+            except DuplicateKeyError:
+                continue
+        raise RuntimeError("暂时无法创建账号，请稍后重试")
 
     @staticmethod
     def clean_platform_identity(identity: dict) -> dict:
@@ -340,185 +425,51 @@ class UserRepository(BaseRepository):
             return None
         return target
 
-    @staticmethod
-    def _format_group_help_guard(user: Dict[str, Any]) -> Dict[str, Any]:
-        strikes = max(0, int(user.get("gh_false_takedowns") or 0))
-        banned = strikes >= PERMANENT_BAN_STRIKES
-        raw_bal = user.get("help_card_balance")
-        balance = INITIAL_HELP_CARD_BALANCE if raw_bal is None else max(0, int(raw_bal))
-        frozen = max(0, int(user.get("help_card_frozen") or 0))
-        has_used_help_card = bool(user.get("has_used_help_card") or frozen > 0)
-        return {
-            "logged_in": True,
-            "uid": str(user["uid"]),
-            "phone": mask_phone(user.get("phone")),
-            "can_takedown": not banned,
-            "strikes": strikes,
-            "help_card_balance": balance,
-            "help_card_frozen": frozen,
-            "has_used_help_card": has_used_help_card,
-            "pdd_nick": str(user.get("pdd_nick") or "").strip(),
-            "can_claim_help_card": not bool(user.get("gh_help_card_banned")),
-            "reason": (
-                "因多次误标他人拼团下架，暂不可再点「人已满 / 已失效」（浏览、参团、发团都照常使用）"
-                if banned
-                else ""
-            ),
-        }
-
-    def _ensure_help_card_initialized(self, user: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        """为首次接入必成卡的账号初始化可用卡与冻结字段。"""
-        if not user or user.get("help_card_balance") is not None:
-            return user
-        clean_uid = str(user.get("uid") or "").strip()
-        if not clean_uid:
-            return user
-        self.col.update_one(
-            {"uid": clean_uid, "help_card_balance": None},
-            {"$set": {"help_card_balance": INITIAL_HELP_CARD_BALANCE, "help_card_frozen": 0}},
-        )
-        patched = dict(user)
-        patched["help_card_balance"] = INITIAL_HELP_CARD_BALANCE
-        patched["help_card_frozen"] = 0
-        return patched
-
-    def get_group_help_guard(self, uid: str) -> Optional[Dict[str, Any]]:
-        """获取用户在多人团互助中的下架权限状态（仅读取单整数字段 gh_false_takedowns）。"""
-        clean_uid = str(uid or "").strip()
-        if not clean_uid:
-            return None
-        user = self._ensure_help_card_initialized(self.get_user_by_uid(clean_uid))
-        if not user:
-            return None
-        return self._format_group_help_guard(user)
-
     def update_pdd_nick(self, uid: str, pdd_nick: str) -> Optional[Dict[str, Any]]:
-        """更新用户的拼多多账号名称（用于多人团帮拼核对）。"""
+        """更新用户的拼多多账号名称，返回最新用户文档。"""
         clean_uid = str(uid or "").strip()
         if not clean_uid:
             return None
-        self._ensure_help_card_initialized(self.get_user_by_uid(clean_uid))
         now = datetime.now(timezone.utc)
-        updated = self.col.find_one_and_update(
+        return self.col.find_one_and_update(
             {"uid": clean_uid},
             {"$set": {"pdd_nick": str(pdd_nick or "").strip(), "last_active_at": now}},
             projection={"_id": 0},
             return_document=ReturnDocument.AFTER,
         )
-        return self._format_group_help_guard(updated) if updated else None
 
-    def freeze_help_cards(self, uid: str, amount: int) -> Optional[Dict[str, Any]]:
-        """原子冻结用户可用帮拼卡至托管中（余额不足返回 None）。"""
-        clean_uid = str(uid or "").strip()
-        amt = int(amount or 0)
-        if not clean_uid:
-            return None
-        self._ensure_help_card_initialized(self.get_user_by_uid(clean_uid))
-        if amt <= 0:
-            return self.get_group_help_guard(clean_uid)
-        updated = self.col.find_one_and_update(
-            {"uid": clean_uid, "help_card_balance": {"$gte": amt}},
-            {
-                "$inc": {"help_card_balance": -amt, "help_card_frozen": amt},
-                "$set": {"has_used_help_card": True},
-            },
-            projection={"_id": 0},
-            return_document=ReturnDocument.AFTER,
-        )
-        return self._format_group_help_guard(updated) if updated else None
-
-    def unfreeze_help_cards(self, uid: str, amount: int) -> Optional[Dict[str, Any]]:
-        """原子将托管中的帮拼卡退回可用余额（防扣成负数）。"""
-        clean_uid = str(uid or "").strip()
-        amt = int(amount or 0)
-        if not clean_uid:
-            return None
-        if amt <= 0:
-            return self.get_group_help_guard(clean_uid)
-        updated = self.col.find_one_and_update(
-            {"uid": clean_uid, "help_card_frozen": {"$gte": amt}},
-            {"$inc": {"help_card_balance": amt, "help_card_frozen": -amt}},
-            projection={"_id": 0},
-            return_document=ReturnDocument.AFTER,
-        )
-        if updated:
-            return self._format_group_help_guard(updated)
-        user = self.get_user_by_uid(clean_uid)
-        if not user:
-            return None
-        cur_frozen = max(0, int(user.get("help_card_frozen") or 0))
-        actual = min(amt, cur_frozen)
-        if actual <= 0:
-            return self._format_group_help_guard(user)
-        updated = self.col.find_one_and_update(
-            {"uid": clean_uid, "help_card_frozen": {"$gte": actual}},
-            {"$inc": {"help_card_balance": actual, "help_card_frozen": -actual}},
-            projection={"_id": 0},
-            return_document=ReturnDocument.AFTER,
-        )
-        return self._format_group_help_guard(updated) if updated else self.get_group_help_guard(clean_uid)
-
-    def consume_frozen_help_cards(self, uid: str, amount: int) -> bool:
-        """原子核销团长冻结中的帮拼卡（确认发卡给帮拼人后扣减冻结数）。"""
-        clean_uid = str(uid or "").strip()
-        amt = int(amount or 0)
-        if not clean_uid or amt <= 0:
-            return False
-        updated = self.col.find_one_and_update(
-            {"uid": clean_uid, "help_card_frozen": {"$gte": amt}},
-            {"$inc": {"help_card_frozen": -amt}},
-            projection={"_id": 0},
-            return_document=ReturnDocument.AFTER,
-        )
-        return updated is not None
+    def debit_help_cards(self, uid: str, amount: int) -> Optional[Dict[str, Any]]:
+        """原子扣减用户可用必成卡余额并标记已使用过卡（余额不足返回 None）。"""
+        return debit_user_help_cards(self.col, uid, amount)
 
     def grant_help_cards(
         self,
         uid: str,
         amount: int,
-        max_balance: int = MAX_HELP_CARD_BALANCE,
+        max_balance: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
-        """原子向用户发放帮拼卡（受单账号持卡上限保护）。"""
-        clean_uid = str(uid or "").strip()
-        amt = int(amount or 0)
-        if not clean_uid:
-            return None
-        user = self._ensure_help_card_initialized(self.get_user_by_uid(clean_uid))
-        if not user:
-            return None
-        if amt <= 0:
-            return self._format_group_help_guard(user)
-        cur_bal = max(0, int(user.get("help_card_balance") or 0))
-        delta = max(0, min(amt, int(max_balance) - cur_bal))
-        if delta <= 0:
-            return self._format_group_help_guard(user)
-        updated = self.col.find_one_and_update(
-            {"uid": clean_uid},
-            {"$inc": {"help_card_balance": delta}},
-            projection={"_id": 0},
-            return_document=ReturnDocument.AFTER,
-        )
-        return self._format_group_help_guard(updated) if updated else self._format_group_help_guard(user)
+        """原子向用户可用必成卡余额加卡（默认全额到账不截断）。"""
+        return credit_user_help_cards(self.col, uid, amount, max_balance=max_balance)
 
-    def inc_false_group_takedown(self, uid: str, group_order_id: str = "") -> Optional[Dict[str, Any]]:
-        """当团长恢复上架被他人下架的拼团时，对该下架用户的误标计数原子 +1。"""
+    def inc_false_group_takedown(self, uid: str, group_order_id: str = "") -> Optional[int]:
+        """当团长恢复上架被他人下架的拼团时，对该下架用户的误标计数原子 +1，返回累计次数。"""
         clean_uid = str(uid or "").strip()
         if not clean_uid:
             return None
         updated = self.col.find_one_and_update(
             {"uid": clean_uid},
             {"$inc": {"gh_false_takedowns": 1}},
-            projection={"_id": 0},
+            projection={"_id": 0, "gh_false_takedowns": 1},
             return_document=ReturnDocument.AFTER,
         )
         if not updated:
             return None
-        guard = self._format_group_help_guard(updated)
+        strikes = max(0, int(updated.get("gh_false_takedowns") or 0))
         logger.warning(
             "【多人团防破坏处罚】用户[%s] 因错误下架团单[%s]被团长恢复上架，累计误标[%s]次",
             clean_uid,
             group_order_id,
-            guard["strikes"],
+            strikes,
         )
-        return guard
+        return strikes
 

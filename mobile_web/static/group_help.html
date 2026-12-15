@@ -26,9 +26,9 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/group_help.css?v=ux-20261211-1">
-  <style>.gh-ssr-details{max-width:720px;margin:10px auto 0;padding:10px 14px;background:#fff;border-radius:10px;border:1px solid #f0f0f0;font-size:12.5px;color:#666;line-height:1.6}.gh-ssr-details summary{cursor:pointer;font-weight:600;color:#555;list-style:none}.gh-ssr-details summary::-webkit-details-marker{display:none}.gh-ssr-body{margin-top:8px}.gh-ssr-desc{margin:0 0 8px}.gh-ssr-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}.gh-ssr-list li{padding:6px 8px;background:#fafafa;border-radius:6px}.gh-ssr-list a{color:#222;font-weight:600;text-decoration:none}.gh-ssr-list span{color:#777;font-size:12px}.gh-ssr-links{margin:8px 0 0;font-size:12px}.gh-ssr-links a{color:#e02e24;text-decoration:none}</style>
-  <script src="/static/js/vue.global.prod.js?v=ux-20261211-1"></script>
+  <link rel="stylesheet" href="/static/css/group_help.css?v=ux-20261216-4">
+  <style>.gh-ssr-details{max-width:540px;margin:10px auto 12px;padding:10px 14px;box-sizing:border-box;background:#fff;border-radius:10px;border:1px solid #f0f0f0;font-size:12.5px;color:#666;line-height:1.6}.gh-ssr-details summary{cursor:pointer;font-weight:600;color:#555;list-style:none}.gh-ssr-details summary::-webkit-details-marker{display:none}.gh-ssr-body{margin-top:8px}.gh-ssr-desc{margin:0 0 8px}.gh-ssr-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}.gh-ssr-list li{padding:6px 8px;background:#fafafa;border-radius:6px}.gh-ssr-list a{color:#222;font-weight:600;text-decoration:none}.gh-ssr-list span{color:#777;font-size:12px}.gh-ssr-links{margin:8px 0 0;font-size:12px}.gh-ssr-links a{color:#e02e24;text-decoration:none}</style>
+  <script src="/static/js/vue.global.prod.js?v=ux-20261216-4"></script>
 </head>
 <body>
 <div id="group-help-app" v-cloak>
@@ -97,13 +97,13 @@
         :class="{ active: filterMode === 'mine' }"
         @click="switchFilter('mine')"
       >
-        我的<span v-if="viewerGuard.logged_in && Number(viewerGuard.help_card_balance || 0) > 0">·{{ viewerGuard.help_card_balance }}张</span><span v-else-if="myGroups.length > 0"> ({{ myGroups.length }})</span>
+        我的拼团<span v-if="Number(viewerGuard.help_card_balance || 0) > 0">·{{ viewerGuard.help_card_balance }}张</span><span v-else-if="myGroups.length > 0"> ({{ myGroups.length }})</span>
         <span v-if="(pendingOwnerClaimsCount + myActionableRejectedClaimsList.length) > 0" class="gh-red-dot-badge">{{ (pendingOwnerClaimsCount + myActionableRejectedClaimsList.length) > 99 ? '99+' : (pendingOwnerClaimsCount + myActionableRejectedClaimsList.length) }}</span>
       </button>
     </div>
     <button
       class="gh-refresh-btn"
-      @click="filterMode === 'mine' ? refreshMyGroups(true) : fetchGroups(true)"
+      @click="refreshCurrentView"
     >
       ↻ 刷新
     </button>
@@ -122,41 +122,41 @@
 
   <!-- ==================== 视图 A：我的团 ==================== -->
   <main class="gh-list" v-if="filterMode === 'mine'">
-    <!-- 顶部单行个人卡片状态条 -->
+    <!-- 顶部单行个人卡片状态条（彻底免登录直用） -->
     <section class="gh-my-profile-card">
-      <template v-if="viewerGuard.logged_in">
-        <div class="gh-mp-top">
-          <div class="gh-mp-stat">
-            <span class="gh-mp-card-pill">🎫 <span class="gh-mp-label">必成卡</span> <strong class="gh-mp-val">{{ viewerGuard.help_card_balance || 0 }} 张</strong></span>
-            <span class="gh-mp-frozen" v-if="viewerGuard.help_card_frozen > 0">(已放{{ viewerGuard.help_card_frozen }}张)</span>
-          </div>
-          <div class="gh-mp-nick-row">
-            <span class="gh-mp-nick">昵称：<b>{{ viewerGuard.pdd_nick || '未填' }}</b></span>
-            <button type="button" class="gh-mp-edit-btn" @click="openNickModal">
-              {{ viewerGuard.pdd_nick ? '修改' : '去填' }}
-            </button>
-          </div>
+      <div class="gh-mp-top">
+        <div class="gh-mp-stat">
+          <span class="gh-mp-card-pill">🎫 <span class="gh-mp-label">必成卡</span> <strong class="gh-mp-val">{{ viewerGuard.help_card_balance || 0 }} 张</strong></span>
+          <span class="gh-mp-frozen" v-if="viewerGuard.help_card_frozen > 0">(已放{{ viewerGuard.help_card_frozen }}张)</span>
         </div>
-        <button
-          v-if="(viewerGuard.help_card_balance || 0) === 0"
-          type="button"
-          class="gh-starter-unlock-bar"
-          @click="goToHallForCards"
-        >
-          <span>🎁 帮拼 1 单，赚 1 张必成卡</span>
-          <span class="gh-guest-boost-arrow">去大厅 ›</span>
-        </button>
-      </template>
-      <template v-else>
-        <div class="gh-mp-guest">
-          <span class="gh-mp-guest-text">登录后保存必成卡，帮拼赚卡不丢失</span>
-          <button type="button" class="gh-mp-login-btn" @click="openAuthModal('center', null, 'center')">登录 / 注册</button>
+        <div class="gh-mp-nick-row">
+          <span class="gh-mp-nick">昵称：<b>{{ viewerGuard.pdd_nick || '未填' }}</b></span>
+          <button type="button" class="gh-mp-edit-btn" @click="openNickModal">
+            {{ viewerGuard.pdd_nick ? '修改' : '去填' }}
+          </button>
         </div>
-      </template>
+      </div>
+      <button
+        v-if="(viewerGuard.help_card_balance || 0) === 0"
+        type="button"
+        class="gh-starter-unlock-bar"
+        @click="goToHallForCards"
+      >
+        <span>🎁 帮拼 1 单，赚 1 张必成卡</span>
+        <span class="gh-guest-boost-arrow">去大厅 ›</span>
+      </button>
+      <a
+        v-if="viewerGuard.logged_in && !viewerGuard.phone && ((viewerGuard.help_card_balance || 0) > 0 || (viewerGuard.help_card_frozen || 0) > 0 || myGroups.length > 0 || mySubmittedClaims.length > 0)"
+        href="/?tab=user"
+        class="gh-bind-phone-bar"
+      >
+        <span>📱 免登录使用中，清缓存可能丢卡</span>
+        <span class="gh-guest-boost-arrow">去绑手机防丢 ›</span>
+      </a>
     </section>
 
     <!-- 置顶「领卡未通过」异常红区：在【我的-我发的团】或切 Tab 时高亮提醒，避免在领卡记录Tab同屏叠双红框 -->
-    <section class="gh-rejected-inbox" v-if="viewerGuard.logged_in && myActionableRejectedClaimsList.length > 0 && mineSubTab !== 'claims'">
+    <section class="gh-rejected-inbox" v-if="myActionableRejectedClaimsList.length > 0 && mineSubTab !== 'claims'">
       <div class="gh-ri-head">
         <span class="gh-claim-alert-dot"></span>
         <span>未通过 · 卡未到账（{{ myActionableRejectedClaimsList.length }}）</span>
@@ -241,7 +241,7 @@
     </div>
 
     <template v-if="mineSubTab === 'claims'">
-      <section class="gh-my-claims-section" v-if="viewerGuard.logged_in && mySubmittedClaims.length > 0">
+      <section class="gh-my-claims-section" v-if="mySubmittedClaims.length > 0">
         <div class="gh-mc-list">
           <div
             v-for="mc in mySubmittedClaims"
@@ -273,13 +273,9 @@
             <template v-else>
               <div
                 class="gh-mc-status-hero"
-                :class="[
-                  'is-' + mc.status,
-                  { 'is-hint-warn': mc.status === 'pending' && mc.auto_check_hint === 'not_found_in_pdd' }
-                ]"
+                :class="'is-' + mc.status"
               >
                 <template v-if="mc.status === 'rejected'">❌ 未通过 · {{ claimStatusText(mc) }}</template>
-                <template v-else-if="mc.status === 'pending' && mc.auto_check_hint === 'not_found_in_pdd'">⚠️ 暂未查到名字 · 请核对</template>
                 <template v-else>⏳ 核对中 · 待确认</template>
               </div>
               <div class="gh-mc-goods">{{ mc.goods_name || '拼多多多人团商品' }}</div>
@@ -320,6 +316,9 @@
                   我没拼，忽略
                 </button>
               </div>
+              <div class="gh-mc-limit-hint" v-if="mc.status === 'pending' && !mc.can_edit_nick">
+                已用完 2 次修改机会，如仍未核对成功可联系客服处理
+              </div>
             </template>
           </div>
         </div>
@@ -336,9 +335,9 @@
     </template>
 
     <template v-else>
-    <template v-if="myGroups.length > 0">
+    <template v-if="sortedMyGroups.length > 0">
       <div
-        v-for="item in myGroups"
+        v-for="item in sortedMyGroups"
         :key="item.local_id || item.group_order_id"
         class="gh-card gh-my-card"
         :class="{ 'is-settled': item.parse_status === 'parsed' && item.group_status !== 'active' && item.group_status !== 'pending_confirm' }"
@@ -346,14 +345,16 @@
       >
         <div class="gh-my-card-top">
           <div
-            v-if="(item.parse_status === 'parsed' && item.poster_url) || item.local_thumb"
+            v-if="(item.parse_status === 'parsed' && resolveGroupThumbUrl(item)) || item.local_thumb"
             class="gh-thumb-box"
-            @click.stop="openFullPoster(item.parse_status === 'parsed' && item.poster_url ? item.poster_url : item.local_thumb)"
+            @click.stop="item.parse_status === 'parsed' && item.poster_url ? openFullPoster(item.poster_url) : (item.local_thumb ? openFullPoster(item.local_thumb) : null)"
           >
             <img
-              :src="item.parse_status === 'parsed' && item.poster_url ? item.poster_url : item.local_thumb"
+              :src="item.parse_status === 'parsed' && resolveGroupThumbUrl(item) ? resolveGroupThumbUrl(item) : item.local_thumb"
               alt="拼团图片"
+              referrerpolicy="no-referrer"
               loading="lazy"
+              @error="item.parse_status === 'parsed' && resolveGroupThumbUrl(item) ? onGroupThumbError(resolveGroupThumbUrl(item)) : null"
             />
           </div>
 
@@ -548,7 +549,7 @@
         >
           <div class="gh-ho-top">
             <span v-if="own.parse_status === 'uploading' || own.parse_status === 'pending'" class="gh-ho-badge is-pending">识别中 · 即将上架</span>
-            <span v-else-if="own.group_status === 'pending_confirm'" class="gh-ho-badge is-pending">待你确认商品图</span>
+            <span v-else-if="own.group_status === 'pending_confirm'" class="gh-ho-badge is-pending">大厅已有同款团</span>
             <span v-else-if="own.has_custom_reward" class="gh-ho-badge is-boosted">{{ boostStatusText(own) }}</span>
             <span v-else class="gh-ho-badge is-plain">普通排队中 · 未用必成卡</span>
             <span class="gh-sub-meta" v-if="own.parse_status === 'parsed' && own.remaining_seconds > 0">
@@ -556,7 +557,15 @@
             </span>
           </div>
           <div class="gh-ho-goods-row">
-            <img v-if="own.poster_url" :src="own.poster_url" :alt="own.goods_name" class="gh-ho-thumb" loading="lazy" />
+            <img
+              v-if="resolveGroupThumbUrl(own)"
+              :src="resolveGroupThumbUrl(own)"
+              :alt="own.goods_name"
+              class="gh-ho-thumb"
+              referrerpolicy="no-referrer"
+              loading="lazy"
+              @error="onGroupThumbError(resolveGroupThumbUrl(own))"
+            />
             <div class="gh-ho-goods">{{ own.goods_name || '拼团识别中...' }}</div>
             <span class="gh-ho-detail-hint">详情 ›</span>
           </div>
@@ -594,7 +603,7 @@
               class="gh-ho-earn-btn"
               @click="openUploadResultModal(own)"
             >
-              去确认商品上架 ›
+              去选拼哪个 ›
             </button>
           </div>
         </div>
@@ -614,8 +623,14 @@
         :data-boost-tier="item.has_custom_reward ? Math.min(3, Math.max(1, Number(item.help_reward_cards || 1))) : 0"
         @click="openDetail(item)"
       >
-        <div class="gh-thumb-box" v-if="item.poster_url">
-          <img :src="item.poster_url" :alt="item.goods_name" loading="lazy" />
+        <div class="gh-thumb-box" v-if="resolveGroupThumbUrl(item)">
+          <img
+            :src="resolveGroupThumbUrl(item)"
+            :alt="item.goods_name"
+            referrerpolicy="no-referrer"
+            loading="lazy"
+            @error="onGroupThumbError(resolveGroupThumbUrl(item))"
+          />
         </div>
 
         <div class="gh-card-body">
@@ -631,7 +646,6 @@
                 >
                   {{ Number(item.help_reward_cards || 0) >= 3 ? '👑 ' : (Number(item.help_reward_cards || 0) === 2 ? '🔥 ' : '🎫 ') }}拼成得 {{ item.help_reward_cards }} 张必成卡
                 </span>
-                <span class="gh-mark-dot" v-if="isLocalUserGroup(item)" aria-hidden="true"></span>
               </div>
               <span class="gh-sub-meta">剩{{ formatRemaining(item.remaining_seconds) }}</span>
             </div>
@@ -661,6 +675,16 @@
         </button>
       </div>
     </main>
+
+    <div v-else-if="!loading && listError" class="gh-empty-box">
+      <div class="gh-empty-title">加载拼团列表失败</div>
+      <div class="gh-empty-sub">{{ listError }}</div>
+      <div class="gh-empty-actions">
+        <button class="gh-join-btn" style="padding:9px 20px;font-size:14px" @click="fetchGroups(true)">
+          重新加载
+        </button>
+      </div>
+    </div>
 
     <div v-else-if="!loading" class="gh-empty-box">
       <div class="gh-empty-title">
@@ -723,7 +747,7 @@
               券减¥{{ formatMoney(deal.coupon_amount) }}
             </div>
             <div class="gh-rec-price-row">
-              <span class="gh-rec-price-label">{{ deal.price_label || (deal.has_coupon && Number(deal.coupon_amount) > 0 ? '券后' : '特惠') }}</span>
+              <span class="gh-rec-price-label">{{ deal.price_label && deal.price_label !== '特惠' ? deal.price_label : '到手价' }}</span>
               <span class="gh-rec-price-val">¥{{ formatMoney(deal.display_price ?? deal.price) }}</span>
               <span v-if="Number(deal.compare_price) > Number(deal.display_price ?? deal.price)" class="gh-rec-compare">¥{{ formatMoney(deal.compare_price) }}</span>
             </div>
@@ -734,7 +758,7 @@
   </template>
 
   <!-- ==================== 弹窗 1：全屏拼团详情页（与商品详情页一致：顶栏返回 + 主图卡片 + 底部固定参团栏） ==================== -->
-  <div class="gh-detail-page" v-if="selectedGroup && !helpCardIntroModal.visible">
+  <div class="gh-detail-page" v-if="selectedGroup">
     <header class="gh-detail-nav">
       <button type="button" class="gh-detail-back-btn" @click="closeDetail">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
@@ -754,15 +778,17 @@
     </header>
 
     <div class="gh-detail-scroll">
-      <!-- 主图/分享海报展示区（有真实海报图时展示，点开可放大看二维码） -->
-      <div class="gh-detail-hero-box" v-if="selectedGroup.poster_url">
+      <!-- 主图/分享海报展示区（官方商品图或海报图，仅海报图支持点开扫码放大） -->
+      <div class="gh-detail-hero-box" v-if="resolveGroupThumbUrl(selectedGroup)">
         <img
-          :src="selectedGroup.poster_url"
+          :src="resolveGroupThumbUrl(selectedGroup)"
           :alt="selectedGroup.goods_name"
           class="gh-detail-hero-img"
-          @click="openPosterAndRecord(selectedGroup)"
+          referrerpolicy="no-referrer"
+          @error="onGroupThumbError(resolveGroupThumbUrl(selectedGroup))"
+          @click="selectedGroup.poster_url ? openPosterAndRecord(selectedGroup) : null"
         />
-        <button type="button" class="gh-detail-hero-zoom" @click="openPosterAndRecord(selectedGroup)">
+        <button v-if="selectedGroup.poster_url" type="button" class="gh-detail-hero-zoom" @click="openPosterAndRecord(selectedGroup)">
           🔍 点图放大
         </button>
       </div>
@@ -792,7 +818,6 @@
             >
               {{ Number(selectedGroup.help_reward_cards || 0) >= 3 ? '👑 ' : (Number(selectedGroup.help_reward_cards || 0) === 2 ? '🔥 ' : '🎫 ') }}拼成得 {{ selectedGroup.help_reward_cards }} 张必成卡
             </span>
-            <span class="gh-mark-dot" v-if="isLocalUserGroup(selectedGroup)" aria-hidden="true"></span>
           </div>
           <h2 class="gh-detail-full-title">{{ selectedGroup.goods_name || '拼多多拼团商品' }}</h2>
 
@@ -888,6 +913,7 @@
               看二维码大图
             </button>
             <span class="gh-link-sep" v-if="selectedGroup.poster_url && (selectedGroup.share_text || selectedGroup.share_code)">|</span>
+            <span class="gh-h5-fallback-hint" v-if="selectedGroup.share_text || selectedGroup.share_code">跳不开？可点此</span>
             <button
               v-if="selectedGroup.share_text || selectedGroup.share_code"
               type="button"
@@ -897,6 +923,25 @@
               复制口令
             </button>
           </div>
+          <div
+            class="gh-token-box"
+            :class="{ 'is-copied': copiedGroupId === selectedGroup.group_order_id }"
+            v-if="showRawToken && (selectedGroup.share_text || selectedGroup.share_code)"
+            style="margin-top:8px;margin-bottom:0"
+            @click="manualCopyPendingGid === selectedGroup.group_order_id ? null : copyGroupToken(selectedGroup)"
+          >
+            <div class="gh-token-text">{{ selectedGroup.share_text || ('⇥' + selectedGroup.share_code + '⇤') }}</div>
+            <span class="gh-token-copy-tag">{{ manualCopyPendingGid === selectedGroup.group_order_id ? '长按手动复制' : (copiedGroupId === selectedGroup.group_order_id ? '已复制 ✓' : '点此复制') }}</span>
+          </div>
+          <button
+            v-if="manualCopyPendingGid === selectedGroup.group_order_id"
+            type="button"
+            class="gh-full-action-btn"
+            style="margin-top:8px"
+            @click="confirmManualCopyAndGo(selectedGroup)"
+          >
+            我已手动复制，去拼多多
+          </button>
         </template>
 
         <template v-else>
@@ -916,11 +961,20 @@
             :class="{ 'is-copied': copiedGroupId === selectedGroup.group_order_id }"
             v-if="showRawToken && (selectedGroup.share_text || selectedGroup.share_code)"
             style="margin-top:8px;margin-bottom:0"
-            @click="copyGroupToken(selectedGroup)"
+            @click="manualCopyPendingGid === selectedGroup.group_order_id ? null : copyGroupToken(selectedGroup)"
           >
             <div class="gh-token-text">{{ selectedGroup.share_text || ('⇥' + selectedGroup.share_code + '⇤') }}</div>
-            <span class="gh-token-copy-tag">{{ copiedGroupId === selectedGroup.group_order_id ? '已复制 ✓' : '点此复制' }}</span>
+            <span class="gh-token-copy-tag">{{ manualCopyPendingGid === selectedGroup.group_order_id ? '长按手动复制' : (copiedGroupId === selectedGroup.group_order_id ? '已复制 ✓' : '点此复制') }}</span>
           </div>
+          <button
+            v-if="manualCopyPendingGid === selectedGroup.group_order_id"
+            type="button"
+            class="gh-full-action-btn"
+            style="margin-top:8px"
+            @click="confirmManualCopyAndGo(selectedGroup)"
+          >
+            我已手动复制，去拼多多
+          </button>
         </template>
       </div>
 
@@ -937,26 +991,16 @@
         >
           <template v-if="isMyOwnGroup(selectedGroup.group_order_id)">
             <div class="gh-feedback-head">
-              <span class="gh-feedback-label">已标记满员或下架，如未满可恢复：</span>
+              <span class="gh-feedback-label">已标记满员或下架，如未满可恢复上架：</span>
             </div>
-            <div class="gh-feedback-grid is-two">
-              <button
-                type="button"
-                class="gh-fb-btn"
-                :disabled="submittingFeedback"
-                @click="submitFeedback('set_remain', 1)"
-              >
-                恢复 (差1人)
-              </button>
-              <button
-                type="button"
-                class="gh-fb-btn"
-                :disabled="submittingFeedback"
-                @click="submitFeedback('set_remain', 2)"
-              >
-                恢复 (差2人)
-              </button>
-            </div>
+            <button
+              type="button"
+              class="gh-full-action-btn"
+              :disabled="submittingFeedback"
+              @click="quickMyGroupRelist(selectedGroup)"
+            >
+              恢复上架（原差 {{ selectedGroup.pre_takedown_remain || 1 }} 人）
+            </button>
           </template>
           <template v-else-if="myClaimForGroup(selectedGroup.group_order_id)">
             <div class="gh-detail-claim-card" :class="'is-' + getClaimStatus(myClaimForGroup(selectedGroup.group_order_id))">
@@ -1022,9 +1066,9 @@
           </div>
           <template v-else>
             <div class="gh-feedback-head">
-              <span class="gh-feedback-label">{{ selectedGroup.help_reward_cards > 0 ? '拼单领卡 / 状态反馈：' : '该团无「必成卡」标志（可正常参团，领卡请选带标志的团）：' }}</span>
+              <span class="gh-feedback-label">{{ selectedGroup.help_reward_cards > 0 ? '拼单领卡 / 状态反馈：' : (selectedGroup.claim_block_reason || '该团无「必成卡」标志（可正常参团，领卡请选带标志的团）：') }}</span>
             </div>
-            <template v-if="selectedGroup.help_reward_cards > 0 && myClaimForGroup(selectedGroup.group_order_id)">
+            <template v-if="myClaimForGroup(selectedGroup.group_order_id)">
               <div class="gh-detail-claim-card" :class="'is-' + getClaimStatus(myClaimForGroup(selectedGroup.group_order_id))">
                 <div class="gh-dcc-top">
                   <span class="gh-dcc-status is-hero" :class="'is-' + getClaimStatus(myClaimForGroup(selectedGroup.group_order_id))">{{ claimStatusText(myClaimForGroup(selectedGroup.group_order_id)) }}</span>
@@ -1057,53 +1101,21 @@
                 </button>
               </div>
             </template>
-            <div class="gh-feedback-grid">
-              <template v-if="selectedGroup.help_reward_cards > 0">
-                <button
-                  v-if="!myClaimForGroup(selectedGroup.group_order_id)"
-                  type="button"
-                  class="gh-fb-btn fb-joined"
-                  :disabled="submittingFeedback"
-                  @click="requestClaimHelpCard(selectedGroup)"
-                >
-                  {{ '我已拼单 · 领 ' + selectedGroup.help_reward_cards + ' 张必成卡' }}
-                </button>
-                <button
-                  v-else-if="getClaimStatus(myClaimForGroup(selectedGroup.group_order_id)) === 'confirmed'"
-                  type="button"
-                  class="gh-fb-btn fb-joined"
-                  disabled
-                >
-                  ✓ {{ myClaimForGroup(selectedGroup.group_order_id).auto_verified ? '已自动审核到账' : '已核对到账' }} +{{ myClaimForGroup(selectedGroup.group_order_id).reward_cards || selectedGroup.help_reward_cards }} 张必成卡
-                </button>
-                <button
-                  v-else-if="getClaimStatus(myClaimForGroup(selectedGroup.group_order_id)) === 'rejected' && myClaimForGroup(selectedGroup.group_order_id).can_resubmit"
-                  type="button"
-                  class="gh-fb-btn fb-warn"
-                  :disabled="submittingFeedback"
-                  @click="requestClaimHelpCard(selectedGroup)"
-                >
-                  ↻ 未核对到 · 改昵称重交
-                </button>
-                <button
-                  v-else-if="getClaimStatus(myClaimForGroup(selectedGroup.group_order_id)) === 'rejected'"
-                  type="button"
-                  class="gh-fb-btn fb-appeal"
-                  @click="requestClaimHelpCard(selectedGroup)"
-                >
-                  联系客服申诉
-                </button>
-                <button
-                  v-else
-                  type="button"
-                  class="gh-fb-btn fb-joined"
-                  disabled
-                >
-                  已登记 · 核对中
-                </button>
-              </template>
+            <div
+              class="gh-feedback-grid"
+              :class="{ 'is-two': Boolean(myClaimForGroup(selectedGroup.group_order_id)) }"
+            >
               <button
-                v-else
+                v-if="selectedGroup.help_reward_cards > 0 && !myClaimForGroup(selectedGroup.group_order_id)"
+                type="button"
+                class="gh-fb-btn fb-joined"
+                :disabled="submittingFeedback"
+                @click="requestClaimHelpCard(selectedGroup)"
+              >
+                {{ '我已拼单 · 领 ' + selectedGroup.help_reward_cards + ' 张必成卡' }}
+              </button>
+              <button
+                v-else-if="!(selectedGroup.help_reward_cards > 0) && !myClaimForGroup(selectedGroup.group_order_id)"
                 type="button"
                 class="gh-fb-btn fb-joined"
                 :disabled="isJoinedBtnDisabled(selectedGroup)"
@@ -1114,7 +1126,7 @@
               <button
                 type="button"
                 class="gh-fb-btn"
-                :disabled="submittingFeedback || isTakedownBlockedForSelected"
+                :disabled="submittingFeedback || isTakedownBlockedForSelected || hasNotClickedSelected"
                 @click="requestFeedback('mark_full')"
               >
                 人已满
@@ -1122,11 +1134,14 @@
               <button
                 type="button"
                 class="gh-fb-btn"
-                :disabled="submittingFeedback || isTakedownBlockedForSelected"
+                :disabled="submittingFeedback || isTakedownBlockedForSelected || hasNotClickedSelected"
                 @click="requestFeedback('mark_expired')"
               >
                 已失效
               </button>
+            </div>
+            <div class="gh-fb-click-tip" v-if="hasNotClickedSelected && !isTakedownBlockedForSelected">
+              先点底部按钮去拼多多查看，参团后再来反馈或领卡
             </div>
             <div class="gh-ban-notice" v-if="isTakedownBlockedForSelected">
               {{ viewerGuard.reason || '您的下架反馈操作当前受限（仍可正常参团和发团）' }}
@@ -1172,7 +1187,7 @@
             <div class="gh-similar-body">
               <div class="gh-similar-name">{{ deal.name }}</div>
               <div class="gh-similar-meta">
-                <span class="gh-similar-price-label">{{ deal.price_label || (deal.has_coupon && Number(deal.coupon_amount) > 0 ? '券后' : '特惠') }}</span>
+                <span class="gh-similar-price-label">{{ deal.price_label && deal.price_label !== '特惠' ? deal.price_label : '到手价' }}</span>
                 <span class="gh-similar-price">¥{{ formatMoney(deal.display_price ?? deal.price) }}</span>
                 <span v-if="Number(deal.compare_price) > Number(deal.display_price ?? deal.price)" class="gh-rec-compare">¥{{ formatMoney(deal.compare_price) }}</span>
                 <span v-if="deal.has_super_rp" class="gh-similar-tag is-rp">领隐藏红包 · 实付更低</span>
@@ -1464,37 +1479,46 @@
     @click.self="closeUploadResultModal"
   >
     <div class="gh-dialog">
-      <!-- 模式 A：匹配到相同价格且名称高度相似的在拼商品 -->
-      <template v-if="uploadResultModal.mode === 'matched' && uploadResultModal.matchedGroup">
-        <div class="gh-dialog-title">大厅已有同款拼团</div>
+      <!-- 模式 A：匹配到相同价格且名称高度相似的在拼商品（或原同款团已结束时的待确认草稿） -->
+      <template v-if="uploadResultModal.mode === 'matched'">
+        <div class="gh-dialog-title" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <span>{{ uploadResultModal.matchedGroup ? '大厅已有同款拼团' : '待确认上架草稿' }}</span>
+          <button type="button" class="gh-sheet-close" @click="closeUploadResultModal" aria-label="关闭">×</button>
+        </div>
         <div class="gh-dialog-body">
-          <p>直接去拼这个团更快成团，也可以继续发布你的团：</p>
-          <div
-            class="gh-dialog-goods-card is-matched"
-            @click="chooseJoinMatchedGroup"
-          >
-            <div class="gh-dgc-title">{{ uploadResultModal.matchedGroup.goods_name }}</div>
-            <div class="gh-dgc-meta-row">
-              <img
-                v-if="uploadResultModal.matchedGroup.poster_url"
-                :src="uploadResultModal.matchedGroup.poster_url"
-                :alt="uploadResultModal.matchedGroup.goods_name"
-                class="gh-dgc-thumb"
-              />
-              <div class="gh-dgc-info">
-                <div class="gh-dgc-price-row">
-                  <span class="gh-dgc-price">¥{{ uploadResultModal.matchedGroup.group_price }}</span>
-                  <span class="gh-remain-badge">{{ statusBadgeText(uploadResultModal.matchedGroup) }}</span>
-                </div>
-                <div class="gh-dgc-sub-row">
-                  <span>剩{{ formatRemaining(uploadResultModal.matchedGroup.remaining_seconds) }}</span>
+          <template v-if="uploadResultModal.matchedGroup">
+            <p>直接去拼这个团更快成团，也可以继续发布你的团：</p>
+            <div
+              class="gh-dialog-goods-card is-matched"
+              @click="chooseJoinMatchedGroup"
+            >
+              <div class="gh-dgc-title">{{ uploadResultModal.matchedGroup.goods_name }}</div>
+              <div class="gh-dgc-meta-row">
+                <img
+                  v-if="resolveGroupThumbUrl(uploadResultModal.matchedGroup)"
+                  :src="resolveGroupThumbUrl(uploadResultModal.matchedGroup)"
+                  :alt="uploadResultModal.matchedGroup.goods_name"
+                  class="gh-dgc-thumb"
+                  referrerpolicy="no-referrer"
+                  @error="onGroupThumbError(resolveGroupThumbUrl(uploadResultModal.matchedGroup))"
+                />
+                <div class="gh-dgc-info">
+                  <div class="gh-dgc-price-row">
+                    <span class="gh-dgc-price">¥{{ uploadResultModal.matchedGroup.group_price }}</span>
+                    <span class="gh-remain-badge">{{ statusBadgeText(uploadResultModal.matchedGroup) }}</span>
+                  </div>
+                  <div class="gh-dgc-sub-row">
+                    <span>剩{{ formatRemaining(uploadResultModal.matchedGroup.remaining_seconds) }}</span>
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
+          </template>
+          <p v-else>原大厅同款团已结束，可直接将你的团上架到大厅，或删除这条草稿：</p>
         </div>
         <div class="gh-dialog-actions">
           <button
+            v-if="uploadResultModal.matchedGroup"
             class="gh-btn-secondary"
             :disabled="submittingFeedback"
             @click="choosePublishOwnGroup"
@@ -1502,11 +1526,29 @@
             仍发我的团
           </button>
           <button
+            v-else
+            class="gh-btn-secondary"
+            :disabled="submittingFeedback"
+            @click="chooseJoinMatchedGroup"
+          >
+            删除草稿
+          </button>
+          <button
+            v-if="uploadResultModal.matchedGroup"
             class="gh-btn-app-jump"
             style="padding:10px;font-size:14px"
             @click="chooseJoinMatchedGroup"
           >
             去拼这个团
+          </button>
+          <button
+            v-else
+            class="gh-btn-app-jump"
+            style="padding:10px;font-size:14px"
+            :disabled="submittingFeedback"
+            @click="choosePublishOwnGroup"
+          >
+            立即上架我的团
           </button>
         </div>
       </template>
@@ -1523,10 +1565,12 @@
             <div class="gh-dgc-title">{{ uploadResultModal.ownGroup.goods_name }}</div>
             <div class="gh-dgc-meta-row">
               <img
-                v-if="uploadResultModal.ownGroup.poster_url"
-                :src="uploadResultModal.ownGroup.poster_url"
+                v-if="resolveGroupThumbUrl(uploadResultModal.ownGroup)"
+                :src="resolveGroupThumbUrl(uploadResultModal.ownGroup)"
                 :alt="uploadResultModal.ownGroup.goods_name"
                 class="gh-dgc-thumb"
+                referrerpolicy="no-referrer"
+                @error="onGroupThumbError(resolveGroupThumbUrl(uploadResultModal.ownGroup))"
               />
               <div class="gh-dgc-info">
                 <div class="gh-dgc-price-row">
@@ -1598,7 +1642,7 @@
             <div class="gh-similar-body">
               <div class="gh-similar-name">{{ deal.name }}</div>
               <div class="gh-similar-meta">
-                <span class="gh-similar-price-label">{{ deal.price_label || (deal.has_coupon && Number(deal.coupon_amount) > 0 ? '券后' : '特惠') }}</span>
+                <span class="gh-similar-price-label">{{ deal.price_label && deal.price_label !== '特惠' ? deal.price_label : '到手价' }}</span>
                 <span class="gh-similar-price">¥{{ formatMoney(deal.display_price ?? deal.price) }}</span>
                 <span v-if="Number(deal.compare_price) > Number(deal.display_price ?? deal.price)" class="gh-rec-compare">¥{{ formatMoney(deal.compare_price) }}</span>
                 <span v-if="deal.has_super_rp" class="gh-similar-tag is-rp">领隐藏红包 · 实付更低</span>
@@ -1609,77 +1653,6 @@
             <span class="gh-similar-go">去看看 ›</span>
           </div>
         </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ==================== 弹窗 5：快捷登录/注册弹窗 ==================== -->
-  <div
-    class="gh-modal-mask"
-    style="align-items:center;padding:20px;z-index:295"
-    v-if="authModal.visible"
-    @click.self="closeAuthModal"
-  >
-    <div class="gh-dialog">
-      <div class="gh-dialog-title">{{ authModalTitle }}</div>
-      <div class="gh-dialog-body" style="margin-bottom:12px">
-        <p style="font-size:12.5px;color:#646a73;margin-bottom:10px">
-          {{ authModalDesc }}
-        </p>
-
-        <div class="gh-auth-tabs">
-          <button
-            type="button"
-            class="gh-auth-tab"
-            :class="{ active: !authModal.isRegister }"
-            @click="authModal.isRegister = false; authModal.errorMsg = ''"
-          >
-            手机号登录
-          </button>
-          <button
-            type="button"
-            class="gh-auth-tab"
-            :class="{ active: authModal.isRegister }"
-            @click="authModal.isRegister = true; authModal.errorMsg = ''"
-          >
-            新用户注册
-          </button>
-        </div>
-
-        <div class="gh-auth-field">
-          <input
-            type="tel"
-            maxlength="11"
-            class="gh-auth-input"
-            placeholder="请输入11位手机号"
-            v-model.trim="authModal.phone"
-            @keyup.enter="submitInlineAuth"
-          />
-        </div>
-        <div class="gh-auth-field">
-          <input
-            type="password"
-            class="gh-auth-input"
-            placeholder="请输入密码（至少6位）"
-            v-model="authModal.password"
-            @keyup.enter="submitInlineAuth"
-          />
-        </div>
-        <div class="gh-auth-err" v-if="authModal.errorMsg">{{ authModal.errorMsg }}</div>
-      </div>
-
-      <div class="gh-dialog-actions">
-        <button class="gh-btn-secondary" :disabled="authModal.submitting" @click="closeAuthModal">
-          取消
-        </button>
-        <button
-          class="gh-btn-app-jump"
-          style="padding:10px;font-size:13.5px"
-          :disabled="authModal.submitting"
-          @click="submitInlineAuth"
-        >
-          {{ authModalSubmitText }}
-        </button>
       </div>
     </div>
   </div>
@@ -1872,6 +1845,7 @@
                 min="1"
                 max="20"
                 class="gh-auth-input"
+                placeholder="如 1"
                 v-model="textSubmitModal.remain_people"
               />
             </div>
@@ -2130,10 +2104,14 @@
     <div class="gh-dialog">
       <div class="gh-boost-hero">
         <span class="gh-bh-pill">
-          {{ rewardConfirmModal.tier === 1 ? '⚡ 必成卡专属保障' : (rewardConfirmModal.tier === 2 ? '🚀 必成卡 · 极速提速' : '👑 必成卡 · 最高级加速') }}
+          {{ rewardConfirmModal.tier === 1
+            ? (rewardConfirmModal.fromPublish
+              ? '🎉 拼团已发布 · 必成保障'
+              : (rewardConfirmModal.isFirstBoost ? '⚡ 新人首单专享' : '⚡ 必成卡专属保障'))
+            : (rewardConfirmModal.tier === 2 ? '🚀 必成卡 · 极速提速' : '👑 必成卡 · 最高级加速') }}
         </span>
         <div class="gh-bh-big">
-          {{ rewardConfirmModal.tier === 1 ? '100% 成团' : (rewardConfirmModal.tier === 2 ? '提速 3 倍 · 抢着帮你拼' : '最高奖励 · 最快成团') }}
+          {{ rewardConfirmModal.tier === 1 ? '24小时内 100% 必成' : (rewardConfirmModal.tier === 2 ? '加卡加速 · 抢着帮你拼' : '最高奖励 · 最快成团') }}
         </div>
         <div class="gh-bh-metrics">
           <span class="gh-bh-chip">
@@ -2141,7 +2119,9 @@
           </span>
           <span class="gh-bh-arrow">→</span>
           <span class="gh-bh-chip is-gold">
-            {{ (rewardConfirmModal.tier === 1 ? '用 ' : '再加 ') + rewardConfirmModal.needCards + ' 张必成卡' }}
+            {{ rewardConfirmModal.tier === 1
+              ? (rewardConfirmModal.isFirstBoost && rewardConfirmModal.remainPeople >= 2 && rewardConfirmModal.needCards < rewardConfirmModal.remainPeople ? ('首单用 ' + rewardConfirmModal.needCards + ' 张（系统补齐）') : ('用 ' + rewardConfirmModal.needCards + ' 张必成卡'))
+              : ('再加 ' + rewardConfirmModal.needCards + ' 张必成卡') }}
           </span>
         </div>
       </div>
@@ -2168,11 +2148,13 @@
         </div>
       </div>
       <div class="gh-dialog-actions" style="margin-top:12px">
-        <button class="gh-btn-secondary" :disabled="rewardConfirmModal.submitting" @click="closeRewardConfirmModal">暂不用</button>
+        <button class="gh-btn-secondary" :disabled="rewardConfirmModal.submitting" @click="closeRewardConfirmModal">
+          {{ rewardConfirmModal.fromPublish ? '先普通挂着' : '暂不用' }}
+        </button>
         <button class="gh-btn-app-jump" style="padding:11px;font-size:14.5px" :disabled="rewardConfirmModal.submitting" @click="confirmSetGroupReward">
           {{ rewardConfirmModal.submitting
             ? '处理中...'
-            : (rewardConfirmModal.tier === 1 ? '⚡ 立即使用必成卡' : (rewardConfirmModal.tier === 2 ? '🚀 确认加卡提速' : '👑 确认最高加速')) }}
+            : (rewardConfirmModal.tier === 1 ? ('⚡ 使用 ' + rewardConfirmModal.needCards + ' 张必成卡') : (rewardConfirmModal.tier === 2 ? '🚀 确认加卡提速' : '👑 确认最高加速')) }}
         </button>
       </div>
     </div>
@@ -2236,65 +2218,12 @@
     </div>
   </div>
 
-  <!-- ==================== 弹窗 12：初次发团必成卡互助引导 ==================== -->
-  <div
-    class="gh-modal-mask"
-    style="align-items:center;padding:20px;z-index:275"
-    v-if="helpCardIntroModal.visible"
-    @click.self="closeHelpCardIntroModal"
-  >
-    <div class="gh-dialog">
-      <div class="gh-boost-hero">
-        <span class="gh-bh-pill">🎉 拼团已发布到大厅</span>
-        <div class="gh-bh-big">用必成卡 · 100% 成团</div>
-        <div class="gh-bh-metrics">
-          <span class="gh-bh-chip is-gold" v-if="viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) > 0">
-            当前有 {{ viewerGuard.help_card_balance }} 张必成卡
-          </span>
-          <span class="gh-bh-chip" v-else>
-            🛡️ 不卖不充 · 帮拼即得
-          </span>
-        </div>
-      </div>
-      <div class="gh-boost-perks" style="margin-bottom:12px">
-        <template v-if="viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) > 0">
-          <div class="gh-bp-item">
-            <span>✨</span>
-            <span>立刻给刚发的团用上必成卡，大家优先帮你拼</span>
-          </div>
-          <div class="gh-bp-item">
-            <span>🔥</span>
-            <span>24 小时内 100% 拼成</span>
-          </div>
-        </template>
-        <template v-else>
-          <div class="gh-bp-item">
-            <span>🎫</span>
-            <span>去大厅帮别人拼 1 单，马上存 1 张必成卡</span>
-          </div>
-          <div class="gh-bp-item">
-            <span>🔥</span>
-            <span>回来给自己的团用上，24 小时内 100% 拼成</span>
-          </div>
-        </template>
-      </div>
-      <div class="gh-dialog-actions">
-        <button class="gh-btn-secondary" @click="closeHelpCardIntroModal">
-          {{ (viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) > 0) ? '先不用' : '先普通挂着' }}
-        </button>
-        <button class="gh-btn-app-jump" style="padding:10px;font-size:14px" @click="handleHelpCardIntroPrimary">
-          {{ (viewerGuard.logged_in && (viewerGuard.help_card_balance || 0) > 0) ? '⚡ 立刻用必成卡' : '🔥 去大厅帮拼 1 单' }}
-        </button>
-      </div>
-    </div>
-  </div>
-
   <!-- ==================== 弹窗 13（统一轻量提醒 / 确认 / 申诉弹层） ==================== -->
   <div
     class="gh-modal-mask"
     style="align-items:center;padding:20px;z-index:294"
     v-if="actionDialog.visible"
-    @click.self="closeActionDialog"
+    @click.self="closeActionDialog(false)"
   >
     <div class="gh-dialog">
       <template v-if="actionDialog.kind === 'insufficient_cards'">
@@ -2342,19 +2271,19 @@
           <p style="font-size:13px;color:#1f2329;line-height:1.58">
             {{ actionDialog.body }}
           </p>
-          <div v-if="actionDialog.copyValue" class="gh-support-wechat-box">
-            <span class="gh-support-wx-id">微信：{{ actionDialog.copyValue }}</span>
-            <button type="button" class="gh-support-copy-btn" @click="copyActionDialogValue">
-              {{ actionDialog.copied ? '已复制' : '复制微信号' }}
-            </button>
-          </div>
           <div v-if="actionDialog.appealSummary" class="gh-appeal-summary-box">
             <div class="gh-asb-head">
-              <span>① 复制下方拼单信息，加微信后发给客服（不用自己打字）：</span>
+              <span>① 复制下方拼单信息（加微信后直接粘贴发给客服）：</span>
             </div>
             <div class="gh-asb-text">{{ actionDialog.appealSummary }}</div>
             <button type="button" class="gh-full-action-btn is-support" style="margin-top:6px" @click="copyAppealSummary">
               {{ actionDialog.appealCopied ? '✓ 已复制拼单信息' : '一键复制我的拼单信息' }}
+            </button>
+          </div>
+          <div v-if="actionDialog.copyValue" class="gh-support-wechat-box">
+            <span class="gh-support-wx-id">{{ actionDialog.appealSummary ? '② 客服微信：' : '微信：' }}{{ actionDialog.copyValue }}</span>
+            <button type="button" class="gh-support-copy-btn" @click="copyActionDialogValue">
+              {{ actionDialog.copied ? '已复制' : '复制微信号' }}
             </button>
           </div>
           <div v-if="actionDialog.note" class="gh-fairness-note">
@@ -2363,11 +2292,11 @@
         </div>
       </template>
       <div class="gh-dialog-actions" :class="{ 'is-single': !actionDialog.cancelText }">
-        <button v-if="actionDialog.cancelText" class="gh-btn-secondary" :disabled="actionDialog.submitting" @click="closeActionDialog">
+        <button v-if="actionDialog.cancelText" class="gh-btn-secondary" :disabled="actionDialog.submitting" @click="closeActionDialog(true)">
           {{ actionDialog.cancelText }}
         </button>
         <button class="gh-btn-app-jump" style="padding:10px;font-size:13.5px" :disabled="actionDialog.submitting" @click="confirmActionDialog">
-          {{ actionDialog.submitting ? '处理中...' : (actionDialog.copied && actionDialog.copyValue ? '已复制客服微信' : (actionDialog.confirmText || '知道了')) }}
+          {{ actionDialog.submitting ? '处理中...' : (actionDialog.confirmText || '知道了') }}
         </button>
       </div>
     </div>
@@ -2387,12 +2316,14 @@
         <span class="gh-trust-pill">+{{ effectiveClaimRewardCards(returnClaimModal.group) || 1 }} 张必成卡待领取</span>
       </div>
       <div class="gh-dialog-body" style="margin-bottom:14px">
-        <div class="gh-return-goods-card" :class="{ 'has-thumb': Boolean(returnClaimModal.group.poster_url) }">
+        <div class="gh-return-goods-card" :class="{ 'has-thumb': Boolean(resolveGroupThumbUrl(returnClaimModal.group)) }">
           <img
-            v-if="returnClaimModal.group.poster_url"
-            :src="returnClaimModal.group.poster_url"
+            v-if="resolveGroupThumbUrl(returnClaimModal.group)"
+            :src="resolveGroupThumbUrl(returnClaimModal.group)"
             :alt="returnClaimModal.group.goods_name"
             class="gh-rgc-thumb"
+            referrerpolicy="no-referrer"
+            @error="onGroupThumbError(resolveGroupThumbUrl(returnClaimModal.group))"
           />
           <div class="gh-rgc-main">
             <div class="gh-rgc-title">{{ returnClaimModal.group.goods_name }}</div>
@@ -2449,7 +2380,7 @@
             style="padding:12px;font-size:15px"
             @click="goMineClaimsFromResult"
           >
-            去「我的」看我的卡
+            去「我的拼团」看我的卡
           </button>
           <button type="button" class="gh-btn-secondary" @click="acknowledgeClaimResultModal">
             知道了
@@ -2494,35 +2425,6 @@
           </button>
         </div>
       </template>
-
-      <template v-else>
-        <div class="gh-result-hero is-warn">
-          <div class="gh-rh-emoji">⚠️</div>
-          <div class="gh-rh-title">暂未查到你的拼多多名字</div>
-        </div>
-        <div class="gh-dialog-body" style="margin-bottom:14px">
-          <p class="gh-result-goods">{{ claimResultModal.claim.goods_name || '拼多多多人团商品' }}</p>
-          <div class="gh-result-nick-box is-warn">
-            你填的名字：<strong>「{{ claimResultModal.claim.helper_pdd_nick }}」</strong>
-          </div>
-          <p class="gh-result-sub is-strong" style="margin-top:8px">
-            填错名字点下面立刻改，改对马上自动重查！
-          </p>
-        </div>
-        <div class="gh-return-actions">
-          <button
-            v-if="claimResultModal.claim.can_edit_nick"
-            type="button"
-            class="gh-full-action-btn is-warn"
-            @click="handleActionFromClaimResult"
-          >
-            ✏️ 改拼多多名字重查
-          </button>
-          <button type="button" class="gh-btn-secondary" @click="acknowledgeClaimResultModal">
-            名字没错，等核对
-          </button>
-        </div>
-      </template>
     </div>
   </div>
 
@@ -2537,17 +2439,18 @@
     <a href="/guide/unit-price-guide.html">单价对比</a>
     <a href="/guide/manjian-coudan.html">满减计算</a>
   </nav>
-  <div>
-    <span>成都东部新区便易屋信息技术咨询经营部</span>
-    <span class="icp-sep">·</span>
+  <div class="site-icp-org">成都东部新区便易屋信息技术咨询经营部</div>
+  <div class="site-icp-records">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">蜀ICP备2026073570号-1</a>
+    <a class="mps-beian-link" href="https://beian.mps.gov.cn/#/query/webSearch?code=51010002000104" rel="noreferrer" target="_blank"><img class="mps-beian-icon" src="/static/icons/mps-beian.png?v=20261111-1" alt="公安联网备案图标" width="14" height="14">川公网安备51010002000104号</a>
   </div>
 </footer>
 
-<script src="/static/js/api.js?v=ux-20261211-1"></script>
-<script src="/static/js/session.js?v=ux-20261211-1"></script>
-<script src="/static/js/format.js?v=ux-20261211-1"></script>
-<script src="/static/js/browser.js?v=ux-20261211-1"></script>
-<script src="/static/js/group_help.js?v=ux-20261211-1"></script>
+<script src="/static/js/api.js?v=ux-20261216-4"></script>
+<script src="/static/js/session.js?v=ux-20261216-4"></script>
+<script src="/static/js/format.js?v=ux-20261216-4"></script>
+<script src="/static/js/browser.js?v=ux-20261216-4"></script>
+<script src="/static/js/group_help_recs.js?v=ux-20261216-4"></script>
+<script src="/static/js/group_help.js?v=ux-20261216-4"></script>
 </body>
 </html>

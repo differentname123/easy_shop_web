@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """拼多多多人团互助：独立数据模型、链接解析规则与序列化工具。"""
 from datetime import datetime, timedelta, timezone
+import ipaddress
 import math
 import re
 import time
@@ -45,21 +46,45 @@ DEFAULT_SYNC_INTERVAL_SECONDS = 600  # 外部多人团定时同步默认间隔�
 OFFLINE_REASON_UPSTREAM_MISSING = "upstream_missing"  # 两站外部源均已无此团导致自动下架
 MAX_PARSE_ATTEMPTS = 3
 
-# 防恶意下架极简阈值：内存级 10 分钟最多下架他人 3 个团；被团长恢复推翻满 2 次直接停用下架权限
+# 防恶意下架与防恶意刷团/刷申请极简阈值（只按账号与公网 IP 控频追责）
 TAKEDOWN_RATE_WINDOW_SECONDS = 600
 MAX_TAKEDOWNS_PER_WINDOW = 3
 PERMANENT_BAN_STRIKES = 2
+IP_TAKEDOWN_BAN_SECONDS = 24 * 3600
+MAX_ACTIVE_GROUPS_PER_IP = 5
+MAX_PENDING_CLAIMS_PER_IP = 3
+MAX_CLAIMS_PER_IP_PER_HOUR = 6
+
+
+def is_public_client_ip(ip: Any) -> bool:
+    """判断是否为真实公网客户端 IP（自动跳过空值、回环、私网、链路本地与保留地址，避免本地调试或代理误配造成群体误杀）。"""
+    raw = str(ip or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("[") and "]" in raw:
+        raw = raw[1 : raw.index("]")]
+    elif raw.count(":") == 1 and "." in raw:
+        raw = raw.split(":", 1)[0]
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_global)
 
 # 必成卡互助闭环常量
 HELP_CARD_REWARD_TIERS = (1, 2, 3)
 INITIAL_HELP_CARD_BALANCE = 0
 STARTER_HELP_CARD_BONUS = 1
+FIRST_CARD_MAX_BONUS_CARDS = 4
 MAX_HELP_CARD_BALANCE = 50
 WEEKLY_PDD_NICK_CLAIM_LIMIT = 4
 WEEKLY_HELPER_ACCOUNT_CLAIM_LIMIT = 12
 WEEKLY_HELPER_REJECT_LIMIT = 3
 MAX_CLAIM_RESUBMIT_COUNT = 1
 MAX_PENDING_NICK_EDITS = 2
+FULL_CLAIM_GRACE_SECONDS = 30 * 60
 OWNER_AUTO_SETTLE_GRACE_SECONDS = 24 * 3600
 OFFICIAL_SUPPORT_WECHAT = "easyeverything98"
 
@@ -166,23 +191,13 @@ class GroupTextSubmitRequest(BaseModel):
     group_price: Optional[float] = Field(default=None, gt=0, le=50000, description="拼团价格（留空时自动从口令文案提取）")
     original_price: Optional[float] = Field(default=None, description="单买原价（可选）")
     total_people: int = Field(default=0, ge=0, le=50, description="成团总人数（可选，0表示未知）")
-    remain_people: int = Field(default=1, ge=1, le=20, description="还差几人成团（默认1，口令含有时自动识别）")
+    remain_people: Optional[int] = Field(default=None, ge=1, le=20, description="还差几人成团（留空时自动从口令文案提取，未识别则需用户手动填写）")
     publisher_nick: Optional[str] = Field(default="", max_length=40, description="发布者昵称（可选）")
     owner_token: Optional[str] = Field(default=None, max_length=64, description="前端生成的团长本地管理口令")
 
 
-_PLACEHOLDER_PDD_NICKS = frozenset({
-    "已拼", "拼了", "拼好", "拼好了", "拼完", "拼完了",
-    "已参团", "参团", "参团了", "帮拼", "帮拼了",
-    "完成", "已完成", "好了", "好的", "ok", "yes",
-    "领卡", "必成卡", "谢谢", "测试", "test",
-    "随便", "无", "没有", "不知道",
-    "123", "1234", "666", "888",
-})
-
-
 def validate_pdd_nick(raw: Any) -> str:
-    """校验并清洗拼多多账号名称（用于团长核对是否实际参团）。"""
+    """校验并清洗拼多多账号名称（仅保留防破坏底线：长度、防链接广告、防误贴拼团口令）。"""
     cleaned = re.sub(r"\s+", " ", str(raw or "")).strip()
     if not cleaned or len(cleaned) > 32:
         raise GroupHelpInputError(
@@ -198,16 +213,6 @@ def validate_pdd_nick(raw: Any) -> str:
         raise GroupHelpInputError(
             "你贴成了拼团口令！这里请填你自己的拼多多昵称（个人中心头像旁的名字）",
             error_code="pasted_token_as_nick",
-        )
-    if normalize_pdd_nick_for_match(cleaned) in _PLACEHOLDER_PDD_NICKS:
-        raise GroupHelpInputError(
-            f"不能填「{cleaned}」，请去拼多多右下角【个人中心】看头像旁的名字原样填进来",
-            error_code="placeholder_pdd_nick",
-        )
-    if re.fullmatch(r"\d{4}", cleaned):
-        raise GroupHelpInputError(
-            "不要只填手机后4位！如果拼多多显示 187****4039，请填完整 187****4039 或完整 11 位手机号",
-            error_code="partial_phone_pdd_nick",
         )
     return cleaned
 
@@ -499,8 +504,9 @@ def parse_pdd_group_share_fields(
     group_price: Any = None,
     original_price: Any = None,
     total_people: Any = 0,
-    remain_people: Any = 1,
+    remain_people: Any = None,
     publisher_nick: str = "",
+    allow_default_remain: bool = False,
 ) -> Dict[str, Any]:
     """无图拼团口令/链接唯一校验与结构化解析真源（供 C 端提交与外部导入脚本共用）。"""
     raw_share = str(share_text or "").strip()
@@ -512,13 +518,13 @@ def parse_pdd_group_share_fields(
     if len(raw_share) > 500:
         raise ValueError("口令或链接内容过长（最多 500 字符）")
 
-    # 智能补全缺省字段（当调用方未传具体商品名或价格时从文案自动识别）
+    # 智能补全缺省字段（仅在调用方未显式提供时才从口令文案自动补全，绝不覆盖用户手动修改的值）
     auto_fields = extract_smart_fields_from_pdd_share_text(raw_share)
     if not str(goods_name or "").strip() and auto_fields.get("goods_name"):
         goods_name = auto_fields["goods_name"]
     if (group_price is None or group_price == "" or str(group_price).strip() == "") and auto_fields.get("group_price"):
         group_price = auto_fields["group_price"]
-    if (remain_people is None or remain_people == 1 or remain_people == "") and auto_fields.get("remain_people"):
+    if (remain_people is None or str(remain_people).strip() == "") and auto_fields.get("remain_people"):
         remain_people = auto_fields["remain_people"]
     if (not total_people or total_people == 0 or total_people == "") and auto_fields.get("total_people"):
         total_people = auto_fields["total_people"]
@@ -540,6 +546,11 @@ def parse_pdd_group_share_fields(
             "请粘贴从拼多多「邀请好友」复制的拼团口令（带 ⇥...⇤）或邀请链接",
             error_code="missing_token_or_link",
         )
+    if pdd_urls and not share_code and all(is_pdd_product_link_url(u) for u in pdd_urls):
+        raise GroupHelpInputError(
+            "您粘贴的是拼多多普通商品链接（还没开团，别人点了拼不了）。请先在拼多多付款开团，再点「邀请好友」复制口令或链接",
+            error_code="product_link_not_group",
+        )
 
     meaningful_chars = re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", cleaned_name)
     if len(meaningful_chars) < 3 or len(cleaned_name) > 120:
@@ -548,10 +559,12 @@ def parse_pdd_group_share_fields(
     try:
         price_val = float(group_price)
     except (TypeError, ValueError):
-        raise ValueError("请填写大于 0 的拼团价（最高 50000 元）")
-    if isinstance(group_price, bool) or not math.isfinite(price_val) or price_val <= 0 or price_val > 50000:
-        raise ValueError("请填写大于 0 的拼团价（最高 50000 元）")
+        raise ValueError("请填写大于 0 的拼团价（最低 0.01 元，最高 50000 元）")
+    if isinstance(group_price, bool) or not math.isfinite(price_val):
+        raise ValueError("请填写大于 0 的拼团价（最低 0.01 元，最高 50000 元）")
     price_val = round(price_val, 2)
+    if price_val < 0.01 or price_val > 50000:
+        raise ValueError("请填写大于 0 的拼团价（最低 0.01 元，最高 50000 元）")
 
     orig_val: Optional[float] = None
     if original_price is not None and not isinstance(original_price, bool) and str(original_price).strip() != "":
@@ -561,6 +574,15 @@ def parse_pdd_group_share_fields(
                 orig_val = round(cand_orig, 2)
         except (TypeError, ValueError):
             orig_val = None
+
+    if remain_people is None or str(remain_people).strip() == "":
+        if allow_default_remain:
+            remain_people = 1
+        else:
+            raise GroupHelpInputError(
+                "口令中未识别到还差几人，请手动填写还差人数",
+                error_code="missing_remain_people",
+            )
 
     if isinstance(remain_people, bool):
         raise ValueError("还差人数格式错误")
@@ -717,11 +739,146 @@ def parse_group_redirect_url(url: str) -> Dict[str, str]:
     }
 
 
+def evaluate_group_reward_offer(
+    doc: Dict[str, Any],
+    *,
+    effective_status: str,
+    remain_people: int,
+    remaining_seconds: int,
+    is_owner: bool,
+    viewer_starter_eligible: bool,
+    current_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """单一真源：判定拼团当前是否提供必成卡激励、新人首单免费卡或满员 30 分钟宽限期补领档位。"""
+    source = str(doc.get("source") or "").strip()
+    is_local = is_local_group_source(source)
+    configured_reward = max(
+        0,
+        int(doc.get("reward_per_helper") or 0),
+        int(doc.get("last_reward_per_helper") or 0),
+    )
+    escrow_cards = max(0, int(doc.get("escrow_cards") or 0))
+    has_custom_reward = bool(
+        is_local
+        and effective_status == GROUP_STATUS_ACTIVE
+        and remain_people > 0
+        and configured_reward > 0
+        and escrow_cards >= configured_reward
+    )
+    active_reward_per_helper = configured_reward if has_custom_reward else 0
+    is_starter_reward = bool(
+        viewer_starter_eligible
+        and is_local
+        and not is_owner
+        and not has_custom_reward
+        and effective_status == GROUP_STATUS_ACTIVE
+        and remain_people > 0
+        and remaining_seconds > 0
+    )
+    help_reward_cards = (
+        configured_reward
+        if has_custom_reward
+        else (STARTER_HELP_CARD_BONUS if is_starter_reward else 0)
+    )
+    ts_now = float(current_ts if current_ts is not None else time.time())
+    closed_at = float(doc.get("closed_at") or 0)
+    in_full_grace_window = bool(closed_at > 0 and (ts_now - closed_at) <= FULL_CLAIM_GRACE_SECONDS)
+    is_full_grace = bool(
+        is_local
+        and effective_status == GROUP_STATUS_FULL
+        and remaining_seconds > 0
+        and in_full_grace_window
+    )
+    grace_reward_cards = (
+        (
+            configured_reward
+            if (configured_reward > 0 and escrow_cards >= configured_reward)
+            else (
+                STARTER_HELP_CARD_BONUS
+                if (configured_reward <= 0 and viewer_starter_eligible and not is_owner)
+                else 0
+            )
+        )
+        if is_full_grace
+        else 0
+    )
+    return {
+        "is_local": is_local,
+        "configured_reward": configured_reward,
+        "active_reward_per_helper": active_reward_per_helper,
+        "escrow_cards": escrow_cards,
+        "has_custom_reward": has_custom_reward,
+        "is_starter_reward": is_starter_reward,
+        "help_reward_cards": help_reward_cards,
+        "is_full_grace": is_full_grace,
+        "grace_reward_cards": grace_reward_cards,
+    }
+
+
+def format_viewer_guard(
+    user: Optional[Dict[str, Any]],
+    *,
+    token_expired: bool = False,
+    escrowed_cards: int = 0,
+    first_card_boost_eligible: bool = True,
+    pending_owner_claims_count: int = 0,
+    masked_phone: str = "",
+) -> Dict[str, Any]:
+    """单一真源：构建多人团前端所需的用户权限与必成卡状态视图（不再散落于 user_repo 与 service）。"""
+    if not isinstance(user, dict) or not str(user.get("uid") or "").strip():
+        return {
+            "logged_in": False,
+            "token_expired": bool(token_expired),
+            "uid": "",
+            "phone": "",
+            "can_takedown": False,
+            "strikes": 0,
+            "help_card_balance": 0,
+            "help_card_frozen": 0,
+            "has_used_help_card": False,
+            "first_card_boost_eligible": True,
+            "pdd_nick": "",
+            "can_claim_help_card": False,
+            "pending_owner_claims_count": 0,
+            "reason": "",
+        }
+    strikes = max(0, int(user.get("gh_false_takedowns") or 0))
+    banned = strikes >= PERMANENT_BAN_STRIKES
+    raw_bal = user.get("help_card_balance")
+    balance = INITIAL_HELP_CARD_BALANCE if raw_bal is None else max(0, int(raw_bal))
+    frozen_view = max(0, int(escrowed_cards or 0))
+    has_used_help_card = bool(user.get("has_used_help_card") or frozen_view > 0)
+    return {
+        "logged_in": True,
+        "token_expired": False,
+        "uid": str(user["uid"]),
+        "phone": masked_phone,
+        "can_takedown": not banned,
+        "strikes": strikes,
+        "help_card_balance": balance,
+        "help_card_frozen": frozen_view,
+        "has_used_help_card": has_used_help_card,
+        "first_card_boost_eligible": bool(first_card_boost_eligible and not has_used_help_card),
+        "pdd_nick": str(user.get("pdd_nick") or "").strip(),
+        "can_claim_help_card": not bool(user.get("gh_help_card_banned")),
+        "pending_owner_claims_count": max(0, int(pending_owner_claims_count or 0)),
+        "reason": (
+            "因多次误标他人拼团下架，暂不可再点「人已满 / 已失效」（浏览、参团、发团都照常使用）"
+            if banned
+            else ""
+        ),
+    }
+
+
 def format_group_doc(
     doc: Dict[str, Any],
     now: Optional[float] = None,
     viewer_uid: str = "",
     viewer_starter_eligible: bool = False,
+    pending_claim_count: Optional[int] = None,
+    viewer_is_owner: bool = False,
+    same_public_ip_creator: bool = False,
+    ip_claim_block_reason: str = "",
 ) -> Dict[str, Any]:
     """将数据库文档清洗为前端可直接渲染的字典。"""
     current_ts = float(now if now is not None else time.time())
@@ -734,7 +891,6 @@ def format_group_doc(
     raw_status = str(doc.get("group_status") or GROUP_STATUS_ACTIVE)
     if raw_status == GROUP_STATUS_EXPIRED:
         effective_status = GROUP_STATUS_EXPIRED
-        remaining_seconds = 0
     elif expires_at <= current_ts and raw_status in (GROUP_STATUS_ACTIVE, GROUP_STATUS_PENDING_CONFIRM):
         effective_status = GROUP_STATUS_EXPIRED
         remaining_seconds = 0
@@ -766,46 +922,43 @@ def format_group_doc(
     fallback_name = "商品信息识别未成功" if parse_status == PARSE_STATUS_FAILED else "正在识别商品名称..."
 
     remain_people_val = int(doc.get("remain_people") if doc.get("remain_people") is not None else 1)
-    is_local = is_local_group_source(source)
-    is_owner = bool(viewer_uid and str(doc.get("owner_uid") or "").strip() == str(viewer_uid).strip())
-    reward_per_helper = max(0, int(doc.get("reward_per_helper") or 0))
-    escrow_cards = max(0, int(doc.get("escrow_cards") or 0))
-    has_custom_reward = bool(
-        is_local
-        and effective_status == GROUP_STATUS_ACTIVE
-        and remain_people_val > 0
-        and reward_per_helper > 0
-        and escrow_cards >= reward_per_helper
+    is_owner = bool(viewer_is_owner) or bool(
+        viewer_uid and str(doc.get("owner_uid") or "").strip() == str(viewer_uid).strip()
     )
-    is_starter_reward = bool(
-        viewer_starter_eligible
-        and is_local
-        and not is_owner
-        and not has_custom_reward
-        and effective_status == GROUP_STATUS_ACTIVE
-        and remain_people_val > 0
-        and remaining_seconds > 0
+    offer = evaluate_group_reward_offer(
+        doc,
+        effective_status=effective_status,
+        remain_people=remain_people_val,
+        remaining_seconds=remaining_seconds,
+        is_owner=is_owner,
+        viewer_starter_eligible=viewer_starter_eligible,
+        current_ts=current_ts,
     )
-    help_reward_cards = (
-        reward_per_helper
-        if has_custom_reward
-        else (STARTER_HELP_CARD_BONUS if is_starter_reward else 0)
-    )
-    is_full_grace = bool(
-        is_local
-        and effective_status == GROUP_STATUS_FULL
-        and remaining_seconds > 0
-    )
-    last_rph = max(reward_per_helper, int(doc.get("last_reward_per_helper") or 0))
-    grace_reward_cards = (
-        (
-            last_rph
-            if last_rph > 0
-            else (STARTER_HELP_CARD_BONUS if (viewer_starter_eligible and not is_owner) else 0)
-        )
-        if is_full_grace
-        else 0
-    )
+    is_local = offer["is_local"]
+    reward_per_helper = offer["active_reward_per_helper"]
+    escrow_cards = offer["escrow_cards"]
+    has_custom_reward = offer["has_custom_reward"]
+    is_starter_reward = offer["is_starter_reward"]
+    help_reward_cards = offer["help_reward_cards"]
+    is_full_grace = offer["is_full_grace"]
+    grace_reward_cards = offer["grace_reward_cards"]
+
+    claim_block_reason = ""
+    if not is_owner:
+        clean_ip_block = str(ip_claim_block_reason or "").strip()
+        if clean_ip_block and (help_reward_cards > 0 or grace_reward_cards > 0):
+            claim_block_reason = clean_ip_block
+            help_reward_cards = 0
+            is_starter_reward = False
+            grace_reward_cards = 0
+        elif same_public_ip_creator:
+            if is_starter_reward:
+                claim_block_reason = "同一网络下普通团不发新人卡，可正常参团，领卡请选其他拼友的团"
+                help_reward_cards = 0
+                is_starter_reward = False
+            if is_full_grace and offer["configured_reward"] <= 0 and grace_reward_cards > 0:
+                claim_block_reason = "同一网络下普通团不发新人卡，可正常参团，领卡请选其他拼友的团"
+                grace_reward_cards = 0
 
     raw_helpers = doc.get("confirmed_helpers") or []
     confirmed_helpers: List[Dict[str, Any]] = []
@@ -861,8 +1014,15 @@ def format_group_doc(
         "full_claim_grace_active": bool(is_full_grace and grace_reward_cards > 0),
         "has_custom_reward": has_custom_reward,
         "is_starter_reward": is_starter_reward,
-        "pending_claim_count": max(0, int(doc.get("pending_claim_count") or 0)),
-        "confirmed_helpers": confirmed_helpers,
+        "claim_block_reason": claim_block_reason,
+        "pending_claim_count": max(
+            0,
+            int(pending_claim_count if pending_claim_count is not None else (doc.get("pending_claim_count") or 0)),
+        ),
+        "pdd_group_order_id": str(doc.get("pdd_group_order_id") or "").strip(),
+        "hd_thumb_url": str(doc.get("hd_thumb_url") or "").strip(),
+        "confirmed_helpers": confirmed_helpers if is_owner else [],
+        "confirmed_helper_count": len(confirmed_helpers),
         "created_at": int(created_at),
         "updated_at": int(doc.get("updated_at") or created_at),
         "expires_at": int(expires_at),
@@ -874,7 +1034,7 @@ def format_group_doc(
         "share_code": str(doc.get("share_code") or "").strip(),
         "publisher_nick": str(doc.get("publisher_nick") or "").strip(),
         "app_wake_url": jumps.get("app_wake_url") or (doc.get("app_wake_url", "") if has_numeric_gid else ""),
-        "h5_join_url": jumps.get("h5_join_url") or (doc.get("h5_join_url", "") if has_numeric_gid else ""),
+        "h5_join_url": jumps.get("h5_join_url") or str(doc.get("h5_join_url") or "").strip(),
         "brand_card_url": jumps.get("brand_card_url") or (doc.get("brand_card_url", "") if has_numeric_gid else ""),
     }
 
@@ -1222,5 +1382,4 @@ def extract_verified_pdd_helper_members(group_info: Any) -> List[Dict[str, Any]]
             }
         )
     return out
-
 

@@ -3,28 +3,33 @@
 用户中心接口路由：推手手机号合规注册/登录、时效凭证验证与多平台渠道备案授权
 """
 from typing import Optional
-from fastapi import APIRouter, Query, Depends, HTTPException, status
+from fastapi import APIRouter, Query, Depends, Header, HTTPException, status
 from models.user import PromoterModeDTO, RegisterOrLoginDTO
 from services.user_service import UserService
-from auth import get_current_uid
+from auth import get_current_uid, verify_access_token
 
 router = APIRouter(prefix="/api/user", tags=["用户与授权"])
 user_service = UserService()
 
 
 @router.post("/register_or_login")
-def register_or_login(req: RegisterOrLoginDTO):
+def register_or_login(
+    req: RegisterOrLoginDTO,
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+):
     """
-    推手手机号注册与登录一体化接口
-    - 手机号不存在：自动注册新账号，绑定邀请码，签发专属 auth_token 与 UID；
-    - 手机号已存在：校验密码并登录，返回 auth_token 与脱敏手机号。
+    手机号注册与登录一体化接口
+    - 若携带有效未绑手机初始账号凭证且提交新手机号：原地升级绑定，零搬家保留资产；
+    - 登录已有手机号时纯净切换账号，不做跨号合并；失效旧凭证不阻断正常登录。
     """
+    cur_uid = verify_access_token(authorization) if authorization else None
     res = user_service.register_or_login(
         phone=req.phone,
         password=req.password,
         nickname=req.nickname,
         invite_code=req.invite_code,
         mode=req.mode,
+        current_uid=cur_uid,
     )
     if res.get("status") != "success":
         raise HTTPException(status_code=400, detail=res.get("error_msg", "操作失败"))

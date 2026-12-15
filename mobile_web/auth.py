@@ -18,14 +18,14 @@ TOKEN_TTL_SECONDS = 30 * 86400  # 访问令牌默认有效期 30 天
 PBKDF2_ITERATIONS = 100_000
 
 
-def create_access_token(uid: str, ttl: int = TOKEN_TTL_SECONDS) -> str:
+def create_access_token(uid: str, ttl: Optional[int] = TOKEN_TTL_SECONDS) -> str:
     """
-    签发轻量、带过期时间戳与 HMAC 防篡改签名的访问令牌
-    令牌结构: {uid}.{exp_timestamp}.{hmac_sha256_hex}
+    签发轻量、带 HMAC 防篡改签名的访问令牌
+    令牌结构: {uid}.{exp_timestamp}.{hmac_sha256_hex}（显式传 ttl=None 时 exp=0，表示长期有效）
     """
     if not uid or not isinstance(uid, str):
         raise ValueError("uid 不能为空")
-    exp = int(time.time()) + int(ttl)
+    exp = 0 if ttl is None else (int(time.time()) + int(ttl))
     payload = f"{uid.strip()}.{exp}"
     sig = hmac.new(AUTH_SECRET.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
@@ -48,7 +48,8 @@ def verify_access_token(token: Optional[str]) -> Optional[str]:
         uid, exp_str, sig = token.split(".")
         if not exp_str.isdigit():
             return None
-        if int(exp_str) < int(time.time()):
+        exp_ts = int(exp_str)
+        if exp_ts > 0 and exp_ts < int(time.time()):
             return None  # 已过期
         payload = f"{uid}.{exp_str}"
         expected = hmac.new(AUTH_SECRET.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()

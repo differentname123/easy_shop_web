@@ -32,7 +32,6 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, Generator, List, Optional, Sequence
@@ -47,6 +46,10 @@ else:
 # ==============================================================================
 SCRIPTS_DIR = Path(__file__).resolve().parent
 MOBILE_WEB_DIR = SCRIPTS_DIR.parent
+if str(MOBILE_WEB_DIR) not in sys.path:
+    sys.path.insert(0, str(MOBILE_WEB_DIR))
+from infrastructure.runtime_io import atomic_write_json
+
 REPO_ROOT = MOBILE_WEB_DIR.parent
 INSPECTOR_SCRIPT = SCRIPTS_DIR / "group_help_pdd_inspector.py"
 PUBLISHER_SCRIPT = SCRIPTS_DIR / "group_help_wechat_publisher.py"
@@ -133,23 +136,6 @@ def setup_logger(
         log.addHandler(fh)
 
     return log
-
-
-def atomic_write_json(path: Path | str, data: Any) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_path, target)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
 
 
 @contextmanager
@@ -842,7 +828,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     _configure_console_utf8()
 
     parser = argparse.ArgumentParser(
-        description="极速自动审核 + 拼多多核验更新 + 微信(拉我拼团 / 闪助力)发布 零耦合独立四任务定时调度器"
+        description="极速自动审核 + 拼多多核验更新 + 微信(拉我拼团 / 闪助力) + 佩奇拼团发布 零耦合独立五任务定时调度器"
     )
     parser.add_argument(
         "--verify-every",

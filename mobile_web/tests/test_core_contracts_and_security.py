@@ -344,6 +344,9 @@ class TestApiSecurityRoutes(unittest.TestCase):
             html_text = html_path.read_text(encoding="utf-8")
             self.assertIn("蜀ICP备2026073570号-1", html_text, str(html_path))
             self.assertIn("https://beian.miit.gov.cn/", html_text, str(html_path))
+            self.assertIn("川公网安备51010002000104号", html_text, str(html_path))
+            self.assertIn("https://beian.mps.gov.cn/#/query/webSearch?code=51010002000104", html_text, str(html_path))
+            self.assertIn("/static/icons/mps-beian.png", html_text, str(html_path))
             self.assertIn("site-icp-footer", html_text, str(html_path))
             self.assertGreater(
                 html_text.index("site-icp-footer"),
@@ -351,6 +354,7 @@ class TestApiSecurityRoutes(unittest.TestCase):
                 f"{html_path.name} footer should be outside v-cloak root",
             )
             self.assertNotIn("内部捡漏", html_text.split("</title>")[0], str(html_path))
+        self.assertTrue((mobile_web_dir / "static" / "icons" / "mps-beian.png").is_file())
 
         index_html = (mobile_web_dir / "static" / "index.html").read_text(encoding="utf-8")
         self.assertIn('href="/deals/"', index_html)
