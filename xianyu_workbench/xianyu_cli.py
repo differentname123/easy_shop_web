@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional
@@ -42,10 +43,19 @@ from xianyu_workbench.client import (
     search_xianyu_items,
 )
 
+# ==============================================================================
+# 【直接运行配置区】：在 IDE 中直接运行本脚本（不带命令行参数）即可打开对应目录扫码登录
+# 常用账号目录（直接复制到下方 "user_data_dir" 即可切换）：
+#   - 比价搜索小号 (run_discovery.py 默认): r"W:\temp\xianyu_xiaohao"
+#   - 卖货主号目录 (不同名字123):            r"W:\temp\xianyu_myself"
+#   - 工作台 15310625037 (tb088574495):     r"W:\project\python_project\easy_shop_web\xianyu_workbench\data\channel_profiles\xianyu\15310625037"
+#   - 工作台 13348823174 (555hi423):        r"W:\project\python_project\easy_shop_web\xianyu_workbench\data\channel_profiles\xianyu\13348823174"
+# ==============================================================================
 XIANYU_CLI_CONFIG: Dict[str, Any] = {
-    "default_account": "search",             # 可选: "search"(比价搜索小号) | "seller"(卖货主号) | "guest"(免登录访客)
-    "home_url": GOOFISH_PERSONAL_URL,      # `login` 手动接管打开的初始页面
-    "debug": False,                        # 是否开启有头调试窗口
+    "user_data_dir": r"W:\temp\xianyu_xiaohao",  # 直接运行本脚本要打开登录的目录；留空 "" 则按下方 default_account 打开
+    "default_account": "search",                 # 仅当上方 user_data_dir 留空 "" 时生效: "search" | "seller" | "guest"
+    "home_url": GOOFISH_PERSONAL_URL,            # `login` 手动接管打开的初始页面
+    "debug": False,                              # 是否开启有头调试窗口
 }
 
 _ACCOUNT_DIRS: Dict[str, str] = {
@@ -55,11 +65,22 @@ _ACCOUNT_DIRS: Dict[str, str] = {
 }
 
 
-def _resolve_user_data_dir(account: Optional[str], explicit_dir: str, *, default_account: str) -> str:
+def _resolve_user_data_dir(
+    account: Optional[str],
+    explicit_dir: str,
+    *,
+    default_account: str,
+    allow_config_dir: bool = True,
+) -> str:
     if str(explicit_dir or "").strip():
         return str(explicit_dir).strip()
-    key = account or default_account
-    return _ACCOUNT_DIRS.get(key, DEFAULT_SEARCH_USER_DATA_DIR)
+    if account:
+        return _ACCOUNT_DIRS.get(account, DEFAULT_SEARCH_USER_DATA_DIR)
+    if allow_config_dir:
+        configured_dir = str(XIANYU_CLI_CONFIG.get("user_data_dir") or "").strip()
+        if configured_dir:
+            return configured_dir
+    return _ACCOUNT_DIRS.get(default_account, DEFAULT_SEARCH_USER_DATA_DIR)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -116,9 +137,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     cmd = args.command or "login"
     debug = bool(args.debug or XIANYU_CLI_CONFIG["debug"])
-    import os
     fallback_acc = "guest" if cmd == "detail" else str(XIANYU_CLI_CONFIG["default_account"])
-    user_dir = _resolve_user_data_dir(args.account, args.user_data_dir, default_account=fallback_acc)
+    user_dir = _resolve_user_data_dir(
+        args.account,
+        args.user_data_dir,
+        default_account=fallback_acc,
+        allow_config_dir=(cmd != "detail"),
+    )
     is_search_dir = os.path.normcase(os.path.abspath(user_dir)) == os.path.normcase(os.path.abspath(DEFAULT_SEARCH_USER_DATA_DIR))
     eff_lock_scope = "global" if is_search_dir else "profile"
 
@@ -174,17 +199,4 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    # 不带命令行参数直接运行时，直接按下方地址和网址用浏览器打开对应账号目录：
-    # 常用目录示例：
-    #   工作台 15310625037 账号目录: r"W:\project\python_project\easy_shop_web\xianyu_workbench\data\channel_profiles\xianyu\15310625037"
-    #   卖货主号目录:               r"W:\temp\xianyu_myself"
-    #   比价搜索小号目录:           r"W:\temp\xianyu_xiaohao"
-    if len(sys.argv) <= 1:
-        bootstrap_script("xianyu_cli", "publish_to_xianyu", log_path=None, configure_network=False)
-        open_browser_for_manual_use(
-            user_data_dir=r"W:\temp\xianyu_1",
-            home_url="https://www.goofish.com/personal",
-            lock_scope="profile",
-        )
-        sys.exit(0)
     sys.exit(main())
