@@ -2504,6 +2504,486 @@ def test_phase4_fast_lane_full_grace_screenshot_preserve_and_cloud_metadata(
     assert json.loads((data_dir / "latest_summary.json").read_text(encoding="utf-8")) == existing_summary
 
 
+def test_fast_claim_auto_verifier_rolls_back_attempts_on_offline_risk_and_lock_error(
+    tmp_path: Path,
+) -> None:
+    """验证快车道在账号掉线、风控中止或抢锁异常时自动回滚 attempts 与小时计数，恢复后立即可查绝不永久漏审。"""
+    import sys as _sys
+    mw_dir = str(mod.MOBILE_WEB_DIR)
+    if mw_dir not in _sys.path:
+        _sys.path.insert(0, mw_dir)
+    from tests.test_group_help import _MemoryCollection
+
+    groups_col = _MemoryCollection()
+    claims_col = _MemoryCollection()
+    groups_col.insert_one({
+        "group_order_id": "tok_ROLLBACK1",
+        "group_status": "active",
+        "parse_status": "parsed",
+        "escrow_cards": 1,
+        "share_code": "ROLL01",
+        "share_text": "1:/⇥ROLL01⇤ 回滚测试商品",
+    })
+    claims_col.insert_one({
+        "claim_id": "cl_rb1",
+        "group_order_id": "tok_ROLLBACK1",
+        "status": "pending",
+        "resubmit_count": 0,
+        "nick_edit_count": 0,
+        "created_at": 1797400000.0,
+    })
+
+    class _Client:
+        def __init__(self) -> None:
+            self._db = {mod.CLOUD_GROUP_COLLECTION: groups_col, mod.CLOUD_CLAIMS_COLLECTION: claims_col}
+        def __getitem__(self, _n: str) -> Dict[str, Any]:
+            return self._db
+        def close(self) -> None:
+            pass
+
+    state_file = tmp_path / "rb_state.json"
+    now_box = [1797400100.0]
+
+    def _make(run_fn: Callable[[List[Dict[str, Any]]], Dict[str, Any]]) -> mod.FastClaimAutoVerifier:
+        return mod.FastClaimAutoVerifier(
+            run_inspect_fn=run_fn,
+            cloud_mongo_uri="mongodb://127.0.0.1:27017/crawler_data",
+            max_per_hour=3,
+            retry_delays=(45, 180),
+            state_file=state_file,
+            client_factory=lambda _u: _Client(),
+            now_fn=lambda: now_box[0],
+        )
+
+    # 1. 连续 3 次掉线、风控、抢锁异常，都不应消耗 attempts 或小时预算
+    res_off = _make(lambda _t: {"ok": False, "offline": True, "error_code": "ACCOUNT_OFFLINE"}).poll_once()
+    assert res_off and res_off["offline"] is True
+    res_risk = _make(lambda _t: {"ok": False, "risk_blocked": True, "error_code": "RISK_BLOCKED"}).poll_once()
+    assert res_risk and res_risk["risk_blocked"] is True
+    with pytest.raises(RuntimeError, match="lock timeout"):
+        _make(lambda _t: (_ for _ in ()).throw(RuntimeError("lock timeout"))).poll_once()
+
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["group_state"] == {}
+    assert saved["recent_checks"] == []
+
+    # 2. 恢复正常后，同一签名立刻放行执行（未被误跳过），且此时才真正计入 1 次 attempts
+    ran: List[List[str]] = []
+    res_ok = _make(lambda tasks: ran.append([t["group_order_id"] for t in tasks]) or {"ok": True, "items": []}).poll_once()
+    assert res_ok and res_ok["ok"] is True
+    assert ran == [["tok_ROLLBACK1"]]
+    saved_ok = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved_ok["group_state"]["tok_ROLLBACK1"]["attempts"] == 1
+    assert len(saved_ok["recent_checks"]) == 1
+
+
+def test_resolve_profile_dirs_and_account_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p1 = tmp_path / "acc_1"
+    p2 = tmp_path / "acc_2"
+    p3 = tmp_path / "acc_3"
+
+    monkeypatch.delenv(mod.ENV_PROFILE_DIR, raising=False)
+    monkeypatch.delenv(mod.ENV_PROFILE_DIRS, raising=False)
+    monkeypatch.setitem(mod.INSPECTOR_CONFIG, "profile_dir", str(mod.DEFAULT_PROFILE_DIR))
+    monkeypatch.setitem(mod.INSPECTOR_CONFIG, "profile_dirs", [str(p1), str(p2), str(p1)])
+
+    dirs = mod.resolve_profile_dirs()
+    assert dirs == [p1.resolve(), p2.resolve()]
+    assert mod.select_profile_by_account(dirs, None) == (1, p1.resolve())
+    assert mod.select_profile_by_account(dirs, 2) == (2, p2.resolve())
+    with pytest.raises(ValueError, match="超出范围"):
+        mod.select_profile_by_account(dirs, 3)
+
+    # 环境变量 PDD_BROWSER_PROFILE_DIRS 优先于 INSPECTOR_CONFIG
+    monkeypatch.setenv(mod.ENV_PROFILE_DIRS, f"{p2};{p3}")
+    assert mod.resolve_profile_dirs() == [p2.resolve(), p3.resolve()]
+
+    # 显式单目录参数只使用该目录
+    assert mod.resolve_profile_dirs(explicit_dir=p3) == [p3.resolve()]
+    # 显式多目录参数最高优先
+    assert mod.resolve_profile_dirs(explicit_dir=p3, explicit_dirs=[p1, p3]) == [p1.resolve(), p3.resolve()]
+
+
+def test_run_inspection_multi_account_failover_cooldown_and_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证多账号池：账号#1中途掉线自动切账号#2无缝接力、下轮直连账号#2免重试冷却号、全失效严格 Fail-Closed。"""
+    p1 = tmp_path / "prof_1"
+    p2 = tmp_path / "prof_2"
+    for p in (p1, p2):
+        p.mkdir()
+        (p / "Local State").write_text("{}", encoding="utf-8")
+    data_dir = tmp_path / "pool_data"
+
+    launched_dirs: List[Path] = []
+    p1_calls = {"n": 0}
+
+    def _html(gid_num: str, title: str) -> str:
+        return (
+            '<html><script>window.rawData={"store":{"goodsInfo":{"goodsId":99,'
+            f'"goodsName":"{title}","activityPrice":"9.9","hdThumbUrl":"https://img.pddpic.com/g.jpg"}},'
+            f'"groupInfo":{{"groupOrderId":"{gid_num}","customerNum":3,"memberNumWithoutPromote":2,'
+            '"groupRemainCount":1,"groupStatus":0,"expireTime":2000000000}}};</script></html>'
+        )
+
+    def _route_p1(url: str, pg: _FakePage, ls: List[Callable[..., None]]) -> None:
+        p1_calls["n"] += 1
+        if p1_calls["n"] == 1:
+            dest = "https://mobile.yangkeduo.com/pincard_ask.html?group_order_id=3523186908735170001"
+            pg.url = dest
+            for cb in ls:
+                cb(_FakeResp(dest, _html("3523186908735170001", "商品一")))
+        else:
+            pg.url = "https://mobile.yangkeduo.com/login.html"
+
+    def _route_p2(url: str, pg: _FakePage, ls: List[Callable[..., None]]) -> None:
+        gid_num = "3523186908735170002" if "TOK2" in url else "3523186908735170003"
+        title = "商品二" if "TOK2" in url else "商品三"
+        dest = f"https://mobile.yangkeduo.com/pincard_ask.html?group_order_id={gid_num}"
+        pg.url = dest
+        for cb in ls:
+            cb(_FakeResp(dest, _html(gid_num, title)))
+
+    def _fake_launch(_p: Any, prof: Path | str, **_kw: Any) -> _FakeContext:
+        rp = Path(prof).resolve()
+        launched_dirs.append(rp)
+        if rp == p1.resolve():
+            return _FakeContext(
+                initial_cookies=[
+                    {"name": "PDDAccessToken", "value": "tok1", "domain": ".yangkeduo.com"},
+                    {"name": "pdd_user_id", "value": "111111", "domain": ".yangkeduo.com"},
+                ],
+                page=_FakePage(route_handler=_route_p1),
+            )
+        return _FakeContext(
+            initial_cookies=[
+                {"name": "PDDAccessToken", "value": "tok2", "domain": ".yangkeduo.com"},
+                {"name": "pdd_user_id", "value": "222222", "domain": ".yangkeduo.com"},
+            ],
+            page=_FakePage(route_handler=_route_p2),
+        )
+
+    class _DummyPW:
+        def __enter__(self) -> Any:
+            return object()
+        def __exit__(self, *_a: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _DummyPW())
+    monkeypatch.setattr(mod, "launch_pdd_context", _fake_launch)
+
+    synced_batches: List[List[str]] = []
+    monkeypatch.setattr(
+        mod,
+        "sync_cloud_takedowns",
+        lambda recs, **_kw: synced_batches.append([r["group_order_id"] for r in recs]) or {"updated": 0},
+    )
+
+    tasks = [
+        {"group_order_id": "tok_1", "share_code": "TOK1", "share_text": "1:/⇥TOK1⇤"},
+        {"group_order_id": "tok_2", "share_code": "TOK2", "share_text": "2:/⇥TOK2⇤"},
+        {"group_order_id": "tok_3", "share_code": "TOK3", "share_text": "3:/⇥TOK3⇤"},
+    ]
+
+    # 1. 第 1 轮：账号#1 完成第 1 条后在第 2 条掉线，自动无缝切账号#2 接力完成第 2、3 条
+    s1 = mod.run_inspection(
+        tasks,
+        profile_dirs=[p1, p2],
+        data_dir=data_dir,
+        save_screenshot=False,
+        interval_sec=0.0,
+        sync_takedown=True,
+    )
+    assert s1["ok"] is True
+    assert s1["resolved"] == 3
+    assert s1["profile_dir"] == str(p2.resolve())
+    assert s1["user_id"] == "222222"
+    assert [it["group_order_id"] for it in s1["items"]] == ["tok_1", "tok_2", "tok_3"]
+    assert synced_batches == [["tok_1", "tok_2", "tok_3"]]
+    assert launched_dirs == [p1.resolve(), p2.resolve()]
+    assert len(s1["tried_accounts"]) == 2
+    assert s1["tried_accounts"][0]["status"] == "offline"
+    assert s1["tried_accounts"][1]["status"] == "ok"
+
+    # 2. 第 2 轮：账号#1 处于冷却中，应直接拉起账号#2，绝不再无效探测账号#1
+    launched_dirs.clear()
+    s2 = mod.run_inspection(
+        [{"group_order_id": "tok_2", "share_code": "TOK2", "share_text": "2:/⇥TOK2⇤"}],
+        profile_dirs=[p1, p2],
+        data_dir=data_dir,
+        save_screenshot=False,
+        interval_sec=0.0,
+    )
+    assert s2["ok"] is True
+    assert launched_dirs == [p2.resolve()]
+
+    # 3. 当账号#2 也触发风控拦截时，因账号#1 仍在冷却且未重新登录，必须严格 Fail-Closed 返回 RISK_BLOCKED 且不写云端
+    launched_dirs.clear()
+    synced_batches.clear()
+
+    def _risk_launch(_p: Any, prof: Path | str, **_kw: Any) -> _FakeContext:
+        launched_dirs.append(Path(prof).resolve())
+        return _FakeContext(
+            initial_cookies=[{"name": "PDDAccessToken", "value": "tok2", "domain": ".yangkeduo.com"}],
+            page=_FakePage(route_handler=lambda _u, pg, _ls: setattr(pg, "url", "https://mobile.yangkeduo.com/verify.html")),
+        )
+
+    monkeypatch.setattr(mod, "launch_pdd_context", _risk_launch)
+    s3 = mod.run_inspection(
+        [{"group_order_id": "tok_2", "share_code": "TOK2", "share_text": "2:/⇥TOK2⇤"}],
+        profile_dirs=[p1, p2],
+        data_dir=data_dir,
+        save_screenshot=False,
+        interval_sec=0.0,
+        sync_takedown=True,
+    )
+    assert s3["ok"] is False
+    assert s3["risk_blocked"] is True
+    assert s3["error_code"] == "RISK_BLOCKED"
+    assert synced_batches == []
+    assert launched_dirs == [p2.resolve()]
+
+
+def test_cli_multi_account_check_and_login_clears_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """验证 CLI：--check 无 --dir 时检查整个账号列表；--login --account 2 登录指定槽位并清除冷却。"""
+    p1 = tmp_path / "slot1"
+    p2 = tmp_path / "slot2"
+    p1.mkdir()
+    (p1 / "Local State").write_text("{}", encoding="utf-8")
+    data_dir = tmp_path / "cli_pool"
+
+    # 预设账号#2 曾处于掉线冷却中
+    mod.update_account_pool_state(data_dir, p2, status="offline", cooldown_sec=3600)
+
+    monkeypatch.setattr(
+        mod,
+        "check_pdd_login_status",
+        lambda prof, **_kw: (
+            {"ok": True, "online": True, "profile_dir": str(Path(prof).resolve()), "user_id": "1001", "error_code": "", "message": "在线"}
+            if Path(prof).resolve() == p1.resolve()
+            else {"ok": False, "online": False, "profile_dir": str(Path(prof).resolve()), "user_id": "", "error_code": "PROFILE_EMPTY", "message": "为空"}
+        ),
+    )
+    rc_chk = mod.main([
+        "--profile-dirs", f"{p1};{p2}",
+        "--data-dir", str(data_dir),
+        "--check", "--json",
+    ])
+    assert rc_chk == 0
+    chk_out = json.loads(capsys.readouterr().out)
+    assert chk_out["online"] is True
+    assert chk_out["online_count"] == 1
+    assert chk_out["total"] == 2
+    assert len(chk_out["accounts"]) == 2
+
+    # --login --account 2 精准定位第 2 个目录，登录成功后清除冷却
+    seen_login: List[Path] = []
+    monkeypatch.setattr(
+        mod,
+        "open_pdd_login_browser",
+        lambda prof, **_kw: seen_login.append(Path(prof).resolve()) or {
+            "ok": True, "profile_dir": str(Path(prof).resolve()), "logged_in": True, "user_id": "2002",
+        },
+    )
+    rc_login = mod.main([
+        "--profile-dirs", f"{p1};{p2}",
+        "--data-dir", str(data_dir),
+        "--login", "--account", "2", "--json",
+    ])
+    assert rc_login == 0
+    assert seen_login == [p2.resolve()]
+    st = mod.load_account_pool_state(data_dir)
+    p2_entry = st["profiles"][mod._norm_profile_key(p2)]
+    assert p2_entry["status"] == "ok"
+    assert p2_entry["cooldown_until"] == 0
+    assert p2_entry["user_id"] == "2002"
+    assert p2_entry["last_alert_at"] == 0
+
+
+def test_desktop_alert_on_failover_dedup_all_failed_and_recovery_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证账号掉线/风控时桌面弹窗：切换成功弹普通提醒、全部失效弹紧急提醒、冷却期不刷屏、重登后重置可再次提醒。"""
+    p1 = tmp_path / "al_p1"
+    p2 = tmp_path / "al_p2"
+    for p in (p1, p2):
+        p.mkdir()
+        (p / "Local State").write_text("{}", encoding="utf-8")
+    data_dir = tmp_path / "al_data"
+
+    # 预先记住账号#1 的拼多多 ID，验证掉线后即使 Cookie 已清空仍能准确展示账号 ID
+    mod.update_account_pool_state(data_dir, p1, status="ok", user_id="4365968471")
+    mod.update_account_pool_state(data_dir, p2, status="ok", user_id="4268018737684")
+
+    html_ok = (
+        '<html><script>window.rawData={"store":{"goodsInfo":{"goodsId":99,'
+        '"goodsName":"测试商品","activityPrice":"9.9","hdThumbUrl":"https://img.pddpic.com/g.jpg"}},'
+        '"groupInfo":{"groupOrderId":"3523186908735179999","customerNum":3,"memberNumWithoutPromote":2,'
+        '"groupRemainCount":1,"groupStatus":0,"expireTime":2000000000}}};</script></html>'
+    )
+
+    def _ok_route(_u: str, pg: _FakePage, ls: List[Callable[..., None]]) -> None:
+        dest = "https://mobile.yangkeduo.com/pincard_ask.html?group_order_id=3523186908735179999"
+        pg.url = dest
+        for cb in ls:
+            cb(_FakeResp(dest, html_ok))
+
+    class _DummyPW:
+        def __enter__(self) -> Any:
+            return object()
+        def __exit__(self, *_a: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _DummyPW())
+
+    # 1. 账号#1 掉线（无 Cookie），账号#2 接力成功 -> 弹 1 次非紧急提醒，包含账号#1 ID 与备用账号#2 ID
+    def _launch_p1_off(_p: Any, prof: Path | str, **_kw: Any) -> _FakeContext:
+        if Path(prof).resolve() == p1.resolve():
+            return _FakeContext(initial_cookies=[], page=_FakePage())
+        return _FakeContext(
+            initial_cookies=[
+                {"name": "PDDAccessToken", "value": "tok2", "domain": ".yangkeduo.com"},
+                {"name": "pdd_user_id", "value": "4268018737684", "domain": ".yangkeduo.com"},
+            ],
+            page=_FakePage(route_handler=_ok_route),
+        )
+
+    monkeypatch.setattr(mod, "launch_pdd_context", _launch_p1_off)
+    alerts: List[Dict[str, Any]] = []
+
+    def _capture_alert(title: str, message: str, *, urgent: bool = False) -> bool:
+        alerts.append({"title": title, "message": message, "urgent": urgent})
+        return True
+
+    task = [{"group_order_id": "tok_AL1", "share_code": "AL1", "share_text": "1:/⇥AL1⇤"}]
+    s1 = mod.run_inspection(
+        task,
+        profile_dirs=[p1, p2],
+        data_dir=data_dir,
+        save_screenshot=False,
+        interval_sec=0.0,
+        notify_on_account_issue=True,
+        alert_fn=_capture_alert,
+    )
+    assert s1["ok"] is True
+    assert s1.get("desktop_alert_sent") is True
+    assert len(alerts) == 1
+    assert alerts[0]["urgent"] is False
+    assert "4365968471" in alerts[0]["message"]
+    assert "4268018737684" in alerts[0]["message"]
+    assert "--login --account 1" in alerts[0]["message"]
+
+    # 2. 冷却期内即便单独强制跑账号#1 也不得重复弹窗刷屏
+    s1_dup = mod.run_inspection(
+        task,
+        profile_dir=p1,
+        data_dir=data_dir,
+        save_screenshot=False,
+        interval_sec=0.0,
+        notify_on_account_issue=True,
+        alert_fn=_capture_alert,
+    )
+    assert s1_dup["ok"] is False
+    assert s1_dup.get("desktop_alert_sent") is None
+    assert len(alerts) == 1
+
+    # 3. 随后账号#2 也触发风控拦截 -> 全部不可用，弹 1 次紧急提醒（urgent=True）
+    def _launch_p2_risk(_p: Any, prof: Path | str, **_kw: Any) -> _FakeContext:
+        return _FakeContext(
+            initial_cookies=[
+                {"name": "PDDAccessToken", "value": "tok2", "domain": ".yangkeduo.com"},
+                {"name": "pdd_user_id", "value": "4268018737684", "domain": ".yangkeduo.com"},
+            ],
+            page=_FakePage(route_handler=lambda _u, pg, _ls: setattr(pg, "url", "https://mobile.yangkeduo.com/verify.html")),
+        )
+
+    monkeypatch.setattr(mod, "launch_pdd_context", _launch_p2_risk)
+    s2 = mod.run_inspection(
+        task,
+        profile_dirs=[p1, p2],
+        data_dir=data_dir,
+        save_screenshot=False,
+        interval_sec=0.0,
+        notify_on_account_issue=True,
+        alert_fn=_capture_alert,
+    )
+    assert s2["ok"] is False
+    assert s2["error_code"] == "RISK_BLOCKED"
+    assert s2.get("desktop_alert_sent") is True
+    assert len(alerts) == 2
+    assert alerts[1]["urgent"] is True
+    assert "紧急" in alerts[1]["title"]
+    assert "触发风控安全验证" in alerts[1]["message"]
+    assert "4268018737684" in alerts[1]["message"]
+
+    # 4. 账号#1 重新登录恢复后，last_alert_at 自动清零；将来再次掉线可立即重新弹窗提醒
+    mod.update_account_pool_state(data_dir, p1, status="ok", user_id="4365968471", cooldown_sec=0.0)
+    st_after = mod.load_account_pool_state(data_dir)
+    assert st_after["profiles"][mod._norm_profile_key(p1)]["last_alert_at"] == 0
+
+
+def test_launch_desktop_alert_detached_nonblocking_and_cli_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证原生桌面弹窗：测试环境默认拦截、Windows 下独立进程防句柄继承、不加 MB_TOPMOST、支持 --no-alert。"""
+    # 在 pytest 环境下默认不弹真窗
+    assert mod.launch_desktop_alert("标题", "内容") is False
+
+    # 模拟真实 Windows 运行态（移除 PYTEST_CURRENT_TEST）
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(mod.os, "name", "nt", raising=False)
+    popen_calls: List[Dict[str, Any]] = []
+
+    def _fake_popen(cmd: List[str], **kw: Any) -> object:
+        popen_calls.append({"cmd": list(cmd), **kw})
+        return object()
+
+    monkeypatch.setattr(mod.subprocess, "Popen", _fake_popen)
+    assert mod.launch_desktop_alert("账号提醒", "账号#1已掉线", urgent=False) is True
+    assert mod.launch_desktop_alert("紧急提醒", "全部掉线", urgent=True) is True
+    assert len(popen_calls) == 2
+
+    c_warn = popen_calls[0]
+    assert c_warn["stdin"] == mod.subprocess.DEVNULL
+    assert c_warn["stdout"] == mod.subprocess.DEVNULL
+    assert c_warn["stderr"] == mod.subprocess.DEVNULL
+    assert c_warn["close_fds"] is True
+    warn_flags = int(c_warn["cmd"][-1])
+    assert warn_flags == (0x00000030 | 0x00010000)
+    assert (warn_flags & 0x00040000) == 0  # 绝不加 MB_TOPMOST
+
+    urg_flags = int(popen_calls[1]["cmd"][-1])
+    assert urg_flags == (0x00000010 | 0x00010000)
+    assert (urg_flags & 0x00040000) == 0
+
+    # CLI 默认开启桌面提醒，传 --no-alert 时透传 False
+    captured_kw: List[Dict[str, Any]] = []
+    monkeypatch.setattr(
+        mod,
+        "fetch_cloud_active_tokens",
+        lambda **_kw: ([{"group_order_id": "tok_A", "share_code": "A", "share_text": "1:/⇥A⇤"}], {"scanned": 1, "matched": 1}),
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_inspection",
+        lambda _tasks, **kw: captured_kw.append(kw) or {"ok": True, "error_code": "", "resolved": 1, "items": []},
+    )
+    prof = tmp_path / "p_cli"
+    prof.mkdir()
+    (prof / "Local State").write_text("{}", encoding="utf-8")
+    assert mod.main(["--dir", str(prof), "--data-dir", str(tmp_path / "d1"), "--once", "--no-takedown", "--json"]) == 0
+    assert captured_kw[-1]["notify_on_account_issue"] is True
+    assert mod.main(["--dir", str(prof), "--data-dir", str(tmp_path / "d2"), "--once", "--no-takedown", "--no-alert", "--json"]) == 0
+    assert captured_kw[-1]["notify_on_account_issue"] is False
+
+
+
+
+
 
 
 

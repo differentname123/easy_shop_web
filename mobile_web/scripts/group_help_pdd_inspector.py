@@ -39,6 +39,7 @@ import random
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -84,12 +85,19 @@ if str(MOBILE_WEB_DIR) not in sys.path:
 from infrastructure.runtime_io import atomic_write_json
 
 DEFAULT_PROFILE_DIR = MOBILE_WEB_DIR / "runtime" / "pdd_browser_profile"
+DEFAULT_PROFILE_DIR_2 = MOBILE_WEB_DIR / "runtime" / "pdd_browser_profile_2"
+DEFAULT_PROFILE_DIRS: Tuple[Path, ...] = (
+    DEFAULT_PROFILE_DIR,
+    DEFAULT_PROFILE_DIR_2,
+)
 DEFAULT_DATA_DIR = MOBILE_WEB_DIR / "runtime" / "group_help_pdd"
 DEFAULT_CONFIG_FILE = MOBILE_WEB_DIR / "config.local.json"
 CLOUD_GROUP_COLLECTION = "pdd_multi_groups"
 CLOUD_CLAIMS_COLLECTION = "pdd_group_claims"
 CLOUD_USERS_COLLECTION = "users"
 ENV_PROFILE_DIR = "PDD_BROWSER_PROFILE_DIR"
+ENV_PROFILE_DIRS = "PDD_BROWSER_PROFILE_DIRS"
+ACCOUNT_COOLDOWN_SEC = 6 * 3600  # 单账号掉线/风控后冷却 6 小时（--login 登录后自动清零）
 LOCAL_GROUP_SOURCES = ("user_text", "user_upload")
 
 DEFAULT_WINDOW_WIDTH = 480
@@ -103,6 +111,9 @@ DEFAULT_DESKTOP_USER_AGENT = (
 
 INSPECTOR_CONFIG: Dict[str, Any] = {
     "profile_dir": str(DEFAULT_PROFILE_DIR),
+    "profile_dirs": [str(p) for p in DEFAULT_PROFILE_DIRS],  # 巡检账号目录列表（按序热备，前一个掉线/风控自动切下一个）
+    "account_cooldown_sec": ACCOUNT_COOLDOWN_SEC,
+    "desktop_alert": True,  # 账号掉线/风控时在 Windows 桌面弹出原生提醒框（非阻塞，点确定或×才消失）
     "data_dir": str(DEFAULT_DATA_DIR),
     "api_base": DEFAULT_API_BASE,
     "source": "local",        # "local" = 仅真实用户上传 | "all" = 全部来源
@@ -226,6 +237,338 @@ def resolve_profile_dir(explicit_dir: Optional[str | Path] = None) -> Path:
         if raw:
             return Path(raw).expanduser().resolve()
     return DEFAULT_PROFILE_DIR.resolve()
+
+
+def _parse_profile_dirs_spec(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (str, Path)):
+        text = str(raw).strip()
+        if not text:
+            return []
+        return [seg.strip() for seg in re.split(r"[;,\r\n]+", text) if seg.strip()]
+    if isinstance(raw, (list, tuple, set)):
+        return [str(item).strip() for item in raw if str(item or "").strip()]
+    return []
+
+
+def _norm_profile_key(profile_dir: Path | str) -> str:
+    return os.path.normcase(os.path.abspath(str(Path(profile_dir).expanduser().resolve())))
+
+
+def _dedup_resolved_paths(raw_items: Sequence[str | Path]) -> List[Path]:
+    out: List[Path] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        raw = str(item or "").strip()
+        if not raw:
+            continue
+        resolved = Path(raw).expanduser().resolve()
+        key = os.path.normcase(os.path.abspath(str(resolved)))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(resolved)
+    return out
+
+
+def resolve_profile_dirs(
+    explicit_dir: Optional[str | Path] = None,
+    explicit_dirs: Optional[Sequence[str | Path] | str] = None,
+) -> List[Path]:
+    """解析多账号浏览器目录列表（去重保序）。
+    优先级：explicit_dirs > explicit_dir(单账号) > ENV_PROFILE_DIRS > ENV_PROFILE_DIR > INSPECTOR_CONFIG > DEFAULT_PROFILE_DIRS。
+    """
+    parsed_explicit_dirs = _parse_profile_dirs_spec(explicit_dirs)
+    if parsed_explicit_dirs:
+        return _dedup_resolved_paths(parsed_explicit_dirs)
+
+    if str(explicit_dir or "").strip():
+        return [Path(str(explicit_dir).strip()).expanduser().resolve()]
+
+    env_multi = _parse_profile_dirs_spec(os.environ.get(ENV_PROFILE_DIRS, ""))
+    if env_multi:
+        return _dedup_resolved_paths(env_multi)
+
+    env_single = str(os.environ.get(ENV_PROFILE_DIR, "") or "").strip()
+    if env_single:
+        return [Path(env_single).expanduser().resolve()]
+
+    cfg_dirs = _parse_profile_dirs_spec(INSPECTOR_CONFIG.get("profile_dirs"))
+    cfg_single = str(INSPECTOR_CONFIG.get("profile_dir", "") or "").strip()
+    raw_list: List[str | Path] = []
+    if cfg_single:
+        default_key = _norm_profile_key(DEFAULT_PROFILE_DIR)
+        if not cfg_dirs or _norm_profile_key(cfg_single) != default_key:
+            raw_list.append(cfg_single)
+    raw_list.extend(cfg_dirs)
+    resolved = _dedup_resolved_paths(raw_list)
+    if resolved:
+        return resolved
+    return _dedup_resolved_paths(DEFAULT_PROFILE_DIRS)
+
+
+def select_profile_by_account(
+    profile_dirs: Sequence[Path],
+    account: Optional[int],
+) -> Tuple[int, Path]:
+    """按 1-based 账号序号选择目录（未指定时默认选第 1 个）。"""
+    dirs = list(profile_dirs)
+    if not dirs:
+        return 1, DEFAULT_PROFILE_DIR.resolve()
+    if account is None:
+        return 1, dirs[0]
+    idx = int(account)
+    if idx < 1 or idx > len(dirs):
+        raise ValueError(
+            f"账号序号 --account={idx} 超出范围（当前共配置 {len(dirs)} 个账号：1~{len(dirs)}）"
+        )
+    return idx, dirs[idx - 1]
+
+
+def _account_number_of(profile_dirs: Sequence[Path], target: Path) -> int:
+    key = _norm_profile_key(target)
+    for i, p in enumerate(profile_dirs, start=1):
+        if _norm_profile_key(p) == key:
+            return i
+    return 1
+
+
+def _account_pool_state_path(data_dir: Optional[Path]) -> Optional[Path]:
+    if data_dir is None:
+        return None
+    return Path(data_dir).expanduser().resolve() / "account_pool_state.json"
+
+
+def load_account_pool_state(data_dir: Optional[Path]) -> Dict[str, Any]:
+    path = _account_pool_state_path(data_dir)
+    if path is None or not path.is_file():
+        return {"active_profile": "", "profiles": {}}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            profiles = raw.get("profiles")
+            return {
+                "active_profile": str(raw.get("active_profile") or ""),
+                "profiles": dict(profiles) if isinstance(profiles, dict) else {},
+            }
+    except Exception:
+        pass
+    return {"active_profile": "", "profiles": {}}
+
+
+def update_account_pool_state(
+    data_dir: Optional[Path],
+    profile_dir: Path | str,
+    *,
+    status: str,
+    user_id: str = "",
+    error: str = "",
+    cooldown_sec: float = 0.0,
+    set_active: bool = False,
+    last_alert_at: Optional[int] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """记录单个账号的在线/掉线/风控冷却与提醒状态（跨短进程共享，避免重复拉起或刷屏弹窗）。"""
+    state = load_account_pool_state(data_dir)
+    resolved = Path(profile_dir).expanduser().resolve()
+    key = _norm_profile_key(resolved)
+    now = float(now_ts if now_ts is not None else time.time())
+    prev = state["profiles"].get(key) if isinstance(state["profiles"].get(key), dict) else {}
+    eff_uid = str(user_id or prev.get("user_id") or "").strip()
+    if last_alert_at is not None:
+        eff_alert_at = max(0, int(last_alert_at))
+    elif str(status or "") == "ok":
+        eff_alert_at = 0
+    else:
+        eff_alert_at = max(0, int(prev.get("last_alert_at") or 0))
+    state["profiles"][key] = {
+        "profile_dir": str(resolved),
+        "status": str(status or "unknown"),
+        "user_id": eff_uid,
+        "last_error": str(error or ""),
+        "updated_at": int(now),
+        "cooldown_until": int(now + float(cooldown_sec)) if float(cooldown_sec or 0.0) > 0 else 0,
+        "last_alert_at": eff_alert_at,
+    }
+    if set_active:
+        state["active_profile"] = str(resolved)
+    path = _account_pool_state_path(data_dir)
+    if path is not None:
+        try:
+            atomic_write_json(path, state)
+        except Exception:
+            pass
+    return state
+
+
+def launch_desktop_alert(
+    title: str,
+    message: str,
+    *,
+    urgent: bool = False,
+    log: Optional[logging.Logger] = None,
+) -> bool:
+    """在 Windows 桌面弹出非阻塞原生提醒窗（不置顶锁屏，需手动点确定或 × 关闭，绝不阻塞巡检进程）。"""
+    if os.name != "nt" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    clean_title = str(title or "拼多多巡检提醒").strip()
+    clean_msg = str(message or "").strip()
+    if not clean_msg:
+        return False
+    # MB_OK (0x0) | MB_ICONERROR (0x10) 或 MB_ICONWARNING (0x30) | MB_SETFOREGROUND (0x10000)
+    # 刻意不加 MB_TOPMOST，不强行压在所有窗口最上面，但未点确定/×前会一直留在桌面与任务栏
+    mb_flags = (0x00000010 if urgent else 0x00000030) | 0x00010000
+    py_exe = sys.executable
+    pythonw = Path(py_exe).with_name("pythonw.exe")
+    if pythonw.is_file():
+        py_exe = str(pythonw)
+    code = (
+        "import ctypes, sys; "
+        "ctypes.windll.user32.MessageBoxW(0, sys.argv[2], sys.argv[1], int(sys.argv[3]))"
+    )
+    creationflags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
+    try:
+        subprocess.Popen(
+            [py_exe, "-c", code, clean_title, clean_msg, str(mb_flags)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=creationflags,
+        )
+        return True
+    except Exception as exc:
+        if log is not None:
+            log.warning(f"弹出桌面提醒窗口失败（不影响巡检继续）: {exc}")
+        return False
+
+
+def _notify_account_issues_if_needed(
+    *,
+    out_dir: Optional[Path],
+    configured_profiles: Sequence[Path],
+    tried_accounts: Sequence[Dict[str, Any]],
+    prev_pool_state: Dict[str, Any],
+    all_failed: bool,
+    used_profile: Path,
+    used_user_id: str,
+    cooldown_sec: float,
+    alert_fn: Optional[Callable[..., bool]] = None,
+    log: Optional[logging.Logger] = None,
+    now_ts: Optional[float] = None,
+) -> bool:
+    """账号掉线或触发风控时，每起故障只弹 1 次原生桌面提醒（冷却期内绝不刷屏）。"""
+    now = float(now_ts if now_ts is not None else time.time())
+    prev_profiles = (
+        prev_pool_state.get("profiles")
+        if isinstance(prev_pool_state.get("profiles"), dict)
+        else {}
+    )
+    to_alert: List[Dict[str, Any]] = []
+    for row in tried_accounts:
+        err = str(row.get("error_code") or "").strip()
+        if err not in ("ACCOUNT_OFFLINE", "RISK_BLOCKED"):
+            continue
+        p_raw = str(row.get("profile_dir") or "").strip()
+        if not p_raw:
+            continue
+        p_key = _norm_profile_key(p_raw)
+        prev_info = prev_profiles.get(p_key) if isinstance(prev_profiles.get(p_key), dict) else {}
+        last_alert = float(prev_info.get("last_alert_at") or 0)
+        if last_alert > 0 and (now - last_alert) < max(60.0, float(cooldown_sec or ACCOUNT_COOLDOWN_SEC)):
+            continue
+        uid = str(row.get("user_id") or prev_info.get("user_id") or "").strip()
+        to_alert.append({
+            "account": int(row.get("account") or 1),
+            "profile_dir": p_raw,
+            "user_id": uid,
+            "error_code": err,
+        })
+
+    if not to_alert:
+        return False
+
+    lines: List[str] = []
+    for item in to_alert:
+        tag = item["user_id"] or Path(item["profile_dir"]).name
+        reason_cn = "触发风控安全验证" if item["error_code"] == "RISK_BLOCKED" else "登录态已掉线"
+        lines.append(f"• 账号 #{item['account']}（{tag}）：{reason_cn}")
+
+    relogin_cmds = " / ".join(f"--login --account {item['account']}" for item in to_alert)
+    if all_failed:
+        title = "【紧急】拼多多巡检账号全部不可用"
+        message = (
+            "以下拼多多巡检账号已失效，且暂无可用备用号，巡检与自动审卡已暂停：\n"
+            + "\n".join(lines)
+            + "\n\n请尽快重新扫码登录（"
+            + relogin_cmds
+            + "），完成后重启调度器恢复。"
+        )
+    else:
+        backup_no = _account_number_of(configured_profiles, used_profile)
+        backup_tag = used_user_id or used_profile.name
+        title = "拼多多巡检账号异常提醒"
+        message = (
+            "检测到拼多多巡检账号异常：\n"
+            + "\n".join(lines)
+            + f"\n\n已自动切换至备用账号 #{backup_no}（{backup_tag}）继续运行，当前服务未中断。"
+            + "\n\n方便时请重新扫码恢复该账号，保持双号热备：\n"
+            + f"python mobile_web/scripts/group_help_pdd_inspector.py {relogin_cmds}"
+        )
+
+    fn = alert_fn if alert_fn is not None else (lambda t, m, urgent=False: launch_desktop_alert(t, m, urgent=urgent, log=log))
+    fired = bool(fn(title, message, urgent=all_failed))
+    if fired and out_dir is not None:
+        for item in to_alert:
+            update_account_pool_state(
+                out_dir,
+                item["profile_dir"],
+                status="risk_blocked" if item["error_code"] == "RISK_BLOCKED" else "offline",
+                user_id=item["user_id"],
+                error=item["error_code"],
+                cooldown_sec=cooldown_sec,
+                set_active=False,
+                last_alert_at=int(now),
+                now_ts=now,
+            )
+    return fired
+
+
+def order_candidate_profiles(
+    profile_dirs: Sequence[Path],
+    state: Optional[Dict[str, Any]] = None,
+    *,
+    now_ts: Optional[float] = None,
+) -> List[Path]:
+    """按「上次健康主账号优先 + 跳过冷却中账号」排定本轮候选账号顺序。
+    若全部账号都在冷却中，回退返回全量顺序以允许手动重试/重探。
+    """
+    dirs = _dedup_resolved_paths(profile_dirs)
+    if len(dirs) <= 1:
+        return dirs
+    st = state if isinstance(state, dict) else {}
+    profiles_map = st.get("profiles") if isinstance(st.get("profiles"), dict) else {}
+    active_raw = str(st.get("active_profile") or "").strip()
+    start_idx = 0
+    if active_raw:
+        active_key = _norm_profile_key(active_raw)
+        for i, p in enumerate(dirs):
+            if _norm_profile_key(p) == active_key:
+                start_idx = i
+                break
+    rotated = dirs[start_idx:] + dirs[:start_idx]
+    now = float(now_ts if now_ts is not None else time.time())
+    ready: List[Path] = []
+    for p in rotated:
+        info = profiles_map.get(_norm_profile_key(p))
+        cooldown_until = float(info.get("cooldown_until") or 0) if isinstance(info, dict) else 0.0
+        if cooldown_until <= now:
+            ready.append(p)
+    return ready if ready else rotated
 
 
 def _profile_lock_target(profile_dir: Path | str) -> Tuple[threading.Lock, Path]:
@@ -2308,6 +2651,7 @@ def run_inspection(
     tasks: Sequence[Dict[str, Any]],
     *,
     profile_dir: Path | str = DEFAULT_PROFILE_DIR,
+    profile_dirs: Optional[Sequence[Path | str]] = None,
     data_dir: Optional[Path | str] = DEFAULT_DATA_DIR,
     headless: bool = True,
     channel: str = "chrome",
@@ -2319,17 +2663,27 @@ def run_inspection(
     dry_run_takedown: bool = False,
     auto_verify_claims: bool = True,
     write_summary: bool = True,
+    notify_on_account_issue: bool = False,
+    alert_fn: Optional[Callable[..., bool]] = None,
     config_file: Optional[Path | str] = None,
     cloud_mongo_uri: str = "",
     mongo_client_factory: Optional[Callable[[str], Any]] = None,
     log: Optional[logging.Logger] = None,
 ) -> Dict[str, Any]:
-    """复用已登录浏览器目录批量巡检口令，保存截图、单条 JSON 与批量汇总索引。"""
+    """复用已登录浏览器目录列表批量巡检口令，支持多账号掉线/风控自动无缝切换。"""
     t0 = time.monotonic()
     emit_info = log.info if log is not None else print
     emit_warn = log.warning if log is not None else print
 
-    target_profile = Path(profile_dir).expanduser().resolve()
+    if profile_dirs is not None:
+        configured_profiles = _dedup_resolved_paths(profile_dirs)
+        if not configured_profiles:
+            configured_profiles = [Path(profile_dir).expanduser().resolve()]
+    else:
+        configured_profiles = [Path(profile_dir).expanduser().resolve()]
+
+    is_multi_pool = len(configured_profiles) > 1
+    primary_profile = configured_profiles[0]
     out_dir = Path(data_dir).expanduser().resolve() if data_dir is not None else None
     summary_path = (out_dir / "latest_summary.json") if (out_dir is not None and write_summary) else None
 
@@ -2344,7 +2698,7 @@ def run_inspection(
             "ok": False,
             "error_code": "PLAYWRIGHT_MISSING",
             "message": "未安装 patchright 或 playwright，无法启动浏览器",
-            "profile_dir": str(target_profile),
+            "profile_dir": str(primary_profile),
             "data_dir": str(out_dir) if out_dir else "",
             "summary_file": "",
             "pull_stats": dict(pull_stats or {}),
@@ -2359,12 +2713,16 @@ def run_inspection(
             "items": [],
         }
 
-    if not target_profile.is_dir() or not any(target_profile.iterdir()):
+    if not any(p.is_dir() and any(p.iterdir()) for p in configured_profiles):
         return {
             "ok": False,
             "error_code": "PROFILE_EMPTY",
-            "message": "拼多多浏览器目录不存在或为空，请先加 --login 完成扫码登录",
-            "profile_dir": str(target_profile),
+            "message": (
+                "所有配置的拼多多浏览器目录均不存在或为空，请先加 --login 完成扫码登录"
+                if is_multi_pool
+                else "拼多多浏览器目录不存在或为空，请先加 --login 完成扫码登录"
+            ),
+            "profile_dir": str(primary_profile),
             "data_dir": str(out_dir) if out_dir else "",
             "summary_file": "",
             "pull_stats": dict(pull_stats or {}),
@@ -2402,7 +2760,7 @@ def run_inspection(
             "ok": True,
             "error_code": "",
             "message": "当前没有需要巡检的拼多多多人团",
-            "profile_dir": str(target_profile),
+            "profile_dir": str(primary_profile),
             "data_dir": str(out_dir) if out_dir else "",
             "summary_file": "",
             "pull_stats": dict(pull_stats or {}),
@@ -2420,85 +2778,211 @@ def run_inspection(
     if cached_direct_count > 0:
         emit_info(f"命中本地缓存团单号直连 {cached_direct_count}/{len(task_list)} 条（免走搜索页）")
 
-    results: List[Dict[str, Any]] = []
-    aborted_offline = False
-    aborted_risk = False
+    pool_state = load_account_pool_state(out_dir) if (is_multi_pool or notify_on_account_issue) else {}
+    candidates = (
+        order_candidate_profiles(configured_profiles, pool_state)
+        if is_multi_pool
+        else list(configured_profiles)
+    )
+    cooldown_sec = float(INSPECTOR_CONFIG.get("account_cooldown_sec", ACCOUNT_COOLDOWN_SEC))
 
-    with acquire_profile_lock(target_profile, timeout_sec=lock_timeout_sec):
-        with sync_playwright() as p:
-            context = None
-            try:
-                context = launch_pdd_context(
-                    p,
-                    target_profile,
-                    headless=headless,
-                    channel=channel,
-                )
-                context.set_default_timeout(25_000)
-                context.set_default_navigation_timeout(25_000)
+    completed_results: List[Dict[str, Any]] = []
+    pending_tasks = list(task_list)
+    total = len(task_list)
+    used_profile = candidates[0]
+    used_user_id = ""
+    tried_accounts: List[Dict[str, Any]] = []
+    any_offline = False
+    any_risk = False
+    failed_item_record: Optional[Dict[str, Any]] = None
 
-                if not read_pdd_cookies(context).get("PDDAccessToken"):
-                    emit_warn("浏览器目录缺少拼多多登录凭证 (PDDAccessToken)，请加 --login 重新登录")
-                    return {
-                        "ok": False,
-                        "error_code": "ACCOUNT_OFFLINE",
-                        "message": "浏览器目录中未检测到拼多多登录凭证，请加 --login 登录",
-                        "profile_dir": str(target_profile),
-                        "data_dir": str(out_dir) if out_dir else "",
-                        "summary_file": "",
-                        "pull_stats": dict(pull_stats or {}),
-                        "total": len(task_list),
-                        "resolved": 0,
-                        "active": 0,
-                        "full": 0,
-                        "expired": 0,
-                        "unresolved": 0,
-                        "offline": True,
-                        "generated_at": _now_iso(),
-                        "items": [],
-                    }
+    for cand_idx, cand_profile in enumerate(candidates):
+        acct_no = _account_number_of(configured_profiles, cand_profile)
+        acct_prefix = f"[账号#{acct_no}] " if is_multi_pool else ""
+        has_next_candidate = (cand_idx + 1) < len(candidates)
 
-                page = context.pages[0] if context.pages else context.new_page()
-                total = len(task_list)
-                for idx, task in enumerate(task_list, start=1):
-                    item_res = inspect_single_token_on_page(
-                        page,
-                        task,
-                        screenshots_dir=screenshots_dir,
-                        records_dir=records_dir,
-                    )
-                    results.append(item_res)
+        if not cand_profile.is_dir() or not any(cand_profile.iterdir()):
+            tried_accounts.append({
+                "account": acct_no,
+                "profile_dir": str(cand_profile),
+                "status": "empty",
+                "error_code": "PROFILE_EMPTY",
+            })
+            if is_multi_pool:
+                emit_info(f"{acct_prefix}目录尚未登录，跳过 ({cand_profile.name})")
+            continue
 
-                    gid_label = item_res.get("group_order_id") or item_res.get("share_code") or f"item_{idx}"
-                    if item_res.get("error_code") == "ACCOUNT_OFFLINE":
-                        aborted_offline = True
-                        emit_warn(f"[{idx}/{total}] {gid_label} | 账号掉线，已中止后续巡检")
-                        break
-                    if item_res.get("error_code") == "RISK_BLOCKED":
-                        aborted_risk = True
-                        emit_warn(f"[{idx}/{total}] {gid_label} | 触发拼多多风控/安全验证，已立即中止本轮巡检")
-                        break
+        batch_ok_results: List[Dict[str, Any]] = []
+        batch_abort_code = ""
+        batch_abort_item: Optional[Dict[str, Any]] = None
+        batch_uid = ""
+        next_start_idx = 0
 
-                    if item_res.get("ok"):
-                        st = item_res.get("status") or "unknown"
-                        rem = item_res.get("remain_people")
-                        rem_str = f"还差{rem}人" if rem is not None else "-"
-                        price = item_res.get("group_price")
-                        price_str = f"¥{price}" if price is not None else "-"
-                        title = str(item_res.get("goods_name") or "")[:26]
-                        saved_tag = "截图+JSON已存" if item_res.get("screenshot_file") else "JSON已存"
-                        emit_info(f"[{idx}/{total}] {gid_label} | {st}({rem_str}) | {price_str} | {title} | {saved_tag}")
-                    else:
-                        emit_warn(f"[{idx}/{total}] {gid_label} | 未跳入拼团页: {item_res.get('message')}")
-
-                    if idx < total and interval_sec > 0:
-                        time.sleep(float(interval_sec) + random.uniform(0.0, 0.8))
-            finally:
-                if context is not None:
+        try:
+            with acquire_profile_lock(cand_profile, timeout_sec=lock_timeout_sec):
+                with sync_playwright() as p:
+                    context = None
                     try:
-                        context.close()
-                    except Exception:
-                        pass
+                        context = launch_pdd_context(
+                            p,
+                            cand_profile,
+                            headless=headless,
+                            channel=channel,
+                        )
+                        context.set_default_timeout(25_000)
+                        context.set_default_navigation_timeout(25_000)
+
+                        cookies = read_pdd_cookies(context)
+                        batch_uid = extract_pdd_user_id(cookies)
+                        if not cookies.get("PDDAccessToken"):
+                            batch_abort_code = "ACCOUNT_OFFLINE"
+                            emit_warn(
+                                f"{acct_prefix}浏览器目录缺少拼多多登录凭证 (PDDAccessToken)，请加 --login"
+                                + (f" --account {acct_no}" if is_multi_pool else "")
+                                + " 重新登录"
+                            )
+                        else:
+                            page = context.pages[0] if context.pages else context.new_page()
+                            done_before = len(completed_results)
+                            for offset_idx, task in enumerate(pending_tasks):
+                                global_idx = done_before + offset_idx + 1
+                                item_res = inspect_single_token_on_page(
+                                    page,
+                                    task,
+                                    screenshots_dir=screenshots_dir,
+                                    records_dir=records_dir,
+                                )
+                                gid_label = (
+                                    item_res.get("group_order_id")
+                                    or item_res.get("share_code")
+                                    or f"item_{global_idx}"
+                                )
+                                if item_res.get("error_code") == "ACCOUNT_OFFLINE":
+                                    batch_abort_code = "ACCOUNT_OFFLINE"
+                                    batch_abort_item = item_res
+                                    next_start_idx = offset_idx
+                                    emit_warn(f"{acct_prefix}[{global_idx}/{total}] {gid_label} | 账号掉线，已中止当前账号后续巡检")
+                                    break
+                                if item_res.get("error_code") == "RISK_BLOCKED":
+                                    batch_abort_code = "RISK_BLOCKED"
+                                    batch_abort_item = item_res
+                                    next_start_idx = offset_idx
+                                    emit_warn(f"{acct_prefix}[{global_idx}/{total}] {gid_label} | 触发拼多多风控/安全验证，已立即中止当前账号保护账号")
+                                    break
+
+                                batch_ok_results.append(item_res)
+                                next_start_idx = offset_idx + 1
+
+                                if item_res.get("ok"):
+                                    st = item_res.get("status") or "unknown"
+                                    rem = item_res.get("remain_people")
+                                    rem_str = f"还差{rem}人" if rem is not None else "-"
+                                    price = item_res.get("group_price")
+                                    price_str = f"¥{price}" if price is not None else "-"
+                                    title = str(item_res.get("goods_name") or "")[:26]
+                                    saved_tag = "截图+JSON已存" if item_res.get("screenshot_file") else "JSON已存"
+                                    emit_info(f"{acct_prefix}[{global_idx}/{total}] {gid_label} | {st}({rem_str}) | {price_str} | {title} | {saved_tag}")
+                                else:
+                                    emit_warn(f"{acct_prefix}[{global_idx}/{total}] {gid_label} | 未跳入拼团页: {item_res.get('message')}")
+
+                                if global_idx < total and interval_sec > 0:
+                                    time.sleep(float(interval_sec) + random.uniform(0.0, 0.8))
+                    finally:
+                        if context is not None:
+                            try:
+                                context.close()
+                            except Exception:
+                                pass
+        except ProfileLockTimeoutError:
+            if is_multi_pool and has_next_candidate:
+                tried_accounts.append({
+                    "account": acct_no,
+                    "profile_dir": str(cand_profile),
+                    "status": "busy",
+                    "error_code": "PROFILE_LOCKED",
+                })
+                emit_warn(f"{acct_prefix}目录正被占用，临时切换下一个备用账号继续巡检...")
+                continue
+            raise
+
+        completed_results.extend(batch_ok_results)
+        pending_tasks = pending_tasks[next_start_idx:]
+        used_profile = cand_profile
+
+        if not batch_abort_code:
+            used_user_id = batch_uid
+            tried_accounts.append({
+                "account": acct_no,
+                "profile_dir": str(cand_profile),
+                "user_id": batch_uid,
+                "status": "ok",
+                "checked": len(batch_ok_results),
+            })
+            if is_multi_pool or notify_on_account_issue:
+                update_account_pool_state(
+                    out_dir,
+                    cand_profile,
+                    status="ok",
+                    user_id=batch_uid,
+                    cooldown_sec=0.0,
+                    set_active=is_multi_pool,
+                )
+            break
+
+        failed_item_record = batch_abort_item
+        if batch_abort_code == "RISK_BLOCKED":
+            any_risk = True
+        else:
+            any_offline = True
+
+        tried_accounts.append({
+            "account": acct_no,
+            "profile_dir": str(cand_profile),
+            "user_id": batch_uid,
+            "status": "risk_blocked" if batch_abort_code == "RISK_BLOCKED" else "offline",
+            "error_code": batch_abort_code,
+            "checked": len(batch_ok_results),
+        })
+        if is_multi_pool or notify_on_account_issue:
+            update_account_pool_state(
+                out_dir,
+                cand_profile,
+                status="risk_blocked" if batch_abort_code == "RISK_BLOCKED" else "offline",
+                user_id=batch_uid,
+                error=batch_abort_code,
+                cooldown_sec=cooldown_sec,
+                set_active=False,
+            )
+            if is_multi_pool and has_next_candidate:
+                emit_warn(
+                    f"[账号自动切换] 账号#{acct_no} ({cand_profile.name}) 异常 ({batch_abort_code})，"
+                    f"自动切换下一个备用账号继续巡检剩余 {len(pending_tasks)} 条..."
+                )
+
+    results = list(completed_results)
+    if pending_tasks:
+        if failed_item_record is not None:
+            results.append(failed_item_record)
+        aborted_risk = bool(any_risk)
+        aborted_offline = bool(not aborted_risk)
+    else:
+        aborted_offline = False
+        aborted_risk = False
+
+    desktop_alert_sent = False
+    if notify_on_account_issue and (any_offline or any_risk):
+        desktop_alert_sent = _notify_account_issues_if_needed(
+            out_dir=out_dir,
+            configured_profiles=configured_profiles,
+            tried_accounts=tried_accounts,
+            prev_pool_state=pool_state,
+            all_failed=bool(aborted_offline or aborted_risk),
+            used_profile=used_profile,
+            used_user_id=used_user_id,
+            cooldown_sec=cooldown_sec,
+            alert_fn=alert_fn,
+            log=log,
+        )
 
     resolved_count = sum(1 for r in results if r.get("ok"))
     active_count = sum(1 for r in results if r.get("status") == "active")
@@ -2522,23 +3006,41 @@ def run_inspection(
 
     elapsed = round(time.monotonic() - t0, 2)
 
-    if aborted_offline:
-        err_code = "ACCOUNT_OFFLINE"
-        msg = "拼多多登录态已失效，请加 --login 重新扫码"
-    elif aborted_risk:
+    if aborted_risk:
         err_code = "RISK_BLOCKED"
-        msg = "触发拼多多安全验证/风控拦截，已立即中止本轮巡检"
+        msg = (
+            f"全部 {len(tried_accounts)} 个拼多多账号均不可用（触发安全验证/风控拦截），已立即中止本轮巡检"
+            if is_multi_pool
+            else "触发拼多多安全验证/风控拦截，已立即中止本轮巡检"
+        )
+    elif aborted_offline:
+        if any_offline:
+            err_code = "ACCOUNT_OFFLINE"
+            msg = (
+                f"全部 {len(tried_accounts)} 个拼多多账号均已掉线或未登录，请加 --login --account 1/2 重新扫码"
+                if is_multi_pool
+                else "拼多多登录态已失效，请加 --login 重新扫码"
+            )
+        else:
+            err_code = "PROFILE_EMPTY"
+            msg = "拼多多浏览器目录不存在或为空，请先加 --login 完成扫码登录"
     else:
         err_code = ""
+        switched_tag = (
+            f" | 已自动切换至账号#{_account_number_of(configured_profiles, used_profile)}"
+            if (is_multi_pool and len(tried_accounts) > 1)
+            else ""
+        )
         msg = (
             f"完成 {resolved_count}/{len(task_list)} | 可拼 {active_count} / 已满 {full_count} / "
-            f"过期 {expired_count} / 未跳入 {unresolved_count} | 耗时 {elapsed}s"
+            f"过期 {expired_count} / 未跳入 {unresolved_count} | 耗时 {elapsed}s{switched_tag}"
         )
-    summary = _finalize_summary({
+    summary_payload: Dict[str, Any] = {
         "ok": (not aborted_offline) and (not aborted_risk),
         "error_code": err_code,
         "message": msg,
-        "profile_dir": str(target_profile),
+        "profile_dir": str(used_profile),
+        "user_id": used_user_id,
         "data_dir": str(out_dir) if out_dir else "",
         "summary_file": "",
         "pull_stats": dict(pull_stats or {}),
@@ -2572,7 +3074,12 @@ def run_inspection(
             }
             for r in results
         ],
-    })
+    }
+    if is_multi_pool:
+        summary_payload["tried_accounts"] = tried_accounts
+    if desktop_alert_sent:
+        summary_payload["desktop_alert_sent"] = True
+    summary = _finalize_summary(summary_payload)
     emit_info(f"{msg} | 汇总: {summary.get('summary_file') or '-'}")
     return summary
 
@@ -2876,10 +3383,13 @@ class FastClaimAutoVerifier:
                 self._save_state()
             return None
 
+        prev_states: Dict[str, Optional[Dict[str, Any]]] = {}
+        prev_recent_len = len(self._recent_checks)
         for task in tasks_to_run:
             gid = str(task["group_order_id"])
             sig = picked_sigs[gid]
             prev = self._group_state.get(gid)
+            prev_states[gid] = dict(prev) if isinstance(prev, dict) else None
             same_sig = bool(prev and prev.get("sig") == sig)
             attempts = (int(prev.get("attempts") or 0) + 1) if same_sig else 1
             t_retries = int(prev.get("transient_retries") or 0) if same_sig else 0
@@ -2894,11 +3404,33 @@ class FastClaimAutoVerifier:
             }
             self._recent_checks.append(now)
 
+        def _rollback_unexecuted() -> None:
+            for gid_k, old_st in prev_states.items():
+                if old_st is None:
+                    self._group_state.pop(gid_k, None)
+                else:
+                    self._group_state[gid_k] = old_st
+            while len(self._recent_checks) > prev_recent_len:
+                self._recent_checks.pop()
+            self._save_state()
+
         self._save_state()
         self._emit_info(
             f"[快车道] 发现 {len(tasks_to_run)} 个有待审申请的拼团，立即拉取成员页极速自动核对..."
         )
-        summary = self._run_inspect_fn(tasks_to_run)
+        try:
+            summary = self._run_inspect_fn(tasks_to_run)
+        except Exception:
+            _rollback_unexecuted()
+            raise
+        if isinstance(summary, dict) and (
+            summary.get("offline")
+            or summary.get("risk_blocked")
+            or str(summary.get("error_code") or "").strip()
+            in ("PROFILE_EMPTY", "ACCOUNT_OFFLINE", "RISK_BLOCKED")
+        ):
+            _rollback_unexecuted()
+            return summary
         if (
             isinstance(summary, dict)
             and not summary.get("offline")
@@ -3124,7 +3656,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         dest="profile_dir",
         type=str,
         default="",
-        help=f"已登录的拼多多浏览器目录（默认 {DEFAULT_PROFILE_DIR}）",
+        help=f"指定单个拼多多浏览器目录（覆盖默认多账号列表；默认 {DEFAULT_PROFILE_DIR}）",
+    )
+    parser.add_argument(
+        "--profile-dirs",
+        dest="profile_dirs",
+        type=str,
+        default="",
+        help="可选：用分号或逗号分隔的多账号浏览器目录列表（默认使用 INSPECTOR_CONFIG['profile_dirs']）",
+    )
+    parser.add_argument(
+        "--account",
+        type=int,
+        default=None,
+        help="可选：按 1-based 序号选择多账号列表中的指定账号（如 --login --account 2 登录第 2 个备用号）",
     )
     parser.add_argument(
         "-o",
@@ -3234,35 +3779,115 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="浏览器内核渠道：chrome（默认）或 chromium",
     )
     parser.add_argument(
+        "--no-alert",
+        action="store_true",
+        help="禁用账号掉线/风控时的 Windows 桌面弹窗提醒",
+    )
+    parser.add_argument(
+        "--test-alert",
+        action="store_true",
+        help="立即弹出一条测试桌面提醒框（验证弹窗效果后自动退出）",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="在标准输出打印结构化 JSON 摘要",
     )
     args = parser.parse_args(argv)
 
-    target_profile = resolve_profile_dir(args.profile_dir)
+    all_profiles = resolve_profile_dirs(args.profile_dir, args.profile_dirs)
     data_dir = Path(args.data_dir).expanduser().resolve()
     log = setup_logger(
         None if (args.check or args.login) else (data_dir / "inspector.log"),
         stream=sys.stderr if args.json else sys.stdout,
     )
+    target_profile = all_profiles[0]
 
     try:
-        if args.check:
-            res = check_pdd_login_status(
-                target_profile,
-                headless=not bool(args.headed),
-                channel=args.channel,
+        if args.test_alert:
+            ok_pop = launch_desktop_alert(
+                "拼多多巡检账号提醒（测试）",
+                "这是一条测试提醒弹窗：实际有拼多多账号掉线或触发风控时，会弹出类似窗口并停留在桌面/任务栏，直到你点击「确定」或「×」关闭，且绝不阻塞备用账号继续巡检。",
+                urgent=False,
+                log=log,
             )
             if args.json:
-                print(json.dumps(res, ensure_ascii=False, indent=2))
+                print(json.dumps({"ok": ok_pop}, ensure_ascii=False))
             else:
-                log.info(f"登录态检测: {'在线' if res['online'] else '离线'} | {res['message']} | 目录={res['profile_dir']}")
-            return 0 if res["online"] else 2
+                log.info("已弹出测试桌面提醒窗口" if ok_pop else "当前环境未弹出桌面提醒窗口")
+            return 0 if ok_pop else 1
+
+        if args.account is not None:
+            acct_no, selected_profile = select_profile_by_account(all_profiles, args.account)
+            target_profiles = [selected_profile]
+        else:
+            acct_no = 1
+            target_profiles = list(all_profiles)
+        target_profile = target_profiles[0]
+        if args.check:
+            if len(target_profiles) == 1:
+                res = check_pdd_login_status(
+                    target_profile,
+                    headless=not bool(args.headed),
+                    channel=args.channel,
+                )
+                if res.get("online"):
+                    update_account_pool_state(
+                        data_dir,
+                        target_profile,
+                        status="ok",
+                        user_id=str(res.get("user_id") or ""),
+                        cooldown_sec=0.0,
+                    )
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    log.info(f"登录态检测: {'在线' if res['online'] else '离线'} | {res['message']} | 目录={res['profile_dir']}")
+                return 0 if res["online"] else 2
+
+            account_reports: List[Dict[str, Any]] = []
+            online_count = 0
+            for idx, prof in enumerate(target_profiles, start=1):
+                res = check_pdd_login_status(
+                    prof,
+                    headless=not bool(args.headed),
+                    channel=args.channel,
+                )
+                res_row = {"account": idx, **res}
+                account_reports.append(res_row)
+                if res.get("online"):
+                    online_count += 1
+                    update_account_pool_state(
+                        data_dir,
+                        prof,
+                        status="ok",
+                        user_id=str(res.get("user_id") or ""),
+                        cooldown_sec=0.0,
+                    )
+                if not args.json:
+                    log.info(
+                        f"账号#{idx} 登录态检测: {'在线' if res['online'] else '离线'} | "
+                        f"{res['message']} | 目录={res['profile_dir']}"
+                    )
+            multi_res = {
+                "ok": online_count > 0,
+                "online": online_count > 0,
+                "online_count": online_count,
+                "total": len(target_profiles),
+                "accounts": account_reports,
+            }
+            if args.json:
+                print(json.dumps(multi_res, ensure_ascii=False, indent=2))
+            else:
+                log.info(f"多账号池总览: 在线 {online_count}/{len(target_profiles)} 个")
+            return 0 if online_count > 0 else 2
 
         if args.login:
+            login_no, login_profile = select_profile_by_account(all_profiles, args.account)
+            if len(all_profiles) > 1 and not str(args.profile_dir or "").strip():
+                log.info(f"准备登录账号 #{login_no}/{len(all_profiles)} | 目录={login_profile}")
             res = open_pdd_login_browser(
-                target_profile,
+                login_profile,
                 start_url=args.url,
                 channel=args.channel,
                 window_width=int(INSPECTOR_CONFIG["window_width"]),
@@ -3270,13 +3895,35 @@ def main(argv: Optional[List[str]] = None) -> int:
                 clean_cache=bool(args.clean_cache),
                 log=log,
             )
+            if res.get("logged_in"):
+                uid = str(res.get("user_id") or "").strip()
+                prev_state = load_account_pool_state(data_dir)
+                login_key = _norm_profile_key(login_profile)
+                if uid:
+                    for other_key, other_info in (prev_state.get("profiles") or {}).items():
+                        if other_key != login_key and isinstance(other_info, dict) and str(other_info.get("user_id") or "").strip() == uid:
+                            log.warning(
+                                f"注意：账号 #{login_no} 登录的拼多多 ID ({uid}) 与另一个备用目录相同，"
+                                "建议改用不同的拼多多账号，才能避免两个目录同时失效。"
+                            )
+                            break
+                update_account_pool_state(
+                    data_dir,
+                    login_profile,
+                    status="ok",
+                    user_id=uid,
+                    cooldown_sec=0.0,
+                )
             if args.json:
-                print(json.dumps(res, ensure_ascii=False, indent=2))
+                print(json.dumps({"account": login_no, **res}, ensure_ascii=False, indent=2))
             return 0 if res.get("ok") else 1
 
         save_shot = bool(INSPECTOR_CONFIG["save_screenshot"] and not args.no_screenshot)
         eff_auto_verify = (not bool(args.no_auto_verify)) and bool(
             INSPECTOR_CONFIG.get("auto_verify_claims", True)
+        )
+        eff_desktop_alert = (not bool(args.no_alert)) and bool(
+            INSPECTOR_CONFIG.get("desktop_alert", True)
         )
 
         if args.tokens:
@@ -3317,10 +3964,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "share_text": share_text,
                     "cloud_meta": {"group_order_id": db_id, "entry_type": entry_type, "source": "cli"},
                 })
-            log.info(f"启动手动拼团巡检 | 数量={len(tasks)} | 目录={target_profile}")
+            log.info(
+                f"启动手动拼团巡检 | 数量={len(tasks)} | "
+                + (
+                    f"账号池={len(target_profiles)}个"
+                    if len(target_profiles) > 1
+                    else f"目录={target_profile}"
+                )
+            )
             summary = run_inspection(
                 tasks,
                 profile_dir=target_profile,
+                profile_dirs=target_profiles if len(target_profiles) > 1 else None,
                 data_dir=data_dir,
                 headless=not bool(args.headed),
                 channel=args.channel,
@@ -3329,6 +3984,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sync_takedown=bool(args.sync_takedown and not args.no_takedown),
                 dry_run_takedown=bool(args.dry_run),
                 auto_verify_claims=eff_auto_verify,
+                notify_on_account_issue=eff_desktop_alert,
                 config_file=args.config_file or None,
                 cloud_mongo_uri=args.cloud_mongo_uri,
                 log=log,
@@ -3407,6 +4063,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return run_inspection(
                 due_tasks,
                 profile_dir=target_profile,
+                profile_dirs=target_profiles if len(target_profiles) > 1 else None,
                 data_dir=data_dir,
                 headless=not bool(args.headed),
                 channel=args.channel,
@@ -3416,6 +4073,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sync_takedown=eff_sync_takedown,
                 dry_run_takedown=bool(args.dry_run),
                 auto_verify_claims=eff_auto_verify,
+                notify_on_account_issue=eff_desktop_alert,
                 config_file=args.config_file or None,
                 cloud_mongo_uri=args.cloud_mongo_uri,
                 log=log,
@@ -3425,6 +4083,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return run_inspection(
                 fast_tasks,
                 profile_dir=target_profile,
+                profile_dirs=target_profiles if len(target_profiles) > 1 else None,
                 data_dir=data_dir,
                 headless=not bool(args.headed),
                 channel=args.channel,
@@ -3434,6 +4093,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sync_takedown=True,
                 dry_run_takedown=bool(args.dry_run),
                 auto_verify_claims=True,
+                notify_on_account_issue=eff_desktop_alert,
                 config_file=args.config_file or None,
                 cloud_mongo_uri=args.cloud_mongo_uri,
                 log=log,
@@ -3491,9 +4151,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         )
         fast_tag = f" + 待审快车道({eff_fast_poll}s)" if (fast_verifier is not None and not args.fast_only) else ""
+        pool_desc = (
+            f"账号池={len(target_profiles)}个 ({', '.join(p.name for p in target_profiles)})"
+            if len(target_profiles) > 1
+            else f"目录={target_profile}"
+        )
         log.info(
             f"启动拼多多多人团定时维护守护 | 周期=每 {eff_fast_poll if args.fast_only else cycle_sec} 秒 | "
-            f"模式={mode_tag}{fast_tag} | 目录={target_profile} | 数据={data_dir}"
+            f"模式={mode_tag}{fast_tag} | {pool_desc} | 数据={data_dir}"
         )
         stop_event = threading.Event()
         _install_shutdown_signals(stop_event, log)
