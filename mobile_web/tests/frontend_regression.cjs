@@ -2500,7 +2500,11 @@ test('group_help detail-first & 1-click join UX: hall card opens detail, WeChat 
   hDesktop.page.chooseJoinMatchedGroup();
   assert.equal(hDesktop.page.uploadResultModal.value.visible, false);
   assert.equal(hDesktop.opened.length, 0, 'unified mobile-first jump never pops a desktop-only tab');
-  assert.equal(hDesktop.context.location.href, sampleGroup.h5_join_url, 'clicking join matched group directly navigates to group URL in 1 click');
+  assert.equal(
+    hDesktop.page.selectedGroup.value && hDesktop.page.selectedGroup.value.group_order_id,
+    sampleGroup.group_order_id,
+    'clicking join matched group opens in-app detail page without hijacking tab to external login wall'
+  );
 
   // 5. DOM 模板守卫与静态零微信敏感词校验：大厅列表卡片点击必须绑定 openDetail(item)，绝不可绑定 directJoinGroup
   const forbidden = /返利|返现|打钱|提现红包|购物补贴|折合到手|自动存入钱包|随时提现/;
@@ -4086,7 +4090,7 @@ test('E2E audit fixes: safe return redirect, detail error layout, PDD sign-only 
 
   for (const htmlName of ['index.html', 'detail.html', 'favorites.html', 'submit_deal.html', 'group_help.html']) {
     const content = fs.readFileSync(path.join(root, 'static', htmlName), 'utf8');
-    assert.ok(content.includes('?v=ux-20261216-4'), `${htmlName} bumped asset version`);
+    assert.ok(content.includes('?v=ux-20261220-1'), `${htmlName} bumped asset version`);
     assert.ok(!content.includes('?v=ux-20261216-3'), `${htmlName} has no stale asset version`);
   }
 });
@@ -5051,8 +5055,8 @@ test('group_help search loads clearly-labeled curated home deals below results w
   const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
 
   // 1. HTML / CSS 契约：引入共享 format.js 与独立推荐模块 group_help_recs.js、清晰标注「站内推荐」与「非拼团」
-  assert.ok(html.includes('/static/js/format.js?v=ux-20261216-4'));
-  assert.ok(html.includes('/static/js/group_help_recs.js?v=ux-20261216-4'));
+  assert.ok(html.includes('/static/js/format.js?v=ux-20261220-1'));
+  assert.ok(html.includes('/static/js/group_help_recs.js?v=ux-20261220-1'));
   assert.ok(html.includes('站内推荐') && html.includes('相关单买优惠推荐') && html.includes('非拼团'));
   assert.ok(html.includes('openRecommendedDeal') && html.includes('buildHomeSearchUrl'));
   assert.ok(css.includes('.gh-rec-section') && css.includes('.gh-rec-grid') && css.includes('.gh-rec-card'));
@@ -6121,7 +6125,7 @@ test('group_help help-card closed loop: badges, claim-auth-nick flow, my-center 
   assert.ok(html.includes('我已拼单 · 领 ') && html.includes('拼成得 '));
   assert.equal(html.includes('复制拼团口令 · 得'), false);
   assert.equal(html.includes('去拼多多参团 · 得'), false);
-  assert.ok(html.includes('/static/js/group_help.js?v=ux-20261216-4') && html.includes('/static/css/group_help.css?v=ux-20261216-4'));
+  assert.ok(html.includes('/static/js/group_help.js?v=ux-20261220-1') && html.includes('/static/css/group_help.css?v=ux-20261220-1'));
   assert.equal(css.includes('@media (min-width:'), false);
   const forbidden = /返利|返现|打钱|提现红包|购物补贴|折合到手|自动存入钱包|随时提现|采集|本地源|本站团友|真人|下架权限|佣金|推手/;
   assert.equal(forbidden.test(html), false);
@@ -6450,7 +6454,7 @@ test('group_help round-2 overhaul: scoped isolation, 4-state claim & appeal, 5s 
   assert.equal(forbiddenRe.test(html), false, 'group_help.html contains zero forbidden terms');
   assert.equal(forbiddenRe.test(js), false, 'group_help.js contains zero forbidden terms');
   const toastCss = css.slice(css.indexOf('.gh-toast {'), css.indexOf('}', css.indexOf('.gh-toast {')) + 1);
-  assert.ok(toastCss.includes('top: 108px') && toastCss.includes('pointer-events: none'), '.gh-toast sits below sticky header without blocking taps');
+  assert.ok(toastCss.includes('bottom:') && toastCss.includes('pointer-events: none'), '.gh-toast sits cleanly near bottom without blocking filter bar or modal headers');
   assert.equal(/@media\s*\(\s*min-width:/i.test(css), false, 'mobile CSS avoids desktop min-width overrides');
 
   // 2. 运行时交互、单一定时器智能轮询、跨账号隔离、4态领卡+客服申诉、下架确认、pre_takedown_remain、popstate & Escape
@@ -7315,8 +7319,8 @@ test('179. group_help supports dismissed rejected alerts, prominent claim status
     'gh-hall-section-bar',
     'gh-hall-self-tag',
     '大家的拼团',
-    '我没拼，忽略',
-    '我没拼过，忽略提醒',
+    '暂不处理',
+    '暂不处理，先关闭',
     'gh-boost-hero',
     'gh-action-hero',
     'gh-trust-pill',
@@ -7766,11 +7770,9 @@ test('181. group_help fixes scroll-lock leaks, owner quota bleed, guest/auth con
   assert.equal(h.page.actionDialog.value.visible, true);
   assert.equal(h.page.actionDialog.value.kind, 'insufficient_cards');
 
-  // popstate 先关掉叠开的 actionDialog 时保留详情，再按一次返回才关详情
+  // popstate 弹出详情唯一的 ?gid= 历史槽位时，同步关闭叠开的本地弹窗与详情并释放滚动锁，避免 URL 退回 /group_help 后详情层残留失步
   h.fire('popstate', {});
   assert.equal(h.page.actionDialog.value.visible, false);
-  assert.equal(h.page.selectedGroup.value.group_order_id, 'tok_GuestOwn181');
-  h.fire('popstate', {});
   assert.equal(h.page.selectedGroup.value, null);
   assert.equal(h.context.document.documentElement.style.overflow, '');
   assert.equal(h.context.document.body.style.overflow, '');
@@ -8926,6 +8928,160 @@ test('188. round-5 UX audit fixes: pending_confirm orphan modal, PDD URL whiteli
   await restP;
   assert.equal(acc.isRegisterMode.value, true, 'unbound initial account defaults to bind-new-phone tab');
   assert.equal(acc.userProfile.value.pending_owner_claims_count, 2);
+});
+
+test('189. round-6 audit fixes: expired-token capture, popstate detail sync, modal guard, centerError, initial liveBanner, poster zoom, copy guard, and confirmed-first queue', async () => {
+  const html = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+  const js = fs.readFileSync(path.join(root, 'static', 'js', 'group_help.js'), 'utf8');
+
+  // 1. 静态契约：放开长辈双指缩放、窄屏单行不折行、修正导航/温和文案与真实付款提示
+  assert.equal(html.includes('user-scalable=no'), false, 'viewport allows pinch-to-zoom');
+  assert.equal(html.includes('maximum-scale=1.0'), false, 'viewport has no maximum-scale lock');
+  assert.ok(html.includes('拼多多昵称：'));
+  assert.ok(html.includes('真实付款参团'));
+  assert.ok(html.includes('gh-center-err-bar'));
+  assert.equal(js.includes('快去【我的】'), false, 'no ambiguous main-site tab phrasing in toasts');
+  const chipCss = css.slice(css.indexOf('.gh-filter-chips {'), css.indexOf('}', css.indexOf('.gh-chip {')) + 1);
+  assert.ok(chipCss.includes('flex-wrap: nowrap') && chipCss.includes('white-space: nowrap'));
+
+  // 2. 过期旧 Token 仍留在本地时（尚未被 /list 清除），后端写接口签发的新 auth_token 必须覆盖保存，绝不静默丢弃
+  const h = harness({ url: 'https://shop.test/group_help', saved: { pdd_gh_onboarding_v1: '20261209-v4' } });
+  h.context.localStorage.setItem('easy_shop_token', 'u_expired_old.1.sigold');
+  h.load('session', 'format', 'group_help');
+  h.mounted[0]();
+  await flush();
+  await h.finish(0, { status: 'success', data: { items: [], total: 0, has_more: false, viewer_guard: { logged_in: false } } });
+  if (h.requests[1] && h.requests[1].url === '/api/group_help/my_center') {
+    await h.finish(1, { status: 'success', data: { viewer_guard: { logged_in: false }, owner_groups: [], pending_claims_by_group: {}, my_submitted_claims: [] } });
+  }
+  assert.equal(h.context.localStorage.getItem('easy_shop_token'), 'u_expired_old.1.sigold');
+
+  h.page.openTextSubmitModal();
+  h.page.textSubmitModal.value.share_text = 'H:/⇥R6TokNew1⇤ 19.9元拼团购买维达超韧抽纸24包，仅剩2个名额';
+  assert.equal(h.page.confirmTextShareStep(), true);
+  const pubIdx = h.requests.length;
+  const pubP = h.page.submitTextGroupForm();
+  await flush();
+  await h.finish(pubIdx, {
+    status: 'success',
+    auth_token: 'u_fresh_new.0.signew',
+    owner_token: 'ot_r6_1',
+    data: {
+      group_order_id: 'tok_R6TokNew1',
+      goods_name: '维达超韧抽纸24包',
+      group_price: 19.9,
+      remain_people: 2,
+      remaining_seconds: 80000,
+      group_status: 'active',
+      parse_status: 'parsed',
+      is_owner: true,
+    },
+    viewer_guard: { logged_in: true, uid: 'u_fresh_new', help_card_balance: 0, has_used_help_card: false },
+  });
+  await pubP;
+  assert.equal(h.context.localStorage.getItem('easy_shop_token'), 'u_fresh_new.0.signew', 'fresh backend auth_token overwrites expired local token');
+
+  // 3. 详情页开内层非历史弹窗按手机返回键：不触发 popstate 内 pushState，同步关闭弹窗与详情层避免 URL/画面失步与滚动锁残留
+  h.page.rewardConfirmModal.value.visible = false;
+  let pushInPopstate = 0;
+  let inPop = false;
+  const origPush = h.context.history.pushState.bind(h.context.history);
+  h.context.history.pushState = (...args) => {
+    if (inPop) pushInPopstate += 1;
+    return origPush(...args);
+  };
+  const gDemo = {
+    group_order_id: 'tok_R6BackDemo',
+    goods_name: '返回键测试商品',
+    group_price: 12.9,
+    remain_people: 1,
+    remaining_seconds: 50000,
+    group_status: 'active',
+    parse_status: 'parsed',
+    help_reward_cards: 1,
+    poster_url: '/api/group_help/poster/tok_R6BackDemo',
+  };
+  h.page.openDetail(gDemo);
+  h.page.rewardConfirmModal.value = { visible: true, group: gDemo, tier: 1, needCards: 1, remainPeople: 1, fromPublish: false, isFirstBoost: false, submitting: false };
+  inPop = true;
+  h.fire('popstate', {});
+  inPop = false;
+  assert.equal(pushInPopstate, 0, 'never calls pushState inside popstate handler');
+  assert.equal(h.page.rewardConfirmModal.value.visible, false, 'Back closes inner modal');
+  assert.equal(h.page.selectedGroup.value, null, 'Back also closes detail when its ?gid= history entry was popped, keeping URL and UI in sync');
+
+  // 详情页开内层非历史弹窗按 Esc 仅关闭内层弹窗、保留详情页；轮询期间 hasBlockingModalOpen 拦截 rewardConfirmModal
+  h.page.openDetail(gDemo);
+  h.page.rewardConfirmModal.value = { visible: true, group: gDemo, tier: 1, needCards: 1, remainPeople: 1, fromPublish: false, isFirstBoost: false, submitting: false };
+  const pollBlockedP = h.page.refreshMyCenter(false);
+  await flush();
+  await h.finish(h.requests.length - 1, {
+    status: 'success',
+    data: {
+      viewer_guard: { logged_in: true, uid: 'u_fresh_new', help_card_balance: 1, pending_owner_claims_count: 0 },
+      owner_groups: [],
+      pending_claims_by_group: {},
+      my_submitted_claims: [
+        { claim_id: 'cl_r6_block_test', group_order_id: 'tok_R6Block', goods_name: '拦截单', helper_pdd_nick: '买家', reward_cards: 1, status: 'confirmed', resolved_at: Math.floor(Date.now() / 1000) - 2 },
+      ],
+    },
+  });
+  await pollBlockedP;
+  assert.equal(h.page.claimResultModal.value.visible, false, 'rewardConfirmModal blocks background claimResultModal interruption');
+  h.fire('keydown', { key: 'Escape' });
+  assert.equal(h.page.rewardConfirmModal.value.visible, false, 'Escape closes only inner modal');
+  assert.equal(h.page.selectedGroup.value.group_order_id, 'tok_R6BackDemo', 'detail remains open on Escape');
+  h.page.closeDetail();
+
+  // 4. 点图放大不再误记点击/翻转领卡按钮
+  h.page.openPosterAndRecord(gDemo);
+  assert.equal(h.page.fullPosterUrl.value, '/api/group_help/poster/tok_R6BackDemo');
+  assert.equal(h.page.hasClickedGroup('tok_R6BackDemo'), false, 'zooming poster does not falsely record join click');
+  h.page.closeFullPoster();
+
+  // 5. 30 分钟满员宽限期：即便本地无点击缓存，服务端返回 viewer_clicked=true 仍可计算补领卡数
+  assert.equal(
+    h.page.effectiveClaimRewardCards({
+      group_order_id: 'tok_R6GraceServerClick',
+      help_reward_cards: 0,
+      full_claim_grace_active: true,
+      grace_reward_cards: 2,
+      viewer_clicked: true,
+    }),
+    2
+  );
+
+  // 6. refreshMyCenter 失败时显式展示 centerError，绝不静默伪装 0 张卡；成功时展示首屏待核对横幅且到账优先于驳回弹窗
+  const errP = h.page.refreshMyCenter(false);
+  await flush();
+  await h.finish(h.requests.length - 1, { status: 'error', error_msg: '服务暂时不可用，请稍后重试' }, 503);
+  const okErr = await errP;
+  assert.equal(okErr, false);
+  assert.ok(h.page.centerError.value.includes('服务暂时不可用'));
+
+  const okP = h.page.refreshMyCenter(false);
+  await flush();
+  await h.finish(h.requests.length - 1, {
+    status: 'success',
+    data: {
+      viewer_guard: { logged_in: true, uid: 'u_fresh_new', help_card_balance: 2, pending_owner_claims_count: 1 },
+      owner_groups: [],
+      pending_claims_by_group: {
+        tok_R6TokNew1: [{ claim_id: 'cl_init_banner', group_order_id: 'tok_R6TokNew1', helper_pdd_nick: '首屏待审', reward_cards: 1, status: 'pending' }],
+      },
+      my_submitted_claims: [
+        { claim_id: 'cl_r6_rej', group_order_id: 'tok_R6Other1', goods_name: '被拒单', helper_pdd_nick: '错字', reward_cards: 1, status: 'rejected', can_resubmit: true, resolved_at: Math.floor(Date.now() / 1000) - 10 },
+        { claim_id: 'cl_r6_ok', group_order_id: 'tok_R6Other2', goods_name: '到账单', helper_pdd_nick: '对字', reward_cards: 2, status: 'confirmed', resolved_at: Math.floor(Date.now() / 1000) - 5 },
+      ],
+    },
+  });
+  const okRes = await okP;
+  assert.equal(okRes, true);
+  assert.equal(h.page.centerError.value, '');
+  assert.ok(h.page.liveClaimBanner.value && h.page.liveClaimBanner.value.claim_id === 'cl_init_banner', 'initial load surfaces existing pending owner claim banner');
+  assert.equal(h.page.claimResultModal.value.visible, true);
+  assert.equal(h.page.claimResultModal.value.kind, 'confirmed', 'confirmed arrival pops before rejected claim');
 });
 
 

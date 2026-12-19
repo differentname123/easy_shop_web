@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="format-detection" content="telephone=no">
   <meta name="theme-color" content="#e02e24">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -26,9 +26,9 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/group_help.css?v=ux-20261216-4">
+  <link rel="stylesheet" href="/static/css/group_help.css?v=ux-20261220-1">
   <style>.gh-ssr-details{max-width:540px;margin:10px auto 12px;padding:10px 14px;box-sizing:border-box;background:#fff;border-radius:10px;border:1px solid #f0f0f0;font-size:12.5px;color:#666;line-height:1.6}.gh-ssr-details summary{cursor:pointer;font-weight:600;color:#555;list-style:none}.gh-ssr-details summary::-webkit-details-marker{display:none}.gh-ssr-body{margin-top:8px}.gh-ssr-desc{margin:0 0 8px}.gh-ssr-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}.gh-ssr-list li{padding:6px 8px;background:#fafafa;border-radius:6px}.gh-ssr-list a{color:#222;font-weight:600;text-decoration:none}.gh-ssr-list span{color:#777;font-size:12px}.gh-ssr-links{margin:8px 0 0;font-size:12px}.gh-ssr-links a{color:#e02e24;text-decoration:none}</style>
-  <script src="/static/js/vue.global.prod.js?v=ux-20261216-4"></script>
+  <script src="/static/js/vue.global.prod.js?v=ux-20261220-1"></script>
 </head>
 <body>
 <div id="group-help-app" v-cloak>
@@ -130,11 +130,15 @@
           <span class="gh-mp-frozen" v-if="viewerGuard.help_card_frozen > 0">(已放{{ viewerGuard.help_card_frozen }}张)</span>
         </div>
         <div class="gh-mp-nick-row">
-          <span class="gh-mp-nick">昵称：<b>{{ viewerGuard.pdd_nick || '未填' }}</b></span>
+          <span class="gh-mp-nick">拼多多昵称：<b>{{ viewerGuard.pdd_nick || '未填' }}</b></span>
           <button type="button" class="gh-mp-edit-btn" @click="openNickModal">
             {{ viewerGuard.pdd_nick ? '修改' : '去填' }}
           </button>
         </div>
+      </div>
+      <div v-if="centerError" class="gh-center-err-bar">
+        <span>⚠️ {{ centerError }}</span>
+        <button type="button" class="gh-center-err-retry" @click="refreshMyCenter(false)">重试</button>
       </div>
       <button
         v-if="(viewerGuard.help_card_balance || 0) === 0"
@@ -189,7 +193,7 @@
             class="gh-mc-btn is-ghost"
             @click="dismissRejectedClaimAlert(rc)"
           >
-            我没拼，忽略
+            暂不处理
           </button>
         </div>
       </div>
@@ -313,7 +317,7 @@
                   class="gh-mc-btn is-ghost"
                   @click="dismissRejectedClaimAlert(mc)"
                 >
-                  我没拼，忽略
+                  暂不处理
                 </button>
               </div>
               <div class="gh-mc-limit-hint" v-if="mc.status === 'pending' && !mc.can_edit_nick">
@@ -833,7 +837,7 @@
                   ? '🔥 双倍奖励 · 帮拼得 2 张必成卡'
                   : '🎫 帮拼这单可领 1 张必成卡') }}
             </div>
-            <div class="gh-drs-sub">拼完切回本页点领卡，存卡后自己发团 24 小时内 100% 拼成</div>
+            <div class="gh-drs-sub">需在拼多多真实付款参团（非免费助力），拼完切回本页点领卡，存卡后自己发团 24 小时内 100% 拼成</div>
           </div>
         </div>
       </div>
@@ -1393,11 +1397,14 @@
           <button class="gh-btn-secondary" @click="firstPosterExampleUrl ? goSeeOthersExample() : closeHelpGuide()">
             {{ firstPosterExampleUrl ? '看真实海报大图' : '我知道了' }}
           </button>
-          <button class="gh-btn-app-jump" style="padding:10px;font-size:13.5px" @click="reuploadFromHelp">
+          <button v-if="posterUploadEnabled" class="gh-btn-app-jump" style="padding:10px;font-size:13.5px" @click="reuploadFromHelp">
             去相册选海报上传
           </button>
+          <button v-else class="gh-btn-app-jump" style="padding:10px;font-size:13.5px" @click="switchHelpModalToText">
+            改用贴口令发团
+          </button>
         </div>
-        <div class="gh-help-alt-row">
+        <div class="gh-help-alt-row" v-if="posterUploadEnabled">
           <button type="button" class="gh-help-alt-link" @click="switchHelpModalToText">
             没有完整海报？改用贴口令发团 ›
           </button>
@@ -1427,8 +1434,8 @@
             <div class="gh-ob-compare">
               <div class="gh-ob-cmp-row is-calm-green">
                 <span class="gh-ob-cmp-tag">① 帮人拼 · 存机会</span>
-                <span class="gh-ob-cmp-text">帮带「必成卡」的团拼 1 单，存 1 张必成卡</span>
-                <span class="gh-ob-cmp-sub">帮过 2 个人，就存下 2 次别人来帮你的机会</span>
+                <span class="gh-ob-cmp-text">帮带「必成卡」的团在拼多多真实下单拼 1 单，存 1 张必成卡</span>
+                <span class="gh-ob-cmp-sub">不是免费点助力；帮过 2 个人，就存下 2 次别人来帮你的机会</span>
               </div>
               <div class="gh-ob-cmp-row is-calm-gold">
                 <span class="gh-ob-cmp-tag">② 用卡发团 · 必有人帮</span>
@@ -2097,7 +2104,7 @@
   <!-- ==================== 弹窗 10：放卡档位确认 ==================== -->
   <div
     class="gh-modal-mask"
-    style="align-items:center;padding:20px;z-index:289"
+    style="align-items:center;padding:20px;z-index:288"
     v-if="rewardConfirmModal.visible"
     @click.self="closeRewardConfirmModal"
   >
@@ -2421,7 +2428,7 @@
             💬 联系客服补卡
           </button>
           <button type="button" class="gh-btn-secondary" @click="dismissClaimFromResultModal">
-            我没拼过，忽略提醒
+            暂不处理，先关闭
           </button>
         </div>
       </template>
@@ -2446,11 +2453,11 @@
   </div>
 </footer>
 
-<script src="/static/js/api.js?v=ux-20261216-4"></script>
-<script src="/static/js/session.js?v=ux-20261216-4"></script>
-<script src="/static/js/format.js?v=ux-20261216-4"></script>
-<script src="/static/js/browser.js?v=ux-20261216-4"></script>
-<script src="/static/js/group_help_recs.js?v=ux-20261216-4"></script>
-<script src="/static/js/group_help.js?v=ux-20261216-4"></script>
+<script src="/static/js/api.js?v=ux-20261220-1"></script>
+<script src="/static/js/session.js?v=ux-20261220-1"></script>
+<script src="/static/js/format.js?v=ux-20261220-1"></script>
+<script src="/static/js/browser.js?v=ux-20261220-1"></script>
+<script src="/static/js/group_help_recs.js?v=ux-20261220-1"></script>
+<script src="/static/js/group_help.js?v=ux-20261220-1"></script>
 </body>
 </html>

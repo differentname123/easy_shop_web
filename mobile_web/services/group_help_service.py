@@ -1091,7 +1091,7 @@ class GroupHelpService:
         now = time.time()
         clean_uid = str(viewer_uid or "").strip()
         _, viewer_block_reason, _ = self._get_viewer_claim_block_reason(clean_uid, client_ip, now=now)
-        return self._format_with_matched_group(
+        detail = self._format_with_matched_group(
             doc,
             now=now,
             viewer_uid=clean_uid,
@@ -1099,6 +1099,9 @@ class GroupHelpService:
             client_ip=client_ip,
             ip_claim_block_reason=viewer_block_reason,
         )
+        gid_clean = str(doc.get("group_order_id") or group_order_id or "").strip()
+        detail["viewer_clicked"] = bool(clean_uid and self._jump_click_ts.get(f"{clean_uid}:{gid_clean}"))
+        return detail
 
     def get_my_claim_for_group(
         self,
@@ -1794,6 +1797,41 @@ class GroupHelpService:
             if clean_uid
             else []
         )
+        for cl in my_submitted:
+            if not cl.get("can_resubmit"):
+                continue
+            cgid = str(cl.get("group_order_id") or "").strip()
+            gdoc = self.repo.get_by_group_order_id(cgid) if cgid else None
+            if not gdoc:
+                cl["can_resubmit"] = False
+                cl["needs_support"] = True
+                continue
+            g_expires = float(gdoc.get("expires_at") or 0)
+            g_status = str(gdoc.get("group_status") or GROUP_STATUS_ACTIVE)
+            g_rem = int(gdoc.get("remain_people") if gdoc.get("remain_people") is not None else 1)
+            g_rem_sec = max(0, int(g_expires - now))
+            if g_expires <= now or g_status == GROUP_STATUS_EXPIRED:
+                cl["can_resubmit"] = False
+                cl["needs_support"] = True
+                continue
+            if g_status != GROUP_STATUS_ACTIVE or g_rem <= 0:
+                offer = evaluate_group_reward_offer(
+                    gdoc,
+                    effective_status=g_status,
+                    remain_people=g_rem,
+                    remaining_seconds=g_rem_sec,
+                    is_owner=False,
+                    viewer_starter_eligible=bool(cl.get("is_starter_bonus")),
+                    current_ts=now,
+                )
+                has_full_slot = bool(
+                    g_status == GROUP_STATUS_FULL
+                    and offer["is_full_grace"]
+                    and (offer["grace_reward_cards"] > 0 or bool(cl.get("is_starter_bonus")))
+                )
+                if not has_full_slot:
+                    cl["can_resubmit"] = False
+                    cl["needs_support"] = True
 
         user = self.user_repo.get_user_by_uid(clean_uid) if clean_uid else None
         guard = self._build_guard_from_user(

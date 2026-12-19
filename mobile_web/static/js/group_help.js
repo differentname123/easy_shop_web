@@ -146,8 +146,15 @@
     const copyInvite = () => {
       const text = buildShareText();
       if (!text) return null;
-      modal.value.copied = true;
-      return copyText(text, '🙏 太感谢你啦！分享文案已复制，直接发给朋友或微信群就行');
+      const res = copyText(text, '🙏 太感谢你啦！分享文案已复制，直接发给朋友或微信群就行');
+      if (res && typeof res.then === 'function') {
+        return res.then(ok => {
+          if (ok !== false) modal.value.copied = true;
+          return ok;
+        });
+      }
+      if (res !== false) modal.value.copied = true;
+      return res;
     };
 
     const checkOnPublish = (groupData, allowOpenModal = true) => {
@@ -206,6 +213,7 @@
       const hasMore = ref(false);
       const loading = ref(false);
       const listError = ref('');
+      const centerError = ref('');
       const failedThumbUrls = ref({});
       const submittingFeedback = ref(false);
 
@@ -449,13 +457,16 @@
 
       const captureAccountToken = json => {
         const tok = String((json && json.auth_token) || '').trim();
-        if (tok && !session.token()) {
+        const curTok = String((session && typeof session.token === 'function' ? session.token() : '') || '').trim();
+        if (tok && tok !== curTok) {
           if (typeof session.saveToken === 'function') {
             session.saveToken(tok);
           } else {
             session.saveUser({ auth_token: tok });
           }
-          migrateUnscopedGuestStorageToCurrentScope();
+          if (!curTok) {
+            migrateUnscopedGuestStorageToCurrentScope();
+          }
           activeScope = String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest');
           if (myGroups.value.some(it => it && it.owner_token)) {
             refreshMyCenter(false);
@@ -465,6 +476,7 @@
 
       let activeScope = '';
       let seenOwnerClaimIds = new Set();
+      let dismissedLiveBannerIds = new Set();
       let prevSubmittedClaimStates = new Map();
       let centerHydrated = false;
       let lastSuccessfulKeyword = '';
@@ -474,8 +486,10 @@
         removedLocalGids.clear();
         loadRemovedGroupsFromStorage().forEach(gid => removedLocalGids.add(gid));
         seenOwnerClaimIds = new Set();
+        dismissedLiveBannerIds = new Set();
         prevSubmittedClaimStates = new Map();
         centerHydrated = false;
+        centerError.value = '';
         mineSubTabUserTouched = false;
         clearCenterPoll();
         joinedGroupIds.value = loadJoinedGroupsFromStorage();
@@ -774,6 +788,11 @@
           (helpModal.value.visible && helpModal.value.mandatory) ||
           claimResultModal.value.visible ||
           actionDialog.value.visible ||
+          returnClaimModal.value.visible ||
+          resolveClaimModal.value.visible ||
+          rewardConfirmModal.value.visible ||
+          creditWarnModal.value.visible ||
+          publishChoiceVisible.value ||
           claimModal.value.visible ||
           nickModal.value.visible ||
           textSubmitModal.value.visible ||
@@ -872,7 +891,10 @@
         if (pushedHistoryCount > 0) {
           pushedHistoryCount -= 1;
         }
-        closeTopmostModal();
+        const closedKind = closeTopmostModal();
+        if (closedKind === 'local' && selectedGroup.value && pushedHistoryCount === 0) {
+          clearSelectedGroup({ popHistory: false });
+        }
       };
 
       const onWindowKeyDown = ev => {
@@ -1056,21 +1078,30 @@
       };
 
       const refreshMyGroups = async (showNotice = false, onlyPending = false) => {
+        let centerOk = true;
         if (showNotice) {
-          refreshMyCenter();
+          centerOk = await refreshMyCenter();
         }
         if (myGroups.value.length === 0) {
-          if (showNotice) showToast('已同步最新状态');
+          if (showNotice) {
+            showToast(centerOk ? '已同步最新状态' : '网络异常，暂未同步到最新状态');
+          }
           return;
         }
         const targets = myGroups.value.filter(it => {
           if (!it.group_order_id) return false;
           return onlyPending ? it.parse_status === 'pending' : true;
         });
-        if (targets.length === 0) return;
+        if (targets.length === 0) {
+          if (showNotice) {
+            showToast(centerOk ? '已同步最新状态' : '网络异常，暂未同步到最新状态');
+          }
+          return;
+        }
 
         let newlyParsedGroup = null;
         let newlyFailedGroup = null;
+        let okCount = 0;
         await Promise.all(
           targets.map(async item => {
             try {
@@ -1080,6 +1111,7 @@
               if (!res.ok) return;
               const json = res.data || {};
               if (json.status === 'success' && json.data) {
+                okCount += 1;
                 const wasPending = item.parse_status === 'pending';
                 upsertMyGroup(json.data, false, item.local_id || '');
                 if (wasPending && json.data.parse_status === 'parsed') {
@@ -1109,10 +1141,10 @@
           if (!hasBlockingModalOpen()) {
             openHelpGuide(newlyFailedGroup);
           } else {
-            showToast('⚠️ 拼团图片未能通过核验，请点【我的团】查看原因', 3500);
+            showToast('⚠️ 拼团图片未能通过核验，请点顶部「我的拼团」查看原因', 3500);
           }
         } else if (showNotice) {
-          showToast('已同步最新状态');
+          showToast(centerOk || okCount > 0 ? '已同步最新状态' : '网络异常，暂未同步到最新状态');
         }
         managePendingPoll();
       };
@@ -1135,7 +1167,10 @@
         const curScope = activeScope;
         const ownerTokens = buildOwnerTokensMap();
         const hasTokens = Object.keys(ownerTokens).length > 0;
-        if (!currentToken() && !hasTokens) return;
+        if (!currentToken() && !hasTokens) {
+          centerError.value = '';
+          return true;
+        }
         try {
           const res = await api.post(
             '/api/group_help/my_center',
@@ -1143,10 +1178,11 @@
             { token: currentToken() }
           );
           if (String((session && typeof session.scope === 'function' ? session.scope() : '') || 'guest') !== curScope) {
-            return;
+            return true;
           }
           const json = res.data || {};
           if (res.ok && json.status === 'success' && json.data) {
+            centerError.value = '';
             const d = json.data;
             if (d.viewer_guard) {
               applyViewerGuard(d.viewer_guard);
@@ -1175,6 +1211,11 @@
               if (brandNew) {
                 liveClaimBanner.value = brandNew;
               }
+            } else if (!liveClaimBanner.value && currentPendingClaims.length > 0) {
+              const firstPending = currentPendingClaims.find(cl => !dismissedLiveBannerIds.has(cl.claim_id));
+              if (firstPending) {
+                liveClaimBanner.value = firstPending;
+              }
             }
             if (
               liveClaimBanner.value &&
@@ -1195,10 +1236,10 @@
                     const cards = Number(cl.reward_cards || 1);
                     showToast(
                       cl.auto_verified
-                        ? `✅ 已自动审核通过！+${cards} 张必成卡已到账，快去【我的】用上置顶`
+                        ? `✅ 已自动审核通过！+${cards} 张必成卡已到账，快去顶部「我的拼团」用上置顶`
                         : cl.auto_settled
                           ? `✅ 团长逾期未核对，系统已自动补发 +${cards} 张必成卡`
-                          : `✅ 团长已核对通过！+${cards} 张必成卡已到账，快去【我的】用上置顶`,
+                          : `✅ 团长已核对通过！+${cards} 张必成卡已到账，快去顶部「我的拼团」用上置顶`,
                       3800
                     );
                     break;
@@ -1256,8 +1297,14 @@
             }
             centerHydrated = true;
             managePendingPoll();
+            return true;
           }
-        } catch (_) {}
+          centerError.value = (json && json.error_msg) || '个人数据加载失败，请点击重试';
+          return false;
+        } catch (_) {
+          centerError.value = '网络异常，个人数据加载失败，请点击重试';
+          return false;
+        }
       };
 
       // ==================== 状态文案格式化 ====================
@@ -1772,6 +1819,12 @@
           } else {
             pushModalHistory(gid);
           }
+        } else if (gid && selectedGroup.value.group_order_id !== gid) {
+          try {
+            if (global.history && typeof global.history.replaceState === 'function') {
+              global.history.replaceState({ ghModal: true, gid }, '', `/group_help?gid=${encodeURIComponent(gid)}`);
+            }
+          } catch (_) {}
         }
         if (!selectedGroup.value || selectedGroup.value.group_order_id !== item.group_order_id) {
           copiedGroupId.value = '';
@@ -1816,7 +1869,6 @@
 
       const openPosterAndRecord = item => {
         if (!item || !item.poster_url) return;
-        recordClick(item.group_order_id);
         openFullPoster(item.poster_url);
       };
 
@@ -2145,15 +2197,29 @@
       const copyActionDialogValue = () => {
         const val = String(actionDialog.value.copyValue || '').trim();
         if (!val) return null;
-        actionDialog.value.copied = true;
-        return copyShareText(val, `已复制客服微信号 ${val}，去微信添加并发送参团截图即可`);
+        const res = copyShareText(val, `已复制客服微信号 ${val}，去微信添加并发送参团截图即可`);
+        if (res && typeof res.then === 'function') {
+          return res.then(ok => {
+            if (ok !== false) actionDialog.value.copied = true;
+            return ok;
+          });
+        }
+        if (res !== false) actionDialog.value.copied = true;
+        return res;
       };
 
       const copyAppealSummary = () => {
         const txt = String(actionDialog.value.appealSummary || '').trim();
         if (!txt) return null;
-        actionDialog.value.appealCopied = true;
-        return copyShareText(txt, '已复制拼单信息，加微信后直接粘贴发给客服即可');
+        const res = copyShareText(txt, '已复制拼单信息，加微信后直接粘贴发给客服即可');
+        if (res && typeof res.then === 'function') {
+          return res.then(ok => {
+            if (ok !== false) actionDialog.value.appealCopied = true;
+            return ok;
+          });
+        }
+        if (res !== false) actionDialog.value.appealCopied = true;
+        return res;
       };
 
       const confirmActionDialog = async () => {
@@ -2198,6 +2264,9 @@
       };
 
       const dismissLiveClaimBanner = () => {
+        if (liveClaimBanner.value && liveClaimBanner.value.claim_id) {
+          dismissedLiveBannerIds.add(liveClaimBanner.value.claim_id);
+        }
         liveClaimBanner.value = null;
       };
 
@@ -2721,7 +2790,7 @@
           saveMyGroupsToStorage(myGroups.value);
         }
         if (matched) {
-          directJoinGroup(matched);
+          openDetail(matched);
         }
       };
 
@@ -3169,7 +3238,7 @@
             const isRecentOffline = resAt > 0 && nowSec - resAt <= 7 * 86400;
             if (!wasPending && !isRecentOffline) return;
             candidates.push({
-              priority: st === 'rejected' ? 0 : 2,
+              priority: st === 'confirmed' ? 0 : 2,
               kind: st,
               claim: cl,
             });
@@ -3806,7 +3875,7 @@
         if (!item) return 0;
         const direct = Math.max(0, Number(item.help_reward_cards || 0));
         if (direct > 0) return direct;
-        if (item.full_claim_grace_active && hasClickedGroup(item.group_order_id)) {
+        if (item.full_claim_grace_active && (hasClickedGroup(item.group_order_id) || Boolean(item.viewer_clicked))) {
           return Math.max(0, Number(item.grace_reward_cards || 0));
         }
         return 0;
@@ -4645,6 +4714,7 @@
         localPendingCount,
         loading,
         listError,
+        centerError,
         failedThumbUrls,
         resolveGroupThumbUrl,
         onGroupThumbError,

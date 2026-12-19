@@ -204,6 +204,18 @@ async def submit_group_text(request: Request, payload: GroupTextSubmitRequest):
         )
 
 
+def _service_unavailable_response(exc: Exception, action: str) -> JSONResponse:
+    logger.error("❌ 【多人团服务异常】操作[%s] 异常[%s]", action, str(exc)[:200])
+    return JSONResponse(
+        status_code=503,
+        content={
+            "status": "error",
+            "error_code": "service_temporarily_unavailable",
+            "error_msg": "服务暂时不可用，请稍后重试",
+        },
+    )
+
+
 @router.get("/list")
 def list_groups(
     request: Request,
@@ -215,15 +227,18 @@ def list_groups(
     """获取多人团列表（仅展示已经过大模型解析出商品信息的团，同时返回当前用户下架权限状态）。"""
     uid, token_expired = extract_viewer_auth_soft(request)
     client_ip = _extract_client_ip(request)
-    data = group_help_service.list_groups(
-        keyword=keyword,
-        filter_mode=filter_mode,
-        offset=offset,
-        limit=limit,
-        viewer_uid=uid,
-        token_expired=token_expired,
-        client_ip=client_ip,
-    )
+    try:
+        data = group_help_service.list_groups(
+            keyword=keyword,
+            filter_mode=filter_mode,
+            offset=offset,
+            limit=limit,
+            viewer_uid=uid,
+            token_expired=token_expired,
+            client_ip=client_ip,
+        )
+    except Exception as exc:
+        return _service_unavailable_response(exc, "list_groups")
     return {"status": "success", "data": data}
 
 
@@ -235,13 +250,16 @@ def get_group_detail(
     """获取单个多人团完整详情（已登录时顺带返回个人帮拼领卡状态）。"""
     uid, _ = extract_viewer_auth_soft(request)
     client_ip = _extract_client_ip(request)
-    detail = group_help_service.get_group_detail(group_order_id, viewer_uid=uid, client_ip=client_ip)
-    if not detail:
-        return JSONResponse(
-            status_code=404,
-            content={"status": "error", "error_code": "not_found", "error_msg": "未找到该拼团记录"},
-        )
-    my_claim = group_help_service.get_my_claim_for_group(group_order_id, viewer_uid=uid)
+    try:
+        detail = group_help_service.get_group_detail(group_order_id, viewer_uid=uid, client_ip=client_ip)
+        if not detail:
+            return JSONResponse(
+                status_code=404,
+                content={"status": "error", "error_code": "not_found", "error_msg": "未找到该拼团记录"},
+            )
+        my_claim = group_help_service.get_my_claim_for_group(group_order_id, viewer_uid=uid)
+    except Exception as exc:
+        return _service_unavailable_response(exc, "get_group_detail")
     return {"status": "success", "data": detail, "my_claim": my_claim}
 
 
@@ -253,7 +271,10 @@ def record_group_click(
     """记录用户点击一键跳转去参团（已登录时同步登记点击时间戳供领卡核验）。"""
     uid, _ = extract_viewer_auth_soft(request)
     client_ip = _extract_client_ip(request)
-    detail = group_help_service.record_jump_click(group_order_id, viewer_uid=uid, client_ip=client_ip)
+    try:
+        detail = group_help_service.record_jump_click(group_order_id, viewer_uid=uid, client_ip=client_ip)
+    except Exception as exc:
+        return _service_unavailable_response(exc, "record_group_click")
     if not detail:
         return JSONResponse(
             status_code=404,
@@ -447,11 +468,14 @@ def resolve_help_claim(
 def get_my_help_center(request: Request, payload: GroupHelpMyCenterRequest):
     """获取【我的团】中心数据：帮拼卡余额、昵称、待核对红点申请及个人帮拼记录。"""
     uid, token_expired = extract_viewer_auth_soft(request)
-    data = group_help_service.get_my_help_center(
-        viewer_uid=uid,
-        owner_tokens=payload.owner_tokens,
-        token_expired=token_expired,
-    )
+    try:
+        data = group_help_service.get_my_help_center(
+            viewer_uid=uid,
+            owner_tokens=payload.owner_tokens,
+            token_expired=token_expired,
+        )
+    except Exception as exc:
+        return _service_unavailable_response(exc, "get_my_help_center")
     return {"status": "success", "data": data}
 
 

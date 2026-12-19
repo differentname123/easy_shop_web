@@ -6597,6 +6597,139 @@ def test_round5_ux_audit_fixes_pending_confirm_orphan_account_clean_title_and_us
         assert r_exp.json()["data"]["escrow_cards"] == 0
 
 
+def test_round6_privacy_503_viewer_clicked_and_expired_resubmit(tmp_path, monkeypatch):
+    """验证第 6 轮修复：公网接口脱敏、DB 故障结构化 503、详情 viewer_clicked 与过期团驳回单转客服。"""
+    import time
+    from dataclasses import replace
+    import config
+    import main as main_module
+    from api import user as user_api
+    from models.group_help import FULL_CLAIM_GRACE_SECONDS, HELPER_SOURCE_PDD_AUTO_VERIFY
+    from services.user_service import UserService
+
+    mem_db = _MemoryDB()
+    repo = GroupHelpRepository(db_instance=mem_db)
+    service = GroupHelpService(repo=repo, poster_dir=tmp_path)
+    monkeypatch.setattr(group_help_api, "group_help_service", service)
+    monkeypatch.setattr(user_api, "user_service", UserService(user_repo=service.user_repo))
+    monkeypatch.setattr(
+        main_module,
+        "settings",
+        replace(config.settings, warmup_enabled=False, detail_prefetch_enabled=False),
+    )
+
+    now = time.time()
+    # 1. 插入 1 条第三方外采团 + 1 条本平台团（含内部字段与 confirmed_helpers）
+    repo.col.insert_one({
+        "group_order_id": "tok_R6ExtLeak1",
+        "entry_type": "token",
+        "parse_status": "parsed",
+        "group_status": "active",
+        "goods_name": "外部抓团卫生纸",
+        "group_price": 12.9,
+        "remain_people": 1,
+        "total_people": 2,
+        "source": "miaozhuli",
+        "publisher_nick": "秒友zj6sb3",
+        "exported_targets": {"peiqi": {"status": "done"}},
+        "last_exported_at": int(now),
+        "offline_reason": "",
+        "created_at": now - 60,
+        "expires_at": now + 3600,
+    })
+
+    app = create_app()
+    with TestClient(app) as client:
+        r_pub = client.post(
+            "/api/group_help/submit_text",
+            headers={"X-Real-IP": "114.114.114.61"},
+            json={
+                "share_text": "H:/⇥R6LocOwn01⇤ 18.8元拼团购买维达抽纸24包，仅剩2个名额",
+                "goods_name": "维达抽纸24包",
+                "group_price": 18.8,
+                "remain_people": 2,
+            },
+        )
+        assert r_pub.status_code == 200
+        pub_json = r_pub.json()
+        gid_loc = pub_json["data"]["group_order_id"]
+        owner_uid = pub_json["viewer_guard"]["uid"]
+        owner_h = {"Authorization": f"Bearer {pub_json['auth_token']}", "X-Real-IP": "114.114.114.61"}
+
+        repo.col.update_one(
+            {"group_order_id": gid_loc},
+            {
+                "$set": {
+                    "exported_targets": {"wechat": {"status": "done"}},
+                    "last_exported_at": int(now),
+                    "publisher_nick": "内部团长昵称",
+                    "confirmed_helpers": [
+                        {"pdd_nick": "实测拼友", "source": HELPER_SOURCE_PDD_AUTO_VERIFY, "confirmed_at": int(now)}
+                    ],
+                }
+            },
+        )
+
+        # (a) /list 脱敏：剥离内部运营字段、外部 source 归一化为 external，本平台保留 user_text 与 is_local_user
+        r_list = client.get("/api/group_help/list")
+        assert r_list.status_code == 200
+        by_id = {it["group_order_id"]: it for it in r_list.json()["data"]["items"]}
+        ext_item = by_id["tok_R6ExtLeak1"]
+        assert ext_item["is_local_user"] is False
+        assert ext_item["source"] == "external"
+        for forbidden_key in ("exported_targets", "last_exported_at", "offline_reason", "publisher_nick"):
+            assert forbidden_key not in ext_item
+        loc_item = by_id[gid_loc]
+        assert loc_item["is_local_user"] is True
+        assert loc_item["source"] == "user_text"
+        for forbidden_key in ("exported_targets", "last_exported_at", "offline_reason", "publisher_nick"):
+            assert forbidden_key not in loc_item
+
+        # (b) /detail 保留团长 confirmed_helpers[].source 且返回 viewer_clicked
+        r_det_owner = client.get(f"/api/group_help/detail/{gid_loc}", headers=owner_h)
+        assert r_det_owner.status_code == 200
+        det_owner = r_det_owner.json()["data"]
+        assert det_owner["confirmed_helpers"][0]["source"] == HELPER_SOURCE_PDD_AUTO_VERIFY
+        assert det_owner["viewer_clicked"] is False
+
+        helper = client.post(
+            "/api/user/register_or_login",
+            json={"phone": "13900006601", "password": "password123", "mode": "register"},
+        ).json()["user"]
+        helper_h = {"Authorization": f"Bearer {helper['auth_token']}", "X-Real-IP": "223.5.5.61"}
+        assert client.get(f"/api/group_help/detail/{gid_loc}", headers=helper_h).json()["data"]["viewer_clicked"] is False
+        assert client.post(f"/api/group_help/click/{gid_loc}", headers=helper_h).status_code == 200
+        assert client.get(f"/api/group_help/detail/{gid_loc}", headers=helper_h).json()["data"]["viewer_clicked"] is True
+
+        # (c) 驳回单对应的拼团过期或超过 30 分钟宽限期后，my_center 自动把 can_resubmit 置 False、needs_support 置 True
+        service.user_repo.grant_help_cards(owner_uid, 4)
+        assert client.post(f"/api/group_help/reward/{gid_loc}", headers=owner_h, json={"reward_per_helper": 1}).status_code == 200
+        r_cl = client.post(f"/api/group_help/claims/{gid_loc}", headers=helper_h, json={"pdd_nick": "错字拼友"})
+        assert r_cl.status_code == 200
+        cl_id = r_cl.json()["claim"]["claim_id"]
+        assert client.post(f"/api/group_help/claims/{cl_id}/resolve", headers=owner_h, json={"decision": "reject"}).status_code == 200
+
+        mc_active = client.post("/api/group_help/my_center", headers=helper_h, json={}).json()["data"]["my_submitted_claims"][0]
+        assert mc_active["can_resubmit"] is True
+        assert mc_active["needs_support"] is False
+
+        # 模拟该团已满且超过 30 分钟宽限期
+        repo.col.update_one(
+            {"group_order_id": gid_loc},
+            {"$set": {"group_status": "full", "remain_people": 0, "closed_at": now - FULL_CLAIM_GRACE_SECONDS - 60}},
+        )
+        mc_past_grace = client.post("/api/group_help/my_center", headers=helper_h, json={}).json()["data"]["my_submitted_claims"][0]
+        assert mc_past_grace["can_resubmit"] is False
+        assert mc_past_grace["needs_support"] is True
+
+        # (d) 后端/数据库突发异常时返回结构化 503，不再吐裸 500
+        monkeypatch.setattr(service, "get_my_help_center", lambda **_kw: (_ for _ in ()).throw(RuntimeError("mongo down")))
+        r_503 = client.post("/api/group_help/my_center", headers=helper_h, json={})
+        assert r_503.status_code == 503
+        assert r_503.json()["error_code"] == "service_temporarily_unavailable"
+
+
+
 
 
 

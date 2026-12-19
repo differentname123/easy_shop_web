@@ -95,14 +95,21 @@ _REGULAR_REMOVE_KEYS = _PROMO_TOP_REMOVE_KEYS | frozenset({
     "we_app_info",
 })
 
-_EXEMPT_PREFIXES = ("/api/group_help/", "/api/user/", "/api/system/")
+_EXEMPT_PREFIXES = ("/api/user/", "/api/system/")
 _EXEMPT_EXACT = frozenset({
-    "/api/group_help",
     "/api/user",
     "/api/system",
     "/api/home/platforms",
     "/api/home/channels",
 })
+_GROUP_HELP_PREFIX = "/api/group_help"
+_GROUP_HELP_REMOVE_KEYS = frozenset({
+    "exported_targets",
+    "last_exported_at",
+    "offline_reason",
+    "publisher_nick",
+})
+_GROUP_HELP_LOCAL_SOURCES = frozenset({"user_text", "user_upload", ""})
 _PROMO_PATHS = frozenset({"/api/promote/convert", "/api/promote/universal"})
 
 
@@ -395,9 +402,33 @@ def _sanitize_node(
     return out
 
 
+def sanitize_group_help_payload(node: Any) -> Any:
+    """对 /api/group_help/* 出站 JSON 脱敏：剥离内部外发/下架/第三方来源字段，保留本平台标识与业务契约。"""
+    if isinstance(node, list):
+        return [sanitize_group_help_payload(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    is_group_obj = "group_order_id" in node and "is_local_user" in node
+    out: Dict[str, Any] = {}
+    for key, val in node.items():
+        if key in _GROUP_HELP_REMOVE_KEYS:
+            continue
+        if is_group_obj and key == "source" and isinstance(val, str):
+            clean_src = val.strip()
+            out[key] = clean_src if clean_src in _GROUP_HELP_LOCAL_SOURCES else "external"
+        else:
+            out[key] = sanitize_group_help_payload(val)
+    return out
+
+
 def sanitize_public_payload(payload: Any, *, promo_mode: bool = False) -> Any:
     """对出站 JSON 载荷执行递归脱敏与加密编号注入。"""
     return _sanitize_node(payload, promo_top=promo_mode)
+
+
+def _is_group_help_api_path(path: str) -> bool:
+    return path == _GROUP_HELP_PREFIX or path.startswith(_GROUP_HELP_PREFIX + "/")
 
 
 def _is_exempt_api_path(path: str) -> bool:
@@ -424,6 +455,7 @@ class PublicBoundaryMiddleware:
             await self.app(scope, receive, send)
             return
 
+        group_help_mode = _is_group_help_api_path(path)
         promo_mode = path in _PROMO_PATHS
         start_message: Optional[Dict[str, Any]] = None
         is_json = False
@@ -462,7 +494,11 @@ class PublicBoundaryMiddleware:
                 if raw_body:
                     try:
                         parsed = json.loads(raw_body.decode("utf-8"))
-                        sanitized = sanitize_public_payload(parsed, promo_mode=promo_mode)
+                        sanitized = (
+                            sanitize_group_help_payload(parsed)
+                            if group_help_mode
+                            else sanitize_public_payload(parsed, promo_mode=promo_mode)
+                        )
                         out_body = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                     except Exception:
                         logger.exception("❌ 【对外边界脱敏异常】响应脱敏失败，已阻断原始明文输出 | 路径[%s]", path)

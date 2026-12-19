@@ -187,18 +187,30 @@ body {
 
 .gh-filter-chips {
   display: flex;
-  gap: 8px;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.gh-filter-chips::-webkit-scrollbar {
+  display: none;
 }
 
 .gh-chip {
   border: 1px solid #e4e7ed;
   background: #f7f8fa;
   color: var(--gh-text-sub);
-  padding: 5px 12px;
+  padding: 5px 10px;
   border-radius: 99px;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .gh-chip.active {
@@ -214,6 +226,36 @@ body {
   color: var(--gh-text-muted);
   font-size: 12.5px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  margin-left: 6px;
+}
+
+.gh-center-err-bar {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: #fff2f0;
+  border: 1px solid #ffccc7;
+  color: #cf1322;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gh-center-err-retry {
+  border: none;
+  background: #cf1322;
+  color: #fff;
+  border-radius: 99px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* 列表与卡片 (突出核心商品名、差几人、价格) */
@@ -1123,7 +1165,7 @@ body {
 /* Toast 提示 */
 .gh-toast {
   position: fixed;
-  top: 108px;
+  bottom: calc(84px + env(safe-area-inset-bottom, 0px));
   left: 50%;
   transform: translateX(-50%);
   background: rgba(0, 0, 0, 0.84);
