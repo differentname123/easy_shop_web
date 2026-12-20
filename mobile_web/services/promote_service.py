@@ -185,13 +185,19 @@ class PromoteService:
             coupon = kwargs.get("coupon")
         token = result.get("promotion_token")
         has_token = isinstance(token, str) and bool(token.strip())
-        link_for_text = "" if (has_token and len(result["final_link"]) > 120) else result["final_link"]
+        token_text = token.strip() if has_token else ""
+        final_link = result["final_link"]
+        link_for_text = (
+            ""
+            if (has_token and (len(final_link) > 120 or (final_link and final_link in token_text)))
+            else final_link
+        )
         result["command_text"] = adapter.build_command_text(
             kwargs.get("title") or kwargs.get("name") or kwargs.get("goods_name") or "精选高性价比好物",
             link_for_text, kwargs.get("price"), coupon,
         )
         if has_token:
-            result["command_text"] += f"\n【平台口令】{token.strip()}"
+            result["command_text"] += f"\n【平台口令】{token_text}"
         return result
 
     def _verified_local_doc(self, ref: ProductRef) -> Optional[dict]:
@@ -616,6 +622,11 @@ class PromoteService:
                 if coupon_link_digest(url, token) == dg:
                     entry_plat = normalize_platform(entry.get("platform") or plat, default=plat)
                     lbl = str(entry.get("label") or "优惠券").strip() or "优惠券"
+                    combined_cmd = (
+                        f"{token}\n{url}"
+                        if (token and url and url not in token and len(url) <= 120)
+                        else (token or url)
+                    )
                     return {
                         "status": "success",
                         "platform": entry_plat,
@@ -624,7 +635,7 @@ class PromoteService:
                         "short_url": url,
                         "final_link": url,
                         "promotion_token": token,
-                        "command_text": token or url,
+                        "command_text": combined_cmd,
                     }
         return {"status": "error", "error_code": "COUPON_UNAVAILABLE", "error_msg": "该优惠券已失效或暂不可用"}
 

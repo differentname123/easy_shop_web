@@ -26,9 +26,9 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/group_help.css?v=ux-20261220-1">
+  <link rel="stylesheet" href="/static/css/group_help.css?v=ux-20261220-2">
   <style>.gh-ssr-details{max-width:540px;margin:10px auto 12px;padding:10px 14px;box-sizing:border-box;background:#fff;border-radius:10px;border:1px solid #f0f0f0;font-size:12.5px;color:#666;line-height:1.6}.gh-ssr-details summary{cursor:pointer;font-weight:600;color:#555;list-style:none}.gh-ssr-details summary::-webkit-details-marker{display:none}.gh-ssr-body{margin-top:8px}.gh-ssr-desc{margin:0 0 8px}.gh-ssr-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}.gh-ssr-list li{padding:6px 8px;background:#fafafa;border-radius:6px}.gh-ssr-list a{color:#222;font-weight:600;text-decoration:none}.gh-ssr-list span{color:#777;font-size:12px}.gh-ssr-links{margin:8px 0 0;font-size:12px}.gh-ssr-links a{color:#e02e24;text-decoration:none}</style>
-  <script src="/static/js/vue.global.prod.js?v=ux-20261220-1"></script>
+  <script src="/static/js/vue.global.prod.js?v=ux-20261220-2"></script>
 </head>
 <body>
 <div id="group-help-app" v-cloak>
@@ -151,7 +151,7 @@
       </button>
       <a
         v-if="viewerGuard.logged_in && !viewerGuard.phone && ((viewerGuard.help_card_balance || 0) > 0 || (viewerGuard.help_card_frozen || 0) > 0 || myGroups.length > 0 || mySubmittedClaims.length > 0)"
-        href="/?tab=user"
+        href="/?tab=user&redirect=%2Fgroup_help%3Ftab%3Dmine"
         class="gh-bind-phone-bar"
       >
         <span>📱 免登录使用中，清缓存可能丢卡</span>
@@ -909,6 +909,15 @@
         <template v-else-if="resolveH5JoinUrl(selectedGroup) || resolveAppWakeUrl(selectedGroup)">
           <div class="gh-h5-fallback-row" style="margin-top:0">
             <button
+              v-if="canWakeNativeApp && resolveH5JoinUrl(selectedGroup)"
+              type="button"
+              class="gh-link-btn"
+              @click="jumpToGroupH5(selectedGroup)"
+            >
+              改用浏览器参团
+            </button>
+            <span class="gh-link-sep" v-if="canWakeNativeApp && resolveH5JoinUrl(selectedGroup) && (selectedGroup.poster_url || selectedGroup.share_text || selectedGroup.share_code)">|</span>
+            <button
               v-if="selectedGroup.poster_url"
               type="button"
               class="gh-link-btn"
@@ -924,7 +933,7 @@
               class="gh-link-btn"
               @click="copyGroupToken(selectedGroup)"
             >
-              复制口令
+              {{ selectedGroup.share_code ? '复制口令' : '复制链接' }}
             </button>
           </div>
           <div
@@ -1107,19 +1116,10 @@
             </template>
             <div
               class="gh-feedback-grid"
-              :class="{ 'is-two': Boolean(myClaimForGroup(selectedGroup.group_order_id)) }"
+              :class="{ 'is-two': Boolean(selectedGroup.help_reward_cards > 0 || myClaimForGroup(selectedGroup.group_order_id)) }"
             >
               <button
-                v-if="selectedGroup.help_reward_cards > 0 && !myClaimForGroup(selectedGroup.group_order_id)"
-                type="button"
-                class="gh-fb-btn fb-joined"
-                :disabled="submittingFeedback"
-                @click="requestClaimHelpCard(selectedGroup)"
-              >
-                {{ '我已拼单 · 领 ' + selectedGroup.help_reward_cards + ' 张必成卡' }}
-              </button>
-              <button
-                v-else-if="!(selectedGroup.help_reward_cards > 0) && !myClaimForGroup(selectedGroup.group_order_id)"
+                v-if="!(selectedGroup.help_reward_cards > 0) && !myClaimForGroup(selectedGroup.group_order_id)"
                 type="button"
                 class="gh-fb-btn fb-joined"
                 :disabled="isJoinedBtnDisabled(selectedGroup)"
@@ -1219,55 +1219,30 @@
         </template>
 
         <template v-else-if="resolveH5JoinUrl(selectedGroup) || resolveAppWakeUrl(selectedGroup)">
-          <template v-if="selectedGroup.help_reward_cards > 0 && hasClickedGroup(selectedGroup.group_order_id) && !myClaimForGroup(selectedGroup.group_order_id)">
+          <div class="gh-bottom-wake-tip" v-if="selectedGroup.help_reward_cards > 0 && !myClaimForGroup(selectedGroup.group_order_id)">
+            🎁 先去拼多多付款参团，拼完回来点下方「领必成卡」
+          </div>
+          <div :class="selectedGroup.help_reward_cards > 0 && !myClaimForGroup(selectedGroup.group_order_id) ? 'gh-bottom-two-steps' : ''">
+            <button type="button" class="gh-btn-app-jump" @click="jumpToApp(selectedGroup)">
+              {{ selectedGroup.help_reward_cards > 0 && !myClaimForGroup(selectedGroup.group_order_id) ? '① 去拼多多参团' : '去拼多多参团' }}
+            </button>
             <button
+              v-if="selectedGroup.help_reward_cards > 0 && !myClaimForGroup(selectedGroup.group_order_id)"
               type="button"
               class="gh-btn-claim-primary"
               :disabled="submittingFeedback"
               @click="requestClaimHelpCard(selectedGroup)"
             >
-              ✓ 我已拼单 · 领 {{ selectedGroup.help_reward_cards }} 张必成卡
+              ② 拼完领 {{ selectedGroup.help_reward_cards }} 张必成卡
             </button>
-            <button
-              type="button"
-              class="gh-btn-rejoin-secondary"
-              @click="jumpToApp(selectedGroup)"
-            >
-              还没拼？重新去拼多多参团
-            </button>
-          </template>
-          <template v-else>
-            <div class="gh-bottom-wake-tip" v-if="selectedGroup.help_reward_cards > 0 && !myClaimForGroup(selectedGroup.group_order_id)">
-              🎁 拼完切回本页即可领 {{ selectedGroup.help_reward_cards }} 张必成卡
-            </div>
-            <button type="button" class="gh-btn-app-jump" @click="jumpToApp(selectedGroup)">
-              去拼多多参团
-            </button>
-          </template>
+          </div>
         </template>
 
         <template v-else>
-          <template v-if="selectedGroup.help_reward_cards > 0 && hasClickedGroup(selectedGroup.group_order_id) && !myClaimForGroup(selectedGroup.group_order_id)">
-            <button
-              type="button"
-              class="gh-btn-claim-primary"
-              :disabled="submittingFeedback"
-              @click="requestClaimHelpCard(selectedGroup)"
-            >
-              ✓ 我已拼单 · 领 {{ selectedGroup.help_reward_cards }} 张必成卡
-            </button>
-            <button
-              type="button"
-              class="gh-btn-rejoin-secondary"
-              @click="canWakeNativeApp ? openPddHomeApp(selectedGroup) : copyGroupToken(selectedGroup)"
-            >
-              {{ canWakeNativeApp ? '还没拼？重新复制口令打开拼多多' : '还没拼？重新复制拼团口令' }}
-            </button>
-          </template>
-          <template v-else>
-            <div class="gh-bottom-wake-tip" v-if="selectedGroup.help_reward_cards > 0 && !myClaimForGroup(selectedGroup.group_order_id)">
-              🎁 拼完切回本页即可领 {{ selectedGroup.help_reward_cards }} 张必成卡
-            </div>
+          <div class="gh-bottom-wake-tip" v-if="selectedGroup.help_reward_cards > 0 && !myClaimForGroup(selectedGroup.group_order_id)">
+            🎁 先复制口令去拼多多付款参团，拼完回来点下方「领必成卡」
+          </div>
+          <div :class="selectedGroup.help_reward_cards > 0 && !myClaimForGroup(selectedGroup.group_order_id) ? 'gh-bottom-two-steps' : ''">
             <button
               type="button"
               class="gh-btn-app-jump"
@@ -1277,10 +1252,21 @@
                 {{ canWakeNativeApp ? '✓ 已复制口令，打开拼多多' : '✓ 已复制，去打开拼多多' }}
               </template>
               <template v-else>
-                {{ canWakeNativeApp ? '复制口令，打开拼多多' : '复制拼团口令' }}
+                {{ selectedGroup.help_reward_cards > 0 && !myClaimForGroup(selectedGroup.group_order_id)
+                  ? (canWakeNativeApp ? '① 复制口令，打开拼多多' : '① 复制拼团口令')
+                  : (canWakeNativeApp ? '复制口令，打开拼多多' : '复制拼团口令') }}
               </template>
             </button>
-          </template>
+            <button
+              v-if="selectedGroup.help_reward_cards > 0 && !myClaimForGroup(selectedGroup.group_order_id)"
+              type="button"
+              class="gh-btn-claim-primary"
+              :disabled="submittingFeedback"
+              @click="requestClaimHelpCard(selectedGroup)"
+            >
+              ② 拼完领 {{ selectedGroup.help_reward_cards }} 张必成卡
+            </button>
+          </div>
         </template>
       </div>
     </div>
@@ -1675,10 +1661,11 @@
     <img
       :src="fullPosterUrl"
       alt="拼团分享海报"
+      @click.stop
       style="max-width:92vw;max-height:80vh;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,0.4)"
     />
     <span style="color:#fff;font-size:12.5px;background:rgba(0,0,0,0.6);padding:4px 12px;border-radius:99px">
-      长按或使用拼多多/微信扫描图中二维码参团 · 点击任意处关闭
+      长按或使用拼多多/微信扫描图中二维码参团 · 点击空白处或右上角 × 关闭
     </span>
   </div>
 
@@ -1703,8 +1690,8 @@
 
   <!-- ==================== 弹窗 6：发口令 / 链接拼团 ==================== -->
   <div
-    class="gh-modal-mask"
-    style="align-items:center;padding:20px;z-index:285"
+    class="gh-modal-mask gh-modal-mask-input"
+    style="z-index:285"
     v-if="textSubmitModal.visible"
     @click.self="closeTextSubmitModal"
   >
@@ -1722,7 +1709,7 @@
           <div class="gh-form-field" style="margin-bottom:8px">
             <textarea
               class="gh-form-textarea"
-              maxlength="500"
+              maxlength="2000"
               placeholder="点这里长按粘贴拼团口令"
               v-model.trim="textSubmitModal.share_text"
               @input="onTextShareInput"
@@ -1787,7 +1774,7 @@
             </div>
             <input
               type="text"
-              maxlength="400"
+              maxlength="2000"
               class="gh-auth-input gh-boost-input"
               placeholder="长按粘贴拼团链接"
               v-model.trim="textSubmitModal.extra_link"
@@ -1994,8 +1981,8 @@
 
   <!-- ==================== 弹窗 8：帮拼申请领卡弹窗（警示置顶+位置图解+大字二次确认） ==================== -->
   <div
-    class="gh-modal-mask"
-    style="align-items:center;padding:20px;z-index:288"
+    class="gh-modal-mask gh-modal-mask-input"
+    style="z-index:288"
     v-if="claimModal.visible"
     @click.self="closeClaimModal"
   >
@@ -2032,8 +2019,8 @@
               maxlength="32"
               class="gh-auth-input gh-nick-large-input"
               placeholder="原样填拼多多名字（不是微信名）"
-              v-model.trim="claimModal.pdd_nick"
-              @keyup.enter="proceedClaimConfirmStep"
+              v-model="claimModal.pdd_nick"
+              @keydown.enter="onClaimNickEnter($event)"
             />
           </div>
           <div class="gh-auth-err" v-if="claimModal.errorMsg">{{ claimModal.errorMsg }}</div>
@@ -2069,8 +2056,8 @@
 
   <!-- ==================== 弹窗 9：修改拼多多账号名称 ==================== -->
   <div
-    class="gh-modal-mask"
-    style="align-items:center;padding:20px;z-index:289"
+    class="gh-modal-mask gh-modal-mask-input"
+    style="z-index:289"
     v-if="nickModal.visible"
     @click.self="closeNickModal"
   >
@@ -2086,8 +2073,8 @@
             maxlength="32"
             class="gh-auth-input"
             placeholder="请输入你的拼多多昵称"
-            v-model.trim="nickModal.pdd_nick"
-            @keyup.enter="submitNickModal"
+            v-model="nickModal.pdd_nick"
+            @keydown.enter="onEditNickEnter($event)"
           />
         </div>
         <div class="gh-auth-err" v-if="nickModal.errorMsg">{{ nickModal.errorMsg }}</div>
@@ -2453,11 +2440,11 @@
   </div>
 </footer>
 
-<script src="/static/js/api.js?v=ux-20261220-1"></script>
-<script src="/static/js/session.js?v=ux-20261220-1"></script>
-<script src="/static/js/format.js?v=ux-20261220-1"></script>
-<script src="/static/js/browser.js?v=ux-20261220-1"></script>
-<script src="/static/js/group_help_recs.js?v=ux-20261220-1"></script>
-<script src="/static/js/group_help.js?v=ux-20261220-1"></script>
+<script src="/static/js/api.js?v=ux-20261220-2"></script>
+<script src="/static/js/session.js?v=ux-20261220-2"></script>
+<script src="/static/js/format.js?v=ux-20261220-2"></script>
+<script src="/static/js/browser.js?v=ux-20261220-2"></script>
+<script src="/static/js/group_help_recs.js?v=ux-20261220-2"></script>
+<script src="/static/js/group_help.js?v=ux-20261220-2"></script>
 </body>
 </html>

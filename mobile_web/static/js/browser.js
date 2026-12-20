@@ -80,6 +80,7 @@
         }, 220);
       }, 1300);
     };
+    const isWeChatBrowser = () => /micromessenger/i.test(String((global.navigator && global.navigator.userAgent) || ''));
     const isSafeWebJumpUrl = rawUrl => {
       const s = String(rawUrl || '').trim();
       if (!s) return false;
@@ -91,24 +92,42 @@
       if (!s || /^(?:javascript|data|vbscript|file|blob):/i.test(s)) return false;
       return /^[a-z][a-z0-9+.-]*:\/\//i.test(s);
     };
+    const composeCopyContent = (linkInfo, fallbackUrl = '') => {
+      if (!linkInfo || typeof linkInfo !== 'object') return String(fallbackUrl || '').trim();
+      const cmd = typeof linkInfo.command_text === 'string' ? linkInfo.command_text.trim() : '';
+      if (cmd) return cmd;
+      const token = typeof linkInfo.promotion_token === 'string' ? linkInfo.promotion_token.trim() : '';
+      const shortUrl = typeof linkInfo.short_url === 'string' ? linkInfo.short_url.trim() : '';
+      const finalLink = typeof (linkInfo.final_link || linkInfo.url || fallbackUrl) === 'string'
+        ? (linkInfo.final_link || linkInfo.url || fallbackUrl).trim()
+        : '';
+      const url = shortUrl || finalLink;
+      if (token && url && !token.includes(url) && url.length <= 120) {
+        return `${token}\n${url}`;
+      }
+      return token || url;
+    };
+    const navigateCurrentWindow = rawUrl => {
+      const safe = isSafeWebJumpUrl(rawUrl) ? String(rawUrl).trim() : '';
+      if (!safe || !global.location) return false;
+      global.location.href = safe;
+      return true;
+    };
     const jumpToLink = (linkInfo, fallbackUrl = '', canNavigate = () => true) => {
-      const rawTarget = (linkInfo && linkInfo.final_link) || fallbackUrl;
+      const rawTarget = (linkInfo && (linkInfo.final_link || linkInfo.short_url || linkInfo.url)) || fallbackUrl;
       const target = isSafeWebJumpUrl(rawTarget) ? rawTarget : '';
       const schemaUrl = linkInfo && isSafeSchemaUrl(linkInfo.schema_url) ? linkInfo.schema_url : '';
       const ua = String(global.navigator?.userAgent || '').toLowerCase();
+      const trySchema = Boolean(schemaUrl && ua.includes('mobile') && !isWeChatBrowser());
       global.setTimeout(() => {
         if (!canNavigate()) return;
-        if (schemaUrl && ua.includes('mobile')) {
+        if (trySchema) {
           global.location.href = schemaUrl;
-          global.setTimeout(() => {
-            if (target && canNavigate() && !(global.document && global.document.hidden)) {
-              global.location.href = target;
-            }
-          }, 800);
         } else if (target) {
           global.location.href = target;
         }
       }, 400);
+      return { mode: trySchema ? 'schema' : (target ? 'web' : 'none'), target, schemaUrl };
     };
     const DESKTOP_INSTALLED_KEY = 'easy_shop_desktop_installed';
     const DESKTOP_DISMISSED_KEY = 'easy_shop_desktop_banner_dismissed';
@@ -156,7 +175,7 @@
     const isStandalone = ref(initialStandalone);
     const desktopGuidePlatform = ref(detectGuidePlatform());
     const isDesktopGuideOpen = ref(false);
-    const canShowBanner = enableDesktopBanner && !initialStandalone &&
+    const canShowBanner = enableDesktopBanner && !initialStandalone && !isWeChatBrowser() &&
       safeGetStorage(DESKTOP_INSTALLED_KEY) !== '1' &&
       safeGetStorage(DESKTOP_DISMISSED_KEY) !== '1';
     const elapsedMs = canShowBanner ? getSessionElapsedMs() : 0;
@@ -186,7 +205,6 @@
       isDesktopGuideOpen.value = true;
     };
 
-    const isWeChatBrowser = () => /micromessenger/i.test(String((global.navigator && global.navigator.userAgent) || ''));
     const shouldBlockDirectJump = (linkInfo, fallbackUrl = '') => {
       const target = (linkInfo && (linkInfo.final_link || linkInfo.short_url || linkInfo.url)) || fallbackUrl || '';
       if (!target) return true;
@@ -238,6 +256,7 @@
     };
     return {
       toastMessage, smartLoading, showToast, copyText, startSmartLoading, stopSmartLoading, jumpToLink,
+      isWeChatBrowser, isSafeWebJumpUrl, composeCopyContent, navigateCurrentWindow,
       shouldBlockDirectJump, showValueGuide, dismissValueGuide,
       isCommissionHelpOpen, openCommissionHelp, closeCommissionHelp, commissionFaqSections,
       isStandalone, desktopGuidePlatform, isDesktopGuideOpen, showDesktopBanner,

@@ -118,6 +118,23 @@ class TaobaoAdapter(BasePlatformAdapter):
         if getattr(self, "tb_name", ""):
             self.register_provider("promotion", "hdk_tb_promotion", self._make_hdk_promotion(hdk_client), prepend=True)
 
+    @staticmethod
+    def _extract_official_tpwd(token: Any) -> tuple:
+        """从官方 taobao.tbk.tpwd.create 提取 iOS 14+ 完整口令与官方短网址（优先 model，兼容仅返回 password_simple）。"""
+        if not isinstance(token, dict):
+            return "", ""
+        model = _text(token.get("model"))
+        simple = _text(token.get("password_simple"))
+        password = model or simple
+        short_url = ""
+        if model:
+            for raw_url in URL_RE.findall(model):
+                clean_url = raw_url.rstrip(".,!?)];'\"")
+                if any(d in clean_url.lower() for d in ("m.tb.cn/", "s.tb.cn/", "e.tb.cn/", "tb.cn/")):
+                    short_url = clean_url
+                    break
+        return password, short_url
+
     def _make_hdk_promotion(self, client: HdkClient):
         def _promote(goods_id_or_sign="", uid=None, **kwargs):
             ref = self.resolve_product_ref(goods_id_or_sign, kwargs.get("goods_id"), kwargs.get("goods_sign"))
@@ -939,12 +956,14 @@ class TaobaoAdapter(BasePlatformAdapter):
             if not link or not str(link).startswith(("https://", "http://")):
                 return _error("PROMOTION_UNAVAILABLE", "折淘客未返回有效渠道推广链接")
             password = ztk_res.get("tpwd") or ""
+            short_url = _text(ztk_res.get("short_url"))
             if not password and self._official_ok:
                 token = self.official.create_tpwd(link, text=title_hint or "精选好物")
-                password = token.get("password_simple") or token.get("model") or ""
+                password, token_short = self._extract_official_tpwd(token)
+                if not short_url:
+                    short_url = token_short
             if not password:
                 return _error("PROTOCOL_ERROR", "渠道转链未生成有效淘口令")
-            short_url = _text(ztk_res.get("short_url"))
             is_channel = bool(uid and rel)
             result = {
                 "status": "success", "url": link, "final_link": short_url or link, "mobile_url": link, "short_url": short_url,
@@ -1016,10 +1035,10 @@ class TaobaoAdapter(BasePlatformAdapter):
             token = self.official.create_tpwd(link, text=item.get("goods_name") or "精选好物")
             if token.get("status") != "success":
                 return token
-            password = token.get("password_simple") or token.get("model")
+            password, short_url = self._extract_official_tpwd(token)
             if not password:
                 return _error("PROTOCOL_ERROR", "官方未返回真实淘口令")
-            result = {"status": "success", "url": link, "final_link": link, "mobile_url": link, "short_url": "",
+            result = {"status": "success", "url": link, "final_link": short_url or link, "mobile_url": link, "short_url": short_url,
                       "we_app_info": {}, "promotion_token": password, "token_type": "tpwd",
                       "attribution_status": "anonymous", "need_auth": False,
                       "is_fallback": False, "goods_id": item.get("goods_id", ""),
@@ -1061,13 +1080,14 @@ class TaobaoAdapter(BasePlatformAdapter):
             if not link:
                 return _error("PROMOTION_UNAVAILABLE", "折淘客高佣未返回有效链接")
             password = ztk_res.get("tpwd") or ""
+            short_url = _text(ztk_res.get("short_url"))
             if not password and self._official_ok:
                 token = self.official.create_tpwd(link, text=_text(kwargs.get("title") or kwargs.get("name")) or "精选好物")
-                if isinstance(token, dict):
-                    password = token.get("password_simple") or token.get("model") or ""
+                password, token_short = self._extract_official_tpwd(token)
+                if not short_url:
+                    short_url = token_short
             if not password:
                 return _error("PROTOCOL_ERROR", "折淘客高佣未生成有效淘口令")
-            short_url = _text(ztk_res.get("short_url"))
             is_channel = bool(uid and rel)
             return {
                 "status": "success",

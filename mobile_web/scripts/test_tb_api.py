@@ -56,6 +56,10 @@
        `taobao.tbk.dg.material.optional.upgrade`，可 100% 精准命中单品（`total_results=1`），
        返回新鲜的 `coupon_share_url` 与 `click_url`（注：返回的 `item_id` 会被重新加密）。
      - 第二步：将 `coupon_share_url` 或 `click_url` 传给 `taobao.tbk.tpwd.create`，生成真实淘口令。
+       * ✅ 2026-12-20 实证：`taobao.tbk.tpwd.create` 同时返回极简短口令 `password_simple`（如 `￥oikH6Lhfszk￥`，仅安卓/iOS<14 可用）
+         与完整苹果兼容口令 `model`（如 `18￥ CZ356 oikH6Lhfszk￥ https://m.tb.cn/h.jyPFbBa  商品标题`）。
+         苹果 iOS 14+ 剪贴板预检若检测不到任何 URL 会静默跳过读取，`TaobaoAdapter` 收口处已优先透传 `model`
+         并从中提取官方 `https://m.tb.cn/...` 短网址填入 `short_url` / `final_link`（仅返回 `password_simple` 时自动兼容降级，零额外上游请求）。
   4. ❌ 不可用（折淘客高佣/渠道转链错误示范）：
      - `pid` 参数若只传 1 段 `adzone_id`（而非 4 段式），折淘客必报 `301: 很抱歉！转链失败！`
      - 调用 `open_gaoyongzhuanlian_tkl.ashx` 时若误传参数名 `num_iid` 而不传 `tkl`，必报 `1000: error tkl`！

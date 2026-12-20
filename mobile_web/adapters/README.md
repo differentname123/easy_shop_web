@@ -57,7 +57,7 @@
 - **输出**：含 `final_link`、`short_url`、`promotion_token`、`attribution_status`、`need_auth`、`promoter_id`/`relation_id`。
 - **关键边界**：
   - **JD**：`byunionid_get` -> 公共（非个人推手）兜底 HDK `get_jditems_link`；个人推手绝不走不传 `positionId` 的 HDK。
-  - **TB**：优先使用 4 段式 `channel_pid` + 折淘客通道透传 `relation_id`；非个人/站长级支持官方 `uland` 二合一升级兜底与 HDK。
+  - **TB**：优先使用 4 段式 `channel_pid` + 折淘客通道透传 `relation_id`；非个人/站长级支持官方 `uland` 二合一升级兜底与 HDK。官方 `taobao.tbk.tpwd.create` 收口优先透传含 `https://m.tb.cn/...` 官方短网址的 `model`（兼容仅返回 `password_simple`），并提取短网址填入 `short_url` / `final_link`，保障 iOS 14+ 剪贴板网址预检生效（零新增外部调用）。
   - **PDD**：三层直连 (`rp.prom.url.generate[23]` -> `goods.promotion.url.generate` -> `zs.unit.url.gen`)。
 
 ### ⑦ `resolve_and_convert_universal(raw_text, uid=None, **kwargs)` — 万能解析转链（组合 ⑤ + ③ + ⑥）

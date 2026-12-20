@@ -34,9 +34,9 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=20261111-1">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=20261111-1">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261220-1">
+  <link rel="stylesheet" href="/static/css/style.css?v=ux-20261220-2">
   <!-- 离线本地 Vue 3，彻底消除境外 CDN 延迟阻塞，实现 0ms 瞬间加载 -->
-  <script src="/static/js/vue.global.prod.js?v=ux-20261220-1"></script>
+  <script src="/static/js/vue.global.prod.js?v=ux-20261220-2"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -78,16 +78,6 @@
         </button>
       </nav>
     </header>
-
-    <!-- 下拉刷新指示区 -->
-    <div class="pull-refresh-indicator" :class="{ transitioning: isTransitioning, visible: pullDistance > 0 || isRefreshing }" :style="{ height: pullDistance + 'px' }">
-      <div class="pull-refresh-content">
-        <span v-if="pullStatus === 'refreshing'" class="pull-refresh-spinner"></span>
-        <span v-else-if="pullStatus === 'success'" class="pull-refresh-success">✓</span>
-        <span v-else class="pull-refresh-arrow" :class="{ 'arrow-up': pullStatus === 'ready' }">↓</span>
-        <span class="pull-refresh-text">{{ pullText }}</span>
-      </div>
-    </div>
 
     <!-- 核心价值提示条（可一键关闭记忆） -->
     <div class="value-guide-strip curated-strip" v-if="showValueGuide && !activeKeyword">
@@ -154,54 +144,61 @@
     <!-- 首屏加载状态 -->
     <div v-if="loading && goodsList.length === 0" class="loading-wrap" style="padding-top: 4px;">
       <span class="loading-spinner"></span>
-      <span>{{ activeKeyword ? '正在深挖内部隐藏券与实时爆料...' : '正在汇聚实时捡漏爆料与隐藏优惠...' }}</span>
+      <span>{{ activeKeyword ? '正在搜索...' : '加载中...' }}</span>
     </div>
 
     <!-- 分页加载状态 -->
     <div v-if="loading && goodsList.length > 0" class="loading-wrap">
       <span class="loading-spinner"></span>
-      <span>正在挖掘更多隐藏好价...</span>
+      <span>加载更多...</span>
     </div>
     <div v-if="!loading && error && goodsList.length > 0" class="loading-wrap retry-wrap" @click="retryLoad">
       <span class="retry-btn">加载失败，点击重试 ↻</span>
     </div>
-    <div v-if="!loading && error && goodsList.length === 0" class="empty-wrap" @click="retryLoad">{{ platformsError ? '平台信息暂不可用，请点击重试 ↻' : '加载好价商品失败，点击重试 ↻' }}</div>
+    <div v-if="!loading && error && goodsList.length === 0" class="empty-wrap" @click="retryLoad">{{ platformsError ? '平台信息暂不可用，请点击重试 ↻' : '加载失败，点击重试 ↻' }}</div>
     <div v-if="!loading && !error && hasMore" class="loading-wrap continue-load-wrap" :class="{ 'is-subtle': goodsList.length > 0 }" @click="loadGoods(false)">
-      <button type="button" class="continue-load-btn">下滑继续挖好价 · 点击加载更多</button>
+      <button type="button" class="continue-load-btn">加载更多</button>
     </div>
 
     <!-- 无搜索关键词时的底部状态 -->
     <template v-if="!loading && !error && !hasMore && !activeKeyword">
-      <div v-if="goodsList.length === 0" class="empty-wrap">当前平台新一波优惠正在同步中 · 可切换「全部」或上方直接搜想买商品</div>
-      <div v-else class="loading-wrap end-wrap">更多好价商品持续更新中 · 买不到可直接搜商品名比价</div>
+      <div v-if="goodsList.length === 0" class="empty-wrap">暂无商品，可切换「全部」或直接搜索</div>
+      <div v-else class="loading-wrap end-wrap">已显示全部</div>
     </template>
 
-    <!-- 有搜索关键词且高匹配严选呈现后：提供一键直连三平台深挖全网隐藏好价入口 -->
+    <!-- 有搜索关键词时的底部与更多结果入口 -->
     <template v-if="!loading && !error && !hasMore && activeKeyword">
       <div v-if="emptyMessage && goodsList.length === 0" class="empty-wrap">{{ emptyMessage }}</div>
       <div v-else-if="goodsList.length === 0 && !networkExpanded" class="network-empty-card">
-        <div class="network-empty-title">精选榜单暂未直接命中「{{ activeKeyword }}」</div>
-        <div class="network-empty-sub">未入日常榜单同样藏有内部券，点击立即直连全网实时深挖</div>
-        <button v-if="canExpandNetworkSearch()" type="button" class="network-expand-btn primary" @click="expandNetworkSearch">
-          🔍 立即全网深挖「{{ activeKeyword }}」隐藏券
-        </button>
-        <div v-else class="network-expand-disabled">当前所选平台暂不支持全网实时搜索</div>
+        <div class="network-empty-title">{{ platform !== 'all' ? platformName() + '暂未找到' : '暂未找到' }}「{{ activeKeyword }}」</div>
+        <div class="network-empty-actions">
+          <button v-if="platform !== 'all'" type="button" class="network-expand-btn primary" @click="switchPlatform('all')">
+            搜全部平台
+          </button>
+          <button v-if="canExpandNetworkSearch()" type="button" class="network-expand-btn" :class="{ primary: platform === 'all' }" @click="expandNetworkSearch">
+            {{ platform !== 'all' ? '搜' + platformName() + '更多' : '全网搜更多' }}
+          </button>
+        </div>
+        <div v-if="platform === 'all' && !canExpandNetworkSearch()" class="network-expand-disabled">暂不支持全网搜索</div>
       </div>
 
       <div v-if="goodsList.length > 0 && !networkExpanded" class="network-expand-bar">
-        <div class="network-expand-hint">已呈现相关实测爆料 · 想继续深挖隐藏渠道价？</div>
-        <button v-if="canExpandNetworkSearch()" type="button" class="network-expand-btn" @click="expandNetworkSearch">
-          🔍 继续深挖{{ platform !== 'all' ? platformName() : '全网' }}隐藏大券 ▾
-        </button>
-        <div v-else class="network-expand-disabled">当前所选平台暂不支持全网实时搜索</div>
+        <div class="network-empty-actions">
+          <button v-if="platform !== 'all'" type="button" class="network-expand-btn" @click="switchPlatform('all')">
+            看全部平台
+          </button>
+          <button v-if="canExpandNetworkSearch()" type="button" class="network-expand-btn" @click="expandNetworkSearch">
+            搜{{ platform !== 'all' ? platformName() : '全网' }}更多 ▾
+          </button>
+        </div>
+        <div v-if="platform === 'all' && !canExpandNetworkSearch()" class="network-expand-disabled">暂不支持全网搜索</div>
       </div>
 
-      <!-- 展开后的全网搜索结果区 -->
+      <!-- 展开后的更多搜索结果区 -->
       <section v-if="networkExpanded" class="network-results-section">
         <div class="network-section-header">
           <div class="network-section-title">
-            <span>🌐 {{ platform === 'all' ? '全网更多隐藏好价' : platformName() + '全网隐藏好价' }}</span>
-            <span class="network-section-tag">实时直搜</span>
+            <span>{{ platform === 'all' ? '全网更多' : platformName() + '更多' }}</span>
           </div>
           <div v-if="platform === 'all' && searchablePlatforms().length > 1" class="network-plat-tabs" role="tablist" aria-label="全网搜索平台切换">
             <button
@@ -213,6 +210,7 @@
               @click="switchNetworkPlatform(np.code)"
             >{{ np.name }}</button>
           </div>
+          <button v-else-if="platform !== 'all'" type="button" class="network-plat-chip" @click="switchPlatform('all')">看全部平台</button>
         </div>
 
         <main class="goods-grid" v-if="networkGoodsList.length > 0">
@@ -258,23 +256,23 @@
 
         <div v-if="networkLoading && networkGoodsList.length === 0" class="loading-wrap">
           <span class="loading-spinner"></span>
-          <span>正在直连{{ networkPlatformName() }}深挖全网实时好价与隐藏券...</span>
+          <span>正在搜{{ networkPlatformName() }}...</span>
         </div>
         <div v-else-if="networkLoading && networkGoodsList.length > 0" class="loading-wrap">
           <span class="loading-spinner"></span>
-          <span>正在挖掘更多{{ networkPlatformName() }}全网好货...</span>
+          <span>加载更多...</span>
         </div>
         <div v-if="!networkLoading && networkError" class="loading-wrap retry-wrap" @click="retryLoadNetworkGoods">
-          <span class="retry-btn">全网搜索加载失败，点击重试 ↻</span>
+          <span class="retry-btn">加载失败，点击重试 ↻</span>
         </div>
         <div v-if="!networkLoading && !networkError && !networkHasMore && networkGoodsList.length === 0" class="empty-wrap">
-          {{ networkEmptyMessage || '当前平台暂无更高匹配优惠 · 可切换上方平台或精简关键词深挖更多隐藏券' }}
+          {{ networkEmptyMessage || '暂无更多结果' }}
         </div>
         <div v-if="!networkLoading && !networkError && networkHasMore" class="loading-wrap continue-load-wrap" @click="loadNetworkGoods(false)">
-          <button type="button" class="continue-load-btn">继续挖掘{{ networkPlatformName() }}全网更多好价</button>
+          <button type="button" class="continue-load-btn">加载更多</button>
         </div>
         <div v-if="!networkLoading && !networkError && !networkHasMore && networkGoodsList.length > 0" class="loading-wrap end-wrap">
-          已筛选当前高关联渠道结果 · 换个品牌词可继续查更多隐藏大券
+          已显示全部
         </div>
       </section>
     </template>
@@ -284,15 +282,7 @@
 
   <!-- ==================== TAB 3: 我的 (推手中心、订单收益与注册登录) ==================== -->
   <div v-show="currentTab === 'user'" class="tab-page tab-user">
-    <!-- 用户页下拉刷新指示区 -->
-    <div class="pull-refresh-indicator" :class="{ transitioning: isTransitioning, visible: pullDistance > 0 || isRefreshing }" :style="{ height: pullDistance + 'px' }">
-      <div class="pull-refresh-content">
-        <span v-if="pullStatus === 'refreshing'" class="pull-refresh-spinner"></span>
-        <span v-else-if="pullStatus === 'success'" class="pull-refresh-success">✓</span>
-        <span v-else class="pull-refresh-arrow" :class="{ 'arrow-up': pullStatus === 'ready' }">↓</span>
-        <span class="pull-refresh-text">{{ pullText }}</span>
-      </div>
-    </div>
+    <!-- 用户页顶部 -->
     
     <!-- 头部身份卡片 (已登录或已有初始账号展示) -->
     <div class="user-profile-header" v-if="isLoggedIn">
@@ -461,7 +451,7 @@
             </span>
             <span v-else class="universal-attr-tag public">✓ 直连官方平台</span>
           </div>
-          <pre class="universal-command-text">{{ universalResult.command_text || universalResult.promotion_token || universalResult.final_link }}</pre>
+          <pre class="universal-command-text">{{ resolveUniversalCopyText(universalResult) }}</pre>
         </div>
 
         <div class="universal-action-grid">
@@ -807,6 +797,9 @@
               安卓可直接点击 <b>「添加到桌面」</b>；苹果请先选 <b>「在默认浏览器中打开」</b>，再点底部分享按钮选择 <b>「添加到主屏幕」</b>
             </div>
           </div>
+          <div style="font-size:12px;color:#cf1322;background:#fff2f0;border:1px solid #ffccc7;border-radius:8px;padding:8px 10px;line-height:1.55;">
+            ⚠️ <b>重要提醒：</b>切换去手机自带浏览器前，请先在「我的」页<b>绑定手机号</b>；否则微信内免登录攒的必成卡与拼团记录不会自动同步到桌面图标。
+          </div>
         </div>
 
         <!-- iOS Safari / 苹果浏览器指引 -->
@@ -871,8 +864,14 @@
 
         <div v-if="!currentAuthInfo?.is_authorized" class="pop-action-btns">
           <template v-if="currentAuthInfo?.auth_url || currentAuthInfo?.short_url">
-            <button class="btn-primary-block" @click="openAccountAuth(false)">立即前往授权绑定</button>
-            <button class="btn-outline-block" @click="openAccountAuth(true)">复制授权链接</button>
+            <div class="command-preview-box" style="margin-bottom:8px;font-size:12px;word-break:break-all;">{{ currentAuthInfo.auth_url || currentAuthInfo.short_url }}</div>
+            <p v-if="isCurrentAuthWeChatBlocked()" style="font-size:12px;color:#d46b08;background:#fff7e6;border:1px solid #ffd591;border-radius:8px;padding:8px 10px;margin:0 0 8px;line-height:1.55;">
+              微信内无法直接打开{{ currentAuthInfo?.platform_name || '该平台' }}授权页。请点下方按钮复制上方链接（或长按上方框手动全选复制），粘贴到<b>手机自带浏览器</b>中打开完成授权。
+            </p>
+            <button v-if="!isCurrentAuthWeChatBlocked()" class="btn-primary-block" @click="openAccountAuth(false)">立即前往授权绑定</button>
+            <button :class="isCurrentAuthWeChatBlocked() ? 'btn-primary-block' : 'btn-outline-block'" @click="openAccountAuth(true)">
+              {{ isCurrentAuthWeChatBlocked() ? '一键复制授权链接（去自带浏览器打开）' : '复制授权链接' }}
+            </button>
           </template>
           <button v-else class="btn-primary-block" @click="handleCheckAndGetAuth(currentAuthInfo.platform)">获取授权链接</button>
           <button class="btn-outline-block" @click="handleRecheckAuth(currentAuthInfo.platform)" :disabled="isCheckingAuth">我已完成授权，重新校验</button>
@@ -880,6 +879,25 @@
 
         <div v-else class="pop-action-btns">
           <button class="btn-primary-block" @click="closeAccountAuth">我知道了</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <!-- ==================== 万能查券淘宝微信复制引导弹窗（与详情页统一） ==================== -->
+  <div class="modal-backdrop" v-if="universalGuideModal?.visible" @click.self="closeUniversalGuideModal">
+    <div class="sheet-dialog">
+      <div class="sheet-header">
+        <span>📱 微信内请复制后打开 {{ universalGuideModal.platformName || '淘宝' }} App</span>
+        <button class="sheet-close" @click="closeUniversalGuideModal">×</button>
+      </div>
+      <div class="sheet-scroll-body" style="padding: 10px 0 18px;">
+        <div class="command-preview-box">{{ universalGuideModal.text }}</div>
+        <p style="font-size:12px;color:#d46b08;background:#fff7e6;border:1px solid #ffd591;border-radius:8px;padding:8px 10px;margin:10px 0 14px;line-height:1.55;">
+          微信内无法直接打开{{ universalGuideModal.platformName || '淘宝' }}。请复制上方全部内容（点下方按钮一键复制，也可长按上方框手动全选复制）后打开手机 <b>{{ universalGuideModal.platformName || '淘宝' }} App</b> 等待弹出；如未自动弹出，可直接粘贴到 <b>{{ universalGuideModal.platformName || '淘宝' }}顶部搜索框搜一下</b>直达，或把里面的短网址贴到手机自带浏览器打开。
+        </p>
+        <div class="pop-action-btns">
+          <button class="btn-primary-block" @click="copyUniversalGuideFromModal">一键复制，去打开 {{ universalGuideModal.platformName || '淘宝' }} App</button>
+          <button class="btn-outline-block" @click="closeUniversalGuideModal">知道了</button>
         </div>
       </div>
     </div>
@@ -928,12 +946,12 @@
 </footer>
 
 <!-- 引入前端核心驱动脚本 -->
-<script src="/static/js/api.js?v=ux-20261220-1"></script>
-<script src="/static/js/session.js?v=ux-20261220-1"></script>
-<script src="/static/js/format.js?v=ux-20261220-1"></script>
-<script src="/static/js/browser.js?v=ux-20261220-1"></script>
-<script src="/static/js/feeds.js?v=ux-20261220-1"></script>
-<script src="/static/js/account.js?v=ux-20261220-1"></script>
-<script src="/static/js/app.js?v=ux-20261220-1"></script>
+<script src="/static/js/api.js?v=ux-20261220-2"></script>
+<script src="/static/js/session.js?v=ux-20261220-2"></script>
+<script src="/static/js/format.js?v=ux-20261220-2"></script>
+<script src="/static/js/browser.js?v=ux-20261220-2"></script>
+<script src="/static/js/feeds.js?v=ux-20261220-2"></script>
+<script src="/static/js/account.js?v=ux-20261220-2"></script>
+<script src="/static/js/app.js?v=ux-20261220-2"></script>
 </body>
 </html>

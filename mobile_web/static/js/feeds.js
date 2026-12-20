@@ -54,6 +54,7 @@
     const networkPlatformName = () => platformName(networkPlatform.value || '');
     const isSearchablePlatform = item => Boolean(item && item.active && item.capabilities?.search !== false);
     const searchablePlatforms = () => platforms.value.filter(isSearchablePlatform);
+    const hasMultipleActivePlatforms = () => platforms.value.filter(item => item.active).length > 1;
 
     const resolveTargetNetworkPlatform = preferred => {
       const available = searchablePlatforms();
@@ -258,8 +259,8 @@
         networkPage = query.page + 1;
         if (networkGoodsList.value.length === 0 && !networkHasMore.value) {
           networkEmptyMessage.value = data.data.length > 0
-            ? '该平台相关商品均已在上方好价库展示'
-            : '该平台暂未搜到更多全网商品';
+            ? '以上已是全部相关商品'
+            : '暂无更多结果';
         } else {
           networkEmptyMessage.value = '';
         }
@@ -317,8 +318,12 @@
       return loadGoods(false);
     };
 
-    const onSearch = () => {
+    const onSearch = options => {
+      const preservePlatform = Boolean(options && options.preservePlatform);
       activeKeyword.value = searchKeyword.value.trim();
+      if (!preservePlatform && platform.value !== 'all' && hasMultipleActivePlatforms()) {
+        platform.value = 'all';
+      }
       sortBy.value = activeKeyword.value ? 'cost_performance' : 'score';
       resetNetworkState();
       syncSearchToUrl(activeKeyword.value);

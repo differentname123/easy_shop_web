@@ -26,8 +26,11 @@
         scrollToTop();
         feeds.searchKeyword.value = cleanKw;
         feeds.activeKeyword.value = cleanKw;
-        if (suggestedPlatform && feeds.platforms.value.some(p => p.code === suggestedPlatform && p.active) && feeds.platform.value !== suggestedPlatform) {
-          return feeds.switchPlatform(suggestedPlatform);
+        if (suggestedPlatform && feeds.platforms.value.some(p => p.code === suggestedPlatform && p.active)) {
+          if (feeds.platform.value !== suggestedPlatform) {
+            return feeds.switchPlatform(suggestedPlatform);
+          }
+          return feeds.onSearch({ preservePlatform: true });
         }
         return feeds.onSearch();
       };
@@ -55,6 +58,8 @@
         copyText: browser.copyText, showToast: browser.showToast,
         onSearchKeyword: jumpToKeywordSearch,
         shouldBlockDirectJump: browser.shouldBlockDirectJump,
+        composeCopyContent: browser.composeCopyContent,
+        navigateCurrentWindow: browser.navigateCurrentWindow,
         onLoginSuccess: () => {
           if (pendingAuthPlatform && pendingReturnPath) return false;
           return consumeReturnPath('登录成功，正在返回原页面...');
@@ -68,23 +73,6 @@
         },
       });
       let initialized = false;
-      let touchStartX = 0;
-      let touchStartY = 0;
-      let canPull = false;
-      let isPulling = false;
-      const pullDistance = ref(0);
-      const pullStatus = ref('idle');
-      const isRefreshing = ref(false);
-      const isTransitioning = ref(false);
-      const pullText = computed(() => {
-        if (pullStatus.value === 'ready') return '释放立即刷新';
-        if (pullStatus.value === 'refreshing') return '正在刷新好价...';
-        if (pullStatus.value === 'success') return '刷新成功';
-        return '下拉即可刷新';
-      });
-      const getScrollTop = () => global.pageYOffset ||
-        (global.document && (global.document.documentElement.scrollTop || global.document.body.scrollTop ||
-        (global.document.scrollingElement ? global.document.scrollingElement.scrollTop : 0))) || 0;
       let bottomObserver = null;
       let observerTimer = null;
       let walletRestore = null;
@@ -160,79 +148,11 @@
         global.location.href = shop.buildDetailUrl(code);
       };
       const executeRefresh = async () => {
-        try {
-          if (currentTab.value === 'home') {
-            await feeds.refreshGoods();
-          } else if (currentTab.value === 'user') {
-            await restoreAccount();
-            if (account.isLoggedIn.value && account.isPromoterMode.value) await account.syncAndQueryOrders(false);
-          }
-          pullStatus.value = 'success';
-        } catch (_) {
-          pullStatus.value = 'idle';
-        } finally {
-          global.setTimeout(() => {
-            pullDistance.value = 0;
-            pullStatus.value = 'idle';
-            isRefreshing.value = false;
-            global.setTimeout(() => { isTransitioning.value = false; }, 260);
-          }, 300);
-        }
-      };
-      const onTouchStart = event => {
-        if (!event.touches || !event.touches[0]) return;
-        touchStartY = event.touches[0].clientY;
-        touchStartX = event.touches[0].clientX;
-        const top = getScrollTop();
-        canPull = top <= 5 && !isRefreshing.value;
-        isPulling = false;
-      };
-      const onTouchMove = event => {
-        if (!event.touches || !event.touches[0]) return;
-        const y = event.touches[0].clientY;
-        const x = event.touches[0].clientX;
-        const deltaY = y - touchStartY;
-        const deltaX = x - touchStartX;
-        const top = getScrollTop();
-        if (canPull && !isRefreshing.value) {
-          if (!isPulling) {
-            if (deltaY > 8 && Math.abs(deltaY) > Math.abs(deltaX)) {
-              isPulling = true;
-              isTransitioning.value = false;
-            }
-          }
-          if (isPulling) {
-            isHeaderHidden.value = false;
-            if (event.cancelable) event.preventDefault();
-            const dist = Math.max(0, Math.min(72, deltaY * 0.45));
-            pullDistance.value = dist;
-            pullStatus.value = dist >= 48 ? 'ready' : 'pulling';
-            return;
-          }
-        }
-        if (deltaY < -10 && top > 30) {
-          isHeaderHidden.value = true;
-          touchStartY = y;
-        } else if (deltaY > 10) {
-          isHeaderHidden.value = false;
-          touchStartY = y;
-        }
-      };
-      const onTouchEnd = () => {
-        if (isPulling) {
-          isPulling = false;
-          canPull = false;
-          isTransitioning.value = true;
-          if (pullStatus.value === 'ready') {
-            pullStatus.value = 'refreshing';
-            isRefreshing.value = true;
-            pullDistance.value = 46;
-            executeRefresh();
-          } else {
-            pullDistance.value = 0;
-            pullStatus.value = 'idle';
-            global.setTimeout(() => { isTransitioning.value = false; }, 260);
-          }
+        if (currentTab.value === 'home') {
+          await feeds.refreshGoods();
+        } else if (currentTab.value === 'user') {
+          await restoreAccount();
+          if (account.isLoggedIn.value && account.isPromoterMode.value) await account.syncAndQueryOrders(false);
         }
       };
       let lastFeedFetchTime = 0;
@@ -312,10 +232,6 @@
         global.addEventListener('focus', refreshAuthorization);
         global.document.addEventListener('visibilitychange', refreshAuthorization);
         global.addEventListener('scroll', handleGlobalScroll, { passive: true });
-        global.addEventListener('touchstart', onTouchStart, { passive: true });
-        global.addEventListener('touchmove', onTouchMove, { passive: false });
-        global.addEventListener('touchend', onTouchEnd, { passive: true });
-        global.addEventListener('touchcancel', onTouchEnd, { passive: true });
         setupBottomObserver();
         await boot;
       });
@@ -324,10 +240,6 @@
         global.removeEventListener('focus', refreshAuthorization);
         global.document.removeEventListener('visibilitychange', refreshAuthorization);
         global.removeEventListener('scroll', handleGlobalScroll);
-        global.removeEventListener('touchstart', onTouchStart);
-        global.removeEventListener('touchmove', onTouchMove);
-        global.removeEventListener('touchend', onTouchEnd);
-        global.removeEventListener('touchcancel', onTouchEnd);
         global.clearTimeout(observerTimer);
         if (bottomObserver) bottomObserver.disconnect();
         feeds.dispose();
@@ -339,7 +251,6 @@
       });
       watch(feeds.platform, () => {
         isHeaderHidden.value = false; showBackToTop.value = false; lastScrollTop = 0;
-        pullDistance.value = 0; pullStatus.value = 'idle'; isRefreshing.value = false;
       });
       const onClickHomeTab = () => {
         if (currentTab.value !== 'home') {
@@ -354,7 +265,6 @@
       };
       watch(currentTab, newTab => {
         isHeaderHidden.value = false; showBackToTop.value = false; lastScrollTop = 0;
-        pullDistance.value = 0; pullStatus.value = 'idle'; isRefreshing.value = false;
         global.scrollTo(0, 0);
         try {
           global.sessionStorage.removeItem(`easy_shop_last_active_tab:${session.scope()}`);
@@ -389,7 +299,7 @@
         onSearchKeydownEnter, onAuthInputEnter,
         onSearchGoods, clearSearch,
         currentTab, onClickHomeTab, isHeaderHidden, showBackToTop, scrollToTop,
-        pullDistance, pullStatus, isRefreshing, isTransitioning, pullText, executeRefresh,
+        executeRefresh,
         formatPhone: shop.formatPhone, formatMoney: shop.formatMoney,
         goodsKey: shop.goodsKey, openGoodsDetail,
       };

@@ -126,7 +126,7 @@ body {
   flex: 1;
   border: none;
   outline: none;
-  font-size: 14px;
+  font-size: 16px;
   color: var(--gh-text-main);
   background: transparent;
   -webkit-appearance: none;
@@ -1162,10 +1162,30 @@ body {
   font-weight: 700;
 }
 
-/* Toast 提示 */
+.gh-modal-mask-input {
+  align-items: flex-start;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: calc(20px + env(safe-area-inset-top, 0px)) 16px 36vh;
+}
+
+.gh-bottom-two-steps {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.gh-bottom-two-steps .gh-btn-app-jump,
+.gh-bottom-two-steps .gh-btn-claim-primary {
+  font-size: 14px;
+  padding: 11px 8px;
+  min-height: 44px;
+}
+
+/* Toast 提示（置顶安全区，避免被 iOS 软键盘遮挡） */
 .gh-toast {
   position: fixed;
-  bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+  top: calc(56px + env(safe-area-inset-top, 0px));
   left: 50%;
   transform: translateX(-50%);
   background: rgba(0, 0, 0, 0.84);
@@ -1368,11 +1388,12 @@ body {
 
 .gh-auth-input {
   width: 100%;
-  height: 42px;
-  padding: 0 12px;
+  min-height: 42px;
+  padding: 8px 12px;
   border: 1px solid #dcdfe6;
   border-radius: 9px;
-  font-size: 15px;
+  font-size: 16px;
+  line-height: 1.4;
   color: var(--gh-text-main);
   outline: none;
 }
@@ -1571,7 +1592,7 @@ body {
   padding: 9px 11px;
   border: 1px solid #dcdfe6;
   border-radius: 9px;
-  font-size: 15px;
+  font-size: 16px;
   line-height: 1.45;
   color: var(--gh-text-main);
   resize: vertical;
@@ -1868,7 +1889,6 @@ body {
 
 .gh-boost-input {
   padding: 8px 10px;
-  font-size: 12.5px;
 }
 
 .gh-boost-guide {
@@ -4356,8 +4376,11 @@ body {
 }
 
 .gh-nick-large-input {
+  height: auto;
+  min-height: 48px;
   font-size: 16px;
   font-weight: 700;
+  line-height: 1.4;
   padding: 11px 12px;
 }
 

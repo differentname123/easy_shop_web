@@ -1378,6 +1378,7 @@
         loading.value = true;
         if (reset) {
           listError.value = '';
+          failedThumbUrls.value = {};
         }
         try {
           const offset = reset ? 0 : items.value.length;
@@ -1792,6 +1793,11 @@
           setBodyScrollLock(false);
           return;
         }
+        const closingGid = String(selectedGroup.value.group_order_id || '');
+        const pendingRet = peekReturnGroup();
+        if (pendingRet && (!closingGid || pendingRet.gid === closingGid)) {
+          consumeReturnGroup();
+        }
         selectedGroup.value = null;
         copiedGroupId.value = '';
         manualCopyPendingGid.value = '';
@@ -1808,6 +1814,12 @@
       const openDetail = (item, { replaceHistory = false } = {}) => {
         if (!item) return;
         const gid = item.group_order_id || '';
+        const itemThumb = String(item.poster_url || item.hd_thumb_url || '').trim();
+        if (itemThumb && failedThumbUrls.value[itemThumb]) {
+          const nextFailed = { ...failedThumbUrls.value };
+          delete nextFailed[itemThumb];
+          failedThumbUrls.value = nextFailed;
+        }
         if (!selectedGroup.value) {
           if (replaceHistory && pushedHistoryCount > 0) {
             try {
@@ -2920,6 +2932,7 @@
             return markCopyFailed();
           }
           manualCopyPendingGid.value = '';
+          showRawToken.value = true;
           recordClick(gid);
           if (
             !isMyOwnGroup(gid, item) &&
@@ -2931,7 +2944,11 @@
           copiedGroupId.value = gid;
           return true;
         };
-        const res = copyShareText(tokenText, '口令已复制，打开拼多多 App 即可自动参团');
+        const hasShareCode = Boolean(String(item.share_code || '').trim());
+        const copySuccessTip = hasShareCode
+          ? '口令已复制，打开拼多多 App 即可自动参团'
+          : '拼团链接已复制，可打开拼多多或浏览器参团';
+        const res = copyShareText(tokenText, copySuccessTip);
         if (res && typeof res.then === 'function') {
           return res.then(
             val => markCopied(val),
@@ -3084,14 +3101,6 @@
       const navigateExternalGroupUrls = (h5Url, appUrl, { allowAppWake = true } = {}) => {
         if (allowAppWake && isMobileNonWeChat() && appUrl) {
           global.location.href = appUrl;
-          if (h5Url) {
-            appFallbackTimer = global.setTimeout(() => {
-              appFallbackTimer = null;
-              if (!(global.document && global.document.hidden)) {
-                global.location.href = h5Url;
-              }
-            }, APP_WAKE_FALLBACK_MS);
-          }
           return true;
         }
         if (h5Url) {
@@ -3099,6 +3108,22 @@
           return true;
         }
         return false;
+      };
+
+      const CLICK_FLUSH_TIMEOUT_MS = 250;
+      const waitBrieflyForClickRecord = clickPromise => {
+        if (!clickPromise || typeof clickPromise.then !== 'function') return Promise.resolve();
+        return new Promise(resolve => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            global.clearTimeout(timer);
+            resolve();
+          };
+          const timer = global.setTimeout(finish, CLICK_FLUSH_TIMEOUT_MS);
+          clickPromise.then(finish, finish);
+        });
       };
 
       const jumpToGroup = (item, options = {}) => {
@@ -3115,10 +3140,24 @@
         }
 
         clearAppFallbackTimer();
-        recordClick(item.group_order_id);
+        const clickPromise = recordClick(item.group_order_id);
         rememberReturnGroup(item);
-        navigateExternalGroupUrls(h5Url, appUrl, { allowAppWake: !preferH5Only && userGesture });
+        const allowAppWake = !preferH5Only && userGesture;
+        if (allowAppWake && isMobileNonWeChat() && appUrl) {
+          navigateExternalGroupUrls(h5Url, appUrl, { allowAppWake: true });
+          if (h5Url) {
+            showToast('正在打开拼多多，如未打开可点上方「改用浏览器参团」', 3600);
+          }
+          return;
+        }
+        if (h5Url) {
+          return waitBrieflyForClickRecord(clickPromise).then(() => {
+            navigateExternalGroupUrls(h5Url, '', { allowAppWake: false });
+          });
+        }
       };
+
+      const jumpToGroupH5 = item => jumpToGroup(item, { userGesture: true, preferH5Only: true });
 
       const directJoinGroup = (item, options = {}) => {
         if (!item) return;
@@ -3686,6 +3725,22 @@
         if (nickModal.value.submitting || !nickModal.value.visible) return;
         nickModal.value.visible = false;
         checkUnseenClaimResults(mySubmittedClaims.value, prevSubmittedClaimStates);
+      };
+
+      const onClaimNickEnter = event => {
+        const modelProxy = {
+          get value() { return claimModal.value.pdd_nick; },
+          set value(v) { claimModal.value.pdd_nick = v; },
+        };
+        return ime.onEnterKeydown(modelProxy, event && event.target, proceedClaimConfirmStep, event);
+      };
+
+      const onEditNickEnter = event => {
+        const modelProxy = {
+          get value() { return nickModal.value.pdd_nick; },
+          set value(v) { nickModal.value.pdd_nick = v; },
+        };
+        return ime.onEnterKeydown(modelProxy, event && event.target, submitNickModal, event);
       };
 
       const submitNickModal = async () => {
@@ -4416,12 +4471,23 @@
         return true;
       };
 
+      const tryPromptAndConsumeReturnClaim = returned => {
+        if (!returned || !returned.gid) return false;
+        if (hasBlockingModalOpen() || helpModal.value.visible) {
+          return false;
+        }
+        const shown = maybePromptReturnClaim(returned);
+        consumeReturnGroup();
+        return shown;
+      };
+
       const closeReturnClaimModal = () => {
         consumeReturnGroup();
         returnClaimModal.value = { visible: false, group: null };
       };
 
       const confirmReturnClaimModal = () => {
+        consumeReturnGroup();
         const g = returnClaimModal.value.group;
         returnClaimModal.value = { visible: false, group: null };
         if (g) {
@@ -4451,7 +4517,9 @@
           }
         } catch (_) {}
         if (latestGroup) {
-          maybePromptReturnClaim({ ...returned, snapshot: latestGroup });
+          tryPromptAndConsumeReturnClaim({ ...returned, snapshot: latestGroup });
+        } else {
+          consumeReturnGroup();
         }
       };
 
@@ -4465,7 +4533,7 @@
           showToast('拼团链接格式无效，已为您展示大厅最新拼团', 3200);
           return;
         }
-        consumeReturnGroup();
+        const pendingReturn = peekReturnGroup();
         const clearDeepLinkUrl = () => {
           try {
             if (global.history && typeof global.history.replaceState === 'function') {
@@ -4505,13 +4573,22 @@
                 clearDeepLinkUrl();
                 openDetail(d);
               }
+              if (pendingReturn && pendingReturn.gid === gid) {
+                tryPromptAndConsumeReturnClaim({ ...pendingReturn, snapshot: d });
+              }
               return;
+            }
+            if (pendingReturn && pendingReturn.gid === gid) {
+              consumeReturnGroup();
             }
             clearDeepLinkUrl();
             showToast('该拼团刚刚拼满或已结束，快看看大厅其他正在凑人的好价拼团吧！', 3800);
             return;
           }
           if (res.status === 404) {
+            if (pendingReturn && pendingReturn.gid === gid) {
+              consumeReturnGroup();
+            }
             clearDeepLinkUrl();
             showToast('该拼团刚刚拼满或已结束，快看看大厅其他正在凑人的好价拼团吧！', 3800);
             return;
@@ -4577,10 +4654,7 @@
             : (Date.now() - Number(peeked.ts || 0));
           lastHiddenAt = 0;
           if (awayMs >= RETURN_POPUP_MIN_AWAY_MS) {
-            const consumed = consumeReturnGroup();
-            if (consumed) {
-              maybePromptReturnClaim(consumed);
-            }
+            tryPromptAndConsumeReturnClaim(peeked);
           }
         } else {
           lastHiddenAt = 0;
@@ -4593,7 +4667,7 @@
           if (syncScopeIfChanged()) {
             return;
           }
-          const returned = consumeReturnGroup();
+          const returned = peekReturnGroup();
           if (returned && returned.gid) {
             restoreReturnedGroupDetail(returned);
           } else if (selectedGroup.value && selectedGroup.value.group_order_id) {
@@ -4670,7 +4744,7 @@
         if (deepGid) {
           openDeepLinkedGroup(deepGid, fromModalHistory);
         } else {
-          const returned = consumeReturnGroup();
+          const returned = peekReturnGroup();
           if (returned && returned.gid) {
             restoreReturnedGroupDetail(returned);
           } else if (initialTab !== 'mine' && !hasAckedOnboarding()) {
@@ -4911,6 +4985,9 @@
         choosePublishOwnGroup,
         onMyGroupCardClick,
         jumpToApp,
+        jumpToGroupH5,
+        onClaimNickEnter,
+        onEditNickEnter,
         requestFeedback,
         cancelCreditWarn,
         confirmCreditWarnAndSubmit,

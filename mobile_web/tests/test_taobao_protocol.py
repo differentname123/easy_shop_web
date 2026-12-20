@@ -1379,6 +1379,39 @@ def test_ztk_tb_title_aligns_tao_title_and_demotes_short_title_to_desc():
     assert detail["desc"] == short_title
 
 
+def test_official_tpwd_preserves_ios14_model_and_m_tb_cn_short_url():
+    """真实淘宝 TOP tpwd.create 同时返回 password_simple 与含 https://m.tb.cn/... 的 model 时，必须透传完整 model 与短网址供 iOS 14+ 识别。"""
+    from services.promote_service import PromoteService
+
+    official = promotion_official()
+    long_uland = "https://uland.taobao.com/coupon/edetail?e=" + ("A" * 260)
+    target = official_item("101", "opaque-A")
+    target["coupon_share_url"] = long_uland
+    official.get_goods_details.return_value = {"status": "success", "data": [target]}
+    official.search_goods.return_value = {"status": "success", "data": [target]}
+    official.create_tpwd.return_value = {
+        "status": "success",
+        "password_simple": "￥bOom6L6tFt3￥",
+        "model": "28￥ MF287 bOom6L6tFt3￥ https://m.tb.cn/h.jDUgmKO  海天蚝油",
+    }
+
+    adapter = make_adapter(official)
+    result = adapter.convert_promotion_url("101")
+    assert result["status"] == "success"
+    assert result["promotion_token"] == "28￥ MF287 bOom6L6tFt3￥ https://m.tb.cn/h.jDUgmKO  海天蚝油"
+    assert result["short_url"] == "https://m.tb.cn/h.jDUgmKO"
+    assert result["final_link"] == "https://m.tb.cn/h.jDUgmKO"
+    assert result["url"] == long_uland
+
+    # PromoteService._with_command 保留完整 model + m.tb.cn 短链，且不重复输出两遍短网址
+    svc = PromoteService()
+    with_cmd = svc._with_command(result, adapter, {"title": "海天蚝油", "price": 6.9, "coupon_amount": 2.0})
+    assert "https://m.tb.cn/h.jDUgmKO" in with_cmd["command_text"]
+    assert with_cmd["command_text"].count("https://m.tb.cn/h.jDUgmKO") == 1
+    assert "28￥ MF287 bOom6L6tFt3￥" in with_cmd["command_text"]
+
+
+
 
 
 

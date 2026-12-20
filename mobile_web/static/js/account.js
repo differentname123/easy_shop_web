@@ -4,7 +4,7 @@
   const shop = global.EasyShop = global.EasyShop || {};
   const DEFAULT_AVATAR = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="32" fill="%23f0f2f5"/><circle cx="32" cy="24" r="12" fill="%23cbd5e1"/><path d="M14 54c0-10 8-18 18-18s18 8 18 18" fill="%23cbd5e1"/></svg>';
   const DEFAULT_ORDER_THUMB = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="%23f1f5f9"/><path d="M20 22h24l-2 22H22L20 22zm7 0v-2a5 5 0 0 1 10 0v2" fill="none" stroke="%2394a3b8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-  shop.createAccount = function ({ ref, api, session, getPlatforms = () => [], copyText = () => {}, showToast, onSearchKeyword = null, shouldBlockDirectJump = () => false, onLoginSuccess = null, onAuthorizedSuccess = null }) {
+  shop.createAccount = function ({ ref, api, session, getPlatforms = () => [], copyText = () => {}, showToast, onSearchKeyword = null, shouldBlockDirectJump = () => false, composeCopyContent = null, navigateCurrentWindow = null, onLoginSuccess = null, onAuthorizedSuccess = null }) {
     const emptyProfile = () => ({ uid: '', phone: '', has_phone: false, help_card_balance: 0, pending_owner_claims_count: 0, nickname: '未登录', avatar: DEFAULT_AVATAR,
       invite_code: '', promoter_mode: false, auth_status: {} });
     const emptyOrders = () => ({ total_commission: 0, settled_commission: 0, refund_commission: 0, refund_count: 0, order_list: [] });
@@ -20,12 +20,37 @@
     let universalSuggestedPlatform = '';
     const universalInput = ref(''), universalPlatform = ref('auto'), universalLoading = ref(false);
     const universalResult = ref(null), universalError = ref(''), universalSuggestedKeyword = ref('');
+    const universalGuideModal = ref({ visible: false, text: '', platformName: '淘宝' });
+    const closeUniversalGuideModal = () => {
+      universalGuideModal.value = { visible: false, text: '', platformName: '淘宝' };
+    };
+    const copyUniversalGuideFromModal = () => {
+      if (!universalGuideModal.value.text) return;
+      copyText(
+        universalGuideModal.value.text,
+        `已复制，打开${universalGuideModal.value.platformName || '平台'} App 即可购买`,
+      );
+    };
+    const resolveUniversalCopyText = (res, fallbackUrl = '') => {
+      if (typeof composeCopyContent === 'function') return composeCopyContent(res, fallbackUrl);
+      if (!res || typeof res !== 'object') return String(fallbackUrl || '').trim();
+      return String(res.command_text || res.promotion_token || res.short_url || res.final_link || res.url || fallbackUrl || '').trim();
+    };
+    const navigateSafeUrl = url => {
+      if (typeof navigateCurrentWindow === 'function') return navigateCurrentWindow(url);
+      if (url && /^https?:\/\//i.test(String(url).trim()) && global.location) {
+        global.location.href = String(url).trim();
+        return true;
+      }
+      return false;
+    };
     const clearUniversalConvert = () => {
       universalGeneration += 1;
       universalInput.value = '';
       universalResult.value = null;
       universalError.value = ''; universalSuggestedKeyword.value = ''; universalSuggestedPlatform = '';
       universalLoading.value = false;
+      closeUniversalGuideModal();
     };
     const stopOrderPoll = () => {
       if (orderPollTimer !== null) {
@@ -274,15 +299,27 @@
       finally { if (generation === authGeneration) isCheckingAuth.value = false; }
     };
     const handleRecheckAuth = platform => handleCheckAndGetAuth(platform, true);
+    const isCurrentAuthWeChatBlocked = () => {
+      const info = currentAuthInfo.value;
+      const url = info?.auth_url || info?.short_url || '';
+      return Boolean(url && shouldBlockDirectJump({ url }, url));
+    };
     const openAccountAuth = (copyOnly = false) => {
       if (disposed || !authSnapshot || !session.isCurrent(authSnapshot)) { closeAccountAuth(); return; }
       const info = currentAuthInfo.value, url = info?.auth_url || info?.short_url;
       if (!url) return;
       session.rememberAuthorization(info.platform, authSnapshot);
-      copyText(url, '授权链接已复制，可前往平台完成授权');
-      // No direct navigation from an unguarded href.
-      if (!copyOnly && global.window?.open) global.window.open(url, '_blank', 'noopener');
+      const blockedInWeChat = shouldBlockDirectJump({ url }, url);
+      copyText(
+        url,
+        blockedInWeChat
+          ? '微信内无法直接打开该授权页，链接已复制，请粘贴到手机自带浏览器打开'
+          : '授权链接已复制，可前往平台完成授权',
+      );
       recheck.start(info.platform, authSnapshot);
+      if (!copyOnly && !blockedInWeChat) {
+        navigateSafeUrl(url);
+      }
       return url;
     };
     const resumePendingAuthorization = () => {
@@ -357,7 +394,7 @@
     const copyUniversalCommand = () => {
       const res = universalResult.value;
       if (!res) return;
-      const text = res.command_text || res.promotion_token || res.final_link || res.url;
+      const text = resolveUniversalCopyText(res);
       if (text) copyText(text, '领券口令/文案已复制！');
     };
     const copyUniversalShortLink = () => {
@@ -370,13 +407,23 @@
       const res = universalResult.value;
       if (!res) return;
       const link = res.final_link || res.short_url || res.url;
-      if (shouldBlockDirectJump(res, link)) { copyText(res.promotion_token || res.command_text || link, '淘口令已复制，请打开手机淘宝 App 领券下单'); return; }
-      if (res.promotion_token) {
-        copyText(res.promotion_token, '口令已自动复制，正在打开购买页...');
+      const content = resolveUniversalCopyText(res, link);
+      const platCode = String(res.platform || res.product?.platform || '').trim().toLowerCase();
+      const platLabel = res.platform_name || res.product?.platform_name || platformName(platCode) || '淘宝';
+      if (shouldBlockDirectJump(res, link)) {
+        if (content) {
+          universalGuideModal.value = { visible: true, text: content, platformName: platLabel };
+          copyText(content, `已复制，打开${platLabel} App 即可购买`);
+        } else {
+          showToast('暂无有效跳转链接或口令');
+        }
+        return;
       }
-      if (link && /^https?:\/\//i.test(link)) {
-        if (global.window?.open) global.window.open(link, '_blank', 'noopener');
-        else if (global.location) global.location.href = link;
+      if (content && res.promotion_token) {
+        copyText(content, '口令已自动复制，正在打开购买页...');
+      }
+      if (link) {
+        navigateSafeUrl(link);
       }
     };
     const searchUniversalKeyword = () => { if (universalSuggestedKeyword.value && typeof onSearchKeyword === 'function') onSearchKeyword(universalSuggestedKeyword.value, universalSuggestedPlatform); };
@@ -400,16 +447,17 @@
       isLoggedIn, hasPhone, uid, userProfile, isPromoterMode, isTogglingPromoterMode, togglePromoterMode, syncPromoterModeFromSession,
       isRegisterMode, showInviteField, switchConfirmPending, formPhone, formPassword, formNickname, formInviteCode,
       isSubmittingAuth, handleRegisterOrLogin, handleLogout, fetchUserInfo, shareSiteInvite,
-      isAuthModalOpen, currentAuthInfo, isCheckingAuth, handleCheckAndGetAuth, handleRecheckAuth, closeAccountAuth, openAccountAuth,
+      isAuthModalOpen, currentAuthInfo, isCheckingAuth, handleCheckAndGetAuth, handleRecheckAuth, closeAccountAuth, openAccountAuth, isCurrentAuthWeChatBlocked,
       refreshAuthorization: recheck.refresh, resumePendingAuthorization, supportsPlatform, requiresAuthorization,
       orderAmountLabel, orderTimeLabel, orderTimeText,
       orderPlatform, orderDays, orderMessage, isSyncingOrders, userOrdersData, syncAndQueryOrders, switchOrderDays,
       switchOrderPlatform, initializeOrderPlatform,
       universalInput, universalPlatform, universalLoading, universalResult, universalError, universalSuggestedKeyword,
+      universalGuideModal, closeUniversalGuideModal, copyUniversalGuideFromModal, resolveUniversalCopyText,
       handleUniversalConvert, clearUniversalConvert, copyUniversalCommand, copyUniversalShortLink, buyUniversalProduct, searchUniversalKeyword,
       orderKey: order => shop.orderKey({ ...order, platform: order.platform || orderPlatform.value }),
       defaultAvatar: DEFAULT_AVATAR, handleAvatarError, defaultOrderThumb: DEFAULT_ORDER_THUMB, handleOrderThumbError,
-      dispose: () => { disposed = true; orderGeneration += 1; universalGeneration += 1; stopOrderPoll(); closeAccountAuth(); },
+      dispose: () => { disposed = true; orderGeneration += 1; universalGeneration += 1; stopOrderPoll(); closeAccountAuth(); closeUniversalGuideModal(); },
     };
   };
 })(globalThis);

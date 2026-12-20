@@ -446,16 +446,17 @@ test('detail retries retain the summary and ignore superseded detail responses',
   assert.equal(h.page.detailError.value, false);
 });
 
-test('clipboard denial falls back and mobile purchase keeps the web fallback', async () => {
+test('clipboard denial falls back and mobile purchase launches schema cleanly without 800ms race timer', async () => {
   const h = harness({ clipboardFailure: true });
   const browser = h.context.EasyShop.createBrowserTools({ ref: h.context.Vue.ref });
   await browser.copyText('text');
   assert.equal(browser.toastMessage.value, '已复制到剪贴板');
-  browser.jumpToLink({ schema_url: 'pdd://goods/A', final_link: 'https://buy.test/A' });
+  const navInfo = browser.jumpToLink({ schema_url: 'pdd://goods/A', final_link: 'https://buy.test/A' });
+  assert.equal(navInfo.mode, 'schema');
+  assert.equal(navInfo.target, 'https://buy.test/A');
   const initial = [...h.timers.values()].find(timer => timer.delay === 400); initial.callback();
   assert.equal(h.context.location.href, 'pdd://goods/A');
-  const fallback = [...h.timers.values()].find(timer => timer.delay === 800); fallback.callback();
-  assert.equal(h.context.location.href, 'https://buy.test/A');
+  assert.equal([...h.timers.values()].some(timer => timer.delay === 800), false, 'never races iOS confirmation dialog with an 800ms forced redirect');
   browser.dispose();
 });
 
@@ -1277,14 +1278,14 @@ test('account authorization rejects logout, disposal and superseded platform res
   await h.finish(1, { status: 'success', platform: 'taobao', platform_name: '淘宝', is_authorized: false, auth_url: 'https://auth.test/B' });
   await h.finish(0, { status: 'success', platform: 'pdd', platform_name: '拼多多', is_authorized: false, auth_url: 'https://auth.test/old' });
   assert.equal(account.currentAuthInfo.value.platform, 'taobao');
-  account.openAccountAuth(); assert.deepEqual(h.opened, ['https://auth.test/B']);
+  account.openAccountAuth(); assert.equal(h.context.location.href, 'https://auth.test/B');
   account.handleCheckAndGetAuth('taobao'); account.handleLogout(false);
   await h.finish(2, { status: 'success', platform: 'taobao', is_authorized: true });
   assert.equal(account.isAuthModalOpen.value, false); assert.equal(account.currentAuthInfo.value, null);
   h.session.saveUser(user()); account.isLoggedIn.value = true; account.uid.value = 'A';
   account.handleCheckAndGetAuth('taobao'); account.dispose();
   await h.finish(3, { status: 'success', platform: 'taobao', is_authorized: false, auth_url: 'https://auth.test/disposed' });
-  account.openAccountAuth(); assert.equal(h.opened.length, 1);
+  account.openAccountAuth(); assert.equal(h.context.location.href, 'https://auth.test/B');
 });
 
 for (const platform of ['taobao', 'pdd']) {
@@ -1560,18 +1561,14 @@ test('feeds pull-to-refresh refreshes page 1 without wiping existing list and re
   assert.equal(feed.goodsList.value[0].item_code, 'refreshed-item-1');
 });
 
-test('app.js and DOM templates support pull-to-refresh indicator and gesture binding', () => {
+test('app.js removes fragile global hand-rolled pull-to-refresh while preserving executeRefresh', () => {
   const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
-  const css = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
   const appSource = fs.readFileSync(path.join(scripts, 'app.js'), 'utf8');
 
-  assert.ok(indexHtml.includes('pull-refresh-indicator'), 'index.html contains pull-refresh-indicator');
-  assert.ok(indexHtml.includes('pull-refresh-spinner'), 'index.html contains pull-refresh-spinner');
-  assert.ok(css.includes('overscroll-behavior-y: contain'), 'CSS prevents native overscroll interference');
-  assert.ok(css.includes('.pull-refresh-indicator'), 'CSS defines pull-refresh-indicator styles');
-  assert.ok(appSource.includes('pullDistance'), 'app.js tracks pullDistance');
-  assert.ok(appSource.includes('pullStatus'), 'app.js tracks pullStatus');
-  assert.ok(appSource.includes('executeRefresh'), 'app.js defines executeRefresh');
+  assert.equal(indexHtml.includes('pull-refresh-indicator'), false, 'index.html removes hand-rolled pull-refresh DOM');
+  assert.equal(appSource.includes('pullDistance'), false, 'app.js removes global touchmove pull-to-refresh hijack');
+  assert.equal(appSource.includes("addEventListener('touchmove'"), false, 'app.js never attaches non-passive global touchmove');
+  assert.ok(appSource.includes('executeRefresh'), 'app.js still defines executeRefresh');
 });
 
 const activeJD = { code: 'jd', name: '京东', active: true, authorization_required: false,
@@ -1703,9 +1700,8 @@ test('feed error sets error without permanently locking hasMore, and retryLoad r
 
 test('feed state snapshot is scoped to session and restores platform, sort, keyword and list on return', async () => {
   const h = harness(), feed = h.makeFeeds();
-  feed.platform.value = 'pdd';
   feed.searchKeyword.value = '纸巾';
-  const load = feed.onSearch();
+  const load = feed.switchPlatform('pdd');
   await h.finish(0, { status: 'success', data: [{ goods_id: 'B1', platform: 'pdd' }], has_more: true });
   await load;
   feed.saveState();
@@ -1846,7 +1842,7 @@ test('universal converter on My tab converts command/link, resolves product card
   assert.equal(h.copied.at(-1), 'https://u.jd.com/e6UTD49');
 
   account.buyUniversalProduct();
-  assert.equal(h.opened.at(-1), 'https://u.jd.com/e6UTD49');
+  assert.equal(h.context.location.href, 'https://u.jd.com/e6UTD49');
 
   account.clearUniversalConvert();
   assert.equal(account.universalInput.value, '');
@@ -2429,12 +2425,14 @@ test('group_help detail-first & 1-click join UX: hall card opens detail, WeChat 
   assert.equal(hWx.page.selectedGroup.value.group_order_id, '3495229659187300101');
   assert.equal(hWx.context.location.href, 'https://shop.test/group_help', 'opening detail drawer never redirects away');
 
-  // 在拼团详情内点击「🚀 去拼多多参团」直接跳转 H5，绝不弹海报截图
-  hWx.page.jumpToApp(hWx.page.selectedGroup.value);
+  // 在拼团详情内点击「去拼多多参团」：先带 Bearer+keepalive 记点击（最多等 250ms），送达后直接跳 H5，绝不弹海报截图
+  const wxJumpP = hWx.page.jumpToApp(hWx.page.selectedGroup.value);
   assert.equal(hWx.page.fullPosterUrl.value, '', 'WeChat must NEVER pop up poster screenshot on join click');
-  assert.equal(hWx.context.location.href, sampleGroup.h5_join_url);
   assert.equal(hWx.requests.at(-1).url, '/api/group_help/click/3495229659187300101');
   assert.equal(hWx.requests.at(-1).options.keepalive, true);
+  await hWx.finish(hWx.requests.length - 1, { status: 'success', data: sampleGroup });
+  await wxJumpP;
+  assert.equal(hWx.context.location.href, sampleGroup.h5_join_url);
 
   const savedReturnRaw = hWx.context.sessionStorage.getItem('pdd_gh_return_group_v1');
   assert.ok(savedReturnRaw, 'stores return group snapshot before navigating away in WeChat');
@@ -2451,7 +2449,7 @@ test('group_help detail-first & 1-click join UX: hall card opens detail, WeChat 
   assert.equal(hReturn.context.location.href, 'https://shop.test/group_help');
   assert.equal(hReturn.page.selectedGroup.value.group_order_id, '3495229659187300101', 'restores group detail drawer on return');
 
-  // 3. 手机系统浏览器（非微信）：在详情里点「🚀 去拼多多参团」优先唤醒 pinduoduo:// App，未安装时 800ms 自动降级直达 H5（无需二次点网页打开）
+  // 3. 手机系统浏览器（非微信）：在详情里点「去拼多多参团」优先唤醒 pinduoduo:// App，且不再挂 800ms 抢跳定时器顶掉系统确认框
   const hSafari = harness({ url: 'https://shop.test/group_help' });
   hSafari.context.navigator.userAgent = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) Version/17.0 Mobile/15E148 Safari/604.1';
   hSafari.load('group_help');
@@ -2460,22 +2458,7 @@ test('group_help detail-first & 1-click join UX: hall card opens detail, WeChat 
   hSafari.page.openDetail(sampleGroup);
   hSafari.page.jumpToApp(hSafari.page.selectedGroup.value);
   assert.equal(hSafari.context.location.href, sampleGroup.app_wake_url);
-  const [firstTimerId, fallbackTimerEntry] = [...hSafari.timers.entries()].find(([, t]) => t.delay === 800) || [];
-  assert.ok(fallbackTimerEntry, 'schedules 800ms H5 fallback timer when waking native App');
-  hSafari.timers.delete(firstTimerId);
-  fallbackTimerEntry.callback();
-  assert.equal(hSafari.context.location.href, sampleGroup.h5_join_url, 'falls back to H5 automatically when App is not installed');
-
-  // 若 App 成功拉起导致页面隐藏 (visibilitychange -> document.hidden = true)，立即清除定时器不再跳 H5
-  hSafari.mounted[0]();
-  await flush();
-  hSafari.context.location.href = 'https://shop.test/group_help';
-  hSafari.page.jumpToApp(sampleGroup);
-  assert.equal(hSafari.context.location.href, sampleGroup.app_wake_url);
-  assert.equal([...hSafari.timers.values()].some(t => t.delay === 800), true);
-  hSafari.context.document.hidden = true;
-  hSafari.fire('visibilitychange');
-  assert.equal([...hSafari.timers.values()].some(t => t.delay === 800), false, 'clears H5 fallback timer once App wakes and hides page');
+  assert.equal([...hSafari.timers.values()].some(t => t.delay === 800), false, 'does not race iOS Safari confirmation dialog with 800ms forced H5 redirect');
 
   // 4. 电脑浏览器 + 首次「传海报发团」1次点击直达相册 + 同款商品弹窗「🚀 直接去拼这个团」1次点击直达拼团
   const hDesktop = harness({ url: 'https://shop.test/group_help' });
@@ -2594,19 +2577,19 @@ test('detail deal_tip card unifies tip display, 1-click tutorial/copywriting cop
   await Promise.all([openAuxP1, openAuxP2]);
   assert.equal(hDeal.page.commandModal.value.visible, true);
   assert.equal(hDeal.page.commandModal.value.wechatGuide, true);
-  assert.equal(hDeal.copied.at(-1), '1$CPN123$://');
+  assert.equal(hDeal.copied.at(-1), '1$CPN123$://\nhttps://uland.taobao.com/quan/detail?sellerId=1&activityId=2');
 
   // 再次点击同一优惠券直接命中本地 dealAuxPromoCache，不重复发请求
   await hDeal.page.openDealAuxItem(sampleTip.coupon_links[0]);
   assert.equal(hDeal.requests.length, reqCountBeforeAux + 1, 'cached coupon_code reuse fires zero extra requests');
 
-  // 点击复制附属券：同步展示口令复制弹窗，避免异步剪贴板在 Safari/微信中被拦截无法手按复制
+  // 点击复制附属券：同步展示口令+短链复制弹窗，避免异步剪贴板在 Safari/微信中被拦截无法手按复制
   hDeal.page.closeCommandModal();
   await hDeal.page.copyDealAuxItem(sampleTip.coupon_links[0]);
   assert.equal(hDeal.page.commandModal.value.visible, true);
   assert.equal(hDeal.page.commandModal.value.wechatGuide, false);
-  assert.equal(hDeal.page.commandModal.value.text, '1$CPN123$://');
-  assert.equal(hDeal.copied.at(-1), '1$CPN123$://');
+  assert.equal(hDeal.page.commandModal.value.text, '1$CPN123$://\nhttps://uland.taobao.com/quan/detail?sellerId=1&activityId=2');
+  assert.equal(hDeal.copied.at(-1), '1$CPN123$://\nhttps://uland.taobao.com/quan/detail?sellerId=1&activityId=2');
 
   // 分享好价按钮保持原有精简文案，不拼接长篇线报教程
   hDeal.page.handleShareDetail();
@@ -3069,11 +3052,7 @@ test('stability guards: Private Mode storage fallback, HTML 413/502 error handli
   assert.ok(launchTimer, '400ms launch timer scheduled');
   launchTimer.callback();
   assert.equal(hJump.context.location.href, 'pinduoduo://com.xunmeng.pinduoduo/item');
-  const fallbackTimer = [...hJump.timers.values()].find(t => t.delay === 800);
-  assert.ok(fallbackTimer, '800ms H5 fallback timer scheduled');
-  hJump.context.document.hidden = true;
-  fallbackTimer.callback();
-  assert.equal(hJump.context.location.href, 'pinduoduo://com.xunmeng.pinduoduo/item', 'hidden tab does not redirect away after app wake');
+  assert.equal([...hJump.timers.values()].some(t => t.delay === 800), false, 'does not schedule 800ms race timer that kills iOS app-open prompt');
 
   // 4. detail.js: transient /api/user/info network failure resets identityRestore so subsequent buy click retries and succeeds
   const hDet = harness({ url: 'https://shop.test/detail?item=p1_G1', saved: { easy_shop_token: 'token-A' } });
@@ -4090,12 +4069,12 @@ test('E2E audit fixes: safe return redirect, detail error layout, PDD sign-only 
 
   for (const htmlName of ['index.html', 'detail.html', 'favorites.html', 'submit_deal.html', 'group_help.html']) {
     const content = fs.readFileSync(path.join(root, 'static', htmlName), 'utf8');
-    assert.ok(content.includes('?v=ux-20261220-1'), `${htmlName} bumped asset version`);
+    assert.ok(content.includes('?v=ux-20261220-2'), `${htmlName} bumped asset version`);
     assert.ok(!content.includes('?v=ux-20261216-3'), `${htmlName} has no stale asset version`);
   }
 });
 
-test('detail external landing intercepts mobile back and in-page goBack to homepage without trapping same-origin visits', async () => {
+test('detail page removes fragile external back-trap so browser back works naturally without hijacking same-origin search', async () => {
   const createStatefulBrowser = (h, initialEntries, initialIndex, { ua = 'Android', referrer = '' } = {}) => {
     const stack = initialEntries.map(e => ({ ...e }));
     let index = initialIndex;
@@ -4128,115 +4107,40 @@ test('detail external landing intercepts mobile back and in-page goBack to homep
     return { stack, getIndex: () => index, replacedUrls };
   };
 
-  // 1. Android / non-iOS external direct entry arms trap on load; mobile system back replaces root with homepage
-  const hAndroid = harness({ url: 'https://shop.test/detail?item=p1_EXT1' });
-  const bAndroid = createStatefulBrowser(
-    hAndroid,
-    [{ url: 'chrome://newtab/', state: null }, { url: 'https://shop.test/detail?item=p1_EXT1', state: null }],
-    1,
-    { ua: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36', referrer: '' },
-  );
-  hAndroid.load('detail');
-  const initAndroid = hAndroid.mounted[0]();
-  await hAndroid.finish(0, { status: 'success', data: { item_code: 'p1_EXT1', platform: 'pdd', name: 'Ext Item' } });
-  await initAndroid;
-  assert.equal(bAndroid.stack.length, 3);
-  assert.equal(hAndroid.context.history.state.easyShopExternalTrap, true);
-  // Simulate phone system back button
-  hAndroid.context.history.back();
-  assert.deepEqual(bAndroid.replacedUrls, ['/?tab=home&reset=1']);
-  assert.equal(bAndroid.getIndex(), 1);
-  assert.equal(bAndroid.stack[1].url, '/?tab=home&reset=1');
-  hAndroid.page.dispose();
-
-  // 2. iOS external direct entry defers pushState until genuine tap (ignoring pure scroll), then intercepts swipe/back
-  const hIos = harness({ url: 'https://shop.test/detail?item=p1_EXT2' });
-  const bIos = createStatefulBrowser(
-    hIos,
-    [{ url: 'https://mp.weixin.qq.com/s/abc', state: null }, { url: 'https://shop.test/detail?item=p1_EXT2', state: null }],
-    1,
-    { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148', referrer: 'https://mp.weixin.qq.com/s/abc' },
-  );
-  hIos.context.navigator.userActivation = { isActive: false, hasBeenActive: false };
-  hIos.load('detail');
-  const initIos = hIos.mounted[0]();
-  await hIos.finish(0, { status: 'success', data: { item_code: 'p1_EXT2', platform: 'jd', name: 'iOS Item' } });
-  await initIos;
-  assert.equal(bIos.stack.length, 2, 'iOS does not call pushState without user activation');
-
-  // Scroll gesture does not arm prematurely
-  hIos.fire('touchstart', { isTrusted: true, touches: [{ clientX: 120, clientY: 300 }] });
-  hIos.fire('touchmove', { isTrusted: true, touches: [{ clientX: 120, clientY: 160 }] });
-  hIos.fire('touchend', { isTrusted: true });
-  assert.equal(bIos.stack.length, 2, 'scroll touchend does not waste trap without tap');
-
-  // Before any tap, in-page goBack still routes safely to homepage (never back to WeChat/browser home)
-  const hIosPre = harness({ url: 'https://shop.test/detail?item=p1_EXT2B' });
-  const bIosPre = createStatefulBrowser(
-    hIosPre,
-    [{ url: 'about:blank', state: null }, { url: 'https://shop.test/detail?item=p1_EXT2B', state: null }],
+  // 1. Even when referrer is stripped, detail never injects synthetic history trap entries and history.back() returns to caller cleanly
+  const hNoRef = harness({ url: 'https://shop.test/detail?item=p1_EXT1' });
+  const bNoRef = createStatefulBrowser(
+    hNoRef,
+    [{ url: 'https://shop.test/?keyword=paper', state: { tab: 'home' } }, { url: 'https://shop.test/detail?item=p1_EXT1', state: null }],
     1,
     { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)', referrer: '' },
   );
-  hIosPre.load('detail');
-  const initIosPre = hIosPre.mounted[0]();
-  await hIosPre.finish(0, { status: 'success', data: { item_code: 'p1_EXT2B', platform: 'jd' } });
-  await initIosPre;
-  hIosPre.page.goBack();
-  assert.deepEqual(bIosPre.replacedUrls, ['/?tab=home&reset=1']);
-  hIosPre.page.dispose();
+  hNoRef.load('detail');
+  const initNoRef = hNoRef.mounted[0]();
+  await hNoRef.finish(0, { status: 'success', data: { item_code: 'p1_EXT1', platform: 'pdd', name: 'Item' } });
+  await initNoRef;
+  assert.equal(bNoRef.stack.length, 2, 'no synthetic trap entry pushed');
+  hNoRef.page.goBack();
+  assert.equal(bNoRef.replacedUrls.length, 0);
+  assert.equal(bNoRef.getIndex(), 0);
+  assert.equal(hNoRef.context.location.href, 'https://shop.test/?keyword=paper');
+  hNoRef.page.dispose();
 
-  // Real stationary tap / click with userActivation arms the trap on iOS, then system back navigates to homepage
-  hIos.context.navigator.userActivation = { isActive: true, hasBeenActive: true };
-  hIos.fire('touchstart', { isTrusted: true, touches: [{ clientX: 150, clientY: 220 }] });
-  hIos.fire('touchend', { isTrusted: true });
-  assert.equal(bIos.stack.length, 3);
-  assert.equal(hIos.context.history.state.easyShopExternalTrap, true);
-  hIos.context.history.back();
-  assert.deepEqual(bIos.replacedUrls, ['/?tab=home&reset=1']);
-  assert.equal(bIos.getIndex(), 1);
-  hIos.page.dispose();
-
-  // 3. Same-origin entry from homepage preserves normal history.back() without adding trap entries
-  const hInternal = harness({ url: 'https://shop.test/detail?item=p1_INT1' });
-  const bInternal = createStatefulBrowser(
-    hInternal,
-    [{ url: 'https://shop.test/', state: { tab: 'home' } }, { url: 'https://shop.test/detail?item=p1_INT1', state: null }],
-    1,
-    { ua: 'Mozilla/5.0 (Linux; Android 14)', referrer: 'https://shop.test/' },
+  // 2. Single-entry landing (history.length === 1) still routes goBack cleanly to homepage
+  const hSingle = harness({ url: 'https://shop.test/detail?item=p1_EXT2' });
+  createStatefulBrowser(
+    hSingle,
+    [{ url: 'https://shop.test/detail?item=p1_EXT2', state: null }],
+    0,
+    { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)', referrer: '' },
   );
-  hInternal.load('detail');
-  const initInt = hInternal.mounted[0]();
-  await hInternal.finish(0, { status: 'success', data: { item_code: 'p1_INT1', platform: 'pdd' } });
-  await initInt;
-  assert.equal(bInternal.stack.length, 2);
-  hInternal.page.goBack();
-  assert.equal(bInternal.replacedUrls.length, 0);
-  assert.equal(bInternal.getIndex(), 0);
-  assert.equal(hInternal.context.location.href, 'https://shop.test/');
-  hInternal.page.dispose();
-
-  // 4. Reload / back_forward restoration when already on easyShopExternalTrap does not push duplicate trap entries
-  const hRestore = harness({ url: 'https://shop.test/detail?item=p1_EXT3' });
-  const bRestore = createStatefulBrowser(
-    hRestore,
-    [
-      { url: 'chrome://newtab/', state: null },
-      { url: 'https://shop.test/detail?item=p1_EXT3', state: { easyShopExternalRoot: true } },
-      { url: 'https://shop.test/detail?item=p1_EXT3', state: { easyShopExternalTrap: true } },
-    ],
-    2,
-    { ua: 'Mozilla/5.0 (Linux; Android 14)', referrer: '' },
-  );
-  hRestore.load('detail');
-  const initRestore = hRestore.mounted[0]();
-  await hRestore.finish(0, { status: 'success', data: { item_code: 'p1_EXT3', platform: 'taobao' } });
-  await initRestore;
-  assert.equal(bRestore.stack.length, 3, 'restoring onto trap does not push a 4th entry');
-  hRestore.page.goBack();
-  assert.deepEqual(bRestore.replacedUrls, ['/?tab=home&reset=1']);
-  assert.equal(bRestore.getIndex(), 1);
-  hRestore.page.dispose();
+  hSingle.load('detail');
+  const initSingle = hSingle.mounted[0]();
+  await hSingle.finish(0, { status: 'success', data: { item_code: 'p1_EXT2', platform: 'jd' } });
+  await initSingle;
+  hSingle.page.goBack();
+  assert.equal(hSingle.context.location.href, '/?platform=jd');
+  hSingle.page.dispose();
 });
 
 test('promoter_mode opt-in gates card commissions, channel authorization prompts, and preserves always-visible deal submit rewards', async () => {
@@ -4374,7 +4278,8 @@ test('detail minimal novice-clarity HTML/CSS contracts preserve all deal-submit 
   assert.equal(detailHtml.includes('想买到攻略里的'), false);
   assert.ok(detailHtml.includes('<span>去{{ platformName }}领券买</span>'));
   assert.ok(detailHtml.includes('>复制去领</button>') && detailHtml.includes('去领券 ›'));
-  assert.ok(detailHtml.includes('不用手动粘贴搜索'));
+  assert.equal(detailHtml.includes('不用手动粘贴搜索'), false, 'removes misleading iOS anti-fallback copy');
+  assert.ok(detailHtml.includes('顶部搜索框搜一下'), 'provides explicit search-box fallback guidance');
   assert.equal(detailHtml.includes('写入剪贴板'), false);
   assert.equal(detailHtml.includes('浏览器拦截'), false);
   assert.equal(detailHtml.includes('淘宝网页'), false);
@@ -5055,8 +4960,8 @@ test('group_help search loads clearly-labeled curated home deals below results w
   const css = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
 
   // 1. HTML / CSS 契约：引入共享 format.js 与独立推荐模块 group_help_recs.js、清晰标注「站内推荐」与「非拼团」
-  assert.ok(html.includes('/static/js/format.js?v=ux-20261220-1'));
-  assert.ok(html.includes('/static/js/group_help_recs.js?v=ux-20261220-1'));
+  assert.ok(html.includes('/static/js/format.js?v=ux-20261220-2'));
+  assert.ok(html.includes('/static/js/group_help_recs.js?v=ux-20261220-2'));
   assert.ok(html.includes('站内推荐') && html.includes('相关单买优惠推荐') && html.includes('非拼团'));
   assert.ok(html.includes('openRecommendedDeal') && html.includes('buildHomeSearchUrl'));
   assert.ok(css.includes('.gh-rec-section') && css.includes('.gh-rec-grid') && css.includes('.gh-rec-card'));
@@ -6122,10 +6027,10 @@ test('group_help help-card closed loop: badges, claim-auth-nick flow, my-center 
   assert.equal(html.includes('helpCardIntroModal'), false, 'dead helpCardIntroModal removed');
   assert.equal(html.includes('authModal'), false, 'dead authModal removed');
   assert.ok(html.includes('rewardConfirmModal.visible') && html.includes('resolveClaimModal.visible'));
-  assert.ok(html.includes('我已拼单 · 领 ') && html.includes('拼成得 '));
+  assert.ok(html.includes('② 拼完领 ') && html.includes('拼成得 '));
   assert.equal(html.includes('复制拼团口令 · 得'), false);
   assert.equal(html.includes('去拼多多参团 · 得'), false);
-  assert.ok(html.includes('/static/js/group_help.js?v=ux-20261220-1') && html.includes('/static/css/group_help.css?v=ux-20261220-1'));
+  assert.ok(html.includes('/static/js/group_help.js?v=ux-20261220-2') && html.includes('/static/css/group_help.css?v=ux-20261220-2'));
   assert.equal(css.includes('@media (min-width:'), false);
   const forbidden = /返利|返现|打钱|提现红包|购物补贴|折合到手|自动存入钱包|随时提现|采集|本地源|本站团友|真人|下架权限|佣金|推手/;
   assert.equal(forbidden.test(html), false);
@@ -6454,7 +6359,7 @@ test('group_help round-2 overhaul: scoped isolation, 4-state claim & appeal, 5s 
   assert.equal(forbiddenRe.test(html), false, 'group_help.html contains zero forbidden terms');
   assert.equal(forbiddenRe.test(js), false, 'group_help.js contains zero forbidden terms');
   const toastCss = css.slice(css.indexOf('.gh-toast {'), css.indexOf('}', css.indexOf('.gh-toast {')) + 1);
-  assert.ok(toastCss.includes('bottom:') && toastCss.includes('pointer-events: none'), '.gh-toast sits cleanly near bottom without blocking filter bar or modal headers');
+  assert.ok(toastCss.includes('top:') && toastCss.includes('pointer-events: none'), '.gh-toast sits cleanly in top safe area above iOS soft keyboard');
   assert.equal(/@media\s*\(\s*min-width:/i.test(css), false, 'mobile CSS avoids desktop min-width overrides');
 
   // 2. 运行时交互、单一定时器智能轮询、跨账号隔离、4态领卡+客服申诉、下架确认、pre_takedown_remain、popstate & Escape
@@ -6891,12 +6796,13 @@ test('group_help mandatory 1-page concept onboarding teaches mutual-help and bic
     '拼成得 1 张必成卡',
     '🛡️ 必成卡不卖不充，纯靠大家互助攒',
     '明白了，进入大厅',
-    '还没拼？重新去拼多多参团',
+    '① 去拼多多参团',
+    '② 拼完领 ',
     'gh-ob-compare',
     'gh-ob-demo-card',
     'gh-ob-enter-btn',
     'gh-btn-claim-primary',
-    'gh-btn-rejoin-secondary',
+    'gh-bottom-two-steps',
   ]) {
     assert.ok(html.includes(phrase), `HTML contains onboarding/UX phrase/class: ${phrase}`);
   }
@@ -9082,6 +8988,249 @@ test('189. round-6 audit fixes: expired-token capture, popstate detail sync, mod
   assert.ok(h.page.liveClaimBanner.value && h.page.liveClaimBanner.value.claim_id === 'cl_init_banner', 'initial load surfaces existing pending owner claim banner');
   assert.equal(h.page.claimResultModal.value.visible, true);
   assert.equal(h.page.claimResultModal.value.kind, 'confirmed', 'confirmed arrival pops before rejected claim');
+});
+
+test('190. fresh search and clearSearch reset single-platform filter to all, while single-platform empty state stays concise with one-tap all-platform switch', async () => {
+  const h = harness(), feed = h.makeFeeds();
+  // 1. 先切到单平台（淘宝），再输入新关键词搜索 -> 自动回到全部平台，避免被困在单平台漏搜其他平台商品
+  const toTb = feed.switchPlatform('taobao');
+  await h.finish(0, goodsResponse('tb-feed', false));
+  await toTb;
+  assert.equal(feed.platform.value, 'taobao');
+
+  feed.searchKeyword.value = '当季新货生燕麦片';
+  const freshSearch = feed.onSearch();
+  const q1 = new URL(h.requests[1].url, 'https://shop.test').searchParams;
+  assert.equal(feed.platform.value, 'all');
+  assert.equal(q1.get('platform'), 'all');
+  assert.equal(q1.get('keyword'), '当季新货生燕麦片');
+  await h.finish(1, goodsResponse('pdd-oat', false));
+  await freshSearch;
+
+  // 2. 搜完后主动切单平台（淘宝）过滤 -> 保留关键词；再点「搜全部平台」一键切回全部并保留关键词
+  const filterTb = feed.switchPlatform('taobao');
+  const q2 = new URL(h.requests[2].url, 'https://shop.test').searchParams;
+  assert.equal(q2.get('platform'), 'taobao');
+  assert.equal(q2.get('keyword'), '当季新货生燕麦片');
+  await h.finish(2, { status: 'success', data: [], has_more: false });
+  await filterTb;
+  assert.equal(feed.platform.value, 'taobao');
+  assert.equal(feed.goodsList.value.length, 0);
+
+  const backToAll = feed.switchPlatform('all');
+  const q3 = new URL(h.requests[3].url, 'https://shop.test').searchParams;
+  assert.equal(q3.get('platform'), 'all');
+  assert.equal(q3.get('keyword'), '当季新货生燕麦片');
+  await h.finish(3, goodsResponse('pdd-oat', false));
+  await backToAll;
+
+  // 3. 在单平台下点清空搜索 -> 同时清空关键词并重置回全部平台
+  const filterTb2 = feed.switchPlatform('taobao');
+  await h.finish(4, { status: 'success', data: [], has_more: false });
+  await filterTb2;
+  const cleared = feed.clearSearch();
+  const q5 = new URL(h.requests[5].url, 'https://shop.test').searchParams;
+  assert.equal(feed.platform.value, 'all');
+  assert.equal(feed.activeKeyword.value, '');
+  assert.equal(q5.get('platform'), 'all');
+  assert.equal(q5.get('keyword'), '');
+  await h.finish(5, goodsResponse('home-all', false));
+  await cleared;
+
+  // 4. 在 app 中已处于淘宝筛选时粘贴手淘分享标题短链 -> 显式保留淘宝筛选
+  const hApp = harness({ url: 'https://shop.test/?platform=taobao' });
+  hApp.load('app');
+  const boot = hApp.mounted[0]();
+  await flush();
+  await hApp.finish(hApp.requests.findIndex(r => r.url === '/api/home/platforms'), { status: 'success', data: platformFixtures });
+  await hApp.finish(hApp.requests.findIndex(r => r.url.startsWith('/api/goods/list')), goodsResponse('tb-init', false));
+  await boot;
+  assert.equal(hApp.page.platform.value, 'taobao');
+  hApp.page.searchKeyword.value = '【淘宝】https://e.tb.cn/h.6AbCdEf 「心相印茶语抽纸整箱」点击链接直接打开';
+  const etbSearch = hApp.page.onSearchGoods();
+  const etbQuery = new URL(hApp.requests.at(-1).url, 'https://shop.test').searchParams;
+  assert.equal(etbQuery.get('platform'), 'taobao');
+  assert.equal(etbQuery.get('keyword'), '心相印茶语抽纸整箱');
+  await hApp.finish(hApp.requests.length - 1, goodsResponse('tb-paper', false));
+  await etbSearch;
+
+  // 5. 首页空结果与展开区文案精简且如实标明平台，无误导性「立即全网深挖」
+  const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
+  assert.ok(indexHtml.includes("platform !== 'all' ? platformName() + '暂未找到' : '暂未找到'"));
+  assert.ok(indexHtml.includes('搜全部平台'));
+  assert.ok(indexHtml.includes('看全部平台'));
+  assert.equal(indexHtml.includes('立即全网深挖'), false);
+  assert.equal(indexHtml.includes('未入日常榜单'), false);
+  assert.equal(indexHtml.includes('已呈现相关实测爆料'), false);
+  assert.equal(indexHtml.includes('network-empty-sub'), false);
+  assert.equal(indexHtml.includes('network-expand-hint'), false);
+  assert.equal(indexHtml.includes('network-section-tag'), false);
+  assert.ok(css.includes('.network-empty-actions'));
+  assert.equal(css.includes('.network-empty-sub'), false);
+  assert.equal(css.includes('.network-section-tag'), false);
+});
+
+test('191. iOS + WeChat reliability overhaul: Taobao unified copy modal, WeChat schema skip, account current-window nav, group_help decoupled 2-step & return-claim preservation, and 16px keyboard-safe inputs', async () => {
+  // 1. WeChat hides 45s A2HS banner, skips PDD schema jump, and blocks Taobao auth into copyable guidance
+  const hWx = harness({ url: 'https://shop.test/' });
+  hWx.context.navigator.userAgent = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148 MicroMessenger/8.0.50';
+  const wxBrowser = hWx.context.EasyShop.createBrowserTools({ ref: hWx.context.Vue.ref });
+  assert.equal(wxBrowser.showDesktopBanner.value, false, 'WeChat suppresses 45s A2HS floating banner');
+  assert.equal([...hWx.timers.values()].some(t => t.delay === 45000), false, 'WeChat schedules no 45s A2HS timer');
+  const wxNav = wxBrowser.jumpToLink({ schema_url: 'pinduoduo://com.xunmeng.pinduoduo/item', final_link: 'https://mobile.yangkeduo.com/goods.html?goods_id=1' });
+  assert.equal(wxNav.mode, 'web', 'WeChat jumps directly to official PDD H5 without attempting native schema');
+  const wxTimer = [...hWx.timers.values()].find(t => t.delay === 400);
+  wxTimer.callback();
+  assert.equal(hWx.context.location.href, 'https://mobile.yangkeduo.com/goods.html?goods_id=1');
+  wxBrowser.dispose();
+
+  // 2. Account universal Taobao in WeChat opens unified copyable modal with full model+short_url; JD navigates current window
+  const hAcc = harness({ url: 'https://shop.test/?tab=user', saved: { easy_shop_token: 'token-U1' } });
+  hAcc.context.navigator.userAgent = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148 MicroMessenger/8.0.50';
+  const accBrowser = hAcc.context.EasyShop.createBrowserTools({ ref: hAcc.context.Vue.ref, enableDesktopBanner: false });
+  const acc = hAcc.context.EasyShop.createAccount({
+    ref: hAcc.context.Vue.ref,
+    api: hAcc.api,
+    session: hAcc.session,
+    copyText: accBrowser.copyText,
+    showToast: accBrowser.showToast,
+    shouldBlockDirectJump: accBrowser.shouldBlockDirectJump,
+    composeCopyContent: accBrowser.composeCopyContent,
+    navigateCurrentWindow: accBrowser.navigateCurrentWindow,
+  });
+  acc.universalResult.value = {
+    platform: 'taobao',
+    platform_name: '淘宝',
+    final_link: 'https://m.tb.cn/h.jDUgmKO',
+    short_url: 'https://m.tb.cn/h.jDUgmKO',
+    promotion_token: '28￥ MF287 bOom6L6tFt3￥ https://m.tb.cn/h.jDUgmKO 海天蚝油',
+    command_text: '【好物精选】海天蚝油\n【平台口令】28￥ MF287 bOom6L6tFt3￥ https://m.tb.cn/h.jDUgmKO 海天蚝油',
+  };
+  acc.buyUniversalProduct();
+  assert.equal(acc.universalGuideModal.value.visible, true, 'WeChat Taobao universal buy opens unified copy modal');
+  assert.ok(acc.universalGuideModal.value.text.includes('https://m.tb.cn/h.jDUgmKO'), 'modal includes official m.tb.cn short URL');
+  assert.equal(hAcc.context.location.href, 'https://shop.test/?tab=user', 'does not navigate to WeChat-blocked Taobao URL');
+  acc.closeUniversalGuideModal();
+  assert.equal(acc.universalGuideModal.value.visible, false);
+  acc.dispose();
+  accBrowser.dispose();
+
+  // 3. group_help: openDeepLinkedGroup preserves returnClaimModal on iOS reload & IME guard guards claim/nick Enter
+  const hGh = harness({
+    url: 'https://shop.test/group_help?gid=3495229659187300199',
+    sessionSaved: {
+      pdd_gh_return_group_v1: JSON.stringify({
+        gid: '3495229659187300199',
+        ts: Date.now() - 15000,
+        snapshot: { group_order_id: '3495229659187300199', goods_name: '海天蚝油', help_reward_cards: 1, group_status: 'active', remain_people: 1, remaining_seconds: 3600, parse_status: 'parsed' },
+      }),
+    },
+  });
+  hGh.load('group_help');
+  hGh.mounted[0]();
+  await flush();
+  const detailReqIdx = hGh.requests.findIndex(r => r.url.includes('/api/group_help/detail/3495229659187300199'));
+  assert.ok(detailReqIdx >= 0);
+  await hGh.finish(detailReqIdx, {
+    status: 'success',
+    data: { group_order_id: '3495229659187300199', goods_name: '海天蚝油', help_reward_cards: 1, group_status: 'active', remain_people: 1, remaining_seconds: 3600, parse_status: 'parsed' },
+  });
+  await flush();
+  assert.equal(hGh.page.returnClaimModal.value.visible, true, 'iOS reload onto ?gid= preserves and prompts return claim modal');
+  // IME composing Enter does not submit claim nickname prematurely
+  hGh.page.claimModal.value = { visible: true, step: 'input', pdd_nick: '小 明', errorMsg: '', submitting: false, group: { group_order_id: '3495229659187300199' } };
+  const blocked = hGh.page.onClaimNickEnter({ isComposing: true, preventDefault() {} });
+  assert.equal(blocked, false, 'IME composition Enter ignored on claim nickname input');
+  assert.equal(hGh.page.claimModal.value.step, 'input');
+
+  // 4. Static HTML/CSS contracts: >=16px inputs, top toast, no lightbox tap-close on img, 2000 maxlength, bind-phone redirect, WeChat A2HS phone warning
+  const styleCss = fs.readFileSync(path.join(root, 'static', 'css', 'style.css'), 'utf8');
+  const ghCss = fs.readFileSync(path.join(root, 'static', 'css', 'group_help.css'), 'utf8');
+  const ghHtml = fs.readFileSync(path.join(root, 'static', 'group_help.html'), 'utf8');
+  const detailHtml = fs.readFileSync(path.join(root, 'static', 'detail.html'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(root, 'static', 'index.html'), 'utf8');
+  const submitHtml = fs.readFileSync(path.join(root, 'static', 'submit_deal.html'), 'utf8');
+  assert.match(styleCss, /\.search-input\s*\{[^}]*font-size:\s*16px/);
+  assert.match(styleCss, /\.form-input\s*\{[^}]*font-size:\s*16px/);
+  assert.match(styleCss, /\.universal-textarea\s*\{[^}]*font-size:\s*16px/);
+  assert.match(styleCss, /\.toast-box\s*\{[^}]*top:\s*calc\(/);
+  assert.match(ghCss, /\.gh-search-input\s*\{[^}]*font-size:\s*16px/);
+  assert.match(ghCss, /\.gh-auth-input\s*\{[^}]*font-size:\s*16px/);
+  assert.match(ghCss, /\.gh-form-textarea\s*\{[^}]*font-size:\s*16px/);
+  assert.match(ghCss, /\.gh-nick-large-input\s*\{[^}]*height:\s*auto/);
+  assert.ok(submitHtml.includes('font-size: 16px'));
+  assert.ok(ghHtml.includes('gh-modal-mask-input'));
+  assert.ok(ghHtml.includes('maxlength="2000"'));
+  assert.ok(ghHtml.includes('href="/?tab=user&redirect=%2Fgroup_help%3Ftab%3Dmine"'));
+  assert.ok(ghHtml.includes('@click.stop') && detailHtml.includes('@click.stop'));
+  assert.ok(indexHtml.includes('universalGuideModal') && indexHtml.includes('绑定手机号'));
+  assert.equal(/\.gh-boost-input\s*\{[^}]*font-size:\s*12\.5px/.test(ghCss), false, '.gh-boost-input no longer overrides 16px input font-size');
+  assert.ok(ghHtml.includes('jumpToGroupH5(selectedGroup)'), 'non-WeChat browser fallback uses tracked jumpToGroupH5');
+
+  // 5. Return-group record is consumed immediately on non-reward / ended group / popstate swipe-back (never loops for 2 hours)
+  const hNoCard = harness({
+    url: 'https://shop.test/group_help',
+    saved: {
+      pdd_gh_return_group_v1: JSON.stringify({
+        gid: '3495229659187300201',
+        ts: Date.now() - 15000,
+        snapshot: { group_order_id: '3495229659187300201', goods_name: '普通无卡团', help_reward_cards: 0, group_status: 'active', remain_people: 1, remaining_seconds: 3600, parse_status: 'parsed' },
+      }),
+    },
+  });
+  hNoCard.load('group_help');
+  hNoCard.mounted[0]();
+  await flush();
+  for (let i = 0; i < hNoCard.requests.length; i += 1) {
+    if (hNoCard.requests[i].url.includes('/api/group_help/detail/3495229659187300201')) {
+      await hNoCard.finish(i, {
+        status: 'success',
+        data: { group_order_id: '3495229659187300201', goods_name: '普通无卡团', help_reward_cards: 0, group_status: 'active', remain_people: 1, remaining_seconds: 3600, parse_status: 'parsed' },
+      });
+    }
+  }
+  await flush();
+  assert.equal(hNoCard.page.returnClaimModal.value.visible, false);
+  assert.equal(hNoCard.context.localStorage.getItem('pdd_gh_return_group_v1'), null, 'non-reward group consumes return record immediately');
+
+  // Swipe-back popstate closes detail and also clears any pending return record
+  hNoCard.page.openDetail({ group_order_id: '3495229659187300202', goods_name: '右滑测试团', help_reward_cards: 1, group_status: 'active', remain_people: 1, remaining_seconds: 3600, parse_status: 'parsed', h5_join_url: 'https://mobile.yangkeduo.com/group7.html?group_order_id=3495229659187300202' });
+  hNoCard.context.navigator.userAgent = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Version/18.0 Mobile/15E148 Safari/604.1';
+  const h5JumpP = hNoCard.page.jumpToGroupH5(hNoCard.page.selectedGroup.value);
+  assert.ok(hNoCard.requests.at(-1).url.includes('/api/group_help/click/3495229659187300202'), 'jumpToGroupH5 records click');
+  assert.ok(hNoCard.context.localStorage.getItem('pdd_gh_return_group_v1'), 'jumpToGroupH5 remembers return group');
+  await hNoCard.finish(hNoCard.requests.length - 1, { status: 'success', data: hNoCard.page.selectedGroup.value });
+  await h5JumpP;
+  assert.equal(hNoCard.context.location.href, 'https://mobile.yangkeduo.com/group7.html?group_order_id=3495229659187300202');
+  hNoCard.fire('popstate', {});
+  assert.equal(hNoCard.page.selectedGroup.value, null);
+  assert.equal(hNoCard.context.localStorage.getItem('pdd_gh_return_group_v1'), null, 'popstate detail close clears return record');
+
+  // 6. Detail aux coupon non-WeChat jump copies full content and opens 1800ms fallback modal with directUrl
+  const hAuxMob = harness({ url: 'https://shop.test/detail?item=p1_AUX1' });
+  hAuxMob.context.navigator.userAgent = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Version/18.0 Mobile/15E148 Safari/604.1';
+  hAuxMob.load('detail');
+  const initAuxMob = hAuxMob.mounted[0]();
+  await hAuxMob.finish(0, { status: 'success', data: { item_code: 'p1_AUX1', platform: 'pdd', platform_name: '拼多多', name: 'Test', price: 9.9 } });
+  await initAuxMob;
+  const openAuxMobP = hAuxMob.page.openDealAuxItem({ coupon_code: 'c1_AUX99' });
+  await flush();
+  await hAuxMob.finish(hAuxMob.requests.length - 1, {
+    status: 'success',
+    url: 'https://mobile.yangkeduo.com/coupon.html?id=99',
+    final_link: 'https://mobile.yangkeduo.com/coupon.html?id=99',
+    promotion_token: '⇥AUX99⇤',
+    command_text: '⇥AUX99⇤\nhttps://mobile.yangkeduo.com/coupon.html?id=99',
+  });
+  await openAuxMobP;
+  assert.equal(hAuxMob.copied.at(-1), '⇥AUX99⇤\nhttps://mobile.yangkeduo.com/coupon.html?id=99', 'aux jump copies unified full content');
+  const auxFallbackTimer = [...hAuxMob.timers.values()].find(t => t.delay === 1800);
+  assert.ok(auxFallbackTimer, 'aux jump schedules 1800ms fallback modal');
+  auxFallbackTimer.callback();
+  assert.equal(hAuxMob.page.commandModal.value.visible, true);
+  assert.equal(hAuxMob.page.commandModal.value.directUrl, 'https://mobile.yangkeduo.com/coupon.html?id=99');
+  hAuxMob.page.dispose();
 });
 
 
