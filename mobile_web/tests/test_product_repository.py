@@ -1019,17 +1019,17 @@ class TestProductRepository(unittest.TestCase):
             },
         ]
         ranked = self.repo.rank_boom_products_by_cost_performance(platform="pdd")
-        # “斤”组共 3 个商品 (P2 > P1 > P3)，“包”组共 2 个商品 (P5 > P4) -> 按 2 : 1 比例轮询穿插
-        self.assertEqual([item["product_id"] for item in ranked], ["P2", "P1", "P5", "P3", "P4"])
+        # “质量”组共 3 件达主流门槛 (P2 > P1 > P3)，“袋/包”组仅 2 件 (<3 属零星单位, P5 > P4)
+        # 第 1 轮仅主流单位“质量”出冠军 P2；第 2 轮“质量”出剩余 P1, P3 后零星“袋/包”出 P5；第 3 轮出 P4
+        self.assertEqual([item["product_id"] for item in ranked], ["P2", "P1", "P3", "P5", "P4"])
         for item in ranked:
             self.assertNotIn("format_info", item)
             self.assertNotIn("format_status", item)
             self.assertNotIn("cost_performance_score", item)
 
-        # 验证跨单位重复第 1 名自动顺延去重：
-        # T1 同时具备“包”(1.0包/元, 第1) 和“抽”(100抽/元, 第1)
-        # “包”组有 3 个商品 (T1 > T3 > T2)，“抽”组有 2 个商品 (T1 > T2)
-        # 第一轮：“包”取 2 个 (T1, T3)，接着“抽”取 1 个时因 T1 已出列，自动顺延取 T2
+        # 验证单商品唯一归属 + 客观度优先（第 1 档“抽” > 第 2 档“袋/包”）且首轮各独立单位出第 1 名：
+        # T1, T2 仅归属第 1 档“抽”(T1 > T2)，T3 归属第 2 档“袋/包”
+        # 两组均不足 3 件触发全量主流兜底 -> 第 1 轮依次出抽冠军 T1、袋/包冠军 T3，第 2 轮出 T2
         self.col.docs = [
             {
                 "platform": "pdd", "product_id": "T1", "name": "维达20包*100抽", "activity_price": 20.0,
