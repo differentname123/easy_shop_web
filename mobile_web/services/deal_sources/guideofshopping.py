@@ -3,12 +3,8 @@
 数据源 17：粉象好价 TOP50 排行榜 (`https://www.guideofshopping.com/api/rank`)
 ================================================================================
 - 仅采集精选 TOP50 榜单（严禁接入 7,600+/天 未筛选全流）；
-- 适配器内置「高有效密度客观折扣门禁」（在解跳与抓详情之前执行，直接过滤 93–95 折常规价与无原价锚点）：
-  1. 深度折扣：`现价 / 面价 <= 0.60`（6 折及以下）；
-  2. 历史低价标（`近180天最低` / `近30天最低` / `收录以来最低`）且 `现价 / 面价 <= 0.85`
-     且满足「立省 >= 15 元」或「单价 <= 20 元且 <= 7 折」；
-  3. 官方自营店（`自营`）且 `现价 / 面价 <= 0.75` 且立省 >= 15 元；
-- 适配器内完成外链解包与详情教程补全（仅对未入库的新增达标条目发请求）：
+- 保持榜单原始真实形态，不人为拍脑袋叠加折扣/标签过滤阈值（交由下游 AI-2 结合真实官方在售价统一终审）；
+- 适配器内完成外链解包与详情教程补全（仅对未入库的新增条目发请求）：
   - `GET /api/go/link?t={buyToken}` (`allow_redirects=False`) -> HTTP 302 `Location` 直出真实
     `https://s.click.taobao.com/...` / `https://u.jd.com/...`；
   - `GET /deal/{id}` 提取 `<main>` 内历史最低价记录与省钱步骤（失败时优雅降级至结构化 JSON 说明）。
@@ -54,33 +50,6 @@ def _parse_gos_price(raw: Any) -> Optional[float]:
         return None
 
 
-def _passes_gos_value_gate(
-    *,
-    price: Optional[float],
-    origin_price: Optional[float],
-    price_tag: str,
-    shop: str,
-    deep_discount_ratio: float = 0.60,
-    low_tag_max_ratio: float = 0.85,
-    low_tag_min_save: float = 15.0,
-    self_op_max_ratio: float = 0.75,
-    self_op_min_save: float = 15.0,
-) -> bool:
-    """基于客观价差与历史低价标签过滤 93–95 折常规价，保障进 AI 有效密度。"""
-    if price is None or origin_price is None or origin_price <= 0 or price >= origin_price:
-        return False
-    ratio = price / origin_price
-    saved = origin_price - price
-    if ratio <= deep_discount_ratio:
-        return True
-    if "最低" in price_tag and ratio <= low_tag_max_ratio:
-        if saved >= low_tag_min_save or (price <= 20.0 and ratio <= 0.70):
-            return True
-    if "自营" in shop and ratio <= self_op_max_ratio and saved >= self_op_min_save:
-        return True
-    return False
-
-
 def _extract_gos_detail_snippet(detail_html: str) -> str:
     """从 `/deal/{id}` `<main>` 区域提取历史最低价对比与省钱步骤（剥离站点导航与 App 下载文案）。"""
     if not detail_html:
@@ -110,7 +79,7 @@ class GuideOfShoppingSource(BaseDealSource):
     troubleshooting = {
         "endpoint": f"{GOS_RANK_API_URL} | {GOS_GO_LINK_API}?t={{buyToken}}",
         "http_403_429": "粉象好价返回频控：请调大 interval_seconds 或降低 max_details。",
-        "empty_or_parse": "粉象好价榜单返回 0 条或全部未达客观折扣门禁。",
+        "empty_or_parse": "粉象好价榜单返回 0 条：请核查接口字段或页面状态。",
         "timeout_or_conn": "粉象好价连接超时：下轮将自动重试。",
     }
 
@@ -121,12 +90,6 @@ class GuideOfShoppingSource(BaseDealSource):
         max_details = ctx.effective_max_details
         skip_set = ctx.known_ids
         fetch_detail = bool(params.get("fetch_detail", True))
-
-        deep_discount_ratio = float(params.get("deep_discount_ratio", 0.60))
-        low_tag_max_ratio = float(params.get("low_tag_max_ratio", 0.85))
-        low_tag_min_save = float(params.get("low_tag_min_save", 15.0))
-        self_op_max_ratio = float(params.get("self_op_max_ratio", 0.75))
-        self_op_min_save = float(params.get("self_op_min_save", 15.0))
 
         api_headers = {
             **DEFAULT_HEADERS,
@@ -185,6 +148,7 @@ class GuideOfShoppingSource(BaseDealSource):
         skipped_known = 0
         skipped_unsupported = 0
         skipped_no_detail = 0
+        consecutive_go_fail = 0
         rate_limited = False
 
         for item in raw_items:
@@ -215,23 +179,10 @@ class GuideOfShoppingSource(BaseDealSource):
             price_val = _parse_gos_price(item.get("price"))
             origin_price = _parse_gos_price(item.get("originPrice"))
             price_tag = str(item.get("priceTag") or "").strip()
-            if not _passes_gos_value_gate(
-                price=price_val,
-                origin_price=origin_price,
-                price_tag=price_tag,
-                shop=shop,
-                deep_discount_ratio=deep_discount_ratio,
-                low_tag_max_ratio=low_tag_max_ratio,
-                low_tag_min_save=low_tag_min_save,
-                self_op_max_ratio=self_op_max_ratio,
-                self_op_min_save=self_op_min_save,
-            ):
-                skipped_no_detail += 1
-                continue
 
-            if full_sweep:
-                touch_ids.add(item_id)
             if item_id in skip_set:
+                if full_sweep:
+                    touch_ids.add(item_id)
                 skipped_known += 1
                 continue
             if max_details > 0 and detail_fetched >= max_details:
@@ -292,9 +243,22 @@ class GuideOfShoppingSource(BaseDealSource):
                 skipped_no_detail += 1
                 continue
 
-            if not resolved_url:
+            if not resolved_url or "#go-fail" in resolved_url or "guideofshopping.com" in resolved_url.lower():
+                consecutive_go_fail += 1
+                detail_errors.append({
+                    "item_id": item_id,
+                    "http_status": getattr(r_go, "status_code", None),
+                    "error_url": go_url,
+                    "error_type": "GoLinkFailed",
+                    "error": f"解跳返回站内失败页: {resolved_url or 'empty'}",
+                })
                 skipped_no_detail += 1
+                if consecutive_go_fail >= 3:
+                    rate_limited = True
+                    break
+                self.sleep_detail_delay(ctx)
                 continue
+            consecutive_go_fail = 0
 
             links = [{
                 "label": "直达链接",
@@ -308,6 +272,8 @@ class GuideOfShoppingSource(BaseDealSource):
             if is_confirmed_unsupported_deal(platform_code=plat_code, mall_name=plat_raw or shop, links=links):
                 skipped_unsupported += 1
                 continue
+            if full_sweep:
+                touch_ids.add(item_id)
 
             # 2. 抓取详情页提取历史最低价对比与省钱步骤（失败时安全退回结构化文案）
             detail_snippet = ""
@@ -334,10 +300,12 @@ class GuideOfShoppingSource(BaseDealSource):
             discount_ratio = round(price_val / origin_price, 3) if (price_val and origin_price) else None
 
             summary_parts = [f"【{plat_raw or '电商'}·{shop}】{title}" if shop else title]
-            price_line = f"到手价：{price_str}（面价：{orig_str}"
-            if discount_ratio is not None:
-                price_line += f"，约 {discount_ratio * 10:.1f} 折"
-            price_line += "）"
+            price_line = f"到手价：{price_str}"
+            if orig_str:
+                price_line += f"（面价：{orig_str}"
+                if discount_ratio is not None:
+                    price_line += f"，约 {discount_ratio * 10:.1f} 折"
+                price_line += "）"
             if price_tag:
                 price_line += f" · {price_tag}"
             if remark:

@@ -12,9 +12,8 @@
 - 核心工程要点：
   1. 严格 Fail-Closed：必须显式配置正整数 `group_id`，绝不静默退化为全量 3,400+/天 洪峰流；
   2. 免费公开 JSON 接口（`noToken: true`），直出 `material_original`（文字与实拍图列表），零二次详情请求；
-  3. 适配器内置「单品结构门禁」：入库前自动拦截独立可退凑单件（防 `ERR_AI2_MAIN_DEAD_ONLY_FILLER`）
-     与多品合集/群聊合包帖（防 `ERR_MULTI_PRODUCT_COLLECTION`），叠加 `U2` 强电商锚点校验，
-     把进 AI 的有效密度拉升至 ~97%+。
+  3. 严守极简无写死文案规则原则：仅靠服务端按经实测 90%–100% 单品率的 `group_id` 精准选群
+     + 纯协议 `has_strong_ecommerce_anchor` 锚点校验，不叠加脆弱文案正则。
 ================================================================================
 """
 from __future__ import annotations
@@ -32,9 +31,6 @@ from .filters import (
     has_strong_ecommerce_anchor,
     has_valid_detail_and_tutorial,
     is_confirmed_unsupported_deal,
-    is_multi_product_bundle_text,
-    is_scheduled_trailer_text,
-    is_standalone_filler_text,
 )
 from .http_client import DEFAULT_HEADERS, is_rate_limit_status, request_with_retry
 from .parsing import (
@@ -126,9 +122,6 @@ class DataokeSource(BaseDealSource):
 
         page_size = max(1, min(50, int(params.get("page_size") or DEFAULT_PAGE_SIZE)))
         max_pages = max(1, int(ch.max_pages or params.get("max_pages") or 2))
-        skip_multi = bool(params.get("skip_multi_product", True))
-        skip_filler = bool(params.get("skip_standalone_filler", True))
-        skip_scheduled = bool(params.get("skip_scheduled_trailers", False))
         cutoff_ts = ctx.cutoff_ts
         skip_set = ctx.known_ids
 
@@ -264,13 +257,6 @@ class DataokeSource(BaseDealSource):
                     skipped_no_detail += 1
                     continue
 
-                if skip_filler and is_standalone_filler_text(text_segments, tutorial_text):
-                    skipped_no_detail += 1
-                    continue
-                if skip_multi and is_multi_product_bundle_text(text_segments, tutorial_text):
-                    skipped_no_detail += 1
-                    continue
-
                 links, _, tokens = extract_links_images_and_tokens(
                     tutorial_text,
                     exclude_hosts=SOURCE_SELF_HOSTS,
@@ -284,9 +270,6 @@ class DataokeSource(BaseDealSource):
                     continue
 
                 title = _pick_dataoke_title(item, text_segments, group_id, raw_id)
-                if skip_scheduled and is_scheduled_trailer_text(title, tutorial_text):
-                    skipped_no_detail += 1
-                    continue
 
                 price_val, price_text = extract_first_price(tutorial_text, title, item.get("price"))
                 rec = build_deal_record(

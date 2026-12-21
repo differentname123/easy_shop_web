@@ -520,6 +520,52 @@ class SeoSsrAndRoutingTests(unittest.TestCase):
             self.assertEqual(seen_posts, [])
             self.assertTrue(json.loads(buf3.getvalue())["skipped"])
 
+            # 4. 百度今日额度用完 (400 over quota) 视为良性达上限，输出中文摘要且不触发 systemd 误报失败；真鉴权错误(401)仍返回 1
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "seo_push": {
+                            "enabled": True,
+                            "baidu_token": "secret-baidu-tok-999",
+                            "indexnow_key": "secretindexnowkey12345678",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def fake_over_quota_post(url, body, content_type, timeout=15):
+                if "indexnow.org" in url:
+                    return {"ok": True, "status": 202, "body": ""}
+                return {"ok": False, "status": 400, "body": '{"error":400,"message":"over quota"}'}
+
+            buf4 = io.StringIO()
+            with patch.object(push_seo_urls, "_http_post", side_effect=fake_over_quota_post):
+                with redirect_stdout(buf4):
+                    rc4 = push_seo_urls.main(["--config", str(cfg_path), "--engine", "all", "--baidu-offset", "auto"])
+            self.assertEqual(rc4, 0)
+            p4 = json.loads(buf4.getvalue())
+            idx_r = next(r for r in p4["results"] if r["engine"] == "indexnow")
+            bd_r = next(r for r in p4["results"] if r["engine"] == "baidu")
+            self.assertIn("已受理", idx_r["summary"])
+            self.assertTrue(bd_r.get("quota_exhausted"))
+            self.assertIn("今日额度已用完", bd_r["summary"])
+
+            def fake_auth_fail_post(url, body, content_type, timeout=15):
+                if "indexnow.org" in url:
+                    return {"ok": True, "status": 202, "body": ""}
+                return {"ok": False, "status": 401, "body": '{"error":401,"message":"token is not valid"}'}
+
+            buf5 = io.StringIO()
+            with patch.object(push_seo_urls, "_http_post", side_effect=fake_auth_fail_post):
+                with redirect_stdout(buf5):
+                    rc5 = push_seo_urls.main(["--config", str(cfg_path), "--engine", "all", "--baidu-offset", "auto"])
+            self.assertEqual(rc5, 1)
+            p5 = json.loads(buf5.getvalue())
+            bd_r5 = next(r for r in p5["results"] if r["engine"] == "baidu")
+            self.assertFalse(bd_r5.get("quota_exhausted", False))
+            self.assertIn("推送失败", bd_r5["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

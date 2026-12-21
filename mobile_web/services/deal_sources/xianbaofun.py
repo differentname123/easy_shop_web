@@ -3,12 +3,11 @@
 数据源 18：线报酷聚合精选 JSON 接口 (`https://new.xianbao.fun/api/v1/feed`)
 ================================================================================
 - 免微博/豆瓣登录、无反爬，单次 JSON 请求直出完整 `content_html`、作者 `author` 与发布时间戳 `published_at`；
-- 专为「低频但高有效密度」的真人社区与买手源设计，适配器内置四重硬门禁，零浪费 AI 能力：
-  1. 可选 `author_whitelist`：用于 `weibo` 频道精准白名单锁定高质直链博主（如 `@蘑菇小牙牙`、`@光芒呀shine`）；
-  2. 严格 `published_at` 时效门禁：彻底拦掉豆瓣被顶起来的 2023–2025 跨年挖坟旧帖；
-  3. 强制通用强电商锚点门禁 (`has_strong_ecommerce_anchor`, U2)：剔除 95% 招行/工行红包、
-     支付宝羊毛、抖音刷券、微信私域小程序 (`c1s.cn`/`mp://`) 与无链水帖，滤后进 AI 有效密度达 ~95%–100%；
-  4. 可选 `skip_scheduled_trailers` / `skip_multi_product`：拦掉未来整点蹲抢预告与多品杂糅帖。
+- 专为「低频但高有效密度」的真人社区与买手源设计，仅使用 3 条纯结构/协议不变量（零写死文案规则）：
+  1. 可选 `author_whitelist`：基于接口原生 `author` 字段白名单锁定高质直链博主（如 `@蘑菇小牙牙`、`@光芒呀shine`）；
+  2. 严格 `published_at` 时效门禁：基于接口原生 UNIX 时间戳，拦掉豆瓣被顶起来的 2023–2025 跨年挖坟旧帖；
+  3. 强制通用强电商锚点门禁 (`has_strong_ecommerce_anchor`)：剔除银行红包、支付宝羊毛、抖音刷券、
+     微信私域小程序 (`c1s.cn`/`mp://`) 与无链水帖，滤后进 AI 有效密度达 ~95%–100%。
 ================================================================================
 """
 from __future__ import annotations
@@ -25,8 +24,6 @@ from .filters import (
     has_strong_ecommerce_anchor,
     has_valid_detail_and_tutorial,
     is_confirmed_unsupported_deal,
-    is_multi_product_bundle_text,
-    is_scheduled_trailer_text,
 )
 from .http_client import DEFAULT_HEADERS, is_rate_limit_status, request_with_retry
 from .parsing import (
@@ -91,8 +88,6 @@ class XianbaoFunSource(BaseDealSource):
             for a in (params.get("author_whitelist") or ())
             if str(a or "").strip()
         }
-        skip_scheduled = bool(params.get("skip_scheduled_trailers", False))
-        skip_multi = bool(params.get("skip_multi_product", True))
         max_age_seconds = max(3600.0, float(ch.max_age_days or 2.0) * 86400.0)
         age_cutoff_ts = float(ctx.now_ts) - max_age_seconds
         window_cutoff_ts = ctx.cutoff_ts
@@ -188,10 +183,6 @@ class XianbaoFunSource(BaseDealSource):
                 continue
 
             title = str(item.get("title") or "").strip()[:120]
-            if "【车走】" in title or "[车走]" in title:
-                skipped_no_detail += 1
-                continue
-
             content_html = str(item.get("content_html") or item.get("content") or "").strip()
             if not content_html:
                 skipped_no_detail += 1
@@ -215,13 +206,6 @@ class XianbaoFunSource(BaseDealSource):
                 keep_images=False,
             ).strip()
             if not tutorial_text:
-                skipped_no_detail += 1
-                continue
-
-            if skip_scheduled and is_scheduled_trailer_text(title, tutorial_text):
-                skipped_no_detail += 1
-                continue
-            if skip_multi and is_multi_product_bundle_text(None, tutorial_text):
                 skipped_no_detail += 1
                 continue
 

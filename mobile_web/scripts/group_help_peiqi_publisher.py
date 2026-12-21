@@ -6,7 +6,7 @@
 职责边界（高内聚、低耦合）：
 - 只做单向发布与明确状态回传，不做采集、不维护远程满员/下架状态、不传图片与短链；
 - 平时无新团时 0 启动浏览器；有带完整口令的新在拼团时，用临时内存无头浏览器静默发帖，
-  运行结束立即销毁浏览器缓存（磁盘不堆积浏览器目录），仅保留几百字节单账号会话状态文件。
+  运行结束立即销毁浏览器上下文与缓存（磁盘不堆积浏览器目录，也不保留任何单账号/会话状态文件）。
 
 用法:
     python mobile_web/scripts/group_help_peiqi_publisher.py                 # 批量发布在线本平台团
@@ -330,19 +330,17 @@ def fetch_online_local_groups(
 
 
 class PeiqiBrowserPublisher:
-    """使用临时内存无头浏览器在佩奇新大厅直发口令（零磁盘浏览器目录堆积，仅保存轻量单会话文件）。"""
+    """使用临时内存无头浏览器在佩奇新大厅直发口令（无状态运行，退出即销毁，不落盘任何账号/会话文件）。"""
 
     def __init__(
         self,
         *,
         page_url: str = DEFAULT_PAGE_URL,
-        storage_state_file: Optional[Path | str] = None,
         headless: bool = True,
         channel: str = DEFAULT_CHANNEL,
         timeout_ms: int = 20_000,
     ) -> None:
         self.page_url = str(page_url or DEFAULT_PAGE_URL).strip()
-        self.storage_state_file = Path(storage_state_file).expanduser().resolve() if storage_state_file else None
         self.headless = bool(headless)
         self.channel = str(channel or DEFAULT_CHANNEL).strip()
         self.timeout_ms = max(5_000, int(timeout_ms))
@@ -373,26 +371,15 @@ class PeiqiBrowserPublisher:
             else:
                 raise
 
-        ctx_kwargs: Dict[str, Any] = {"viewport": {"width": 430, "height": 844}, "user_agent": _UA}
-        if self.storage_state_file and self.storage_state_file.is_file():
-            try:
-                json.loads(self.storage_state_file.read_text(encoding="utf-8"))
-                ctx_kwargs["storage_state"] = str(self.storage_state_file)
-            except Exception:
-                pass
-        self._context = self._browser.new_context(**ctx_kwargs)
+        self._context = self._browser.new_context(
+            viewport={"width": 430, "height": 844},
+            user_agent=_UA,
+        )
         self._context.set_default_timeout(self.timeout_ms)
         self._page = self._context.new_page()
         return self
 
     def __exit__(self, *_exc: Any) -> None:
-        try:
-            if self._context is not None and self.storage_state_file is not None and self._ready:
-                self.storage_state_file.parent.mkdir(parents=True, exist_ok=True)
-                state_obj = self._context.storage_state()
-                _atomic_write_json(self.storage_state_file, state_obj)
-        except Exception:
-            pass
         for obj in (self._context, self._browser):
             if obj is not None:
                 try:
@@ -409,6 +396,7 @@ class PeiqiBrowserPublisher:
         self._browser = None
         self._pw = None
         self._pw_cm = None
+        self._ready = False
 
     def _ensure_page_ready(self) -> Optional[Dict[str, Any]]:
         assert self._page is not None
@@ -573,15 +561,12 @@ def publish_single_to_peiqi(
     share_text: str,
     *,
     page_url: str = DEFAULT_PAGE_URL,
-    runtime_dir: Path | str = DEFAULT_RUNTIME_DIR,
     headless: bool = True,
     channel: str = DEFAULT_CHANNEL,
 ) -> Dict[str, Any]:
-    """单条直发入口：用临时无头浏览器向佩奇新大厅发送一条完整口令文案。"""
-    rt_root = Path(runtime_dir).expanduser().resolve()
+    """单条直发入口：用临时无头浏览器向佩奇新大厅发送一条完整口令文案（不保留账号会话文件）。"""
     with PeiqiBrowserPublisher(
         page_url=page_url,
-        storage_state_file=rt_root / "storage_state.json",
         headless=headless,
         channel=channel,
     ) as pub:
@@ -713,7 +698,6 @@ def run_batch_publish(
         else:
             with PeiqiBrowserPublisher(
                 page_url=page_url,
-                storage_state_file=rt_root / "storage_state.json",
                 headless=headless,
                 channel=channel,
             ) as browser_pub:
@@ -749,7 +733,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         res = publish_single_to_peiqi(
             args.text,
             page_url=args.page_url,
-            runtime_dir=rt_root,
             headless=not bool(args.headed),
             channel=args.channel,
         )

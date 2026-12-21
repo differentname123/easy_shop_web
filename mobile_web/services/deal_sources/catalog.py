@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-好价线报采集频道配置中心（单一真源 · 43 频道 / 16 站点）。
+好价线报采集频道配置中心（单一真源 · 42 频道 / 16 站点）。
 ================================================================================
 严格依据 `scripts/线报监控来源.txt` 声明式配置全部 15 个监控来源（共 29 个子频道）：
 - `fetch_mode`:
@@ -568,7 +568,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
     ),
 
     # 16. 大淘客联盟跟推高纯度单品群 (https://www.dataoke.com/xp/xb)
-    # 全部经 50 条/群在线实测筛选（单品率 90%–100%），并由适配器内置单品结构门禁拦截残余凑单/多品合集
+    # 全部经 50 条/群在线实测筛选（天然单品率 90%–100%、合计 94.4% 单品且 0% 凑单），零写死文案正则
     ChannelConfig(
         name="大淘客_飘雪精选",
         site_key="dataoke",
@@ -683,23 +683,23 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         name="粉象好价_TOP50精选",
         site_key="guideofshopping",
         default_url="https://www.guideofshopping.com/rank",
-        params={"fetch_detail": True},
+        params={"fetch_detail": False},
         fetch_mode="full_sweep",
         enabled=True,
         interval_seconds=1800,
         use_fetch_time_as_publish_time=True,
         expire_missing_on_sweep=False,
         max_pages=1,
-        max_details=35,
-        detail_delay_seconds=0.15,
+        max_details=15,
+        detail_delay_seconds=0.8,
         sleep_after=0.3,
-        rate_limit_cooldown_seconds=300,
+        rate_limit_cooldown_seconds=600,
         max_age_days=2.0,
         network_mode="direct",
-        description="粉象好价 TOP50 榜，适配器内置客观折扣/历史低价门禁 + HTTP 302 直解电商原链 + 详情教程抓取",
+        description="粉象好价 TOP50 原始榜，适配器按低频节奏直解 HTTP 302 电商原链（不加人为折扣阈值，防 CDN 频控）",
     ),
 
-    # 18. 线报酷聚合精选（免登 JSON + 强电商锚点 U2 + 时效门禁，低频但高有效密度零废 AI）
+    # 18. 线报酷聚合精选（免登 JSON + 纯协议强电商锚点 + 发布时间门禁，零写死文案规则）
     ChannelConfig(
         name="线报酷_微博精选买手",
         site_key="xianbaofun",
@@ -708,8 +708,6 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
             "cate": "weibo",
             "limit": 20,
             "author_whitelist": ["蘑菇小牙牙", "光芒呀shine"],
-            "skip_scheduled_trailers": True,
-            "skip_multi_product": True,
         },
         fetch_mode="single_page",
         enabled=True,
@@ -721,13 +719,13 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="线报酷微博买手白名单（仅 @蘑菇小牙牙 + @光芒呀shine），免登录直链且滤掉整点预告",
+        description="线报酷微博买手白名单（仅 @蘑菇小牙牙 + @光芒呀shine），免登录直链",
     ),
     ChannelConfig(
         name="线报酷_豆瓣买组",
         site_key="xianbaofun",
         default_url="https://new.xianbao.fun/category-douban-maizu/",
-        params={"cate": "douban-maizu", "limit": 20, "skip_multi_product": True},
+        params={"cate": "douban-maizu", "limit": 20},
         fetch_mode="single_page",
         enabled=True,
         interval_seconds=1800,
@@ -738,13 +736,13 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="豆瓣买组（强电商锚点 U2 + 2天时效门禁拦截挖坟旧帖与刷券杂音，低频高有效密度）",
+        description="豆瓣买组（强电商锚点 + 2天发布时间门禁拦截跨年挖坟旧帖与无链杂音）",
     ),
     ChannelConfig(
         name="线报酷_豆瓣拼组",
         site_key="xianbaofun",
         default_url="https://new.xianbao.fun/category-douban-pinzu/",
-        params={"cate": "douban-pinzu", "limit": 20, "skip_multi_product": True},
+        params={"cate": "douban-pinzu", "limit": 20},
         fetch_mode="single_page",
         enabled=True,
         interval_seconds=1800,
@@ -755,13 +753,13 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="豆瓣拼组（强电商锚点 U2 + 2天时效门禁，自动拦光90%抖音/支付宝杂音，零废AI）",
+        description="豆瓣拼组（强电商锚点 + 2天发布时间门禁，自动拦光无链刷券与支付宝杂音）",
     ),
     ChannelConfig(
         name="线报酷_豆瓣狗组",
         site_key="xianbaofun",
         default_url="https://new.xianbao.fun/category-douban-gouzu/",
-        params={"cate": "douban-gouzu", "limit": 20, "skip_multi_product": True},
+        params={"cate": "douban-gouzu", "limit": 20},
         fetch_mode="single_page",
         enabled=True,
         interval_seconds=3600,
@@ -772,13 +770,13 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=3.0,
         network_mode="direct",
-        description="豆瓣狗组（宠粮/驱虫高质垂类，强电商锚点 U2 过滤后低频极高有效密度）",
+        description="豆瓣狗组（宠粮/驱虫高质垂类，强电商锚点过滤后低频极高有效密度）",
     ),
     ChannelConfig(
         name="线报酷_新赚吧好价",
         site_key="xianbaofun",
         default_url="https://new.xianbao.fun/category-xinzuanba/",
-        params={"cate": "xinzuanba", "limit": 20, "skip_multi_product": True},
+        params={"cate": "xinzuanba", "limit": 20},
         fetch_mode="single_page",
         enabled=True,
         interval_seconds=1800,
@@ -789,10 +787,10 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="新赚吧（强电商锚点 U2 100% 拦光银行红包，仅放行真电商直链单品，零废AI）",
+        description="新赚吧（强电商锚点 100% 拦光银行红包，仅放行真电商直链单品）",
     ),
 
-    # 19. Telegram 补充高密度真人频道（复用既有 telegram.py 零维护）
+    # 19. Telegram 补充高密度真人频道（复用既有 telegram.py 零修改）
     ChannelConfig(
         name="TG_LIHAI收藏夹",
         site_key="telegram",
@@ -810,28 +808,6 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         max_age_days=3.0,
         network_mode="proxy",
         description="Telegram @lihai 真人严选数码/会员标杆频道，低频但有效密度极高",
-    ),
-    ChannelConfig(
-        name="TG_彼岸宇宙",
-        site_key="telegram",
-        default_url="https://t.me/s/LycorisWorld",
-        params={
-            "tg_channel": "LycorisWorld",
-            "skip_scheduled_trailers": True,
-            "skip_multi_product": True,
-        },
-        fetch_mode="time_window",
-        enabled=True,
-        interval_seconds=1200,
-        lookback_seconds=3600,
-        max_pages=3,
-        max_details=0,
-        detail_delay_seconds=0.15,
-        sleep_after=0.3,
-        rate_limit_cooldown_seconds=300,
-        max_age_days=2.0,
-        network_mode="proxy",
-        description="Telegram @LycorisWorld 羽绒服/鞋服破价垂类，内置拦截未来整点预告与多品合拍",
     ),
 ]
 

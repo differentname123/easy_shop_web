@@ -213,3 +213,52 @@ def test_acquire_peiqi_lock_is_reentrant_safe_and_blocks_concurrent_holder(tmp_p
             assert second is False
     with mod.acquire_peiqi_lock(tmp_path) as third:
         assert third is True
+
+
+def test_browser_publisher_is_stateless_and_never_persists_account_files(tmp_path: Path, monkeypatch: Any) -> None:
+    events: Dict[str, Any] = {"context_kwargs": None, "storage_state_called": False, "closed": []}
+
+    class _FakeContext:
+        def set_default_timeout(self, _ms: int) -> None:
+            pass
+
+        def new_page(self) -> object:
+            return object()
+
+        def storage_state(self) -> Dict[str, Any]:
+            events["storage_state_called"] = True
+            return {"cookies": [], "origins": []}
+
+        def close(self) -> None:
+            events["closed"].append("context")
+
+    class _FakeBrowser:
+        def new_context(self, **kwargs: Any) -> _FakeContext:
+            events["context_kwargs"] = dict(kwargs)
+            return _FakeContext()
+
+        def close(self) -> None:
+            events["closed"].append("browser")
+
+    class _FakeChromium:
+        def launch(self, **_kwargs: Any) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePlaywrightCM:
+        def __enter__(self) -> Any:
+            return type("_PW", (), {"chromium": _FakeChromium()})()
+
+        def __exit__(self, *_exc: Any) -> None:
+            events["closed"].append("pw")
+
+    fake_sync_api = type("_FakeSyncAPI", (), {"sync_playwright": staticmethod(lambda: _FakePlaywrightCM())})()
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    with mod.PeiqiBrowserPublisher(headless=True) as pub:
+        pub._ready = True
+
+    assert events["context_kwargs"] is not None
+    assert "storage_state" not in events["context_kwargs"]
+    assert events["storage_state_called"] is False
+    assert events["closed"] == ["context", "browser", "pw"]
+    assert list(tmp_path.iterdir()) == []

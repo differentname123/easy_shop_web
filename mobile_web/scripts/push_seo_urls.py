@@ -147,6 +147,14 @@ def _http_post(url: str, body: bytes, content_type: str, timeout: int = 15) -> D
         return {"ok": False, "status": 0, "body": str(exc)}
 
 
+def _parse_json_dict(raw_text: str) -> Dict[str, Any]:
+    try:
+        parsed = json.loads(raw_text or "")
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
 def push_indexnow(
     urls: List[str],
     key: str,
@@ -156,7 +164,12 @@ def push_indexnow(
 ) -> Dict[str, Any]:
     """向 IndexNow 推送（同步通知必应、Yandex、Naver 等）。"""
     if not key and not dry_run:
-        return {"engine": "indexnow", "skipped": True, "reason": "未配置 seo_push.indexnow_key"}
+        return {
+            "engine": "indexnow",
+            "skipped": True,
+            "reason": "未配置 seo_push.indexnow_key",
+            "summary": "已跳过：未配置 IndexNow 密钥",
+        }
     payload = {
         "host": SITE_HOST,
         "key": key or "<INDEXNOW_KEY>",
@@ -164,10 +177,26 @@ def push_indexnow(
         "urlList": urls,
     }
     if dry_run:
-        return {"engine": "indexnow", "dry_run": True, "count": len(urls), "endpoint": endpoint, "payload": payload}
+        return {
+            "engine": "indexnow",
+            "dry_run": True,
+            "count": len(urls),
+            "endpoint": endpoint,
+            "summary": f"预演：将向 IndexNow 推送 {len(urls)} 条 URL",
+            "payload": payload,
+        }
     res = _http_post(endpoint, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
     res["body"] = _redact_secrets(res.get("body", ""), (key,))
-    return {"engine": "indexnow", "count": len(urls), **res}
+    status = int(res.get("status") or 0)
+    if res.get("ok"):
+        summary = (
+            f"已受理：IndexNow 已接收 {len(urls)} 条 URL（HTTP 202，首次校验密钥并同步通知 Bing/Yandex/Naver）"
+            if status == 202
+            else f"推送成功：IndexNow 已接收 {len(urls)} 条 URL（HTTP {status}）"
+        )
+    else:
+        summary = f"推送失败：IndexNow 返回 HTTP {status}（{res.get('body') or '网络异常'}）"
+    return {"engine": "indexnow", "count": len(urls), "summary": summary, **res}
 
 
 def select_baidu_batch(
@@ -206,13 +235,41 @@ def push_baidu(
     """向百度搜索资源平台普通收录接口推送（新站每日配额常为 10 条）。"""
     batch = select_baidu_batch(urls, limit=limit, offset=offset, now=now)
     if not token and not dry_run:
-        return {"engine": "baidu", "skipped": True, "reason": "未配置 seo_push.baidu_token"}
+        return {
+            "engine": "baidu",
+            "skipped": True,
+            "reason": "未配置 seo_push.baidu_token",
+            "summary": "已跳过：未配置百度推送 Token",
+        }
     endpoint = f"http://data.zz.baidu.com/urls?site={urllib.parse.quote(SITE_ORIGIN, safe=':/')}&token={urllib.parse.quote(token or '<TOKEN>', safe='')}"
     if dry_run:
-        return {"engine": "baidu", "dry_run": True, "count": len(batch), "endpoint": endpoint, "urls": batch}
+        return {
+            "engine": "baidu",
+            "dry_run": True,
+            "count": len(batch),
+            "endpoint": endpoint,
+            "summary": f"预演：将向百度推送本批 {len(batch)} 条 URL",
+            "urls": batch,
+        }
     res = _http_post(endpoint, ("\n".join(batch)).encode("utf-8"), "text/plain; charset=utf-8")
     res["body"] = _redact_secrets(res.get("body", ""), (token,))
-    return {"engine": "baidu", "count": len(batch), **res}
+    status = int(res.get("status") or 0)
+    parsed = _parse_json_dict(res.get("body", ""))
+    msg_lower = str(parsed.get("message") or res.get("body") or "").lower()
+    is_over_quota = (not res.get("ok")) and status == 400 and ("over quota" in msg_lower)
+    if res.get("ok"):
+        succ = parsed.get("success", len(batch))
+        rem = parsed.get("remain")
+        rem_text = f"，今日剩余配额 {rem} 条" if rem is not None else ""
+        summary = f"推送成功：百度已接收 {succ} 条 URL{rem_text}"
+    elif is_over_quota:
+        summary = "今日额度已用完（非故障）：百度返回 over quota，明日配额刷新后自动继续轮推"
+    else:
+        summary = f"推送失败：百度返回 HTTP {status}（{parsed.get('message') or res.get('body') or '网络异常'}）"
+    out: Dict[str, Any] = {"engine": "baidu", "count": len(batch), "summary": summary, **res}
+    if is_over_quota:
+        out["quota_exhausted"] = True
+    return out
 
 
 def push_shenma(
@@ -228,6 +285,7 @@ def push_shenma(
             "engine": "shenma",
             "skipped": True,
             "reason": "未配置 seo_push.shenma_push_url（请在 config.local.json 中填写神马/夸克站长后台完整推送地址）",
+            "summary": "已跳过：未配置神马/夸克推送 URL",
         }
     if dry_run:
         return {
@@ -235,13 +293,25 @@ def push_shenma(
             "dry_run": True,
             "count": len(urls),
             "endpoint": endpoint or "<SHENMA_PUSH_URL>",
+            "summary": f"预演：将向神马/夸克推送 {len(urls)} 条 URL",
             "urls": urls,
         }
     if not (endpoint.startswith("https://") or endpoint.startswith("http://")):
-        return {"engine": "shenma", "ok": False, "error": "shenma_push_url 必须以 http(s):// 开头"}
+        return {
+            "engine": "shenma",
+            "ok": False,
+            "error": "shenma_push_url 必须以 http(s):// 开头",
+            "summary": "配置错误：shenma_push_url 必须以 http(s):// 开头",
+        }
     res = _http_post(endpoint, ("\n".join(urls)).encode("utf-8"), "text/plain; charset=utf-8")
     res["body"] = _redact_secrets(res.get("body", ""), (endpoint,))
-    return {"engine": "shenma", "count": len(urls), **res}
+    status = int(res.get("status") or 0)
+    summary = (
+        f"推送成功：神马/夸克返回 HTTP {status}"
+        if res.get("ok")
+        else f"推送失败：神马/夸克返回 HTTP {status}（{res.get('body') or '网络异常'}）"
+    )
+    return {"engine": "shenma", "count": len(urls), "summary": summary, **res}
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -301,7 +371,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         results.append(push_shenma(urls, dry_shenma_url if args.dry_run else shenma_url, dry_run=args.dry_run))
 
     print(json.dumps({"total_sitemap_urls": len(urls), "results": results}, ensure_ascii=False, indent=2))
-    failed = any(not r.get("dry_run") and not r.get("skipped") and not r.get("ok") for r in results)
+    failed = any(
+        not r.get("dry_run")
+        and not r.get("skipped")
+        and not r.get("ok")
+        and not r.get("quota_exhausted")
+        for r in results
+    )
     return 1 if failed else 0
 
 

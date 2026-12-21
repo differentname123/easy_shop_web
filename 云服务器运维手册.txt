@@ -11,10 +11,11 @@
 
 * 🌐 **备案与正式访问域名:**
   * **备案主体:** `成都东部新区便易屋信息技术咨询经营部`（个体工商户）
-  * **工信部 ICP 备案号:** `蜀ICP备2026073570号-1`（全站页脚已挂载）
+  * **工信部 ICP 备案号:** `蜀ICP备2026073570号-1`（主域名门户与商城全站页脚均已挂载）
+  * **公安联网备案号:** `川公网安备51010002000104号`（主域名门户与商城全站页脚均已挂载）
+  * **主域名品牌导航入口:** **`https://www.easyeverything.cn`** / **`https://easyeverything.cn`**（纯静态独立导航页，详见第十章；未来可不断扩展新服务卡片，当前主推「好价商品」）
   * **正式商城入口:** **`https://www.shop.easyeverything.cn`**
   * **短域名跳转:** `shop.easyeverything.cn` 自动 301 跳转至 `https://www.shop.easyeverything.cn`
-  * *(说明：主域名 `easyeverything.cn` / `www.easyeverything.cn` 完全保留不动，留给你后续用于其他独立服务。)*
 
 ---
 
@@ -560,3 +561,36 @@ server {
   systemctl daemon-reload && nginx -t && systemctl reload nginx
   ```
   *(并在腾讯云防火墙关闭 `TCP:7000`、删除 `ai.easyeverything.cn` 解析记录即可。)*
+
+---
+
+## 十、 主域名独立品牌导航门户 (`easyeverything.cn` / `www.easyeverything.cn`)
+
+> ✅ **一次装好、长期免管**：主域名是纯静态 HTML（Nginx 直出 + Certbot 自动续期 HTTPS），**日常更新商城（`deploy.sh`）或重启服务器完全不需要重新运行 `install_portal.sh`**。只有以后你修改了 `site_portal/index.html`（例如新增其他服务的导航卡片）时，拉完代码补跑一次无参 `install_portal.sh` 即可，不会覆盖已有 HTTPS 证书。
+
+### 1. 文件与目录清单（与商城 `shop.`、穿透 `ai.` 完全隔离）
+| 组件 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| **仓库源码目录** | `/root/easy_shop_web/site_portal/` | 包含 `index.html`、`easyeverything.cn.conf`、`install_portal.sh` |
+| **线上静态直出目录** | `/var/www/easyeverything_portal/` | 存放 `index.html` 与公安备案图标 `mps-beian.png` |
+| **独立 Nginx 配置** | `/etc/nginx/sites-available/easyeverything.cn.conf` | 仅管 `easyeverything.cn` 与 `www.easyeverything.cn`，`deploy.sh` 绝不修改本文件 |
+| **HTTPS 证书目录** | `/etc/letsencrypt/live/easyeverything.cn/` | 同时覆盖 `easyeverything.cn` 与 `www.easyeverything.cn`，Certbot 后台自动续期 |
+
+### 2. 日常维护与换机重建命令
+* **首次部署 / 换新服务器一键恢复（含自动申请 HTTPS）**：
+  ```bash
+  bash /root/easy_shop_web/site_portal/install_portal.sh --email 你的邮箱
+  ```
+* **仅修改 `site_portal/index.html` 后更新线上静态页（保留现有 Nginx 与 HTTPS 证书）**：
+  ```bash
+  cd /root/easy_shop_web && git pull origin main && bash /root/easy_shop_web/site_portal/install_portal.sh
+  ```
+* **如确实修改了 `site_portal/easyeverything.cn.conf` 需要覆盖配置**（会自动备份旧配置并自动重挂已有证书）：
+  ```bash
+  bash /root/easy_shop_web/site_portal/install_portal.sh --force-nginx
+  ```
+* **快速验收**：
+  ```bash
+  curl -sI https://www.easyeverything.cn/ | head -n 5
+  curl -sI https://easyeverything.cn/ | head -n 5
+  ```
