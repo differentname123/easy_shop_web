@@ -139,6 +139,11 @@ class HaodankuSource(BaseDealSource):
                 break
 
             pages_crawled += 1
+            ctx.prefetch_known_ids(
+                str(item.get("wire_id") or "").strip()
+                for item in items
+                if isinstance(item, dict)
+            )
             for item in items:
                 if not isinstance(item, dict):
                     continue

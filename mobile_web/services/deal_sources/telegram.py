@@ -143,6 +143,12 @@ class TelegramChannelSource(BaseDealSource):
 
             page_oldest_ts: Optional[float] = None
             current_page_url = next_url
+            page_item_ids: List[str] = []
+            for blk in msg_blocks:
+                m_post_pre = re.search(r'data-post="([^"]+)"', blk)
+                if m_post_pre:
+                    page_item_ids.append(f"{tg_channel}_{m_post_pre.group(1).strip().split('/', 1)[-1].strip()}")
+            ctx.prefetch_known_ids(page_item_ids)
 
             for blk in msg_blocks:
                 m_post = re.search(r'data-post="([^"]+)"', blk)

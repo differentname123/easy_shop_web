@@ -18,12 +18,12 @@ from models.deal_constants import (
 )
 from repositories.deal_raw_pool_repo import (
     DealRawPoolRepository,
-    _is_pure_jd_coupon_only_record,
     parse_publish_time_epoch,
 )
 from repositories.product_repo import upsert_cleaned_products_to_formal_table
 from services.deal_pipeline import run_fetch_stage
 from services.deal_pool_cleaner import DealPoolCleaner, _commit_batch_results_to_db
+from services.deal_sources.filters import has_record_strong_ecommerce_anchor
 
 
 def test_jd_and_ztk_client_real_round_robin_vs_sticky():
@@ -883,16 +883,18 @@ def test_pure_jd_coupon_only_routed_to_skipped_without_touching_real_deals():
         "has_full_detail": True,
     }
 
-    assert _is_pure_jd_coupon_only_record(coupon_1) is True
-    assert _is_pure_jd_coupon_only_record(coupon_login_wrap) is True
-    assert _is_pure_jd_coupon_only_record(coupon_plus_product) is False
-    assert _is_pure_jd_coupon_only_record(coupon_plus_naked_tb_token) is False
+    assert has_record_strong_ecommerce_anchor(coupon_1) is False
+    assert has_record_strong_ecommerce_anchor(coupon_login_wrap) is False
+    assert has_record_strong_ecommerce_anchor(non_group_pure_coupon) is False
+    assert has_record_strong_ecommerce_anchor(coupon_plus_product) is True
+    assert has_record_strong_ecommerce_anchor(coupon_plus_naked_tb_token) is True
 
     res = repo.save_batch(
         [coupon_1, coupon_login_wrap, non_group_pure_coupon, coupon_plus_product, coupon_plus_naked_tb_token],
         task_name="coupon_filter_test",
     )
     assert res["skipped_no_signal"] == 3
+    assert set(res["skipped_no_signal_ids"]) == {"xb_5001", "xb_5002", "xbf_5003"}
     assert len(captured_ops) == 2
     status_by_id = {
         op._doc["$setOnInsert"]["source_item_id"]: op._doc["$setOnInsert"]["clean_status"]

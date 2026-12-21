@@ -207,6 +207,11 @@ class ListDetailDealSource(BaseDealSource):
             if extra.pop("rate_limited", False):
                 rate_limited = True
 
+        ctx.prefetch_known_ids(
+            str(card.get("item_id") or "").strip()
+            for card in list_res.cards
+            if isinstance(card, dict)
+        )
         for card in list_res.cards:
             item_id = str(card.get("item_id") or "").strip()
             if not item_id or item_id in seen_ids:

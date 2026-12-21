@@ -423,6 +423,11 @@ class LanpixiaSource(BaseDealSource):
         skipped_no_detail = 0
         skipped_out_of_window = 0
 
+        ctx.prefetch_known_ids(
+            f"{source_id}_{str(tm.get('id') or '').strip()}"
+            for tm, _ in paired
+            if isinstance(tm, dict) and str(tm.get("id") or "").strip()
+        )
         for text_msg, images in paired:
             msg_id = str(text_msg.get("id") or "").strip()
             global_item_id = f"{source_id}_{msg_id}"

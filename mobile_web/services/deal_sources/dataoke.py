@@ -222,6 +222,11 @@ class DataokeSource(BaseDealSource):
 
             pages_crawled += 1
             page_oldest_ts: Optional[float] = None
+            ctx.prefetch_known_ids(
+                f"{group_id}_{str(it.get('id') or it.get('data_id') or '').strip()}"
+                for it in raw_items
+                if isinstance(it, dict) and str(it.get("id") or it.get("data_id") or "").strip()
+            )
 
             for item in raw_items:
                 if not isinstance(item, dict):
@@ -261,7 +266,7 @@ class DataokeSource(BaseDealSource):
                     tutorial_text,
                     exclude_hosts=SOURCE_SELF_HOSTS,
                 )
-                if not has_strong_ecommerce_anchor(links, tokens):
+                if not has_strong_ecommerce_anchor(links, tokens, text=tutorial_text):
                     skipped_no_detail += 1
                     continue
 

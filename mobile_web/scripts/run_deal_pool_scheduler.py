@@ -39,6 +39,7 @@ from models.deal_constants import (
 )
 from repositories.deal_raw_pool_repo import DealRawPoolRepository
 from services.deal_pipeline import (
+    BoundedSiteRejectCache,
     DealPipelineRunner,
     print_latest_ops_report,
     print_stats_report,
@@ -170,6 +171,7 @@ def _run_scheduler_body(
     channel_health_tracker: Dict[str, Dict[str, Any]] = {}
     channel_last_run: Dict[str, float] = {}
     site_cooldown_until: Dict[str, float] = {}
+    rejected_ids_cache = BoundedSiteRejectCache()
 
     effective_channels = list(MONITORED_CHANNELS)
     enabled_channels = get_active_channels(effective_channels)
@@ -243,6 +245,7 @@ def _run_scheduler_body(
                         channels=effective_channels,
                         channel_last_run=channel_last_run,
                         site_cooldown_until=site_cooldown_until,
+                        rejected_ids_cache=rejected_ids_cache,
                     )
                     if fetch_res.get("total_inserted", 0) > 0:
                         new_fetch_event.set()

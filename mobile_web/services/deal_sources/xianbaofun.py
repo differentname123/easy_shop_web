@@ -155,6 +155,11 @@ class XianbaoFunSource(BaseDealSource):
         skipped_no_detail = 0
         skipped_out_of_window = 0
 
+        ctx.prefetch_known_ids(
+            f"{cate}_{str(item.get('id') or '').strip()}"
+            for item in raw_items
+            if isinstance(item, dict) and str(item.get("id") or "").strip()
+        )
         for item in raw_items:
             if not isinstance(item, dict):
                 continue
@@ -193,13 +198,6 @@ class XianbaoFunSource(BaseDealSource):
                 base_url=XIANBAO_BASE_URL,
                 exclude_hosts=_COMMUNITY_NON_ACTIONABLE_HOSTS,
             )
-            if not has_strong_ecommerce_anchor(links, tokens):
-                skipped_no_detail += 1
-                continue
-            if is_confirmed_unsupported_deal(links=links, tokens=tokens):
-                skipped_unsupported += 1
-                continue
-
             tutorial_text = html_to_tutorial_text(
                 content_html,
                 base_url=XIANBAO_BASE_URL,
@@ -207,6 +205,12 @@ class XianbaoFunSource(BaseDealSource):
             ).strip()
             if not tutorial_text:
                 skipped_no_detail += 1
+                continue
+            if not has_strong_ecommerce_anchor(links, tokens, text=tutorial_text):
+                skipped_no_detail += 1
+                continue
+            if is_confirmed_unsupported_deal(links=links, tokens=tokens):
+                skipped_unsupported += 1
                 continue
 
             post_url = urljoin(XIANBAO_BASE_URL, str(item.get("url") or f"/{cate}/{raw_id}.html").strip())

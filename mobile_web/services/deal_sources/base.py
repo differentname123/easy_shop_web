@@ -14,7 +14,7 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 import requests
 
@@ -63,10 +63,16 @@ class FetchContext:
 
     channel: ChannelConfig
     session: requests.Session
-    known_ids: Set[str] = field(default_factory=set)
+    known_ids: Any = field(default_factory=set)
     now_ts: float = field(default_factory=time.time)
     max_details: Optional[int] = None
     timeout: float = 15.0
+
+    def prefetch_known_ids(self, candidate_ids: Iterable[Any]) -> None:
+        """按页批量预热已知 ID 状态（普通 set 自动空操作，惰性点查容器单次主键点查全页）。"""
+        prefetch_fn = getattr(self.known_ids, "prefetch", None)
+        if callable(prefetch_fn):
+            prefetch_fn(candidate_ids)
 
     @property
     def effective_max_details(self) -> int:

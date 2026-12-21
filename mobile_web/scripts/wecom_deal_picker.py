@@ -290,7 +290,7 @@ def load_same_wave_community_sites(
         "clean_status": "cleaned_success",
         "source_site": {"$in": sorted(COMMUNITY_SITES)},
         "first_seen_at": {"$gte": wave_cutoff_utc},
-        "resolved_product_id": {"$exists": True, "$ne": ""},
+        "resolved_product_id": {"$gt": ""},
     }
     projection = {
         "_id": 0,

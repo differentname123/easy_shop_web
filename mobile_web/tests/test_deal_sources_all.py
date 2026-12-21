@@ -2229,5 +2229,272 @@ def test_xianbaofun_source_strong_anchor_recency_and_author_whitelist():
     assert res.skipped_no_detail == 2
 
 
+def test_unified_front_gate_on_demand_point_lookup_and_terminal_dedup(monkeypatch, tmp_path):
+    """回归验证：全站前置双门禁(含上下文口令0误杀)、按需主键点查+短期拒收记忆、索引清理与终态零损失去重。"""
+    from models.deal_constants import DEAL_RAW_TTL_DAYS, USER_SUBMIT_SITE
+    from repositories.deal_raw_pool_repo import DealRawPoolRepository, _OBSOLETE_RAW_INDEX_NAMES
+    from services.deal_cleaning.workers import commit_batch_results_to_db
+    from services.deal_pipeline import BoundedSiteRejectCache, run_fetch_stage
+    from services.deal_sources import has_record_strong_ecommerce_anchor
+
+    monkeypatch.setattr("services.deal_pipeline.STATS_SNAPSHOT_PATH", str(tmp_path / "stats.json"), raising=False)
+    monkeypatch.setattr("services.deal_pipeline.LATEST_OPS_REPORT_PATH", str(tmp_path / "ops.json"), raising=False)
+    monkeypatch.setattr("services.deal_pipeline.OPS_REPORT_HISTORY_JSONL", str(tmp_path / "ops_hist.jsonl"), raising=False)
+
+    # 1. 强电商锚点：保留原文 `/ Cb79` 分享码上下文，放行 4 连小写淘口令，拦截银行红包/微信短链/伪造路径/纯防身券
+    assert has_record_strong_ecommerce_anchor({
+        "title": "可比克零食大礼包25包",
+        "tutorial_text": "1、加1件\n-（VTUp6LylsxJ)/ Cb79\n2、凑1件\n-（dlmu6LyPsoc)/ Cb79",
+        "extracted_links": [],
+        "extracted_tokens": ["（VTUp6LylsxJ)", "（dlmu6LyPsoc)"],
+    }) is True
+    assert has_record_strong_ecommerce_anchor({
+        "title": "全红婵同款卫生巾",
+        "tutorial_text": "-（vakz6mEa5FQ)/ Cb79",
+        "extracted_links": [],
+        "extracted_tokens": ["（vakz6mEa5FQ)"],
+    }) is True
+    assert has_record_strong_ecommerce_anchor({
+        "title": "招行红包",
+        "tutorial_text": "领2元红包 https://market.cmbchina.com/a/1 （非电商/测试！）",
+        "extracted_links": [{"url": "https://market.cmbchina.com/a/1"}],
+        "extracted_tokens": [],
+    }) is False
+    assert has_record_strong_ecommerce_anchor({
+        "title": "假淘宝路径博客",
+        "tutorial_text": "查看 https://example.com/taobao-guide/123",
+        "extracted_links": [{"url": "https://example.com/taobao-guide/123"}],
+        "extracted_tokens": [],
+    }) is False
+
+    # 2. save_batch：第1道门禁前置(零指纹查询)、不写 raw_payload、user_submit 豁免，14天 TTL 不变
+    assert DEAL_RAW_TTL_DAYS == 14
+    find_calls = []
+    bulk_ops = []
+    created_indexes = []
+    dropped_indexes = []
+
+    class _FakeCol:
+        def create_index(self, keys, **kwargs):
+            created_indexes.append((keys, kwargs))
+
+        def drop_index(self, name):
+            dropped_indexes.append(name)
+
+        def find(self, query, proj=None):
+            find_calls.append(query)
+            if "source_item_id" in query and isinstance(query["source_item_id"], dict):
+                return [{"source_item_id": "already_in_db"}]
+            return []
+
+        def update_many(self, flt, upd):
+            return SimpleNamespace(modified_count=0)
+
+        def bulk_write(self, ops, ordered=False):
+            bulk_ops.extend(ops)
+            return SimpleNamespace(upserted_count=len(ops), modified_count=0)
+
+        def aggregate(self, pipeline):
+            return []
+
+        def count_documents(self, flt):
+            return 0
+
+    raw_col = _FakeCol()
+    formal_col = _FakeCol()
+    repo = DealRawPoolRepository(
+        db_instance=SimpleNamespace(get_collection=lambda n: formal_col if "product" in n else raw_col)
+    )
+    _ = repo.col  # 触发 _ensure_indexes
+    for ob in _OBSOLETE_RAW_INDEX_NAMES:
+        assert ob in dropped_indexes
+    assert any(
+        keys == [
+            ("clean_status", 1),
+            ("source_site", 1),
+            ("first_seen_at", -1),
+            ("resolved_product_id", 1),
+            ("resolved_platform", 1),
+        ]
+        for keys, _ in created_indexes
+    )
+
+    # 仅含无强链记录时，Gate 1 直接拦截且绝不触发指纹 DB 查询
+    res_only_junk = repo.save_batch([
+        {
+            "source_site": "tuan0818",
+            "source_item_id": "junk_1",
+            "title": "支付宝口令红包",
+            "tutorial_text": "速度领 https://c1s.cn/hsmWY",
+            "extracted_links": [{"url": "https://c1s.cn/hsmWY"}],
+            "extracted_tokens": [],
+            "raw_payload": {"giant": "blob"},
+            "has_full_detail": True,
+        }
+    ])
+    assert res_only_junk["skipped_no_signal"] == 1
+    assert res_only_junk["skipped_no_signal_ids"] == ["junk_1"]
+    assert len(find_calls) == 0
+
+    # 混合批：强链放行、同批复读被 Gate 2 拦截、user_submit 豁免、raw_payload 不落盘
+    res_mix = repo.save_batch([
+        {
+            "source_site": "guangdiu",
+            "source_item_id": "ok_1",
+            "title": "维达抽纸24包",
+            "tutorial_text": "下单 https://u.jd.com/abc111",
+            "extracted_links": [{"url": "https://u.jd.com/abc111"}],
+            "extracted_tokens": [],
+            "raw_payload": {"raw_html": "should_not_be_persisted"},
+            "has_full_detail": True,
+        },
+        {
+            "source_site": "guangdiu",
+            "source_item_id": "dup_2",
+            "title": "维达抽纸24包",
+            "tutorial_text": "下单 https://u.jd.com/abc111",
+            "extracted_links": [{"url": "https://u.jd.com/abc111"}],
+            "extracted_tokens": [],
+            "has_full_detail": True,
+        },
+        {
+            "source_site": USER_SUBMIT_SITE,
+            "source_item_id": "us_1",
+            "title": "用户手动投稿无外链",
+            "tutorial_text": "线下实拍好价",
+            "extracted_links": [],
+            "extracted_tokens": [],
+            "has_full_detail": True,
+        },
+    ])
+    assert res_mix["inserted"] == 2
+    assert res_mix["skipped_duplicate"] == 1
+    assert all("raw_payload" not in op._doc["$set"] for op in bulk_ops)
+
+    # 3. 按需主键点查 + 有界短期拒收记忆(FIFO上限)
+    find_calls.clear()
+    matched = repo.filter_existing_detailed_ids("guangdiu", ["already_in_db", "brand_new_1"])
+    assert matched == {"already_in_db"}
+    assert len(find_calls) == 1
+    assert find_calls[0]["source_item_id"] == {"$in": ["already_in_db", "brand_new_1"]}
+
+    cache = BoundedSiteRejectCache(max_per_site=2)
+    cache.add_many("tuan0818", ["r1", "r2", "r3"])
+    assert cache.contains("tuan0818", "r1") is False
+    assert cache.contains("tuan0818", "r2") is True
+    assert cache.contains("tuan0818", "r3") is True
+
+    # run_fetch_stage 第1轮被 Gate 1 拒收的 ID 记入 reject_cache，第2轮直接跳过不重复抓详情
+    fetched_detail_ids = []
+
+    class _TwoStepSrc(BaseDealSource):
+        site_key = "tuan0818"
+
+        def fetch(self, ctx: FetchContext) -> FetchResult:
+            page_ids = ["already_in_db", "junk_loop_1"]
+            ctx.prefetch_known_ids(page_ids)
+            recs = []
+            for iid in page_ids:
+                if iid in ctx.known_ids:
+                    continue
+                fetched_detail_ids.append(iid)
+                recs.append({
+                    "source_site": "tuan0818",
+                    "source_item_id": iid,
+                    "title": "微信红包活动",
+                    "tutorial_text": "点击 https://c1s.cn/abc123 领红包",
+                    "extracted_links": [{"url": "https://c1s.cn/abc123"}],
+                    "extracted_tokens": [],
+                    "has_full_detail": True,
+                })
+            return FetchResult(status="ok", http_status=200, request_url="https://0818tuan.com", elapsed_ms=1.0, raw_list_count=2, records=recs)
+
+    ch_t = ChannelConfig(name="0818测试", site_key="tuan0818", default_url="https://0818tuan.com", interval_seconds=0, sleep_after=0.0)
+    shared_reject_cache = BoundedSiteRejectCache(max_per_site=100)
+    run_fetch_stage(
+        repo=repo,
+        session=MagicMock(),
+        channels=[ch_t],
+        channel_last_run={},
+        source_registry={"tuan0818": _TwoStepSrc()},
+        rejected_ids_cache=shared_reject_cache,
+    )
+    run_fetch_stage(
+        repo=repo,
+        session=MagicMock(),
+        channels=[ch_t],
+        channel_last_run={},
+        source_registry={"tuan0818": _TwoStepSrc()},
+        rejected_ids_cache=shared_reject_cache,
+    )
+    assert fetched_detail_ids == ["junk_loop_1"]
+
+    # 4. 终态零损失去重：仅剥离非 user_submit 终态的 official_product 与 combined_raw_text，中间阶段与 user_submit 完整保留
+    commit_ops = []
+
+    class _CaptureCol:
+        def bulk_write(self, ops, ordered=False):
+            commit_ops.extend(ops)
+            return SimpleNamespace(upserted_count=0, modified_count=len(ops))
+
+    sample_s1 = {"main_tip_id": "t1", "deal_price": 19.9, "combined_raw_text": "冗余全文副本", "extracted_targets": [{"link_id": "L1"}]}
+    sample_conv = [{
+        "link_id": "L1",
+        "convert_status": "product",
+        "goods_id": "G1",
+        "my_promo_link": "https://u.jd.com/my1",
+        "official_product": {"title": "官方大块冗余副本", "price": 29.9},
+    }]
+    commit_batch_results_to_db(
+        [
+            {"source_site": "guangdiu", "source_item_id": "mid_s1", "stage_outcome": "advance_to_convert", "ai_stage1_result": sample_s1},
+            {"source_site": "guangdiu", "source_item_id": "mid_s2", "stage_outcome": "advance_to_ai2", "converted_links": sample_conv},
+            {
+                "source_site": "guangdiu",
+                "source_item_id": "done_ok",
+                "status": "success",
+                "platform": "jd",
+                "product_id": "G1",
+                "goods_sign": "GS1",
+                "official_title": "维达抽纸",
+                "product_doc": {"platform": "jd", "product_id": "G1"},
+                "ai_stage1_result": sample_s1,
+                "converted_links": sample_conv,
+                "ai_stage2_result": {"is_valid_deal": True, "quality_score": 90},
+            },
+            {
+                "source_site": USER_SUBMIT_SITE,
+                "source_item_id": "done_user",
+                "status": "success",
+                "platform": "jd",
+                "product_id": "G2",
+                "goods_sign": "GS2",
+                "official_title": "用户投稿商品",
+                "product_doc": {"platform": "jd", "product_id": "G2"},
+                "ai_stage1_result": sample_s1,
+                "converted_links": sample_conv,
+                "ai_stage2_result": {"is_valid_deal": True, "quality_score": 95},
+            },
+        ],
+        raw_col=_CaptureCol(),
+        formal_col=MagicMock(),
+        cycle_num=1,
+    )
+    by_sid = {op._filter["source_item_id"]: op._doc["$set"] for op in commit_ops}
+    assert "combined_raw_text" in by_sid["mid_s1"]["ai_stage1_result"]
+    assert "official_product" in by_sid["mid_s2"]["converted_links"][0]
+    # 非 user_submit 终态仅剥离两处完全重复块，其余分析诊断字段 100% 完整保留
+    assert "combined_raw_text" not in by_sid["done_ok"]["ai_stage1_result"]
+    assert by_sid["done_ok"]["ai_stage1_result"]["deal_price"] == 19.9
+    assert by_sid["done_ok"]["ai_stage1_result"]["extracted_targets"] == [{"link_id": "L1"}]
+    assert "official_product" not in by_sid["done_ok"]["converted_links"][0]
+    assert by_sid["done_ok"]["converted_links"][0]["my_promo_link"] == "https://u.jd.com/my1"
+    assert by_sid["done_ok"]["ai_stage2_result"]["quality_score"] == 90
+    # user_submit 完整保留不剥离
+    assert "combined_raw_text" in by_sid["done_user"]["ai_stage1_result"]
+    assert "official_product" in by_sid["done_user"]["converted_links"][0]
+
+
+
 
 

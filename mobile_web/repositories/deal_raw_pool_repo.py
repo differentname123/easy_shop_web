@@ -13,13 +13,14 @@ import re
 import threading
 import time
 from itertools import zip_longest
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from pymongo import UpdateOne
 
 from infrastructure.mongo import get_shared_db
 from infrastructure.runtime_io import append_bounded_jsonl, should_write_runtime_artifact
 from models.product import normalize_platform
+from services.deal_sources.filters import has_record_strong_ecommerce_anchor
 from models.deal_constants import (
     CLEAN_STAGE_DONE,
     CLEAN_STAGE_NEED_AI1,
@@ -82,105 +83,20 @@ def append_error_records_jsonl(
         logger.error("写入错误路径日志 [%s] 失败: %s", target, e)
 
 
-_SIGNAL_URL_OR_DOMAIN_KEYWORDS = (
-    "http://",
-    "https://",
-    "jd.com",
-    "3.cn",
-    "jingfen",
-    "tb.cn",
-    "taobao",
-    "tmall",
-    "uland",
-    "yangkeduo",
-    "pinduoduo",
-)
-
-_SIGNAL_TOKEN_SYMBOLS = (
-    "￥",
-    "¥",
-    "$",
-    "€",
-    "₴",
-    "£",
-    "¢",
-    "!",
-    "！",
-    "/",
-    "口令",
-)
-
-_SIGNAL_SKU_KEYWORDS = (
-    "货号",
-    "编号",
-    "编码",
-    "sku",
-    "itemid",
-    "商品id",
-)
-
-
-def has_potential_product_signal(record: Dict[str, Any]) -> Tuple[bool, List[str]]:
-    """
-    【遵循第一阶段极简准则】：不使用任何复杂脆弱的正则表达式，仅通过最基础的关键字或符号
-    判断该记录中“是否可能包含想要的商品信息”。只要命中任一基础信号，就值得入初步表 `deal_raw_tips`。
-    """
-    signal_types: List[str] = []
-
-    links = record.get("extracted_links") or []
-    tokens = record.get("extracted_tokens") or []
-
-    if any(isinstance(lk, dict) and (lk.get("url") or lk.get("item_id")) for lk in links):
-        signal_types.append("extracted_links")
-    if any(str(tk or "").strip() for tk in tokens):
-        signal_types.append("extracted_tokens")
-
-    text_blob = f"{record.get('title') or ''}\n{record.get('tutorial_text') or ''}".lower()
-    if any(kw in text_blob for kw in _SIGNAL_URL_OR_DOMAIN_KEYWORDS):
-        if "url_or_domain_keyword" not in signal_types:
-            signal_types.append("url_or_domain_keyword")
-    if any(sym in text_blob for sym in _SIGNAL_TOKEN_SYMBOLS):
-        if "token_symbol" not in signal_types:
-            signal_types.append("token_symbol")
-    if any(kw in text_blob for kw in _SIGNAL_SKU_KEYWORDS):
-        if "sku_keyword" not in signal_types:
-            signal_types.append("sku_keyword")
-
-    return (len(signal_types) > 0), signal_types
-
-
-def _is_pure_jd_coupon_only_record(record: Dict[str, Any]) -> bool:
-    """
-    识别“整条消息仅包含京东官方原生领券链接 (`coupon.m.jd.com`) 且不含任何其他商品链接或口令”的纯防身领券广播：
-    无具体主商品可直接跳过 (`skipped_no_signal`)，不写入清洗队列。
-    """
-    tokens = record.get("extracted_tokens") or []
-    if any(str(tk or "").strip() for tk in tokens):
-        return False
-    links = record.get("extracted_links") or []
-    urls = [
-        str(lk.get("url") or lk.get("item_id") or "").strip()
-        for lk in links
-        if isinstance(lk, dict) and str(lk.get("url") or lk.get("item_id") or "").strip()
-    ]
-    if not urls or not all("coupon.m.jd.com" in u.lower() for u in urls):
-        return False
-
-    text_rest = f"{record.get('title') or ''}\n{record.get('tutorial_text') or ''}"
-    for u in urls:
-        text_rest = text_rest.replace(u, " ")
-    text_rest = re.sub(r"\[(?:群聊晒单/教程图片|教程图片):\s*https?://[^\]]+\]", " ", text_rest)
-    text_rest = re.sub(r"https?://\S*coupon\.m\.jd\.com\S*", " ", text_rest, flags=re.I)
-    lower_rest = text_rest.lower()
-    if any(kw in lower_rest for kw in ("http://", "https://", "u.jd.com", "3.cn", "jingfen", "tb.cn", "taobao", "tmall", "uland", "yangkeduo", "pinduoduo")):
-        return False
-    if any(sym in text_rest for sym in ("￥", "¥", "$", "€", "₴", "£", "¢", "口令")):
-        return False
-    return True
-
-
 _FINGERPRINT_WS_RE = re.compile(r"\s+")
 EXACT_DEDUP_WINDOW_HOURS = 24.0
+
+# 历史遗留/零命中/诱导错选计划的冗余索引名（初始化时幂等清理）
+_OBSOLETE_RAW_INDEX_NAMES: Tuple[str, ...] = (
+    "idx_deal_raw_tips_ttl_14d",
+    "source_site_1_is_group_stream_1_group_id_1_publish_ts_1",
+    "source_site_1_primary_anchor_1_first_seen_at_-1",
+    "quality_score_-1",
+    "last_seen_at_-1",
+    "cleaned_at_-1",
+    "quality_signals.has_unique_product_anchor_1_clean_status_1",
+    "platform_1_quality_signals.quality_tier_1",
+)
 
 
 def compute_content_fingerprint(record: Dict[str, Any]) -> str:
@@ -209,8 +125,8 @@ def compute_content_fingerprint(record: Dict[str, Any]) -> str:
 
 
 def evaluate_quality_signals(record: Dict[str, Any]) -> Dict[str, Any]:
-    """计算单条线报的极简信号结构 (`quality_signals`)，彻底移除复杂正则提取器。"""
-    has_signal, signal_types = has_potential_product_signal(record)
+    """基于统一强电商锚点门禁计算单条线报的精简信号结构 (`quality_signals`)。"""
+    has_signal = has_record_strong_ecommerce_anchor(record)
     links = record.get("extracted_links") or []
     tokens = record.get("extracted_tokens") or []
     images = record.get("tutorial_images") or []
@@ -225,8 +141,8 @@ def evaluate_quality_signals(record: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "has_unique_product_anchor": has_signal,
-        "unique_anchor_types": signal_types,
-        "quality_tier": "A_含潜在商品信号" if has_signal else "B_无明显商品信号",
+        "unique_anchor_types": ["strong_ecommerce_anchor"] if has_signal else [],
+        "quality_tier": "A_含强电商锚点" if has_signal else "B_无强电商锚点",
         "has_price": bool(record.get("price") is not None or record.get("price_text")),
         "ecommerce_link_count": len(links),
         "token_count": len(tokens),
@@ -277,18 +193,21 @@ class DealRawPoolRepository:
             col = self.db.get_collection(self.collection_name)
             col.create_index([("source_site", 1), ("source_item_id", 1)], unique=True, background=True)
             col.create_index([("source_site", 1), ("content_fingerprint", 1), ("first_seen_at", -1)], background=True)
-            col.create_index([("last_seen_at", -1)], background=True)
-            col.create_index([("cleaned_at", -1)], background=True)
             col.create_index(
                 [("clean_status", 1), ("source_site", 1), ("publish_ts", -1), ("last_seen_at", -1)],
                 background=True,
             )
-            col.create_index([("clean_error_code", 1)], background=True)
             col.create_index(
-                [("quality_signals.has_unique_product_anchor", 1), ("clean_status", 1)],
+                [
+                    ("clean_status", 1),
+                    ("source_site", 1),
+                    ("first_seen_at", -1),
+                    ("resolved_product_id", 1),
+                    ("resolved_platform", 1),
+                ],
                 background=True,
             )
-            col.create_index([("platform", 1), ("quality_signals.quality_tier", 1)], background=True)
+            col.create_index([("clean_error_code", 1)], background=True)
             col.create_index(
                 [("clean_status", 1), ("clean_stage", 1), ("stage_lease_until_ts", 1), ("publish_ts", -1)],
                 background=True,
@@ -305,10 +224,11 @@ class DealRawPoolRepository:
                 [("resolved_platform", 1), ("resolved_product_id", 1), ("display_started_at", -1), ("first_seen_at", -1)],
                 background=True,
             )
-            try:
-                col.drop_index("idx_deal_raw_tips_ttl_14d")
-            except Exception:
-                pass
+            for obsolete_idx in _OBSOLETE_RAW_INDEX_NAMES:
+                try:
+                    col.drop_index(obsolete_idx)
+                except Exception:
+                    pass
             col.create_index(
                 [("ttl_at", 1)],
                 expireAfterSeconds=int(DEAL_RAW_TTL_DAYS * 86400),
@@ -400,6 +320,42 @@ class DealRawPoolRepository:
             logger.warning("清理正式表好价数据异常: %s", e)
 
         return deleted_raw
+
+    def filter_existing_detailed_ids(
+        self,
+        source_site: str,
+        candidate_ids: Iterable[Any],
+        channel: str = "",
+        *,
+        chunk_size: int = 1000,
+    ) -> Set[str]:
+        """按需主键批量点查：直击唯一索引 `(source_site, source_item_id)`，返回候选 ID 中已落盘且无需重复拉取详情的子集。"""
+        site = str(source_site or "").strip()
+        clean_ids = list(dict.fromkeys(str(i).strip() for i in (candidate_ids or ()) if str(i or "").strip()))
+        if not site or not clean_ids:
+            return set()
+        step = max(1, int(chunk_size or 1000))
+        existing: Set[str] = set()
+        try:
+            for idx in range(0, len(clean_ids), step):
+                chunk = clean_ids[idx : idx + step]
+                query: Dict[str, Any] = {
+                    "source_site": site,
+                    "source_item_id": {"$in": chunk},
+                    "has_full_detail": True,
+                    "$or": [
+                        {"clean_status": {"$in": ["pending", "cleaned_success", "cleaned_low_score"]}},
+                        {"clean_status": "cleaned_failed", "clean_error_code": {"$ne": UPSTREAM_DISAPPEARED}},
+                    ],
+                }
+                if channel:
+                    query["source_channel"] = channel
+                for doc in self.col.find(query, {"_id": 0, "source_item_id": 1}) or ():
+                    if isinstance(doc, dict) and doc.get("source_item_id"):
+                        existing.add(str(doc["source_item_id"]))
+        except Exception as e:
+            logger.warning("按需点查站点 [%s] 已存详情 ID 异常: %s", site, e)
+        return existing
 
     def get_existing_detailed_ids(
         self,
@@ -620,36 +576,65 @@ class DealRawPoolRepository:
         *,
         refresh_publish_time: bool = False,
         max_age_days: Optional[float] = None,
-    ) -> Dict[str, int]:
-        """【Stage 1：源站拉取入初步表 `deal_raw_tips`】"""
+    ) -> Dict[str, Any]:
+        """【Stage 1：源站拉取入初步表 `deal_raw_tips` · 前置双门禁（强电商锚点 -> 24h精确指纹去重）】"""
         if not records:
-            return {"inserted": 0, "updated": 0, "skipped_no_signal": 0, "skipped_duplicate": 0, "total": 0}
+            return {
+                "inserted": 0,
+                "updated": 0,
+                "skipped_no_signal": 0,
+                "skipped_duplicate": 0,
+                "skipped_no_signal_ids": [],
+                "total": 0,
+            }
 
         now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         ops = []
         skipped_no_signal = 0
         skipped_duplicate = 0
+        skipped_no_signal_ids: List[str] = []
 
-        # 仅当此前因全量巡视暂离榜单 (UPSTREAM_DISAPPEARED) 而下架的记录重新出现时，才将其重置为 pending 重新清洗；
-        # 其余确定性失败（如已停止推广、纯数字SKU、券链失效、货不对板、低分等）严禁重复洗库。
+        # 第 1 道通用门禁（零 DB 成本）：完整详情且非用户主动投稿时，必须实证含强电商锚点；
+        # 提前拦截无强链/纯防身券广播，避免进入后续指纹查询与全库写入。
+        survivors: List[Tuple[Dict[str, Any], str, str, bool, Dict[str, Any], str]] = []
         ids_by_site: Dict[str, List[str]] = {}
         fps_by_site: Dict[str, Set[str]] = {}
-        rec_fingerprints: List[str] = []
         for rec in records:
             if not isinstance(rec, dict):
-                rec_fingerprints.append("")
                 continue
             s_key = str(rec.get("source_site") or "").strip()
             s_id = str(rec.get("source_item_id") or "").strip()
-            fp = compute_content_fingerprint(rec) if bool(rec.get("has_full_detail", True)) else ""
-            rec_fingerprints.append(fp)
-            if s_key and s_id:
-                ids_by_site.setdefault(s_key, []).append(s_id)
-                if fp:
-                    fps_by_site.setdefault(s_key, set()).add(fp)
+            if not s_key or not s_id:
+                continue
+            has_full_detail = bool(rec.get("has_full_detail", True))
+            quality_signals = evaluate_quality_signals(rec)
+            if has_full_detail and s_key != USER_SUBMIT_SITE and not quality_signals["has_unique_product_anchor"]:
+                skipped_no_signal += 1
+                skipped_no_signal_ids.append(s_id)
+                continue
 
+            fp = compute_content_fingerprint(rec) if (has_full_detail and s_key != USER_SUBMIT_SITE) else ""
+            ids_by_site.setdefault(s_key, []).append(s_id)
+            if fp:
+                fps_by_site.setdefault(s_key, set()).add(fp)
+            survivors.append((rec, s_key, s_id, has_full_detail, quality_signals, fp))
+
+        if not survivors:
+            return {
+                "inserted": 0,
+                "updated": 0,
+                "skipped_no_signal": skipped_no_signal,
+                "skipped_duplicate": 0,
+                "skipped_no_signal_ids": skipped_no_signal_ids,
+                "total": 0,
+            }
+
+        # 第 2 道通用门禁：24h 同站精确内容指纹去重（防机器人换 ID 逐字复读）
         recent_fp_ids = self._find_recent_exact_fingerprints(fps_by_site, now=now)
         batch_seen_fp_ids: Dict[Tuple[str, str], str] = {}
+
+        # 仅当此前因全量巡视暂离榜单 (UPSTREAM_DISAPPEARED) 而下架的记录重新出现时，才将其重置为 pending 重新清洗；
+        # 其余确定性失败（如已停止推广、纯数字SKU、券链失效、货不对板、低分等）严禁重复洗库。
         for s_key, s_ids in ids_by_site.items():
             try:
                 self.col.update_many(
@@ -680,15 +665,7 @@ class DealRawPoolRepository:
             except Exception as e:
                 logger.warning("重置重新上榜的暂离线报状态异常 (%s): %s", s_key, e)
 
-        for rec, fp in zip(records, rec_fingerprints):
-            if not isinstance(rec, dict):
-                continue
-            site = str(rec.get("source_site") or "").strip()
-            item_id = str(rec.get("source_item_id") or "").strip()
-            if not site or not item_id:
-                continue
-
-            has_full_detail = bool(rec.get("has_full_detail", True))
+        for rec, site, item_id, has_full_detail, quality_signals, fp in survivors:
             if has_full_detail and fp:
                 fp_key = (site, fp)
                 prior_ids = recent_fp_ids.get(fp_key)
@@ -700,7 +677,7 @@ class DealRawPoolRepository:
                     skipped_duplicate += 1
                     continue
                 batch_seen_fp_ids[fp_key] = item_id
-            quality_signals = evaluate_quality_signals(rec)
+
             hot_metrics = rec.get("hot_metrics") if isinstance(rec.get("hot_metrics"), dict) else {}
             channel = str(rec.get("source_channel") or "").strip()
             raw_pub = rec.get("publish_ts") if rec.get("publish_ts") is not None else rec.get("publish_time")
@@ -717,15 +694,7 @@ class DealRawPoolRepository:
                 and clean_cutoff_ts < time.time()
             )
 
-            has_signal = bool(quality_signals["has_unique_product_anchor"])
-            is_pure_coupon = has_full_detail and _is_pure_jd_coupon_only_record(rec)
-            if has_full_detail and (not has_signal or is_pure_coupon):
-                skipped_no_signal += 1
-                continue
-            elif is_expired_over_age:
-                initial_status = "cleaned_failed"
-            else:
-                initial_status = "pending"
+            initial_status = "cleaned_failed" if is_expired_over_age else "pending"
 
             filter_spec = {"source_site": site, "source_item_id": item_id}
 
@@ -803,7 +772,6 @@ class DealRawPoolRepository:
                 "tutorial_images": rec.get("tutorial_images") or [],
                 "extracted_links": rec.get("extracted_links") or [],
                 "extracted_tokens": rec.get("extracted_tokens") or [],
-                "raw_payload": rec.get("raw_payload"),
                 "has_full_detail": has_full_detail,
                 "quality_signals": quality_signals,
             }
@@ -851,6 +819,7 @@ class DealRawPoolRepository:
                 "updated": 0,
                 "skipped_no_signal": skipped_no_signal,
                 "skipped_duplicate": skipped_duplicate,
+                "skipped_no_signal_ids": skipped_no_signal_ids,
                 "total": 0,
             }
 
@@ -861,6 +830,7 @@ class DealRawPoolRepository:
                 "updated": res.modified_count,
                 "skipped_no_signal": skipped_no_signal,
                 "skipped_duplicate": skipped_duplicate,
+                "skipped_no_signal_ids": skipped_no_signal_ids,
                 "total": len(ops),
             }
         except Exception as e:
@@ -871,6 +841,7 @@ class DealRawPoolRepository:
                 "updated": 0,
                 "skipped_no_signal": skipped_no_signal,
                 "skipped_duplicate": skipped_duplicate,
+                "skipped_no_signal_ids": skipped_no_signal_ids,
                 "total": len(ops),
                 "error": str(e),
             }

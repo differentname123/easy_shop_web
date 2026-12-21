@@ -10,9 +10,9 @@ import os
 import random
 import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import requests
 
@@ -120,6 +120,109 @@ def get_ops_troubleshooting_advice(
 # 全局多源调度时间记录器：key=channel.name, value=上次运行的 epoch 时间戳
 _GLOBAL_CHANNEL_LAST_RUN: Dict[str, float] = {}
 
+MAX_REJECTED_IDS_PER_SITE = 2000
+
+
+class BoundedSiteRejectCache:
+    """按站点隔离的有界短期拒收 ID 记忆（FIFO 淘汰，单站上限 2000 条），防止两步抓取站点反复重抓已确认无强链/空壳详情页。"""
+
+    def __init__(self, max_per_site: int = MAX_REJECTED_IDS_PER_SITE):
+        self._max_per_site = max(1, int(max_per_site or MAX_REJECTED_IDS_PER_SITE))
+        self._lock = threading.Lock()
+        self._by_site: Dict[str, OrderedDict[str, None]] = {}
+
+    def contains(self, site_key: str, item_id: str) -> bool:
+        sid = str(item_id or "").strip()
+        if not site_key or not sid:
+            return False
+        with self._lock:
+            bucket = self._by_site.get(site_key)
+            return bool(bucket is not None and sid in bucket)
+
+    def add_many(self, site_key: str, item_ids: Iterable[Any]) -> None:
+        if not site_key:
+            return
+        clean = [str(i).strip() for i in (item_ids or ()) if str(i or "").strip()]
+        if not clean:
+            return
+        with self._lock:
+            bucket = self._by_site.setdefault(site_key, OrderedDict())
+            for sid in clean:
+                if sid in bucket:
+                    bucket.move_to_end(sid)
+                else:
+                    bucket[sid] = None
+                    if len(bucket) > self._max_per_site:
+                        bucket.popitem(last=False)
+
+
+class _SiteKnownIdLookup:
+    """按需主键点查 + 本轮/短期拒收记忆容器，对外保持与 set 一致的 `in` / `add` 协议，实现抓取插件与数据库零耦合。"""
+
+    def __init__(
+        self,
+        site_key: str,
+        filter_fn: Callable[[str, Iterable[Any]], Set[str]],
+        reject_cache: Optional[BoundedSiteRejectCache] = None,
+    ):
+        self._site_key = site_key
+        self._filter_fn = filter_fn
+        self._reject_cache = reject_cache
+        self._known: Set[str] = set()
+        self._checked: Set[str] = set()
+
+    def prefetch(self, candidate_ids: Iterable[Any]) -> None:
+        missing: List[str] = []
+        seen_local: Set[str] = set()
+        for raw_id in candidate_ids or ():
+            sid = str(raw_id or "").strip()
+            if not sid or sid in seen_local or sid in self._checked or sid in self._known:
+                continue
+            if self._reject_cache is not None and self._reject_cache.contains(self._site_key, sid):
+                continue
+            seen_local.add(sid)
+            missing.append(sid)
+        if not missing:
+            return
+        found = self._filter_fn(self._site_key, missing) or set()
+        self._known.update(str(x).strip() for x in found if str(x or "").strip())
+        self._checked.update(missing)
+
+    def __contains__(self, item_id: Any) -> bool:
+        sid = str(item_id or "").strip()
+        if not sid:
+            return False
+        if sid in self._known:
+            return True
+        if self._reject_cache is not None and self._reject_cache.contains(self._site_key, sid):
+            return True
+        if sid in self._checked:
+            return False
+        self.prefetch([sid])
+        return sid in self._known
+
+    def add(self, item_id: Any) -> None:
+        sid = str(item_id or "").strip()
+        if sid:
+            self._known.add(sid)
+            self._checked.add(sid)
+
+
+def _resolve_known_id_filter(repo: Any) -> Optional[Callable[[str, Iterable[Any]], Set[str]]]:
+    """优先使用仓储的按需主键批量点查；兼容仅 Mock 了旧版 get_existing_detailed_ids 的单测桩对象。"""
+    if isinstance(repo, DealRawPoolRepository):
+        return repo.filter_existing_detailed_ids
+    has_explicit = (
+        hasattr(type(repo), "filter_existing_detailed_ids")
+        or "filter_existing_detailed_ids" in getattr(repo, "__dict__", {})
+        or "filter_existing_detailed_ids" in getattr(repo, "_mock_children", {})
+    )
+    if has_explicit:
+        fn = getattr(repo, "filter_existing_detailed_ids", None)
+        if callable(fn):
+            return fn
+    return None
+
 
 def _write_json_artifact(path: str, payload: Any) -> None:
     if should_write_runtime_artifact(path, LOG_DIR):
@@ -137,6 +240,7 @@ def run_fetch_stage(
     site_cooldown_until: Optional[Dict[str, float]] = None,
     source_registry: Optional[Dict[str, BaseDealSource]] = None,
     session_factory: Optional[Callable[[ChannelConfig], requests.Session]] = None,
+    rejected_ids_cache: Optional[BoundedSiteRejectCache] = None,
 ) -> Dict[str, Any]:
     """
     执行单轮【阶段一（Producer）：多站点插件并行拉取入初步表 `deal_raw_tips`】：
@@ -170,10 +274,18 @@ def run_fetch_stage(
         random.shuffle(site_channels)
 
     active_sites = sorted({ch.site_key for ch in due_channels if ch.site_key})
-    dedup_map: Dict[str, Set[str]] = {
-        site: repo.get_existing_detailed_ids(site, limit=50000)
-        for site in active_sites
-    }
+    reject_cache = rejected_ids_cache if rejected_ids_cache is not None else BoundedSiteRejectCache()
+    point_lookup_fn = _resolve_known_id_filter(repo)
+    if point_lookup_fn is not None:
+        dedup_map: Dict[str, Any] = {
+            site: _SiteKnownIdLookup(site, point_lookup_fn, reject_cache=reject_cache)
+            for site in active_sites
+        }
+    else:
+        dedup_map = {
+            site: repo.get_existing_detailed_ids(site, limit=50000)
+            for site in active_sites
+        }
 
     total_inserted = 0
     total_updated = 0
@@ -334,19 +446,24 @@ def run_fetch_stage(
                 records: List[Dict[str, Any]] = []
                 pipeline_filtered = 0
                 pipeline_skipped_known = 0
+                pipeline_rejected_ids: List[str] = []
                 for r in raw_records:
                     if not isinstance(r, dict):
                         continue
+                    sid = str(r.get("source_item_id") or "").strip()
                     if not r.get("has_full_detail", True):
                         pipeline_filtered += 1
                         continue
                     if is_record_confirmed_unsupported(r):
                         pipeline_filtered += 1
+                        if sid:
+                            pipeline_rejected_ids.append(sid)
                         continue
                     if not has_valid_detail_and_tutorial(r):
                         pipeline_filtered += 1
+                        if sid:
+                            pipeline_rejected_ids.append(sid)
                         continue
-                    sid = str(r.get("source_item_id") or "")
                     if site_dedup is not None and sid and sid in site_dedup:
                         pipeline_skipped_known += 1
                         continue
@@ -361,6 +478,9 @@ def run_fetch_stage(
                         r["publish_ts"] = fetch_ts
                         r.pop("publish_time", None)
                     records.append(r)
+
+                if pipeline_rejected_ids:
+                    reject_cache.add_many(site_key, pipeline_rejected_ids)
 
                 if site_dedup is not None:
                     for r in records:
@@ -422,6 +542,9 @@ def run_fetch_stage(
                     refresh_publish_time=ch.use_fetch_time_as_publish_time,
                     max_age_days=ch.max_age_days,
                 )
+                gate1_rejected_ids = db_res.get("skipped_no_signal_ids") or []
+                if gate1_rejected_ids:
+                    reject_cache.add_many(site_key, gate1_rejected_ids)
                 raw_list_cnt = int(
                     res_dict.get("raw_list_count")
                     if res_dict.get("raw_list_count") is not None
@@ -452,6 +575,8 @@ def run_fetch_stage(
                 cost_ms = round((time.perf_counter() - t0) * 1000, 1)
                 ins = db_res.get("inserted", 0)
                 upd = db_res.get("updated", 0)
+                skipped_no_signal = int(db_res.get("skipped_no_signal") or 0)
+                skipped_duplicate = int(db_res.get("skipped_duplicate") or 0)
                 cnt = len(records)
                 det_cnt = res_dict.get("detail_fetched", cnt)
                 skipped_known = int(res_dict.get("skipped_known") or 0) + pipeline_skipped_known
@@ -503,6 +628,8 @@ def run_fetch_stage(
                         "skipped_known": skipped_known,
                         "skipped_unsupported": skipped_unsup,
                         "skipped_no_detail": skipped_nodet,
+                        "skipped_no_signal": skipped_no_signal,
+                        "skipped_duplicate": skipped_duplicate,
                         "detail_error_count": len(detail_errors),
                         "inserted": ins,
                         "updated": upd,
@@ -567,7 +694,7 @@ def run_fetch_stage(
                     )
                 else:
                     logger.info(
-                        "  🟢 [阶段1-拉取 %02d/%02d(剩%02d)] [%-22s] 列表=%02d | 跳过(已抓=%02d, 非淘京拼=%02d, 无详情=%02d) | 新入=%02d (新增=%02d, 耗时=%.1fms)",
+                        "  🟢 [阶段1-拉取 %02d/%02d(剩%02d)] [%-22s] 列表=%02d | 跳过(已抓=%02d, 非淘京拼=%02d, 无详情=%02d, 无强链=%02d, 24h复读=%02d) | 新入=%02d (新增=%02d, 耗时=%.1fms)",
                         task_idx,
                         total_channels,
                         rem_tasks,
@@ -576,6 +703,8 @@ def run_fetch_stage(
                         skipped_known,
                         skipped_unsup,
                         skipped_nodet,
+                        skipped_no_signal,
+                        skipped_duplicate,
                         cnt,
                         ins,
                         cost_ms,

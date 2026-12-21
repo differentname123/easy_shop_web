@@ -131,6 +131,11 @@ class TehuicaicaiSource(BaseDealSource):
             pagination = data_block.get("pagination") or {}
             pages_crawled += 1
             new_items_on_page = 0
+            ctx.prefetch_known_ids(
+                str(item.get("id") or "").strip()
+                for item in raw_items
+                if isinstance(item, dict)
+            )
 
             for item in raw_items:
                 if not isinstance(item, dict):

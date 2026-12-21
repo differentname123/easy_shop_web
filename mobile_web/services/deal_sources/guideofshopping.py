@@ -151,6 +151,11 @@ class GuideOfShoppingSource(BaseDealSource):
         consecutive_go_fail = 0
         rate_limited = False
 
+        ctx.prefetch_known_ids(
+            str(item.get("id") or "").strip()
+            for item in raw_items
+            if isinstance(item, dict)
+        )
         for item in raw_items:
             if not isinstance(item, dict):
                 continue

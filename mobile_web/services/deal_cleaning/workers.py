@@ -21,12 +21,35 @@ from models.deal_constants import (
     LOG_DIR,
     OK_SKIPPED_ALREADY_CLEANED,
     STATS_SNAPSHOT_PATH,
+    USER_SUBMIT_SITE,
 )
 from repositories.deal_raw_pool_repo import DealRawPoolRepository, record_deal_display_transitions
 from repositories.product_repo import upsert_cleaned_products_to_formal_table
 from services.deal_validity_service import DealValidityReferee
 
 logger = logging.getLogger("deal_pool_scheduler")
+
+
+def _slim_terminal_raw_fields(
+    source_site: str,
+    ai_stage1_result: Any,
+    converted_links: Any,
+) -> Tuple[Any, List[Any]]:
+    """终态落盘零损失去重：仅剔除非用户投稿记录中已存在于本表/正式表的两处完全重复大块，保留全部独立诊断与分析字段。"""
+    conv_list = list(converted_links or []) if isinstance(converted_links, list) else []
+    if str(source_site or "").strip() == USER_SUBMIT_SITE:
+        return ai_stage1_result, conv_list
+
+    slim_s1 = (
+        {k: v for k, v in ai_stage1_result.items() if k != "combined_raw_text"}
+        if isinstance(ai_stage1_result, dict)
+        else ai_stage1_result
+    )
+    slim_conv = [
+        ({k: v for k, v in item.items() if k != "official_product"} if isinstance(item, dict) else item)
+        for item in conv_list
+    ]
+    return slim_s1, slim_conv
 
 
 def commit_batch_results_to_db(
@@ -46,10 +69,15 @@ def commit_batch_results_to_db(
     for r in batch_results:
         s_site = r["source_site"]
         s_id = r["source_item_id"]
+        slim_s1, slim_conv = _slim_terminal_raw_fields(
+            s_site,
+            r.get("ai_stage1_result"),
+            r.get("converted_links") or [],
+        )
         common_ai_fields = {
             "cleaned_at": now_utc,
-            "ai_stage1_result": r.get("ai_stage1_result"),
-            "converted_links": r.get("converted_links") or [],
+            "ai_stage1_result": slim_s1,
+            "converted_links": slim_conv,
             "ai_stage2_result": r.get("ai_stage2_result"),
         }
         if r.get("original_copywriting"):

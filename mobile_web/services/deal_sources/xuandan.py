@@ -132,6 +132,7 @@ class XuandanSource(BaseDealSource):
                 break
 
             unseen_on_page = 0
+            ctx.prefetch_known_ids(go_ids)
             for gid in go_ids:
                 if gid in seen_ids:
                     continue
