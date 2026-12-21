@@ -30,8 +30,10 @@ from services.deal_sources import (
     BaicaioSource,
     BaseDealSource,
     ChannelConfig,
+    DataokeSource,
     FetchContext,
     FetchResult,
+    GuideOfShoppingSource,
     HaodankuSource,
     IthomeLapinSource,
     KieesSource,
@@ -39,6 +41,7 @@ from services.deal_sources import (
     MZzzdmSource,
     NiuzaSource,
     TelegramChannelSource,
+    XianbaoFunSource,
     XuandanSource,
     ZdzdmSource,
     create_site_session,
@@ -46,8 +49,12 @@ from services.deal_sources import (
     extract_div_by_id,
     get_active_channels,
     get_source,
+    has_strong_ecommerce_anchor,
     has_valid_detail_and_tutorial,
     is_confirmed_unsupported_deal,
+    is_multi_product_bundle_text,
+    is_scheduled_trailer_text,
+    is_standalone_filler_text,
     list_sources,
     request_with_retry,
 )
@@ -65,15 +72,15 @@ def _mk_resp(status_code: int = 200, text: str = "", url: str = "", json_data=No
 
 
 # ------------------------------------------------------------------------------
-# 1. 注册表与 29 频道配置中心完整性验证
+# 1. 注册表与 43 频道配置中心完整性验证
 # ------------------------------------------------------------------------------
 def test_catalog_and_registry_completeness():
-    assert len(DEFAULT_CHANNEL_CONFIGS) == 29
+    assert len(DEFAULT_CHANNEL_CONFIGS) == 43
     active = get_active_channels(DEFAULT_CHANNEL_CONFIGS)
-    assert len(active) == 29
+    assert len(active) == 43
 
     names = [c.name for c in DEFAULT_CHANNEL_CONFIGS]
-    assert len(set(names)) == 29
+    assert len(set(names)) == 43
 
     sources = list_sources()
     for ch in DEFAULT_CHANNEL_CONFIGS:
@@ -170,6 +177,47 @@ def test_catalog_and_registry_completeness():
         assert ch_lpx.params["source_id"] == sid
         assert ch_lpx.interval_seconds == interval
         assert ch_lpx.lookback_seconds == 3600
+
+    # #16 大淘客单品群 (6 群)
+    expected_dtk = {
+        "大淘客_飘雪精选": 154,
+        "大淘客_福妈母婴": 264,
+        "大淘客_芬芬精选": 184,
+        "大淘客_大神线报": 141,
+        "大淘客_小水猫车": 371,
+        "大淘客_小水狗车": 372,
+    }
+    for cname, gid in expected_dtk.items():
+        ch_dtk = by_name[cname]
+        assert ch_dtk.site_key == "dataoke"
+        assert ch_dtk.fetch_mode == "time_window"
+        assert ch_dtk.network_mode == "direct"
+        assert ch_dtk.params["group_id"] == gid
+
+    # #17 粉象好价 TOP50
+    ch_gos = by_name["粉象好价_TOP50精选"]
+    assert ch_gos.site_key == "guideofshopping"
+    assert ch_gos.fetch_mode == "full_sweep"
+    assert ch_gos.use_fetch_time_as_publish_time is True
+
+    # #18 线报酷精选 (5 高密度源)
+    for cname, cate in (
+        ("线报酷_微博精选买手", "weibo"),
+        ("线报酷_豆瓣买组", "douban-maizu"),
+        ("线报酷_豆瓣拼组", "douban-pinzu"),
+        ("线报酷_豆瓣狗组", "douban-gouzu"),
+        ("线报酷_新赚吧好价", "xinzuanba"),
+    ):
+        ch_xb = by_name[cname]
+        assert ch_xb.site_key == "xianbaofun"
+        assert ch_xb.params["cate"] == cate
+    assert by_name["线报酷_微博精选买手"].params["author_whitelist"] == ["蘑菇小牙牙", "光芒呀shine"]
+
+    # #19 Telegram 新增高密度频道
+    assert by_name["TG_LIHAI收藏夹"].params["tg_channel"] == "lihai"
+    assert by_name["TG_彼岸宇宙"].params["tg_channel"] == "LycorisWorld"
+    assert by_name["TG_彼岸宇宙"].params["skip_scheduled_trailers"] is True
+    assert by_name["TG_彼岸宇宙"].params["skip_multi_product"] is True
 
 
 # ------------------------------------------------------------------------------
@@ -1935,6 +1983,299 @@ def test_pipeline_sweep_min_cards_guard_and_guangdiu_verify_isolation(monkeypatc
     assert res_gd["status"] == "error"
     assert res_gd["rate_limited"] is True
     assert res_gd["detail_errors"][0]["error_type"] == "CaptchaChallengeDetected"
+
+
+# ------------------------------------------------------------------------------
+# 6. 新增高有效密度门禁 & Dataoke / GuideOfShopping / XianbaoFun / TG 过滤回归
+# ------------------------------------------------------------------------------
+def test_high_density_universal_filter_helpers():
+    assert has_strong_ecommerce_anchor([{"url": "https://u.jd.com/abc123"}], []) is True
+    assert has_strong_ecommerce_anchor([], ["￥wHsC6LFlLtQ￥"]) is True
+    # 纯京东防身券默认拒绝，无淘京拼外链（如微信私域 c1s.cn、招行红包）拒绝
+    assert has_strong_ecommerce_anchor([{"url": "https://coupon.m.jd.com/coupons/show.action?key=1"}], []) is False
+    assert has_strong_ecommerce_anchor([{"url": "https://c1s.cn/hsmWY"}], []) is False
+    assert has_strong_ecommerce_anchor([{"url": "https://market.cmbchina.com/a"}], []) is False
+
+    # 独立凑单件识别
+    assert is_standalone_filler_text(["☝楼上网易凑单参考 /m21k6LFLHmh// AA00"]) is True
+    assert is_standalone_filler_text(["2、凑1件，可退了 (medC6LFQskB)/ MU918/"]) is True
+    assert is_standalone_filler_text(["芬腾保暖套装 💰39.9 /HLR46LFOUcN/", "2、凑1件，可退了 /medC6LFQskB/"]) is False
+
+    # 多品杂糅识别（保留 1 主品 + 1 凑单 / 1 主品 + 1 京东领券页，拦截 >=2 独立主品或群聊合包）
+    assert is_multi_product_bundle_text(["澳贝乳霜纸💰3.9 ￥OHUr6LFJzFP￥\n- 超亚湿巾💰3.9 ￥4wXy6LFJzFQ￥"]) is True
+    assert is_multi_product_bundle_text(["这三款一起拍 ①火炉235 ￥QAm96L9tmWE￥"]) is True
+    assert is_multi_product_bundle_text(["千仞岗羽绒服 💰361 /y9bl6LCEMul/", "2、凑单一件可退 /o8296LCEoEB/"]) is False
+    assert is_multi_product_bundle_text(["敷尔佳面膜 5.4r一片 https://coupon.m.jd.com/coupons/show.action?key=1 https://u.jd.com/hOvp3OD"]) is False
+
+    # 未来整点蹲抢预告识别
+    assert is_scheduled_trailer_text("【10点】京东 bbc 199-100券") is True
+    assert is_scheduled_trailer_text("明晚20点 波司登5101羽绒服") is True
+    assert is_scheduled_trailer_text("好望水望山楂4罐 9.71元") is False
+
+
+def test_dataoke_source_group_filter_and_structural_guards():
+    ch_missing = ChannelConfig(name="大淘客_无群号", site_key="dataoke", default_url="https://www.dataoke.com/xp/xb")
+    res_err = DataokeSource().fetch(FetchContext(channel=ch_missing, session=MagicMock()))
+    assert res_err.status == "error"
+    assert res_err.detail_errors[0]["error_type"] == "ConfigError"
+
+    now_ts = time.time()
+    recent_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts - 60))
+    old_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts - 7200))
+    payload = {
+        "code": 1,
+        "data": {
+            "list": [
+                {
+                    "id": 1001,
+                    "data_id": 5001,
+                    "group_id": 154,
+                    "group_name": "飘雪vip线报精选",
+                    "title": "千仞岗女貉子大毛领羽绒服",
+                    "price": 361,
+                    "count": 3,
+                    "content_type": ["服饰"],
+                    "create_time": recent_str,
+                    "pic": "https://img.alicdn.com/main.jpg",
+                    "material_original": [
+                        {"content": "千仞岗羽绒服 首单叠金币 💰361\n￥y9bl6LCEMul￥", "type": 1},
+                        {"content": "❷凑单一件，拍完后退\n￥o8296LCEoEB￥", "type": 1},
+                        {"content": "https://sr.ffquan.cn/real.jpg", "type": 2},
+                    ],
+                },
+                {
+                    "id": 1002,
+                    "group_id": 154,
+                    "group_name": "飘雪vip线报精选",
+                    "title": "防晒霜凑单件",
+                    "create_time": recent_str,
+                    "material_original": [{"content": "☝楼上凑单参考 ￥m21k6LFLHmh￥", "type": 1}],
+                },
+                {
+                    "id": 1003,
+                    "group_id": 154,
+                    "group_name": "飘雪vip线报精选",
+                    "title": "多品合集",
+                    "create_time": recent_str,
+                    "material_original": [
+                        {"content": "澳贝乳霜纸 💰3.9 ￥OHUr6LFJzFP￥\n- 超亚湿巾 💰3.9 ￥4wXy6LFJzFQ￥", "type": 1}
+                    ],
+                },
+                {
+                    "id": 1004,
+                    "group_id": 154,
+                    "group_name": "飘雪vip线报精选",
+                    "title": "超窗旧单",
+                    "create_time": old_str,
+                    "material_original": [{"content": "旧单 💰9.9 ￥old16LFJzFP￥", "type": 1}],
+                },
+            ]
+        },
+    }
+    sess = MagicMock()
+    sess.get.return_value = _mk_resp(200, json_data=payload)
+    ch = ChannelConfig(
+        name="大淘客_飘雪精选",
+        site_key="dataoke",
+        default_url="https://www.dataoke.com/xp/xb",
+        params={"group_id": 154, "page_size": 25},
+        fetch_mode="time_window",
+        lookback_seconds=3600,
+        detail_delay_seconds=0.0,
+    )
+    res = DataokeSource().fetch(FetchContext(channel=ch, session=sess, now_ts=now_ts))
+    assert res.status == "ok"
+    assert len(res.records) == 1
+    rec = res.records[0]
+    assert rec["source_item_id"] == "154_1001"
+    assert rec["price"] == 361.0
+    assert rec["image_url"] == "https://sr.ffquan.cn/real.jpg"
+    assert res.skipped_no_detail == 2
+    assert res.skipped_out_of_window == 1
+
+
+def test_guideofshopping_source_value_gate_302_and_detail():
+    rank_json = {
+        "code": 0,
+        "data": {
+            "items": [
+                {
+                    "id": "good1",
+                    "path": "/deal/good1",
+                    "title": "华为nova16Pro 256G",
+                    "pic": "https://static.fenxianglife.com/1.jpg",
+                    "platform": "京东",
+                    "shop": "华为京东自营旗舰店",
+                    "price": "¥3,017.05",
+                    "originPrice": "¥3,699",
+                    "priceTag": "收录以来最低",
+                    "remark": "直降681",
+                    "multiStep": False,
+                    "publishTime": "2026-12-21T06:00:00",
+                    "buyToken": "tok_good1",
+                },
+                {
+                    "id": "bad95",
+                    "path": "/deal/bad95",
+                    "title": "常规95折盲盒",
+                    "pic": "https://static.fenxianglife.com/2.jpg",
+                    "platform": "天猫",
+                    "shop": "天猫超市",
+                    "price": "¥65.55",
+                    "originPrice": "¥69",
+                    "priceTag": None,
+                    "buyToken": "tok_bad95",
+                },
+                {
+                    "id": "bad100low",
+                    "path": "/deal/bad100low",
+                    "title": "仅降2元固态硬盘",
+                    "platform": "京东",
+                    "shop": "致态存储旗舰店",
+                    "price": "¥557",
+                    "originPrice": "¥559",
+                    "priceTag": "近180天最低",
+                    "buyToken": "tok_bad100",
+                },
+            ]
+        },
+    }
+    detail_html = "<html><body><main>粉象好价 › 京东好价 › 华为nova16Pro 省钱步骤：京东自营领券立减681元 直接购买 › 扫码下载</main></body></html>"
+
+    def _fake_get(url, **kwargs):
+        if "/api/rank" in url:
+            return _mk_resp(200, json_data=rank_json, url=url)
+        if "/api/go/link" in url:
+            return _mk_resp(302, headers={"Location": "https://u.jd.com/gos123"}, url=url)
+        return _mk_resp(200, text=detail_html, url=url)
+
+    sess = MagicMock()
+    sess.get.side_effect = _fake_get
+    ch = ChannelConfig(
+        name="粉象好价_TOP50精选",
+        site_key="guideofshopping",
+        default_url="https://www.guideofshopping.com/rank",
+        params={"fetch_detail": True},
+        fetch_mode="full_sweep",
+        detail_delay_seconds=0.0,
+    )
+    res = GuideOfShoppingSource().fetch(FetchContext(channel=ch, session=sess))
+    assert res.status == "ok"
+    assert len(res.records) == 1
+    rec = res.records[0]
+    assert rec["source_item_id"] == "good1"
+    assert rec["extracted_links"][0]["url"] == "https://u.jd.com/gos123"
+    assert "京东自营领券立减681元" in rec["tutorial_text"]
+    assert res.skipped_no_detail == 2
+    assert res.touch_ids == ["good1"]
+
+
+def test_xianbaofun_source_strong_anchor_recency_and_author_whitelist():
+    now_ts = time.time()
+    feed_json = {
+        "code": 0,
+        "data": {
+            "items": [
+                {
+                    "id": 9001,
+                    "title": "好望水望山楂4罐 9.71元",
+                    "url": "https://new.xianbao.fun/weibo/9001.html",
+                    "author": "蘑菇小牙牙",
+                    "price": 9.71,
+                    "published_at": int(now_ts - 120),
+                    "published_text": "2026-12-21 10:14",
+                    "content_html": '<p>猫超下单 <a href="https://m.tb.cn/h.jyzFcba">直达</a></p>',
+                },
+                {
+                    "id": 9002,
+                    "title": "【10点】京东 bbc 199-100券",
+                    "url": "https://new.xianbao.fun/weibo/9002.html",
+                    "author": "蘑菇小牙牙",
+                    "published_at": int(now_ts - 60),
+                    "content_html": '<p>10点抢 <a href="https://u.jd.com/hav8n7i">链</a></p>',
+                },
+                {
+                    "id": 9003,
+                    "title": "招行红包2000份!",
+                    "url": "https://new.xianbao.fun/weibo/9003.html",
+                    "author": "蘑菇小牙牙",
+                    "published_at": int(now_ts - 60),
+                    "content_html": '<p>招行速领 <a href="https://market.cmbchina.com/x">链接</a></p>',
+                },
+                {
+                    "id": 9004,
+                    "title": "2024挖坟旧帖",
+                    "url": "https://new.xianbao.fun/weibo/9004.html",
+                    "author": "蘑菇小牙牙",
+                    "published_at": int(now_ts - 86400 * 30),
+                    "content_html": '<p>旧帖 <a href="https://u.jd.com/old999">直达</a></p>',
+                },
+                {
+                    "id": 9005,
+                    "title": "非白名单博主好价",
+                    "url": "https://new.xianbao.fun/weibo/9005.html",
+                    "author": "拼夕夕零食bot",
+                    "published_at": int(now_ts - 60),
+                    "content_html": '<p>好价 <a href="https://u.jd.com/other1">直达</a></p>',
+                },
+            ]
+        },
+    }
+    sess = MagicMock()
+    sess.get.return_value = _mk_resp(200, json_data=feed_json)
+    ch = ChannelConfig(
+        name="线报酷_微博精选买手",
+        site_key="xianbaofun",
+        default_url="https://new.xianbao.fun/category-weibo/",
+        params={
+            "cate": "weibo",
+            "author_whitelist": ["蘑菇小牙牙", "光芒呀shine"],
+            "skip_scheduled_trailers": True,
+        },
+        max_age_days=2.0,
+    )
+    res = XianbaoFunSource().fetch(FetchContext(channel=ch, session=sess, now_ts=now_ts))
+    assert res.status == "ok"
+    assert len(res.records) == 1
+    assert res.records[0]["source_item_id"] == "weibo_9001"
+    assert res.skipped_out_of_window == 1
+    assert res.skipped_no_detail == 3
+
+
+def test_telegram_source_opt_in_scheduled_and_multi_product_filter():
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    tg_html = f"""
+    <section>
+      <div class="tgme_widget_message_wrap" data-post="LycorisWorld/101">
+        <div class="tgme_widget_message_text">骆驼企鹅羽绒服 到手210元<br/>￥d8MC6LF6v1s￥</div>
+        <time datetime="{now_iso}"></time>
+      </div>
+      <div class="tgme_widget_message_wrap" data-post="LycorisWorld/102">
+        <div class="tgme_widget_message_text">明晚20点 波司登5101羽绒服 到手632<br/>https://u.jd.com/h6n82nE</div>
+        <time datetime="{now_iso}"></time>
+      </div>
+      <div class="tgme_widget_message_wrap" data-post="LycorisWorld/103">
+        <div class="tgme_widget_message_text">骆驼完美方案 各自拍1<br/>￥MBcO6LFYNIc￥</div>
+        <time datetime="{now_iso}"></time>
+      </div>
+    </section>
+    """
+    sess = MagicMock()
+    sess.get.return_value = _mk_resp(200, text=tg_html)
+    ch_filtered = ChannelConfig(
+        name="TG_彼岸宇宙",
+        site_key="telegram",
+        default_url="https://t.me/s/LycorisWorld",
+        params={"tg_channel": "LycorisWorld", "skip_scheduled_trailers": True, "skip_multi_product": True},
+        fetch_mode="time_window",
+        lookback_seconds=3600,
+        detail_delay_seconds=0.0,
+    )
+    res = TelegramChannelSource().fetch(FetchContext(channel=ch_filtered, session=sess))
+    assert res.status == "ok"
+    assert [r["source_item_id"] for r in res.records] == ["LycorisWorld_101"]
+    assert res.skipped_no_detail == 2
+
 
 
 

@@ -44,9 +44,37 @@ STATIC_GUIDE_FILES: Tuple[Tuple[str, str, str], ...] = (
     ("pdd-duorentuan.html", "weekly", "0.8"),
     ("hidden-coupon.html", "weekly", "0.8"),
     ("unit-price-guide.html", "monthly", "0.8"),
-    ("manjian-coudan.html", "monthly", "0.7"),
+    ("chouzhi-jisuanqi.html", "monthly", "0.8"),
+    ("niunai-jisuanqi.html", "monthly", "0.8"),
+    ("xiyiye-jisuanqi.html", "monthly", "0.8"),
+    ("zhiniaoku-jisuanqi.html", "monthly", "0.8"),
+    ("manjian-coudan.html", "monthly", "0.8"),
     ("extension-privacy.html", "monthly", "0.4"),
 )
+
+CALCULATOR_TOOL_LINKS: Tuple[Tuple[str, str], ...] = (
+    ("/guide/chouzhi-jisuanqi.html", "抽纸每100抽计算器"),
+    ("/guide/niunai-jisuanqi.html", "纯牛奶每升计算器"),
+    ("/guide/xiyiye-jisuanqi.html", "洗衣液每斤计算器"),
+    ("/guide/zhiniaoku-jisuanqi.html", "纸尿裤单片计算器"),
+    ("/guide/manjian-coudan.html", "满减凑单退款计算器"),
+    ("/guide/unit-price-guide.html", "日用品通用单价计算器"),
+)
+
+_TOPIC_CALCULATOR_MAP: Dict[str, Tuple[str, str]] = {
+    "chouzhi": ("/guide/chouzhi-jisuanqi.html", "抽纸每100抽单价计算器"),
+    "weida": ("/guide/chouzhi-jisuanqi.html", "抽纸每100抽单价计算器"),
+    "qingfeng": ("/guide/chouzhi-jisuanqi.html", "抽纸每100抽单价计算器"),
+    "chunniunai": ("/guide/niunai-jisuanqi.html", "纯牛奶每升单价计算器"),
+    "telunsu": ("/guide/niunai-jisuanqi.html", "纯牛奶每升单价计算器"),
+    "jindian": ("/guide/niunai-jisuanqi.html", "纯牛奶每升单价计算器"),
+    "yinyongshui": ("/guide/niunai-jisuanqi.html", "牛奶饮品每升单价计算器"),
+    "xiyiye": ("/guide/xiyiye-jisuanqi.html", "洗衣液每斤单价计算器"),
+    "lanyueliang": ("/guide/xiyiye-jisuanqi.html", "洗衣液每斤单价计算器"),
+    "zhiniaoku": ("/guide/zhiniaoku-jisuanqi.html", "纸尿裤单片价格计算器"),
+}
+
+_STATIC_GUIDE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static", "guide")
 
 
 @dataclass(frozen=True)
@@ -150,6 +178,7 @@ _DEAL_EMPTY_CACHE = ThreadSafeTTLCache(maxsize=64, ttl=60)
 _DEALS_INDEX_CACHE = ThreadSafeTTLCache(maxsize=4, ttl=1800)
 _SITEMAP_CACHE = ThreadSafeTTLCache(maxsize=4, ttl=1800)
 _GROUP_HELP_SSR_CACHE = ThreadSafeTTLCache(maxsize=4, ttl=180)
+_HOME_SSR_CACHE = ThreadSafeTTLCache(maxsize=4, ttl=180)
 _SINGLEFLIGHT = KeyedSingleFlight()
 
 ProductFetcher = Callable[[str, int], List[Dict[str, Any]]]
@@ -157,8 +186,15 @@ GroupHelpFetcher = Callable[[int], List[Dict[str, Any]]]
 
 
 def clear_seo_ssr_caches() -> None:
-    """清空全部 SEO SSR 与 /group_help 速览缓存。"""
-    for cache in (_DEAL_PAGE_CACHE, _DEAL_EMPTY_CACHE, _DEALS_INDEX_CACHE, _SITEMAP_CACHE, _GROUP_HELP_SSR_CACHE):
+    """清空全部 SEO SSR、首页速览与 /group_help 速览缓存。"""
+    for cache in (
+        _DEAL_PAGE_CACHE,
+        _DEAL_EMPTY_CACHE,
+        _DEALS_INDEX_CACHE,
+        _SITEMAP_CACHE,
+        _GROUP_HELP_SSR_CACHE,
+        _HOME_SSR_CACHE,
+    ):
         cache.clear()
 
 
@@ -366,6 +402,16 @@ def _render_topic_page(topic: SeoTopic, items: Sequence[Dict[str, Any]], now_ts:
     faq_html = "".join(f"<h3>{i}. {html.escape(q)}</h3><p>{html.escape(a)}</p>" for i, (q, a) in enumerate(faqs, 1))
     head_html = _render_page_head(title, desc, og_desc, canonical, json_lds)
 
+    calc_link = _TOPIC_CALCULATOR_MAP.get(topic.slug)
+    calc_cta_html = (
+        f'<a class="g-btn g-btn-outline" href="{html.escape(calc_link[0], quote=True)}">{html.escape(calc_link[1])}</a>'
+        if calc_link
+        else '<a class="g-btn g-btn-outline" href="/guide/unit-price-guide.html">日用品单价计算器</a>'
+    )
+    extra_footer: List[Tuple[str, str]] = [(f"/deals/{slug_esc}.html", f"{kw}实时好价")]
+    if calc_link:
+        extra_footer.append(calc_link)
+
     return (
         f"<!DOCTYPE html>\n<html lang=\"zh-CN\">\n{head_html}\n<body>\n"
         '  <header class="g-topbar"><div class="g-topbar-inner">'
@@ -378,6 +424,7 @@ def _render_topic_page(topic: SeoTopic, items: Sequence[Dict[str, Any]], now_ts:
         f'      <div class="seo-meta-bar">{meta_bar}</div>\n'
         f"      <p>汇集淘宝、京东、拼多多当前在售<strong>{kw_esc}</strong>报价与隐藏券入口，支持拼多多多人团互助凑人，点击全部直跳官方 App 下单。</p>\n"
         f'      <div class="g-cta-row"><a class="g-btn g-btn-primary" href="{html.escape(search_href, quote=True)}">去主站实时搜「{kw_esc}」隐藏券 ›</a>'
+        f"{calc_cta_html}"
         '<a class="g-btn g-btn-outline" href="/?tab=user">粘贴链接查隐藏券</a>'
         '<a class="g-btn g-btn-outline" href="/group_help">拼多多多人团凑人</a></div>\n    </section>\n'
         f'    <section class="g-card"><h2>今日{kw_esc}实时参考低价清单</h2>{table_html}</section>\n'
@@ -386,7 +433,7 @@ def _render_topic_page(topic: SeoTopic, items: Sequence[Dict[str, Any]], now_ts:
         '<p class="seo-geo-note">价格与优惠券随平台实时波动，实际领券下单以淘宝、京东、拼多多官方 App 结算为准。</p></section>\n'
         f'    <section class="g-card"><h2>更多刚需好价榜</h2><div class="hub-chip-grid">{rel_chips}</div></section>\n'
         "  </main>\n"
-        f'  {_common_footer_html([(f"/deals/{slug_esc}.html", f"{kw}实时好价")])}\n</body>\n</html>'
+        f'  {_common_footer_html(extra_footer)}\n</body>\n</html>'
     )
 
 
@@ -430,6 +477,10 @@ def render_deals_index_html(*, now: Optional[float] = None) -> str:
             + "</div></section>"
             for grp in GROUP_ORDER
         )
+        calc_chips = "".join(
+            f'<a class="hub-chip" href="{html.escape(href, quote=True)}">{html.escape(label)}</a>'
+            for href, label in CALCULATOR_TOOL_LINKS
+        )
         rendered = (
             f"<!DOCTYPE html>\n<html lang=\"zh-CN\">\n{head_html}\n<body>\n"
             '  <header class="g-topbar"><div class="g-topbar-inner">'
@@ -442,6 +493,8 @@ def render_deals_index_html(*, now: Optional[float] = None) -> str:
             '<div class="g-cta-row"><a class="g-btn g-btn-primary" href="/">去主站实时搜索 ›</a>'
             '<a class="g-btn g-btn-outline" href="/?tab=user">粘贴链接查隐藏券</a>'
             '<a class="g-btn g-btn-outline" href="/group_help">拼多多多人团互助</a></div></section>\n'
+            f'    <section class="g-card" id="cat-tools"><h2>免费日用品比价与凑单计算器（{len(CALCULATOR_TOOL_LINKS)} 款）</h2>'
+            f'<div class="hub-chip-grid">{calc_chips}</div></section>\n'
             f"    {sections}\n  </main>\n  {_common_footer_html()}\n</body>\n</html>"
         )
         _DEALS_INDEX_CACHE.set("index", rendered)
@@ -449,7 +502,7 @@ def render_deals_index_html(*, now: Optional[float] = None) -> str:
 
 
 def get_sitemap_entries() -> List[Tuple[str, str, str]]:
-    """返回全站规范 Sitemap 条目 `(url, changefreq, priority)`（单一真源，共 32 条）。"""
+    """返回全站规范 Sitemap 条目 `(url, changefreq, priority)`（单一真源，共 36 条）。"""
     entries: List[Tuple[str, str, str]] = [
         (f"{SITE_ORIGIN}/", "daily", "1.0"),
         (f"{SITE_ORIGIN}/group_help", "daily", "0.9"),
@@ -464,6 +517,21 @@ def get_all_sitemap_urls() -> List[str]:
     return [url for url, _, _ in get_sitemap_entries()]
 
 
+def _resolve_url_lastmod(loc: str, dynamic_lastmod: str) -> str:
+    """静态 /guide/*.html 优先取真实文件 mtime，避免长期不变页被伪标成每日更新。"""
+    prefix = f"{SITE_ORIGIN}/guide/"
+    if loc.startswith(prefix):
+        filename = loc[len(prefix):]
+        if filename and "/" not in filename and "\\" not in filename:
+            guide_path = os.path.join(_STATIC_GUIDE_DIR, filename)
+            try:
+                if os.path.isfile(guide_path):
+                    return datetime.fromtimestamp(os.path.getmtime(guide_path)).strftime("%Y-%m-%d")
+            except OSError:
+                pass
+    return dynamic_lastmod
+
+
 def render_sitemap_xml(*, now: Optional[float] = None) -> str:
     cached = _SITEMAP_CACHE.get("xml")
     if cached is not None:
@@ -472,14 +540,70 @@ def render_sitemap_xml(*, now: Optional[float] = None) -> str:
         cached = _SITEMAP_CACHE.get("xml")
         if cached is not None:
             return cached
-        lastmod = datetime.fromtimestamp(float(now) if now is not None else time.time()).strftime("%Y-%m-%d")
+        dynamic_lastmod = datetime.fromtimestamp(float(now) if now is not None else time.time()).strftime("%Y-%m-%d")
         nodes = "\n".join(
-            f"  <url>\n    <loc>{html.escape(loc)}</loc>\n    <lastmod>{lastmod}</lastmod>\n    <changefreq>{cf}</changefreq>\n    <priority>{pr}</priority>\n  </url>"
+            f"  <url>\n    <loc>{html.escape(loc)}</loc>\n    <lastmod>{_resolve_url_lastmod(loc, dynamic_lastmod)}</lastmod>\n    <changefreq>{cf}</changefreq>\n    <priority>{pr}</priority>\n  </url>"
             for loc, cf, pr in get_sitemap_entries()
         )
         xml_body = f'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n{nodes}\n</urlset>\n'
         _SITEMAP_CACHE.set("xml", xml_body)
         return xml_body
+
+
+def _build_home_details(items: Sequence[Dict[str, Any]], now_ts: float) -> str:
+    updated_str = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M")
+    rows: List[str] = []
+    for it in items[:MAX_TABLE_ITEMS]:
+        name = it["name"]
+        short_kw = re.sub(r"[\s【】\[\]()（）]+", " ", name).strip()[:20] or name[:20]
+        href = f"/?q={urllib.parse.quote(short_kw)}"
+        rows.append(
+            f'<li><a href="{html.escape(href, quote=True)}">{html.escape(name)}</a> '
+            f'<span>{html.escape(it["platform_name"])} · ¥{_fmt_price(it["price"])} · {html.escape(it["badge"])}</span></li>'
+        )
+    list_html = (
+        f'<ul class="home-ssr-list">{"".join(rows)}</ul>'
+        if rows
+        else '<p class="home-ssr-empty">支持搜索淘宝、京东、拼多多在售隐藏优惠券，或粘贴商品链接即时比价。</p>'
+    )
+    tool_links = " · ".join(
+        f'<a href="{html.escape(href, quote=True)}">{html.escape(label)}</a>'
+        for href, label in CALCULATOR_TOOL_LINKS
+    )
+    return (
+        '<details id="homeSsrSnapshot" class="home-ssr-details">\n'
+        "  <summary>查看今日好价与实用比价计算器速览（实时更新）</summary>\n"
+        '  <div class="home-ssr-body">\n'
+        f'    <p class="home-ssr-desc">更新于 {updated_str} · 免下载 App 直接搜商品或粘链接查店铺隐藏内部券，按每百抽、每升、每斤算清真实单价，并提供拼多多多人团互助凑人，下单全部直跳淘宝、京东、拼多多官方 App。</p>\n'
+        f"    {list_html}\n"
+        f'    <p class="home-ssr-links">实用计算器：{tool_links}</p>\n'
+        '    <p class="home-ssr-links"><a href="/group_help">拼多多多人团互助大厅</a> · <a href="/deals/">24 类高频日用品实时好价榜</a> · <a href="/guide/hidden-coupon.html">隐藏券查法指南</a> · <a href="/guide/pdd-duorentuan.html">多人团防被鸽指南</a></p>\n'
+        "  </div>\n</details>\n"
+    )
+
+
+def render_home_page_html(
+    base_html: str,
+    *,
+    product_fetcher: Optional[ProductFetcher] = None,
+    now: Optional[float] = None,
+) -> str:
+    """将 3 分钟缓存、默认折叠的 <details> 首页速览注入 /（纯只读、零闪屏、零 JS 依赖）。"""
+    snippet = _HOME_SSR_CACHE.get("snapshot")
+    if snippet is None:
+        with _SINGLEFLIGHT.lock_for(("home_ssr",)):
+            snippet = _HOME_SSR_CACHE.get("snapshot")
+            if snippet is None:
+                raw_items = (product_fetcher or _default_product_fetcher)("", MAX_TABLE_ITEMS)
+                items = _normalize_item_rows(raw_items, MAX_TABLE_ITEMS)
+                snippet = _build_home_details(items, float(now) if now is not None else time.time())
+                _HOME_SSR_CACHE.set("snapshot", snippet)
+    marker = "<!-- 全站合规 ICP 备案号页脚"
+    if marker in base_html:
+        return base_html.replace(marker, snippet + marker, 1)
+    if "</body>" in base_html:
+        return base_html.replace("</body>", snippet + "</body>", 1)
+    return base_html + snippet
 
 
 def _build_group_help_details(items: Sequence[Dict[str, Any]], now_ts: float) -> str:

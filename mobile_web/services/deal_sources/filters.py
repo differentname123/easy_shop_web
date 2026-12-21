@@ -108,6 +108,12 @@ SOURCE_SELF_HOSTS: frozenset = frozenset({
     "zdzdm.com",
     "baicaio.com",
     "lanpixia.com",
+    "dataoke.com",
+    "ffquan.cn",
+    "guideofshopping.com",
+    "fenxianglife.com",
+    "xianbao.fun",
+    "new.xianbao.fun",
 })
 
 CONFIRMED_UNSUPPORTED_HOSTS: Tuple[str, ...] = tuple(
@@ -335,3 +341,170 @@ def has_valid_detail_and_tutorial(record: Dict[str, Any], min_text_chars: int = 
 
     hot = record.get("hot_metrics") if isinstance(record.get("hot_metrics"), dict) else {}
     return bool(hot.get("video_tutorial_url"))
+
+
+# ==============================================================================
+# 统一高有效密度预过滤门禁（单一真源 · 供混合社区/微信群/TG适配器复用）
+# ==============================================================================
+_STANDALONE_FILLER_RE = re.compile(
+    r"(?:^\s*(?:☝|👆|⬆️?|【?凑单|2[、.．\s]*凑\s*\d*件|\d+[、.．\s]*凑单)"
+    r"|楼上.{0,12}凑单(?:参考)?"
+    r"|凑\s*\d+\s*件[，,\s]*(?:可退|退掉|退了|拍完后退)"
+    r"|仅凑单|防身凑单)",
+    re.I | re.M,
+)
+
+_EXPLICIT_PRICE_HINT_RE = re.compile(
+    r"(?:💰|到手|折合?|仅需|神价|礼金|拍\d件)\s*\d+(?:\.\d+)?"
+    r"|\d+(?:\.\d+)?\s*(?:元|亓|块|r\b)",
+    re.I,
+)
+
+_COUPON_OR_FILLER_BLOCK_RE = re.compile(
+    r"(?:凑单|可退|拍完后退|退了|楼上|凑\d+件|领\d+-\d+|领券|消费券|加补券|补贴券|礼金券|秒杀入口|会场)",
+    re.I,
+)
+
+_UNIT_PRICE_HINT_RE = re.compile(
+    r"💰\s*\d+|\d+(?:\.\d+)?\s*(?:亓|元|块)/(?:件|袋|包|瓶|箱|支|斤|盒|提|罐)",
+    re.I,
+)
+
+_MULTI_EXPLICIT_COMBO_RE = re.compile(
+    r"(?:各自拍\s*1|这(?:两|三|几)款一起拍|方案汇总|买\s*3\s*免\s*1\s*方案汇总)",
+    re.I,
+)
+
+_SCHEDULED_TRAILER_RE = re.compile(
+    r"(?:(?:^|[\s【\[])(?:今晚|明晚|明天|今日|明日)?\s*\d{1,2}\s*点(?:\d{2})?(?:[\s】\]/]|开抢|准时|双倍|前\d+单|抢|秒杀|豪车|伯希和|骆驼|波司登|u先|京东|pdd|拼团)"
+    r"|(?:10点|18点|20点)\s*/\s*(?:18点|20点)"
+    r"|(?:明晚|明天|今晚)\s*\d{1,2}\s*点)",
+    re.I,
+)
+
+_ANCHOR_URL_RE = re.compile(r"https?://[^\s<>\"'\]）】]+", re.I)
+
+
+def has_strong_ecommerce_anchor(
+    links: Optional[List[Dict[str, Any]]] = None,
+    tokens: Optional[List[str]] = None,
+    *,
+    allow_coupon_only: bool = False,
+) -> bool:
+    """
+    【通用强链门禁 U2 · 单一真源】：
+    要求记录至少包含一个明确归属淘宝/京东/拼多多的商品链接或有效口令；
+    默认拒绝仅包含 `coupon.m.jd.com` 领券页而无具体商品链/口令的纯防身领券广播，
+    彻底拦截银行红包、支付宝、微信私域小程序 (`c1s.cn`/`mp://`) 与无链水帖进入 AI。
+    """
+    for tk in tokens or []:
+        t = str(tk or "").strip()
+        if t and detect_platform_signal(t) in SUPPORTED_PLATFORMS:
+            return True
+
+    has_supported_url = False
+    has_non_coupon_supported_url = False
+    for lk in links or []:
+        if not isinstance(lk, dict):
+            continue
+        raw_u = str(lk.get("url") or "").strip()
+        if not raw_u:
+            continue
+        u = unwrap_known_redirect_url(raw_u)
+        if not u.startswith(("http://", "https://")):
+            if detect_platform_signal(u) in SUPPORTED_PLATFORMS:
+                return True
+            continue
+        try:
+            parts = urlsplit(u)
+            host = (parts.hostname or "").strip().lower()
+            path_low = (parts.path or "").lower()
+        except Exception:
+            continue
+        if not host or path_low.endswith(_IMAGE_EXTENSIONS):
+            continue
+        if any(is_host_match(host, self_h) for self_h in SOURCE_SELF_HOSTS):
+            continue
+        if detect_platform_signal(u) in SUPPORTED_PLATFORMS:
+            has_supported_url = True
+            if "coupon.m.jd.com" not in host:
+                has_non_coupon_supported_url = True
+
+    if has_non_coupon_supported_url:
+        return True
+    return bool(allow_coupon_only and has_supported_url)
+
+
+def is_standalone_filler_text(
+    text_segments: Optional[List[str]] = None,
+    full_text: str = "",
+) -> bool:
+    """识别独立发布的纯凑单/可退参考件（避免送进 AI 后触发 ERR_AI2_MAIN_DEAD_ONLY_FILLER）。"""
+    segs = [str(s or "").strip() for s in (text_segments or []) if str(s or "").strip()]
+    txt = str(full_text or "").strip() or "\n".join(segs).strip()
+    if not txt:
+        return False
+    if segs:
+        non_filler = [s for s in segs if not (_STANDALONE_FILLER_RE.search(s) and len(s) < 90)]
+        if not non_filler:
+            return True
+        if len(segs) == 1 and _STANDALONE_FILLER_RE.search(segs[0]) and not _EXPLICIT_PRICE_HINT_RE.search(segs[0]):
+            return True
+        return False
+    return bool(_STANDALONE_FILLER_RE.search(txt) and len(txt) < 90 and not _EXPLICIT_PRICE_HINT_RE.search(txt))
+
+
+def is_multi_product_bundle_text(
+    text_segments: Optional[List[str]] = None,
+    full_text: str = "",
+    *,
+    max_text_segments: int = 6,
+) -> bool:
+    """
+    识别单帖混排多款独立主品的合集/群聊合包帖（避免白耗 AI-1 后触发 ERR_MULTI_PRODUCT_COLLECTION）。
+    保留合法的「1 主品 + 1 领券链 + 1 凑单件」结构，绝不误杀常规凑单攻略。
+    """
+    from models.product import extract_all_tokens
+
+    segs = [str(s or "").strip() for s in (text_segments or []) if str(s or "").strip()]
+    txt = str(full_text or "").strip() or "\n".join(segs).strip()
+    if not txt:
+        return False
+    if max_text_segments > 0 and len(segs) >= max_text_segments:
+        return True
+    if _MULTI_EXPLICIT_COMBO_RE.search(txt):
+        return True
+
+    blocks_to_scan = segs if segs else [txt]
+    non_cf_anchors = 0
+    priced_blocks = 0
+    for seg in blocks_to_scan:
+        for blk in re.split(r"\n\s*(?=[-\—•·]|(?:\d|[①②③④⑤⑥⑦⑧⑨⑩❶❷❸❹❺])[、.．\s]|【)", seg):
+            b = blk.strip()
+            if not b:
+                continue
+            b_tks = set(extract_all_tokens(b))
+            b_urls = {
+                m.group(0).rstrip(".,;，。；!！…")
+                for m in _ANCHOR_URL_RE.finditer(b)
+                if detect_platform_signal(m.group(0)) in SUPPORTED_PLATFORMS
+                and "coupon.m.jd.com" not in m.group(0).lower()
+            }
+            anc_cnt = len(b_tks) + len(b_urls)
+            if anc_cnt == 0:
+                continue
+            is_cf = bool(_COUPON_OR_FILLER_BLOCK_RE.search(b)) and not bool(_UNIT_PRICE_HINT_RE.search(b))
+            if not is_cf:
+                non_cf_anchors += anc_cnt
+                if _EXPLICIT_PRICE_HINT_RE.search(b):
+                    priced_blocks += 1
+
+    return non_cf_anchors >= 2 or priced_blocks >= 2
+
+
+def is_scheduled_trailer_text(title: str = "", text: str = "") -> bool:
+    """识别明确的未来整点蹲抢/开抢预告帖（显式按频道开启，避免占用 AI 清洗当下买不到的预告）。"""
+    head = f"{str(title or '').strip()}\n{str(text or '').strip()[:80]}".strip()
+    if not head:
+        return False
+    return bool(_SCHEDULED_TRAILER_RE.search(head))

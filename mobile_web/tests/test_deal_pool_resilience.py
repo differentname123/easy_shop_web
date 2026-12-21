@@ -526,6 +526,67 @@ def test_save_batch_tehuicaicai_refresh_never_conflicts_set_and_set_on_insert():
     assert doc["$setOnInsert"]["clean_status"] == "pending"
 
 
+def test_save_batch_r0_exact_content_fingerprint_dedup_zero_price_fp():
+    """验证 R0 逐字节精确内容+链接+口令 MD5 去重（24h 同站点）：
+    1. 不同 source_item_id 的一字不差复读消息（如 TG 机器人每 15 分钟重发）被精准拦在入库前；
+    2. 同一批次内的逐字节重复消息也被拦截；
+    3. 相同 source_item_id 的常规重抓刷新不被拦截；
+    4. 哪怕仅降价 0.01 元或改 1 个字，指纹立即变化并放行（绝不误杀降价/破坏 Stage 3 择优升级）。
+    """
+    from repositories.deal_raw_pool_repo import compute_content_fingerprint
+
+    base_rec = {
+        "source_site": "telegram",
+        "source_item_id": "zzzdm_1001",
+        "title": "智利车厘子 4J 4斤 359.9元",
+        "tutorial_text": "京东自营 359.9元 https://u.jd.com/cherry1",
+        "extracted_links": [{"url": "https://u.jd.com/cherry1"}],
+        "extracted_tokens": [],
+        "has_full_detail": True,
+    }
+    base_fp = compute_content_fingerprint(base_rec)
+    assert len(base_fp) == 32
+
+    captured_ops = []
+
+    class _MemCol:
+        def update_many(self, *args, **kwargs):
+            return SimpleNamespace(modified_count=0)
+
+        def find(self, query, projection=None):
+            # 模拟 24h 内已有 zzzdm_1001 落盘
+            fps = (query.get("content_fingerprint") or {}).get("$in") or []
+            if query.get("source_site") == "telegram" and base_fp in fps:
+                return [{"content_fingerprint": base_fp, "source_item_id": "zzzdm_1001"}]
+            return []
+
+        def bulk_write(self, ops, ordered=False):
+            captured_ops.extend(ops)
+            return SimpleNamespace(upserted_count=len(ops), modified_count=0)
+
+    repo = DealRawPoolRepository(db_instance=SimpleNamespace(get_collection=lambda _n: _MemCol()))
+    repo._indexes_ready = True
+
+    res = repo.save_batch(
+        [
+            # 1) 同 ID 重抓：允许刷新
+            dict(base_rec),
+            # 2) 新 ID 一字不差复读（命中 24h 库内指纹）：必须拦掉
+            {**base_rec, "source_item_id": "zzzdm_1002"},
+            # 3) 仅改价 359.9 -> 349.9：指纹不同，必须放行
+            {**base_rec, "source_item_id": "zzzdm_1003", "title": "智利车厘子 4J 4斤 349.9元"},
+            # 4) 与 zzzdm_1003 同批一字不差复读：批内去重拦掉
+            {**base_rec, "source_item_id": "zzzdm_1004", "title": "智利车厘子 4J 4斤 349.9元"},
+        ],
+        task_name="TG_真正值得买",
+    )
+    assert res["skipped_duplicate"] == 2
+    written_ids = [op._filter["source_item_id"] for op in captured_ops]
+    assert written_ids == ["zzzdm_1001", "zzzdm_1003"]
+    assert captured_ops[0]._doc["$set"]["content_fingerprint"] == base_fp
+    assert captured_ops[1]._doc["$set"]["content_fingerprint"] != base_fp
+
+
 def test_sweep_expired_and_max_retry_by_either_publish_ts_or_first_seen_at():
     import datetime
     import time

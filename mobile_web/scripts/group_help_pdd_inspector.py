@@ -538,6 +538,7 @@ def _notify_account_issues_if_needed(
             "user_id": uid,
             "nickname": nick,
             "error_code": err,
+            "detail": str(row.get("detail") or "").strip(),
         })
 
     if not to_alert:
@@ -550,7 +551,14 @@ def _notify_account_issues_if_needed(
             user_id=item["user_id"],
             profile_dir=item["profile_dir"],
         )
-        reason_cn = "触发风控安全验证" if item["error_code"] == "RISK_BLOCKED" else "登录态已掉线"
+        if item["error_code"] == "RISK_BLOCKED":
+            det = str(item.get("detail") or "")
+            if "无法获取多人团信息" in det or "静默风控" in det:
+                reason_cn = "无法获取多人团信息（触发风控安全验证/静默屏蔽，建议换其他拼多多号登录）"
+            else:
+                reason_cn = "触发风控安全验证"
+        else:
+            reason_cn = "登录态已掉线"
         lines.append(f"• 账号 #{item['account']}（{tag}）：{reason_cn}")
 
     relogin_cmds = " / ".join(f"--login --account {item['account']}" for item in to_alert)
@@ -763,10 +771,13 @@ def launch_pdd_context(
     channel: str = "chrome",
     window_width: int = DEFAULT_WINDOW_WIDTH,
     window_height: int = DEFAULT_WINDOW_HEIGHT,
+    bypass_system_proxy: bool = True,
 ) -> Any:
-    """启动挂载指定持久化目录的 Chrome/Chromium 上下文。"""
+    """启动挂载指定持久化目录的 Chrome/Chromium 上下文（默认跳过系统 HTTP/PAC 代理直连国内拼多多）。"""
     os.makedirs(str(profile_dir), exist_ok=True)
     args = ["--disable-blink-features=AutomationControlled"]
+    if bypass_system_proxy:
+        args.append("--no-proxy-server")
     kwargs: Dict[str, Any] = {
         "user_data_dir": str(profile_dir),
         "headless": bool(headless),
@@ -1663,6 +1674,31 @@ def extract_compact_pdd_raw(raw_data: Optional[Dict[str, Any]]) -> Dict[str, Any
     return out
 
 
+def is_unreadable_group_page(
+    raw_data: Optional[Dict[str, Any]],
+    parsed: Dict[str, Any],
+) -> bool:
+    """
+    单一判定入口：已落到拼多多多人团落地页（pincard_ask.html / group7.html），却拿不到有效团状态与商品信息，
+    默认判定当前账号无法获取多人团信息（Fail-Closed，触发切号与弹窗告警）。
+    唯一放行：服务端明确表明“团单号本身不存在”（extraInfo.activityStatus<0 且无 goodsId 且未隐藏价格），
+    防止单条假团单号误伤健康账号。
+    """
+    if str(parsed.get("status") or "") != "unknown":
+        return False
+    if str(parsed.get("goods_name") or "").strip():
+        return False
+    store = _get_store_dict(raw_data)
+    goods_info = store.get("goodsInfo") if isinstance(store.get("goodsInfo"), dict) else {}
+    extra_info = store.get("extraInfo") if isinstance(store.get("extraInfo"), dict) else {}
+    act_status = _to_int_or_none(extra_info.get("activityStatus"))
+    has_goods_id = str(goods_info.get("goodsId") or "").strip() not in ("", "0")
+    is_price_hidden = goods_info.get("isPriceHidden") is True
+    if act_status is not None and act_status < 0 and not has_goods_id and not is_price_hidden:
+        return False
+    return True
+
+
 def _resolve_effective_goods_info(
     goods_info: Dict[str, Any],
     group_info: Dict[str, Any],
@@ -2117,6 +2153,24 @@ def inspect_single_token_on_page(
             else:
                 raw_obj = dom_fallback
         parsed = parse_pdd_group_payload(raw_obj, final_url=final_url)
+        if is_unreadable_group_page(raw_obj, parsed):
+            return _persist_record({
+                "ok": False,
+                "group_order_id": db_group_id,
+                "entry_type": eff_entry_type,
+                "inspect_mode": inspect_mode,
+                "share_code": share_code,
+                "share_text": share_text,
+                "status": "risk_blocked",
+                "error_code": "RISK_BLOCKED",
+                "message": "无法获取多人团信息（页面未返回团状态与商品详情，账号疑似被拼多多限权/屏蔽），已立即中止保护账号",
+                "cloud_meta": cloud_meta,
+                "pdd_raw": extract_compact_pdd_raw(raw_obj),
+                "final_url": final_url,
+                "screenshot_file": "",
+                "record_file": "",
+                "checked_at": _now_iso(),
+            })
         pdd_raw = extract_compact_pdd_raw(raw_obj)
         url_pcode = extract_pcode_from_url(final_url)
         url_group_order_id = extract_group_order_id_from_url(final_url)
@@ -3079,7 +3133,11 @@ def run_inspection(
                                     batch_abort_code = "RISK_BLOCKED"
                                     batch_abort_item = item_res
                                     next_start_idx = offset_idx
-                                    emit_warn(f"{acct_prefix}[{global_idx}/{total}] {gid_label} | 触发拼多多风控/安全验证，已立即中止当前账号保护账号")
+                                    abort_msg = str(
+                                        item_res.get("message")
+                                        or "触发拼多多风控/安全验证，已立即中止当前账号保护账号"
+                                    )
+                                    emit_warn(f"{acct_prefix}[{global_idx}/{total}] {gid_label} | {abort_msg}")
                                     break
 
                                 batch_ok_results.append(item_res)
@@ -3161,6 +3219,7 @@ def run_inspection(
             "nickname": batch_nickname,
             "status": "risk_blocked" if batch_abort_code == "RISK_BLOCKED" else "offline",
             "error_code": batch_abort_code,
+            "detail": str((batch_abort_item or {}).get("message") or ""),
             "checked": len(batch_ok_results),
         })
         if is_multi_pool or notify_on_account_issue:
@@ -4063,14 +4122,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 eff_uid = str(res.get("user_id") or "").strip() or prev_uid
                 eff_nick = str(res.get("nickname") or "").strip() or _resolve_cached_nickname(prev_info, str(res.get("user_id") or ""))
                 if res.get("online"):
-                    update_account_pool_state(
-                        data_dir,
-                        prof,
-                        status="ok",
-                        user_id=str(res.get("user_id") or ""),
-                        nickname=eff_nick,
-                        cooldown_sec=0.0,
-                    )
+                    prev_status = str(prev_info.get("status") or "").strip() if isinstance(prev_info, dict) else ""
+                    prev_cd = float(prev_info.get("cooldown_until") or 0) if isinstance(prev_info, dict) else 0.0
+                    if not (prev_status == "risk_blocked" and prev_cd > time.time()):
+                        update_account_pool_state(
+                            data_dir,
+                            prof,
+                            status="ok",
+                            user_id=str(res.get("user_id") or ""),
+                            nickname=eff_nick,
+                            cooldown_sec=0.0,
+                        )
                 enriched = dict(res)
                 enriched["nickname"] = eff_nick
                 if not enriched.get("user_id") and prev_uid:

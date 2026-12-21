@@ -157,6 +157,16 @@ _UNSUPPORTED_EXTERNAL_DOMAINS = (
     "t.me",
     "xuandan.com",
     "lanpixia.com",
+    "dataoke.com",
+    "ffquan.cn",
+    "guideofshopping.com",
+    "fenxianglife.com",
+    "xianbao.fun",
+    "new.xianbao.fun",
+    "c1s.cn",
+    "c1ns.cn",
+    "yuque.com",
+    "cmbchina.com",
 )
 
 CN_TZ = datetime.timezone(datetime.timedelta(hours=8))

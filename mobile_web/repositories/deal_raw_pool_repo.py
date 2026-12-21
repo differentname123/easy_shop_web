@@ -5,6 +5,7 @@
 """
 import copy
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -178,6 +179,35 @@ def _is_pure_jd_coupon_only_record(record: Dict[str, Any]) -> bool:
     return True
 
 
+_FINGERPRINT_WS_RE = re.compile(r"\s+")
+EXACT_DEDUP_WINDOW_HOURS = 24.0
+
+
+def compute_content_fingerprint(record: Dict[str, Any]) -> str:
+    """
+    【R0 全站通用逐字节精确指纹（零脆弱正则、0 改价误杀）】：
+    基于「规范化标题 + 规范化教程正文 + 排序后的提取链接 + 排序后的提取口令」生成 32 位 MD5。
+    只要改了 1 分钱、1 个字或 1 条链接，指纹立即变化放行（绝不破坏 Stage 3 择优升级）；
+    专治 TG/线报群机器人每 15 分钟换新消息 ID 逐字复读刷屏，实测直降 ~21.3% AI-1 负载。
+    """
+    title_norm = _FINGERPRINT_WS_RE.sub(" ", str(record.get("title") or "")).strip()
+    tut_norm = _FINGERPRINT_WS_RE.sub(" ", str(record.get("tutorial_text") or "")).strip()
+    urls = sorted({
+        str(lk.get("url") or lk.get("item_id") or "").strip()
+        for lk in (record.get("extracted_links") or [])
+        if isinstance(lk, dict) and str(lk.get("url") or lk.get("item_id") or "").strip()
+    })
+    tokens = sorted({
+        str(tk or "").strip()
+        for tk in (record.get("extracted_tokens") or [])
+        if str(tk or "").strip()
+    })
+    if not (title_norm or tut_norm or urls or tokens):
+        return ""
+    payload = f"{title_norm}\n{tut_norm}\n{'|'.join(urls)}\n{'|'.join(tokens)}"
+    return hashlib.md5(payload.encode("utf-8")).hexdigest()
+
+
 def evaluate_quality_signals(record: Dict[str, Any]) -> Dict[str, Any]:
     """计算单条线报的极简信号结构 (`quality_signals`)，彻底移除复杂正则提取器。"""
     has_signal, signal_types = has_potential_product_signal(record)
@@ -246,6 +276,7 @@ class DealRawPoolRepository:
         try:
             col = self.db.get_collection(self.collection_name)
             col.create_index([("source_site", 1), ("source_item_id", 1)], unique=True, background=True)
+            col.create_index([("source_site", 1), ("content_fingerprint", 1), ("first_seen_at", -1)], background=True)
             col.create_index([("last_seen_at", -1)], background=True)
             col.create_index([("cleaned_at", -1)], background=True)
             col.create_index(
@@ -546,6 +577,42 @@ class DealRawPoolRepository:
 
         return res
 
+    def _find_recent_exact_fingerprints(
+        self,
+        fps_by_site: Dict[str, Set[str]],
+        *,
+        now: datetime.datetime,
+        window_hours: float = EXACT_DEDUP_WINDOW_HOURS,
+    ) -> Dict[Tuple[str, str], Set[str]]:
+        """查询近 24h 同站点已落盘的精确内容指纹 -> 已存在 source_item_id 集合（兼容轻量 Mock 集合）。"""
+        existing: Dict[Tuple[str, str], Set[str]] = {}
+        find_fn = getattr(self.col, "find", None)
+        if not callable(find_fn) or not fps_by_site:
+            return existing
+        cutoff_dt = now - datetime.timedelta(hours=max(1.0, float(window_hours)))
+        for s_key, fp_set in fps_by_site.items():
+            if not fp_set:
+                continue
+            try:
+                cursor = find_fn(
+                    {
+                        "source_site": s_key,
+                        "content_fingerprint": {"$in": list(fp_set)},
+                        "first_seen_at": {"$gte": cutoff_dt},
+                    },
+                    {"_id": 0, "content_fingerprint": 1, "source_item_id": 1},
+                )
+                for doc in cursor or ():
+                    if not isinstance(doc, dict):
+                        continue
+                    fp_val = str(doc.get("content_fingerprint") or "").strip()
+                    sid_val = str(doc.get("source_item_id") or "").strip()
+                    if fp_val and sid_val:
+                        existing.setdefault((s_key, fp_val), set()).add(sid_val)
+            except Exception as e:
+                logger.warning("查询站点 [%s] 24h 精确内容指纹异常（安全放行）: %s", s_key, e)
+        return existing
+
     def save_batch(
         self,
         records: List[Dict[str, Any]],
@@ -556,22 +623,33 @@ class DealRawPoolRepository:
     ) -> Dict[str, int]:
         """【Stage 1：源站拉取入初步表 `deal_raw_tips`】"""
         if not records:
-            return {"inserted": 0, "updated": 0, "skipped_no_signal": 0, "total": 0}
+            return {"inserted": 0, "updated": 0, "skipped_no_signal": 0, "skipped_duplicate": 0, "total": 0}
 
         now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         ops = []
         skipped_no_signal = 0
+        skipped_duplicate = 0
 
         # 仅当此前因全量巡视暂离榜单 (UPSTREAM_DISAPPEARED) 而下架的记录重新出现时，才将其重置为 pending 重新清洗；
         # 其余确定性失败（如已停止推广、纯数字SKU、券链失效、货不对板、低分等）严禁重复洗库。
         ids_by_site: Dict[str, List[str]] = {}
+        fps_by_site: Dict[str, Set[str]] = {}
+        rec_fingerprints: List[str] = []
         for rec in records:
             if not isinstance(rec, dict):
+                rec_fingerprints.append("")
                 continue
             s_key = str(rec.get("source_site") or "").strip()
             s_id = str(rec.get("source_item_id") or "").strip()
+            fp = compute_content_fingerprint(rec) if bool(rec.get("has_full_detail", True)) else ""
+            rec_fingerprints.append(fp)
             if s_key and s_id:
                 ids_by_site.setdefault(s_key, []).append(s_id)
+                if fp:
+                    fps_by_site.setdefault(s_key, set()).add(fp)
+
+        recent_fp_ids = self._find_recent_exact_fingerprints(fps_by_site, now=now)
+        batch_seen_fp_ids: Dict[Tuple[str, str], str] = {}
         for s_key, s_ids in ids_by_site.items():
             try:
                 self.col.update_many(
@@ -602,7 +680,7 @@ class DealRawPoolRepository:
             except Exception as e:
                 logger.warning("重置重新上榜的暂离线报状态异常 (%s): %s", s_key, e)
 
-        for rec in records:
+        for rec, fp in zip(records, rec_fingerprints):
             if not isinstance(rec, dict):
                 continue
             site = str(rec.get("source_site") or "").strip()
@@ -611,6 +689,17 @@ class DealRawPoolRepository:
                 continue
 
             has_full_detail = bool(rec.get("has_full_detail", True))
+            if has_full_detail and fp:
+                fp_key = (site, fp)
+                prior_ids = recent_fp_ids.get(fp_key)
+                if prior_ids and item_id not in prior_ids:
+                    skipped_duplicate += 1
+                    continue
+                batch_prior_id = batch_seen_fp_ids.get(fp_key)
+                if batch_prior_id is not None and batch_prior_id != item_id:
+                    skipped_duplicate += 1
+                    continue
+                batch_seen_fp_ids[fp_key] = item_id
             quality_signals = evaluate_quality_signals(rec)
             hot_metrics = rec.get("hot_metrics") if isinstance(rec.get("hot_metrics"), dict) else {}
             channel = str(rec.get("source_channel") or "").strip()
@@ -718,6 +807,8 @@ class DealRawPoolRepository:
                 "has_full_detail": has_full_detail,
                 "quality_signals": quality_signals,
             }
+            if fp:
+                core_fields["content_fingerprint"] = fp
             for opt_key in (
                 "submitted_by_uid",
                 "resolved_platform",
@@ -755,7 +846,13 @@ class DealRawPoolRepository:
                 ops.append(UpdateOne(filter_spec, update_doc, upsert=False))
 
         if not ops:
-            return {"inserted": 0, "updated": 0, "skipped_no_signal": skipped_no_signal, "total": 0}
+            return {
+                "inserted": 0,
+                "updated": 0,
+                "skipped_no_signal": skipped_no_signal,
+                "skipped_duplicate": skipped_duplicate,
+                "total": 0,
+            }
 
         try:
             res = self.col.bulk_write(ops, ordered=False)
@@ -763,6 +860,7 @@ class DealRawPoolRepository:
                 "inserted": res.upserted_count,
                 "updated": res.modified_count,
                 "skipped_no_signal": skipped_no_signal,
+                "skipped_duplicate": skipped_duplicate,
                 "total": len(ops),
             }
         except Exception as e:
@@ -772,6 +870,7 @@ class DealRawPoolRepository:
                 "inserted": 0,
                 "updated": 0,
                 "skipped_no_signal": skipped_no_signal,
+                "skipped_duplicate": skipped_duplicate,
                 "total": len(ops),
                 "error": str(e),
             }

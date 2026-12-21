@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="applicable-device" content="pc,mobile">
+  <title>便易屋 · 实用工具与好价商品服务导航 (easyeverything.cn)</title>
+  <meta name="description" content="成都东部新区便易屋信息技术咨询经营部官方导航入口：直达好价商品（淘宝京东拼多多隐藏优惠券查询、日用品单价计算器、拼多多多人团互助凑人），更多实用在线工具持续接入中。">
+  <link rel="canonical" href="https://www.easyeverything.cn/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="便易屋 · 好价商品">
+  <meta property="og:title" content="便易屋 · 实用工具与好价商品服务导航">
+  <meta property="og:description" content="直达好价商品隐藏优惠券、日用品算单价工具与拼多多多人团互助大厅，所有下单均跳转官方 App 独立完成。">
+  <meta property="og:url" content="https://www.easyeverything.cn/">
+  <meta property="og:image" content="https://www.shop.easyeverything.cn/static/icons/icon-512.png?v=20261111-1">
+  <link rel="icon" type="image/png" sizes="192x192" href="https://www.shop.easyeverything.cn/static/icons/icon-192.png?v=20261111-1">
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"便易屋服务导航","url":"https://www.easyeverything.cn/","description":"成都东部新区便易屋信息技术咨询经营部官方网站与实用服务导航，核心服务为好价商品（www.shop.easyeverything.cn）。"}</script>
+  <style>
+    :root { --brand:#e02e24; --brand-dark:#c42017; --bg:#f6f7f9; --card:#fff; --text:#1f2329; --sub:#555; --muted:#86909c; --border:#e8eaee; }
+    * { box-sizing:border-box; margin:0; padding:0; }
+    body { font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); line-height:1.65; min-height:100vh; display:flex; flex-direction:column; }
+    a { color:var(--brand); text-decoration:none; }
+    a:hover { text-decoration:underline; }
+    .topbar { background:#fff; border-bottom:1px solid var(--border); }
+    .topbar-inner { max-width:920px; margin:0 auto; padding:14px 18px; display:flex; align-items:center; justify-content:space-between; gap:12px; }
+    .brand { display:inline-flex; align-items:center; gap:9px; font-size:16px; font-weight:700; color:var(--text); }
+    .brand-dot { width:10px; height:10px; border-radius:50%; background:var(--brand); display:inline-block; }
+    .topbar-nav { display:flex; gap:14px; font-size:13.5px; flex-wrap:wrap; }
+    .topbar-nav a { color:var(--sub); }
+    .wrap { max-width:920px; width:100%; margin:0 auto; padding:24px 18px 36px; flex:1; }
+    .hero { background:linear-gradient(135deg,#fff 0%,#fff6f5 100%); border:1px solid #f4d3d0; border-radius:14px; padding:26px 22px; margin-bottom:20px; }
+    .hero-tag { display:inline-block; font-size:12px; font-weight:600; color:var(--brand); background:#fff; border:1px solid #f4c6c2; padding:2px 10px; border-radius:99px; margin-bottom:10px; }
+    .hero h1 { font-size:24px; line-height:1.35; margin-bottom:10px; }
+    .hero p { color:var(--sub); font-size:15px; margin-bottom:18px; }
+    .cta-row { display:flex; flex-wrap:wrap; gap:10px; }
+    .btn { display:inline-flex; align-items:center; justify-content:center; padding:11px 20px; border-radius:9px; font-size:14.5px; font-weight:600; border:1px solid transparent; text-decoration:none !important; }
+    .btn-primary { background:var(--brand); color:#fff; }
+    .btn-primary:hover { background:var(--brand-dark); }
+    .btn-outline { background:#fff; color:var(--brand); border-color:#f0b9b5; }
+    .btn-outline:hover { background:#fff2f0; }
+    .sec-title { font-size:16px; font-weight:700; margin:20px 0 12px; padding-left:10px; border-left:3px solid var(--brand); }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; display:flex; flex-direction:column; gap:6px; transition:border-color .15s,box-shadow .15s; }
+    .card:hover { border-color:#f0b9b5; box-shadow:0 4px 14px rgba(224,46,36,.06); text-decoration:none; }
+    .card h2 { font-size:15.5px; color:var(--text); }
+    .card p { font-size:13.5px; color:var(--sub); flex:1; }
+    .card-link { font-size:13px; font-weight:600; color:var(--brand); margin-top:4px; }
+    .chips { display:flex; flex-wrap:wrap; gap:8px; margin-top:4px; }
+    .chip { display:inline-block; padding:6px 12px; border-radius:99px; background:#fff; border:1px solid var(--border); color:var(--text); font-size:13px; }
+    .chip:hover { border-color:var(--brand); color:var(--brand); text-decoration:none; }
+    .note { margin-top:18px; background:#fff; border:1px solid var(--border); border-radius:10px; padding:14px 16px; font-size:13px; color:var(--sub); }
+    footer { max-width:920px; width:100%; margin:0 auto; padding:16px 18px 30px; text-align:center; font-size:12px; color:var(--muted); border-top:1px solid var(--border); }
+    .records { display:flex; flex-wrap:wrap; justify-content:center; align-items:center; gap:6px 14px; margin-top:6px; }
+    .records a { color:var(--muted); white-space:nowrap; }
+    .mps-link { display:inline-flex; align-items:center; gap:4px; }
+    .mps-link img { width:14px; height:14px; vertical-align:middle; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="https://www.easyeverything.cn/"><span class="brand-dot"></span><span>便易屋 · 服务导航</span></a>
+      <nav class="topbar-nav" aria-label="快捷入口">
+        <a href="https://www.shop.easyeverything.cn/">好价商品</a>
+        <a href="https://www.shop.easyeverything.cn/group_help">多人团互助</a>
+        <a href="https://www.shop.easyeverything.cn/deals/">24类好价榜</a>
+        <a href="https://www.shop.easyeverything.cn/guide/unit-price-guide.html">单价计算器</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <span class="hero-tag">核心在线服务 · 免下载 App 即开即用</span>
+      <h1>好价商品：查隐藏优惠券、算清日用品单价、凑拼多多多人团</h1>
+      <p>买抽纸、纯牛奶、洗衣液、纸尿裤前，先算清每 100 抽 / 每升 / 每斤真实单价，再查店铺表面看不到的隐藏内部券；拼多多多人团差 1 人也能直接进大厅凑人。所有下单与付款均跳转到淘宝、京东、拼多多官方 App 独立完成。</p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://www.shop.easyeverything.cn/">立即进入「好价商品」官网 ›</a>
+        <a class="btn btn-outline" href="https://www.shop.easyeverything.cn/group_help">拼多多多人团互助大厅</a>
+        <a class="btn btn-outline" href="https://www.shop.easyeverything.cn/?tab=user">粘贴链接查隐藏券</a>
+      </div>
+    </section>
+
+    <div class="sec-title">核心服务入口</div>
+    <div class="grid">
+      <a class="card" href="https://www.shop.easyeverything.cn/">
+        <h2>隐藏优惠券搜索与链接查价</h2>
+        <p>直接搜商品名或粘贴淘宝、京东、拼多多分享链接/口令，查看隐藏内部券与券后实价，不用装第三方 App。</p>
+        <span class="card-link">进入好价商品首页 ›</span>
+      </a>
+      <a class="card" href="https://www.shop.easyeverything.cn/group_help">
+        <h2>拼多多多人团互助（帮拼攒次数）</h2>
+        <p>三人团、五人团差 1 人不想求好友？平时帮人拼 1 单存 1 张必成卡，自己开团挂卡 24 小时内有人帮拼成。</p>
+        <span class="card-link">进入多人团大厅 ›</span>
+      </a>
+      <a class="card" href="https://www.shop.easyeverything.cn/deals/">
+        <h2>24 类高频日用品实时比价榜</h2>
+        <p>按纸品清洁、乳饮粮油、个护母婴、高搜大牌整理实时参考价与隐藏券直达入口。</p>
+        <span class="card-link">浏览 24 类好价榜 ›</span>
+      </a>
+    </div>
+
+    <div class="sec-title">免费在线比价计算器（纯本地计算）</div>
+    <div class="chips">
+      <a class="chip" href="https://www.shop.easyeverything.cn/guide/chouzhi-jisuanqi.html">抽纸每100抽计算器</a>
+      <a class="chip" href="https://www.shop.easyeverything.cn/guide/niunai-jisuanqi.html">纯牛奶每升计算器</a>
+      <a class="chip" href="https://www.shop.easyeverything.cn/guide/xiyiye-jisuanqi.html">洗衣液每斤计算器</a>
+      <a class="chip" href="https://www.shop.easyeverything.cn/guide/zhiniaoku-jisuanqi.html">纸尿裤单片计算器</a>
+      <a class="chip" href="https://www.shop.easyeverything.cn/guide/manjian-coudan.html">满减凑单退款计算器</a>
+      <a class="chip" href="https://www.shop.easyeverything.cn/guide/unit-price-guide.html">通用日用品单价计算器</a>
+      <a class="chip" href="https://www.shop.easyeverything.cn/guide/hidden-coupon.html">隐藏优惠券查法指南</a>
+      <a class="chip" href="https://www.shop.easyeverything.cn/guide/pdd-duorentuan.html">拼多多多人团防被鸽指南</a>
+    </div>
+
+    <div class="note">
+      <strong>关于本站：</strong>本网站为成都东部新区便易屋信息技术咨询经营部（个体工商户）官方门户与实用服务导航页，当前主推「好价商品」（微信公众号：好价商品），更多实用工具服务将陆续接入。全站仅提供信息导览与本地算价工具，不涉及在线交易结算、不经手任何货款或资金代收。
+    </div>
+  </main>
+
+  <footer>
+    <div>成都东部新区便易屋信息技术咨询经营部（个体工商户） · 官方网站 easyeverything.cn</div>
+    <div class="records">
+      <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">蜀ICP备2026073570号-1</a>
+      <a class="mps-link" href="https://beian.mps.gov.cn/#/query/webSearch?code=51010002000104" rel="noreferrer" target="_blank"><img src="/mps-beian.png" alt="公安联网备案图标" width="14" height="14">川公网安备51010002000104号</a>
+    </div>
+  </footer>
+</body>
+</html>

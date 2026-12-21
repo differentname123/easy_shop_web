@@ -98,6 +98,9 @@ SOURCE_SITE_NAMES: Dict[str, str] = {
     "zdzdm": "真的值得买",
     "baicaio": "白菜哦",
     "lanpixia": "蓝皮虾",
+    "dataoke": "大淘客线报",
+    "guideofshopping": "粉象好价",
+    "xianbaofun": "线报酷精选",
     "user_submit": "用户爆料",
 }
 

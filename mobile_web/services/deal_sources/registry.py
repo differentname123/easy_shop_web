@@ -8,8 +8,10 @@ from typing import Dict, Iterable, Optional
 
 from .baicaio import BaicaioSource
 from .base import BaseDealSource
+from .dataoke import DataokeSource
 from .empire_deal import KieesSource, NiuzaSource
 from .guangdiu import GuangdiuSource
+from .guideofshopping import GuideOfShoppingSource
 from .haodanku import HaodankuSource
 from .ithome_lapin import IthomeLapinSource
 from .lanpixia import LanpixiaSource
@@ -17,6 +19,7 @@ from .m_zzzdm import MZzzdmSource
 from .tehuicaicai import TehuicaicaiSource
 from .telegram import TelegramChannelSource
 from .tuan0818 import Tuan0818Source
+from .xianbaofun import XianbaoFunSource
 from .xuandan import XuandanSource
 from .zdzdm import ZdzdmSource
 
@@ -48,6 +51,9 @@ def _init_builtin_sources() -> None:
     register_source(ZdzdmSource())
     register_source(BaicaioSource())
     register_source(LanpixiaSource())
+    register_source(DataokeSource())
+    register_source(GuideOfShoppingSource())
+    register_source(XianbaoFunSource())
 
 
 def get_source(source_key: str) -> Optional[BaseDealSource]:

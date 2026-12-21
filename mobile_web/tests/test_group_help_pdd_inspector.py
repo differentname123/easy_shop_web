@@ -3162,6 +3162,230 @@ def test_account_profile_nickname_extraction_display_and_alert_integration(
     _ = capsys.readouterr()
 
 
+def test_unreadable_group_page_failover_alert_and_check_cooldown_preserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """第一性原理验证：落到多人团页却拿不到有效团信息 -> 一律判账号无效、自动切号并弹窗提醒，且不误杀遇假团单的健康号。"""
+    # 1. is_unreadable_group_page 单一判定真值表
+    restricted_normal = {
+        "store": {
+            "goodsInfo": {"goodsId": 1032239873120, "goodsName": None, "activityPrice": None, "isPriceHidden": True},
+            "groupInfo": {"groupOrderId": "3537027787325862652", "groupOrderType": 0},
+            "extraInfo": {"activityStatus": -8, "groupList": [], "btnText": "", "total": 0},
+        }
+    }
+    restricted_subject = {
+        "store": {
+            "goodsInfo": {"goodsId": 973286630707, "goodsName": None, "isPriceHidden": True},
+            "groupInfo": {"groupOrderId": "3524276069153012359", "groupOrderType": 1},
+            "extraInfo": {"activityStatus": -5, "groupList": [], "btnText": "", "total": 0},
+        }
+    }
+    future_unknown_blank = {
+        "store": {"goodsInfo": {}, "groupInfo": {"groupOrderId": "3537027787325862652"}}
+    }
+    healthy_nonexistent = {
+        "store": {
+            "goodsInfo": {"goodsId": None, "goodsName": None, "isPriceHidden": None},
+            "groupInfo": {"groupOrderId": "3537027787325862699", "groupOrderType": 1},
+            "extraInfo": {"activityStatus": -8, "groupList": [], "btnText": "", "total": 0},
+        }
+    }
+    healthy_active = {
+        "store": {
+            "goodsInfo": {"goodsId": 1032239873120, "goodsName": "赣南脐橙", "activityPrice": "8.5", "isPriceHidden": False},
+            "groupInfo": {
+                "groupOrderId": "3537027787325862652",
+                "groupStatus": 0,
+                "customerNum": 4,
+                "memberNumWithoutPromote": 2,
+                "groupRemainCount": 2,
+                "groupUserList": [{"nickName": "7", "isOwner": True}, {"nickName": "好价商品", "isOwner": False}],
+            },
+            "extraInfo": {"activityStatus": 0, "total": 4},
+        }
+    }
+    gid = "3537027787325862652"
+    dest_url = f"https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id={gid}"
+
+    assert mod.is_unreadable_group_page(restricted_normal, mod.parse_pdd_group_payload(restricted_normal, final_url=dest_url)) is True
+    assert mod.is_unreadable_group_page(restricted_subject, mod.parse_pdd_group_payload(restricted_subject, final_url=dest_url)) is True
+    assert mod.is_unreadable_group_page(future_unknown_blank, mod.parse_pdd_group_payload(future_unknown_blank, final_url=dest_url)) is True
+    assert mod.is_unreadable_group_page(None, mod.parse_pdd_group_payload(None, final_url=dest_url)) is True
+    assert mod.is_unreadable_group_page(healthy_nonexistent, mod.parse_pdd_group_payload(healthy_nonexistent, final_url=dest_url)) is False
+    assert mod.is_unreadable_group_page(healthy_active, mod.parse_pdd_group_payload(healthy_active, final_url=dest_url)) is False
+
+    # 2. 多账号自动切号与弹窗：账号#2 读不到多人团信息（含新型未知空页）-> 立刻切账号#1 并弹窗提醒
+    p1 = tmp_path / "unr_p1"
+    p2 = tmp_path / "unr_p2"
+    for p in (p1, p2):
+        p.mkdir()
+        (p / "Local State").write_text("{}", encoding="utf-8")
+    data_dir = tmp_path / "unr_data"
+    mod.update_account_pool_state(data_dir, p1, status="ok", user_id="4365968471", nickname="拼多多用户")
+    mod.update_account_pool_state(data_dir, p2, status="ok", user_id="4268018737684", nickname="好价商品", set_active=True)
+
+    html_blank = f"<html><script>window.rawData={json.dumps(future_unknown_blank, ensure_ascii=False)};</script></html>"
+    html_ok = f"<html><script>window.rawData={json.dumps(healthy_active, ensure_ascii=False)};</script></html>"
+    html_missing = f"<html><script>window.rawData={json.dumps(healthy_nonexistent, ensure_ascii=False)};</script></html>"
+
+    launched: List[Path] = []
+
+    class _DummyPW:
+        def __enter__(self) -> Any:
+            return object()
+
+        def __exit__(self, *_a: Any) -> bool:
+            return False
+
+    def _launch(_p: Any, prof: Path | str, **_kw: Any) -> _FakeContext:
+        rp = Path(prof).resolve()
+        launched.append(rp)
+        if rp == p2.resolve():
+            return _FakeContext(
+                initial_cookies=[
+                    {"name": "PDDAccessToken", "value": "tok2", "domain": ".yangkeduo.com"},
+                    {"name": "pdd_user_id", "value": "4268018737684", "domain": ".yangkeduo.com"},
+                ],
+                page=_FakePage(
+                    route_handler=lambda _u, pg, ls: (
+                        setattr(pg, "url", dest_url),
+                        [cb(_FakeResp(dest_url, html_blank)) for cb in ls],
+                    )
+                ),
+            )
+        return _FakeContext(
+            initial_cookies=[
+                {"name": "PDDAccessToken", "value": "tok1", "domain": ".yangkeduo.com"},
+                {"name": "pdd_user_id", "value": "4365968471", "domain": ".yangkeduo.com"},
+            ],
+            page=_FakePage(
+                route_handler=lambda _u, pg, ls: (
+                    setattr(pg, "url", dest_url),
+                    [cb(_FakeResp(dest_url, html_ok)) for cb in ls],
+                )
+            ),
+        )
+
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _DummyPW())
+    monkeypatch.setattr(mod, "launch_pdd_context", _launch)
+
+    alerts: List[Dict[str, Any]] = []
+    summary = mod.run_inspection(
+        [{"group_order_id": gid, "entry_type": "link", "inspect_mode": "direct_gid"}],
+        profile_dirs=[p1, p2],
+        data_dir=data_dir,
+        save_screenshot=False,
+        interval_sec=0.0,
+        notify_on_account_issue=True,
+        alert_fn=lambda t, m, urgent=False: alerts.append({"title": t, "message": m, "urgent": urgent}) or True,
+    )
+    assert summary["ok"] is True
+    assert summary["active"] == 1
+    assert summary["profile_dir"] == str(p1.resolve())
+    assert launched == [p2.resolve(), p1.resolve()]
+    assert len(alerts) == 1
+    assert alerts[0]["urgent"] is False
+    assert "无法获取多人团信息" in alerts[0]["message"]
+    assert "好价商品 | ID:4268018737684" in alerts[0]["message"]
+    assert "拼多多用户 | ID:4365968471" in alerts[0]["message"]
+
+    pool_after = mod.load_account_pool_state(data_dir)
+    assert Path(pool_after["active_profile"]).resolve() == p1.resolve()
+    assert pool_after["profiles"][mod._norm_profile_key(p2)]["status"] == "risk_blocked"
+    assert pool_after["profiles"][mod._norm_profile_key(p2)]["cooldown_until"] > mod.time.time()
+
+    # 3. --check 仅查登录态，不洗白处于 risk_blocked 冷却期的账号
+    monkeypatch.setattr(
+        mod,
+        "check_pdd_login_status",
+        lambda prof, **_kw: {
+            "ok": True,
+            "online": True,
+            "profile_dir": str(Path(prof).resolve()),
+            "user_id": "4268018737684" if Path(prof).resolve() == p2.resolve() else "4365968471",
+            "nickname": "好价商品" if Path(prof).resolve() == p2.resolve() else "拼多多用户",
+            "error_code": "",
+            "message": "在线",
+        },
+    )
+    assert mod.main(["--profile-dirs", f"{p1};{p2}", "--data-dir", str(data_dir), "--check", "--json"]) == 0
+    _ = capsys.readouterr()
+    assert mod.load_account_pool_state(data_dir)["profiles"][mod._norm_profile_key(p2)]["status"] == "risk_blocked"
+
+    # 4. 单号（或全部号）都读不到多人团信息 -> 触发紧急弹窗并 Fail-Closed 返回 RISK_BLOCKED
+    data_single = tmp_path / "unr_single"
+    mod.update_account_pool_state(data_single, p2, status="ok", user_id="4268018737684", nickname="独苗受限号")
+    alerts_single: List[Dict[str, Any]] = []
+    s_single = mod.run_inspection(
+        [{"group_order_id": gid, "entry_type": "link", "inspect_mode": "direct_gid"}],
+        profile_dir=p2,
+        data_dir=data_single,
+        save_screenshot=False,
+        interval_sec=0.0,
+        notify_on_account_issue=True,
+        alert_fn=lambda t, m, urgent=False: alerts_single.append({"title": t, "message": m, "urgent": urgent}) or True,
+    )
+    assert s_single["ok"] is False
+    assert s_single["risk_blocked"] is True
+    assert s_single["error_code"] == "RISK_BLOCKED"
+    assert len(alerts_single) == 1
+    assert alerts_single[0]["urgent"] is True
+    assert "无法获取多人团信息" in alerts_single[0]["message"]
+
+    # 5. 健康号遇明确不存在的假团单（goodsId=None, isPriceHidden=None）-> 保持 status=unknown，绝不误杀健康号
+    fake_gid = "3537027787325862699"
+    fake_dest = f"https://mobile.yangkeduo.com/pincard_ask.html?__rp_name=brand_amazing_price_group&group_order_id={fake_gid}"
+    monkeypatch.setattr(
+        mod,
+        "launch_pdd_context",
+        lambda _p, _prof, **_kw: _FakeContext(
+            initial_cookies=[
+                {"name": "PDDAccessToken", "value": "tok1", "domain": ".yangkeduo.com"},
+                {"name": "pdd_user_id", "value": "4365968471", "domain": ".yangkeduo.com"},
+            ],
+            page=_FakePage(
+                route_handler=lambda _u, pg, ls: (
+                    setattr(pg, "url", fake_dest),
+                    [cb(_FakeResp(fake_dest, html_missing)) for cb in ls],
+                )
+            ),
+        ),
+    )
+    s_fake = mod.run_inspection(
+        [{"group_order_id": fake_gid, "entry_type": "link", "inspect_mode": "direct_gid"}],
+        profile_dirs=[p1, p2],
+        data_dir=data_dir,
+        save_screenshot=False,
+        interval_sec=0.0,
+    )
+    assert s_fake["ok"] is True
+    assert s_fake["risk_blocked"] is False
+    assert s_fake["items"][0]["status"] == "unknown"
+    assert mod.load_account_pool_state(data_dir)["profiles"][mod._norm_profile_key(p1)]["status"] == "ok"
+
+
+def test_launch_pdd_context_bypasses_system_proxy_by_default(tmp_path: Path) -> None:
+    """验证浏览器默认附加 --no-proxy-server 跳过 Windows HTTP/PAC 系统代理，支持显式关闭。"""
+    captured: List[Dict[str, Any]] = []
+
+    class _DummyChromium:
+        def launch_persistent_context(self, **kwargs: Any) -> str:
+            captured.append(kwargs)
+            return "ctx"
+
+    class _DummyPW:
+        chromium = _DummyChromium()
+
+    mod.launch_pdd_context(_DummyPW(), tmp_path / "p_default", headless=True)
+    assert "--no-proxy-server" in captured[-1]["args"]
+
+    mod.launch_pdd_context(_DummyPW(), tmp_path / "p_proxy", headless=False, bypass_system_proxy=False)
+    assert "--no-proxy-server" not in captured[-1]["args"]
+
+
+
+
 
 
 

@@ -22,6 +22,7 @@ from services.seo_ssr import (
     render_deal_topic_html,
     render_deals_index_html,
     render_group_help_page_html,
+    render_home_page_html,
     render_sitemap_xml,
 )
 from infrastructure.api_governance import GLOBAL_UPSTREAM_HEALTH, set_process_role
@@ -394,7 +395,14 @@ def create_app() -> FastAPI:
 
     @application.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def index_page():
-        return _html_page("index.html", "移动端页面正在构建中...")
+        base_html = _read_static_text_cached("index.html")
+        if base_html is None:
+            return HTMLResponse("<h2>移动端页面正在构建中...</h2>")
+        return HTMLResponse(
+            content=render_home_page_html(base_html),
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @application.api_route("/detail", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def detail_page():

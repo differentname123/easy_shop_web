@@ -29,6 +29,8 @@ from .filters import (
     SOURCE_SELF_HOSTS,
     has_valid_detail_and_tutorial,
     is_confirmed_unsupported_deal,
+    is_multi_product_bundle_text,
+    is_scheduled_trailer_text,
 )
 from .http_client import DEFAULT_HEADERS, is_rate_limit_status, request_with_retry
 from .parsing import (
@@ -78,6 +80,8 @@ class TelegramChannelSource(BaseDealSource):
             )
 
         max_pages = max(1, int(ch.max_pages or 5))
+        skip_scheduled = bool(params.get("skip_scheduled_trailers", False))
+        skip_multi = bool(params.get("skip_multi_product", False))
         cutoff_ts = ctx.cutoff_ts
         skip_set = ctx.known_ids
 
@@ -215,6 +219,12 @@ class TelegramChannelSource(BaseDealSource):
                     continue
 
                 title = _extract_tg_title(tutorial_text, tg_channel, msg_id)
+                if skip_scheduled and is_scheduled_trailer_text(title, tutorial_text):
+                    skipped_no_detail += 1
+                    continue
+                if skip_multi and is_multi_product_bundle_text(None, tutorial_text):
+                    skipped_no_detail += 1
+                    continue
 
                 rec = build_deal_record(
                     source_site="telegram",

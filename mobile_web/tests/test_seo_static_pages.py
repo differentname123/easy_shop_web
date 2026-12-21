@@ -136,16 +136,34 @@ class SeoSsrAndRoutingTests(unittest.TestCase):
         sm_get = client.get("/sitemap.xml")
         root = ET.fromstring(sm_get.text)
         locs = [el.text.strip() for el in root.iter() if el.tag.endswith("loc") and el.text]
-        self.assertEqual(len(locs), 32)
-        self.assertEqual(len(set(locs)), 32)
+        self.assertEqual(len(locs), 36)
+        self.assertEqual(len(set(locs)), 36)
         self.assertIn("https://www.shop.easyeverything.cn/", locs)
         self.assertIn("https://www.shop.easyeverything.cn/group_help", locs)
         self.assertIn("https://www.shop.easyeverything.cn/deals/", locs)
         self.assertIn("https://www.shop.easyeverything.cn/deals/chouzhi.html", locs)
         self.assertIn("https://www.shop.easyeverything.cn/deals/weida.html", locs)
         self.assertIn("https://www.shop.easyeverything.cn/guide/pdd-duorentuan.html", locs)
+        for calc_slug in (
+            "chouzhi-jisuanqi.html",
+            "niunai-jisuanqi.html",
+            "xiyiye-jisuanqi.html",
+            "zhiniaoku-jisuanqi.html",
+        ):
+            self.assertIn(f"https://www.shop.easyeverything.cn/guide/{calc_slug}", locs)
 
-        for path in ("/deals", "/deals/", "/deals/chouzhi.html", "/deals/telunsu.html", "/guide/unit-price-guide.html", "/group_help"):
+        for path in (
+            "/deals",
+            "/deals/",
+            "/deals/chouzhi.html",
+            "/deals/telunsu.html",
+            "/guide/unit-price-guide.html",
+            "/guide/chouzhi-jisuanqi.html",
+            "/guide/niunai-jisuanqi.html",
+            "/guide/xiyiye-jisuanqi.html",
+            "/guide/zhiniaoku-jisuanqi.html",
+            "/group_help",
+        ):
             self.assertEqual(client.get(path).status_code, 200, f"GET {path}")
             self.assertEqual(client.head(path).status_code, 200, f"HEAD {path}")
             self.assertIn("utf-8", client.get(path).headers.get("content-type", "").lower())
@@ -156,6 +174,10 @@ class SeoSsrAndRoutingTests(unittest.TestCase):
         self.assertIn("川公网安备51010002000104号", deals_idx)
         self.assertIn("https://beian.mps.gov.cn/#/query/webSearch?code=51010002000104", deals_idx)
         self.assertIn("/static/icons/mps-beian.png", deals_idx)
+        self.assertIn("/guide/chouzhi-jisuanqi.html", deals_idx)
+        self.assertIn("/guide/niunai-jisuanqi.html", deals_idx)
+        self.assertIn("/guide/xiyiye-jisuanqi.html", deals_idx)
+        self.assertIn("/guide/zhiniaoku-jisuanqi.html", deals_idx)
         self.assertFalse(FORBIDDEN_WORDS_RE.search(deals_idx))
         for grp in seo_ssr.GROUP_ORDER:
             self.assertIn(grp, deals_idx)
@@ -171,9 +193,14 @@ class SeoSsrAndRoutingTests(unittest.TestCase):
                 self.assertIn("蜀ICP备2026073570号-1", resp.text, path)
                 self.assertIn("川公网安备51010002000104号", resp.text, path)
                 self.assertIn("https://beian.mps.gov.cn/#/query/webSearch?code=51010002000104", resp.text, path)
+                self.assertIn("/static/icons/mps-beian.png?v=20261111-1", resp.text, path)
                 self.assertIn('property="og:image"', resp.text, path)
                 self.assertNotIn("http://", resp.text, path)
                 self.assertNotIn("更易", resp.text, path)
+                if path.endswith("-jisuanqi.html"):
+                    self.assertFalse(FORBIDDEN_WORDS_RE.search(resp.text), path)
+                    ld_blocks = re.findall(r'<script type="application/ld\+json">(.*?)</script>', resp.text, re.S)
+                    self.assertEqual([json.loads(b)["@type"] for b in ld_blocks], ["WebApplication", "FAQPage"], path)
 
         for head_path in ("/", "/group_help", "/detail", "/health"):
             self.assertEqual(client.head(head_path).status_code, 200, head_path)
@@ -181,6 +208,8 @@ class SeoSsrAndRoutingTests(unittest.TestCase):
         detail_html = (MOBILE_WEB_DIR / "static" / "detail.html").read_text(encoding="utf-8")
         self.assertIn('property="og:image"', detail_html)
         self.assertIn('name="description"', detail_html)
+        submit_html = (MOBILE_WEB_DIR / "static" / "submit_deal.html").read_text(encoding="utf-8")
+        self.assertIn('name="robots" content="noindex, nofollow"', submit_html)
 
         for bad_path in (
             "/guide/../index.html",
@@ -306,6 +335,69 @@ class SeoSsrAndRoutingTests(unittest.TestCase):
         seo_ssr.render_group_help_page_html(base_html, group_help_fetcher=mock_gh_fetcher)
         self.assertEqual(len(gh_calls), 1)
 
+    def test_home_page_visible_h1_collapsed_ssr_and_sitemap_real_guide_mtime(self):
+        base_html = (MOBILE_WEB_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        home_calls = []
+
+        def mock_home_fetcher(kw: str, limit: int):
+            home_calls.append((kw, limit))
+            return _sample_products("抽纸", count=6)
+
+        rendered = seo_ssr.render_home_page_html(
+            base_html,
+            product_fetcher=mock_home_fetcher,
+            now=1797100000.0,
+        )
+        self.assertIn('<h1 class="site-footer-h1">', rendered)
+        self.assertIn('<details id="homeSsrSnapshot" class="home-ssr-details">', rendered)
+        self.assertNotIn('<details id="homeSsrSnapshot" class="home-ssr-details" open', rendered)
+        self.assertIn("/guide/chouzhi-jisuanqi.html", rendered)
+        self.assertIn("/guide/niunai-jisuanqi.html", rendered)
+        self.assertIn("/guide/xiyiye-jisuanqi.html", rendered)
+        self.assertIn("/guide/zhiniaoku-jisuanqi.html", rendered)
+        self.assertIn("抽纸测试规格款1", rendered)
+        self.assertNotIn("<script>alert(1)</script>", rendered)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
+        self.assertGreater(rendered.index("site-icp-footer"), rendered.index("homeSsrSnapshot"))
+        self.assertGreater(rendered.index("homeSsrSnapshot"), rendered.index("v-cloak"))
+        self.assertGreater(rendered.index('<h1 class="site-footer-h1">'), rendered.index("site-icp-footer"))
+        snippet = rendered[rendered.index('<details id="homeSsrSnapshot"'):rendered.index("</details>") + 10]
+        self.assertFalse(FORBIDDEN_WORDS_RE.search(snippet))
+
+        # 缓存命中不重复打 fetcher
+        seo_ssr.render_home_page_html(base_html, product_fetcher=mock_home_fetcher)
+        self.assertEqual(len(home_calls), 1)
+
+        # 静态 /guide/*.html 使用真实文件 mtime，不跟随未来时间戳虚报每日改动
+        seo_ssr.clear_seo_ssr_caches()
+        future_ts = datetime(2030, 1, 15, 12, 0, 0).timestamp()
+        xml_text = seo_ssr.render_sitemap_xml(now=future_ts)
+        root = ET.fromstring(xml_text)
+        ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+        by_loc = {
+            u.find("sm:loc", ns).text.strip(): u.find("sm:lastmod", ns).text.strip()
+            for u in root.findall("sm:url", ns)
+        }
+        self.assertEqual(by_loc["https://www.shop.easyeverything.cn/"], "2030-01-15")
+        self.assertEqual(by_loc["https://www.shop.easyeverything.cn/deals/chouzhi.html"], "2030-01-15")
+        expected_guide_mtime = datetime.fromtimestamp(
+            os.path.getmtime(MOBILE_WEB_DIR / "static" / "guide" / "unit-price-guide.html")
+        ).strftime("%Y-%m-%d")
+        self.assertEqual(by_loc["https://www.shop.easyeverything.cn/guide/unit-price-guide.html"], expected_guide_mtime)
+        self.assertNotEqual(by_loc["https://www.shop.easyeverything.cn/guide/unit-price-guide.html"], "2030-01-15")
+
+        # 独立主域名导航门户合规与结构校验
+        portal_dir = MOBILE_WEB_DIR.parent / "site_portal"
+        portal_html = (portal_dir / "index.html").read_text(encoding="utf-8")
+        self.assertIn("蜀ICP备2026073570号-1", portal_html)
+        self.assertIn("川公网安备51010002000104号", portal_html)
+        self.assertIn("https://www.shop.easyeverything.cn/", portal_html)
+        self.assertIn("https://www.shop.easyeverything.cn/group_help", portal_html)
+        self.assertNotIn("http://", portal_html)
+        self.assertFalse(FORBIDDEN_WORDS_RE.search(portal_html))
+        install_sh = (portal_dir / "install_portal.sh").read_bytes()
+        self.assertNotIn(b"\r\n", install_sh, "install_portal.sh must use LF line endings")
+
     def test_nginx_app_backend_has_rate_limit_and_no_conflicting_cache_control(self):
         nginx_text = (MOBILE_WEB_DIR / "deploy" / "mobile_web.nginx.conf").read_text(encoding="utf-8")
         match = re.search(r"location\s+@app_backend\s*\{(.*?)\}", nginx_text, re.S)
@@ -313,6 +405,7 @@ class SeoSsrAndRoutingTests(unittest.TestCase):
         block = match.group(1)
         self.assertIn("limit_req zone=easyshop_page", block)
         self.assertNotIn("Cache-Control", block)
+        self.assertIn("Disallow: /submit_deal", nginx_text)
 
     def test_unit_price_guide_has_no_backend_injection_markers(self):
         unit_guide = (MOBILE_WEB_DIR / "static" / "guide" / "unit-price-guide.html").read_text(encoding="utf-8")
@@ -323,7 +416,7 @@ class SeoSsrAndRoutingTests(unittest.TestCase):
 
     def test_push_seo_urls_ssot_and_auto_rotation(self):
         urls = push_seo_urls.load_urls_from_sitemap()
-        self.assertEqual(len(urls), 32)
+        self.assertEqual(len(urls), 36)
         baidu_auto_day1 = push_seo_urls.select_baidu_batch(
             urls,
             limit=10,

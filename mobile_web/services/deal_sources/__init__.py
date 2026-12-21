@@ -10,16 +10,21 @@ from .catalog import (
     get_site_max_age_days_map,
     is_channel_due,
 )
+from .dataoke import DataokeSource
 from .empire_deal import EmpireDealSource, KieesSource, NiuzaSource
 from .filters import (
     CONFIRMED_UNSUPPORTED_HOSTS,
     CONFIRMED_UNSUPPORTED_MALLS,
     SOURCE_SELF_HOSTS,
     SUPPORTED_PLATFORMS,
+    has_strong_ecommerce_anchor,
     has_valid_detail_and_tutorial,
     is_confirmed_unsupported_deal,
     is_host_match,
+    is_multi_product_bundle_text,
     is_record_confirmed_unsupported,
+    is_scheduled_trailer_text,
+    is_standalone_filler_text,
     normalize_explicit_platform_code,
     unwrap_known_redirect_url,
 )
@@ -32,6 +37,7 @@ from .guangdiu import (
     save_guangdiu_cookies,
     unwrap_guangdiu_to_php,
 )
+from .guideofshopping import GuideOfShoppingSource
 from .haodanku import HaodankuSource
 from .http_client import (
     DEFAULT_HEADERS,
@@ -58,6 +64,7 @@ from .registry import get_source, get_source_troubleshooting, list_sources, regi
 from .tehuicaicai import TehuicaicaiSource
 from .telegram import TelegramChannelSource
 from .tuan0818 import Tuan0818Source
+from .xianbaofun import XianbaoFunSource
 from .xuandan import XuandanSource
 from .zdzdm import ZdzdmSource
 
@@ -102,6 +109,10 @@ __all__ = [
     "is_confirmed_unsupported_deal",
     "is_record_confirmed_unsupported",
     "has_valid_detail_and_tutorial",
+    "has_strong_ecommerce_anchor",
+    "is_standalone_filler_text",
+    "is_multi_product_bundle_text",
+    "is_scheduled_trailer_text",
     "TehuicaicaiSource",
     "GuangdiuSource",
     "DEFAULT_GUANGDIU_COOKIE_FILE",
@@ -122,4 +133,7 @@ __all__ = [
     "ZdzdmSource",
     "BaicaioSource",
     "LanpixiaSource",
+    "DataokeSource",
+    "GuideOfShoppingSource",
+    "XianbaoFunSource",
 ]
