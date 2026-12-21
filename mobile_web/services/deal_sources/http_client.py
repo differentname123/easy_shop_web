@@ -26,6 +26,7 @@ DEFAULT_HEADERS: Dict[str, str] = {
 }
 
 RATE_LIMIT_STATUSES: Tuple[int, ...] = (403, 429, 502, 503, 504)
+TRANSIENT_GATEWAY_STATUSES: Tuple[int, ...] = (502, 503, 504)
 
 
 def is_rate_limit_status(status_code: Optional[int]) -> bool:
@@ -61,19 +62,33 @@ def request_with_retry(
     backoff: float = 0.4,
     **kwargs: Any,
 ) -> requests.Response:
-    """仅对网络瞬断（ConnectionError / ChunkedEncodingError）重试最多 `retries` 次。"""
+    """对瞬断重试最多 `retries` 次；GET/HEAD 额外重试超时与短暂 502/503/504（绝不重试 4xx/500）。"""
+    method_low = method.lower()
+    is_idempotent = method_low in ("get", "head")
+    retry_excs = (
+        (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError, requests.exceptions.Timeout)
+        if is_idempotent
+        else (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError)
+    )
     attempts = max(1, 1 + int(retries))
     last_exc: Optional[Exception] = None
-    req_fn = getattr(session, method.lower())
+    req_fn = getattr(session, method_low)
     for attempt in range(attempts):
         try:
-            return req_fn(url, **kwargs)
-        except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
+            resp = req_fn(url, **kwargs)
+        except retry_excs as exc:
             last_exc = exc
             if attempt + 1 < attempts:
                 if backoff > 0:
                     time.sleep(backoff)
                 continue
             raise
+        if is_idempotent and getattr(resp, "status_code", None) in TRANSIENT_GATEWAY_STATUSES and attempt + 1 < attempts:
+            if hasattr(resp, "close"):
+                resp.close()
+            if backoff > 0:
+                time.sleep(backoff)
+            continue
+        return resp
     assert last_exc is not None
     raise last_exc

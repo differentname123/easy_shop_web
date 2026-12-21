@@ -84,7 +84,7 @@ class XuandanSource(BaseDealSource):
         reached_end = False
         last_http_status = None
         primary_url = self._build_page_url(type_id, is_hidden, 1)
-        eff_timeout = max(20.0, float(ctx.timeout))
+        eff_timeout = max(25.0, float(ctx.timeout))
         t0 = time.perf_counter()
 
         for page in range(1, max_pages + 1):

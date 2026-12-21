@@ -30,6 +30,7 @@ from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
+import html as html_lib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -75,6 +76,7 @@ except ImportError:
 # ==============================================================================
 PDD_LOGIN_URL = "https://mobile.yangkeduo.com/login.html"
 PDD_ORDERS_URL = "https://mobile.yangkeduo.com/orders.html"
+PDD_PERSONAL_URL = "https://mobile.yangkeduo.com/personal.html"
 PDD_SEARCH_RESULT_URL = "https://mobile.yangkeduo.com/search_result.html"
 PDD_GROUP_CARD_URL = "https://mobile.yangkeduo.com/pincard_ask.html"
 DEFAULT_API_BASE = "https://www.shop.easyeverything.cn"
@@ -164,6 +166,11 @@ _BEIJING_TZ = timezone(timedelta(hours=8))
 _TOKEN_CODE_RE = re.compile(r"⇥\s*([A-Za-z0-9]{6,28})\s*⇤")
 _GROUP_ID_RE = re.compile(r"^\d{15,24}$")
 _RAW_DATA_ASSIGN_RE = re.compile(r"window\.rawData\s*=\s*")
+_PERSONAL_NICKNAME_TAG_RE = re.compile(
+    r'<p[^>]*class=["\'][^"\']*\bnickname\b[^"\']*["\'][^>]*>\s*([^<]+?)\s*</p>',
+    re.IGNORECASE,
+)
+_PLACEHOLDER_NICKNAMES = frozenset({"登录", "点击登录", "立即登录", "未登录", "去登录"})
 
 _PROFILE_LOCKS_GUARD = threading.Lock()
 _PROFILE_THREAD_LOCKS: Dict[str, threading.Lock] = {}
@@ -203,9 +210,13 @@ def setup_logger(
             pass
 
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
-    sh = logging.StreamHandler(stream if stream is not None else sys.stdout)
-    sh.setFormatter(fmt)
-    log.addHandler(sh)
+    eff_stream = stream if stream is not None else sys.stdout
+    if eff_stream is not None:
+        sh = logging.StreamHandler(eff_stream)
+        sh.setFormatter(fmt)
+        log.addHandler(sh)
+    else:
+        log.addHandler(logging.NullHandler())
 
     if log_path is not None and os.environ.get("WEB_LOG_DIR", "").strip() != "-":
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -357,12 +368,44 @@ def load_account_pool_state(data_dir: Optional[Path]) -> Dict[str, Any]:
     return {"active_profile": "", "profiles": {}}
 
 
+def format_account_display_tag(
+    *,
+    nickname: str = "",
+    user_id: str = "",
+    profile_dir: str | Path = "",
+) -> str:
+    """统一组装人类一眼可辨认的拼多多账号展示标签（拼多多昵称 + 内部 ID）。"""
+    clean_nick = str(nickname or "").strip()
+    clean_uid = str(user_id or "").strip()
+    if clean_nick and clean_uid:
+        return f"{clean_nick} | ID:{clean_uid}"
+    if clean_nick:
+        return clean_nick
+    if clean_uid:
+        return f"ID:{clean_uid}"
+    if profile_dir:
+        return Path(profile_dir).name
+    return ""
+
+
+def _resolve_cached_nickname(prev_info: Any, current_uid: str = "") -> str:
+    """同一账号或离线无 Cookie 时保留上次缓存昵称；切换了不同 user_id 时绝不沿用旧昵称。"""
+    if not isinstance(prev_info, dict):
+        return ""
+    prev_uid = str(prev_info.get("user_id") or "").strip()
+    cur_uid = str(current_uid or "").strip()
+    if cur_uid and prev_uid and cur_uid != prev_uid:
+        return ""
+    return str(prev_info.get("nickname") or "").strip()
+
+
 def update_account_pool_state(
     data_dir: Optional[Path],
     profile_dir: Path | str,
     *,
     status: str,
     user_id: str = "",
+    nickname: str = "",
     error: str = "",
     cooldown_sec: float = 0.0,
     set_active: bool = False,
@@ -375,7 +418,10 @@ def update_account_pool_state(
     key = _norm_profile_key(resolved)
     now = float(now_ts if now_ts is not None else time.time())
     prev = state["profiles"].get(key) if isinstance(state["profiles"].get(key), dict) else {}
-    eff_uid = str(user_id or prev.get("user_id") or "").strip()
+    new_uid = str(user_id or "").strip()
+    eff_uid = new_uid or str(prev.get("user_id") or "").strip()
+    new_nick = str(nickname or "").strip()
+    eff_nick = new_nick if new_nick else _resolve_cached_nickname(prev, new_uid)
     if last_alert_at is not None:
         eff_alert_at = max(0, int(last_alert_at))
     elif str(status or "") == "ok":
@@ -386,6 +432,7 @@ def update_account_pool_state(
         "profile_dir": str(resolved),
         "status": str(status or "unknown"),
         "user_id": eff_uid,
+        "nickname": eff_nick,
         "last_error": str(error or ""),
         "updated_at": int(now),
         "cooldown_until": int(now + float(cooldown_sec)) if float(cooldown_sec or 0.0) > 0 else 0,
@@ -456,6 +503,7 @@ def _notify_account_issues_if_needed(
     all_failed: bool,
     used_profile: Path,
     used_user_id: str,
+    used_nickname: str = "",
     cooldown_sec: float,
     alert_fn: Optional[Callable[..., bool]] = None,
     log: Optional[logging.Logger] = None,
@@ -481,11 +529,14 @@ def _notify_account_issues_if_needed(
         last_alert = float(prev_info.get("last_alert_at") or 0)
         if last_alert > 0 and (now - last_alert) < max(60.0, float(cooldown_sec or ACCOUNT_COOLDOWN_SEC)):
             continue
-        uid = str(row.get("user_id") or prev_info.get("user_id") or "").strip()
+        row_uid = str(row.get("user_id") or "").strip()
+        uid = row_uid or str(prev_info.get("user_id") or "").strip()
+        nick = str(row.get("nickname") or "").strip() or _resolve_cached_nickname(prev_info, row_uid)
         to_alert.append({
             "account": int(row.get("account") or 1),
             "profile_dir": p_raw,
             "user_id": uid,
+            "nickname": nick,
             "error_code": err,
         })
 
@@ -494,7 +545,11 @@ def _notify_account_issues_if_needed(
 
     lines: List[str] = []
     for item in to_alert:
-        tag = item["user_id"] or Path(item["profile_dir"]).name
+        tag = format_account_display_tag(
+            nickname=item["nickname"],
+            user_id=item["user_id"],
+            profile_dir=item["profile_dir"],
+        )
         reason_cn = "触发风控安全验证" if item["error_code"] == "RISK_BLOCKED" else "登录态已掉线"
         lines.append(f"• 账号 #{item['account']}（{tag}）：{reason_cn}")
 
@@ -510,7 +565,13 @@ def _notify_account_issues_if_needed(
         )
     else:
         backup_no = _account_number_of(configured_profiles, used_profile)
-        backup_tag = used_user_id or used_profile.name
+        backup_prev = prev_profiles.get(_norm_profile_key(used_profile))
+        backup_nick = str(used_nickname or "").strip() or _resolve_cached_nickname(backup_prev, used_user_id)
+        backup_tag = format_account_display_tag(
+            nickname=backup_nick,
+            user_id=used_user_id,
+            profile_dir=used_profile,
+        )
         title = "拼多多巡检账号异常提醒"
         message = (
             "检测到拼多多巡检账号异常：\n"
@@ -529,6 +590,7 @@ def _notify_account_issues_if_needed(
                 item["profile_dir"],
                 status="risk_blocked" if item["error_code"] == "RISK_BLOCKED" else "offline",
                 user_id=item["user_id"],
+                nickname=item["nickname"],
                 error=item["error_code"],
                 cooldown_sec=cooldown_sec,
                 set_active=False,
@@ -769,6 +831,102 @@ def extract_pdd_user_id(cookies: Dict[str, str]) -> str:
     return uid
 
 
+def _clean_pdd_nickname(raw: Any) -> str:
+    nick = html_lib.unescape(str(raw or "")).strip()
+    if not nick or len(nick) > 64 or nick in _PLACEHOLDER_NICKNAMES:
+        return ""
+    return nick
+
+
+def extract_pdd_account_profile_from_html(html_text: str) -> Dict[str, str]:
+    """从拼多多 `personal.html` SSR HTML 提取账号昵称与内部数字 UID（严禁编造占位值）。"""
+    raw_str = str(html_text or "")
+    if not raw_str:
+        return {"nickname": "", "user_id": ""}
+
+    nickname = ""
+    uid = ""
+    raw_data = extract_raw_data_from_html(raw_str)
+    if isinstance(raw_data, dict):
+        stores = raw_data.get("stores") if isinstance(raw_data.get("stores"), dict) else {}
+        candidates = (
+            (stores.get("store") or {}).get("userInfo") if isinstance(stores.get("store"), dict) else None,
+            (raw_data.get("store") or {}).get("userInfo") if isinstance(raw_data.get("store"), dict) else None,
+            raw_data.get("userInfo"),
+        )
+        for info in candidates:
+            if not isinstance(info, dict):
+                continue
+            if not nickname:
+                nickname = _clean_pdd_nickname(info.get("nickname") or info.get("nick_name"))
+            if not uid:
+                cand_uid = str(info.get("uid") or info.get("user_id") or "").strip()
+                if cand_uid and cand_uid not in ("0", "None", "null"):
+                    uid = cand_uid
+            if nickname and uid:
+                break
+
+    if not nickname:
+        matched = _PERSONAL_NICKNAME_TAG_RE.search(raw_str)
+        if matched:
+            nickname = _clean_pdd_nickname(matched.group(1))
+
+    return {"nickname": nickname, "user_id": uid}
+
+
+def fetch_pdd_account_profile(
+    context: Any,
+    page: Any = None,
+    *,
+    timeout_ms: int = 8_000,
+) -> Dict[str, str]:
+    """借用已登录页面同源 `fetch('/personal.html')` 获取拼多多昵称（复用真 Chrome TLS/HTTP2 连接，约 0.2s、不渲染页面；不可用时降级 `context.request.get`）。"""
+    eff_timeout = max(2_000, int(timeout_ms))
+    if page is not None and callable(getattr(page, "evaluate", None)):
+        cur_url = str(getattr(page, "url", "") or "")
+        parsed_host = urllib.parse.urlparse(cur_url).hostname or ""
+        if parsed_host.lower() == "mobile.yangkeduo.com":
+            try:
+                payload = page.evaluate(
+                    """async (timeoutMs) => {
+                        const ctrl = new AbortController();
+                        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+                        try {
+                            const resp = await fetch('/personal.html', {
+                                credentials: 'include',
+                                signal: ctrl.signal,
+                            });
+                            return {status: resp.status, url: resp.url || '', text: await resp.text()};
+                        } finally {
+                            clearTimeout(timer);
+                        }
+                    }""",
+                    eff_timeout,
+                )
+                if isinstance(payload, dict):
+                    status = int(payload.get("status") or 0)
+                    final_url = str(payload.get("url") or "")
+                    if status == 200 and not is_login_url(final_url):
+                        parsed = extract_pdd_account_profile_from_html(str(payload.get("text") or ""))
+                        if parsed.get("nickname") or parsed.get("user_id"):
+                            return parsed
+            except Exception:
+                pass
+
+    req = getattr(context, "request", None)
+    if req is None or not callable(getattr(req, "get", None)):
+        return {"nickname": "", "user_id": ""}
+    try:
+        resp = req.get(PDD_PERSONAL_URL, timeout=eff_timeout)
+        status = int(getattr(resp, "status", 200) or 0)
+        final_url = str(getattr(resp, "url", "") or "")
+        if status != 200 or is_login_url(final_url):
+            return {"nickname": "", "user_id": ""}
+        return extract_pdd_account_profile_from_html(resp.text())
+    except Exception:
+        return {"nickname": "", "user_id": ""}
+
+
 def inspect_login_state(context: Any, page: Any = None) -> Dict[str, Any]:
     cookies = read_pdd_cookies(context)
     page_url = str(getattr(page, "url", "") or "") if page is not None else ""
@@ -831,9 +989,25 @@ def open_pdd_login_browser(
         "on_login_page": False,
         "logged_in": False,
         "user_id": "",
+        "nickname": "",
         "page_url": "",
     }
     interrupted = False
+    resolved_nick = ""
+    nick_fetched_uid = ""
+
+    def _enrich_nickname_once(ctx: Any, pg: Any, st: Dict[str, Any]) -> None:
+        nonlocal resolved_nick, nick_fetched_uid
+        if not st.get("logged_in"):
+            return
+        cur_uid = str(st.get("user_id") or "").strip()
+        if cur_uid and cur_uid == nick_fetched_uid:
+            st["nickname"] = resolved_nick
+            return
+        prof = fetch_pdd_account_profile(ctx, pg)
+        resolved_nick = str(prof.get("nickname") or "").strip()
+        nick_fetched_uid = cur_uid or "__fetched__"
+        st["nickname"] = resolved_nick
 
     with acquire_profile_lock(target_dir, timeout_sec=lock_timeout_sec):
         if clean_cache:
@@ -883,12 +1057,18 @@ def open_pdd_login_browser(
                     pass
 
                 try:
-                    last_state = inspect_login_state(context, _active_page(context) or page)
+                    active_pg = _active_page(context) or page
+                    last_state = inspect_login_state(context, active_pg)
+                    _enrich_nickname_once(context, active_pg, last_state)
                 except Exception:
                     pass
 
                 if last_state["logged_in"]:
-                    emit(f"检测到已有有效登录态 (账号: {last_state['user_id']})，关闭窗口即可保留会话退出")
+                    tag = format_account_display_tag(
+                        nickname=str(last_state.get("nickname") or ""),
+                        user_id=str(last_state.get("user_id") or ""),
+                    )
+                    emit(f"检测到已有有效登录态 (账号: {tag})，关闭窗口即可保留会话退出")
                 else:
                     emit("请在弹出窗口中登录拼多多，完成后直接关闭浏览器窗口即可保存目录")
 
@@ -925,8 +1105,19 @@ def open_pdd_login_browser(
                         closed_flag["closed"] = True
                         break
 
+                    if cur_state["logged_in"]:
+                        _enrich_nickname_once(context, cur_page, cur_state)
+                    else:
+                        resolved_nick = ""
+                        nick_fetched_uid = ""
+                        cur_state["nickname"] = ""
+
                     if cur_state["logged_in"] and not last_state["logged_in"]:
-                        emit(f"已检测到登录成功 (账号: {cur_state['user_id']})，关闭浏览器窗口即可保存")
+                        tag = format_account_display_tag(
+                            nickname=str(cur_state.get("nickname") or ""),
+                            user_id=str(cur_state.get("user_id") or ""),
+                        )
+                        emit(f"已检测到登录成功 (账号: {tag})，关闭浏览器窗口即可保存")
                     elif not cur_state["logged_in"] and last_state["logged_in"]:
                         emit("登录态已退出或跳回登录页，请重新登录")
                     last_state = cur_state
@@ -941,6 +1132,7 @@ def open_pdd_login_browser(
                             cur_page = _active_page(context)
                             if cur_page is not None:
                                 last_state = inspect_login_state(context, cur_page)
+                                _enrich_nickname_once(context, cur_page, last_state)
                         except Exception:
                             pass
                     try:
@@ -950,8 +1142,10 @@ def open_pdd_login_browser(
 
     logged_in = bool(last_state.get("logged_in"))
     uid = str(last_state.get("user_id") or "")
+    nick = str(last_state.get("nickname") or "") if logged_in else ""
+    display_tag = format_account_display_tag(nickname=nick, user_id=uid)
     summary_msg = (
-        f"拼多多会话已保存至 {target_dir}" + (f" (账号: {uid})" if uid else "")
+        f"拼多多会话已保存至 {target_dir}" + (f" (账号: {display_tag})" if display_tag else "")
         if logged_in
         else f"浏览器已关闭，当前目录暂未检测到有效登录凭证 ({target_dir})"
     )
@@ -961,6 +1155,7 @@ def open_pdd_login_browser(
         "profile_dir": str(target_dir),
         "logged_in": logged_in,
         "user_id": uid,
+        "nickname": nick,
         "page_url": str(last_state.get("page_url") or ""),
         "engine": _PLAYWRIGHT_ENGINE,
         "interrupted": interrupted,
@@ -984,6 +1179,7 @@ def check_pdd_login_status(
             "online": False,
             "profile_dir": str(target_dir),
             "user_id": "",
+            "nickname": "",
             "page_url": "",
             "error_code": "PLAYWRIGHT_MISSING",
             "engine": _PLAYWRIGHT_ENGINE,
@@ -996,12 +1192,14 @@ def check_pdd_login_status(
             "online": False,
             "profile_dir": str(target_dir),
             "user_id": "",
+            "nickname": "",
             "page_url": "",
             "error_code": "PROFILE_EMPTY",
             "engine": _PLAYWRIGHT_ENGINE,
             "message": "指定目录不存在或为空，尚未保存拼多多登录态",
         }
 
+    nick = ""
     with acquire_profile_lock(target_dir, timeout_sec=lock_timeout_sec):
         with sync_playwright() as p:
             context = None
@@ -1012,6 +1210,9 @@ def check_pdd_login_status(
                 page = context.pages[0] if context.pages else context.new_page()
                 page.goto(PDD_ORDERS_URL, wait_until="domcontentloaded", timeout=timeout_ms)
                 state = wait_and_verify_orders_page(context, page)
+                if state.get("logged_in"):
+                    prof = fetch_pdd_account_profile(context, page, timeout_ms=min(8_000, timeout_ms))
+                    nick = str(prof.get("nickname") or "").strip()
             finally:
                 if context is not None:
                     try:
@@ -1021,15 +1222,17 @@ def check_pdd_login_status(
 
     online = bool(state.get("logged_in"))
     uid = str(state.get("user_id") or "")
+    display_tag = format_account_display_tag(nickname=nick, user_id=uid)
     return {
         "ok": online,
         "online": online,
         "profile_dir": str(target_dir),
         "user_id": uid,
+        "nickname": nick if online else "",
         "page_url": str(state.get("page_url") or ""),
         "error_code": "" if online else "ACCOUNT_OFFLINE",
         "engine": _PLAYWRIGHT_ENGINE,
-        "message": f"拼多多登录态有效 (账号: {uid})" if online else "拼多多未登录或登录态已过期，请加 --login 重新扫码",
+        "message": f"拼多多登录态有效 (账号: {display_tag})" if online else "拼多多未登录或登录态已过期，请加 --login 重新扫码",
     }
 
 
@@ -2791,15 +2994,22 @@ def run_inspection(
     total = len(task_list)
     used_profile = candidates[0]
     used_user_id = ""
+    used_nickname = ""
     tried_accounts: List[Dict[str, Any]] = []
     any_offline = False
     any_risk = False
     failed_item_record: Optional[Dict[str, Any]] = None
+    prev_profiles_map = (
+        pool_state.get("profiles")
+        if isinstance(pool_state.get("profiles"), dict)
+        else {}
+    )
 
     for cand_idx, cand_profile in enumerate(candidates):
         acct_no = _account_number_of(configured_profiles, cand_profile)
         acct_prefix = f"[账号#{acct_no}] " if is_multi_pool else ""
         has_next_candidate = (cand_idx + 1) < len(candidates)
+        prev_cand_info = prev_profiles_map.get(_norm_profile_key(cand_profile))
 
         if not cand_profile.is_dir() or not any(cand_profile.iterdir()):
             tried_accounts.append({
@@ -2816,6 +3026,7 @@ def run_inspection(
         batch_abort_code = ""
         batch_abort_item: Optional[Dict[str, Any]] = None
         batch_uid = ""
+        batch_nickname = ""
         next_start_idx = 0
 
         try:
@@ -2834,6 +3045,7 @@ def run_inspection(
 
                         cookies = read_pdd_cookies(context)
                         batch_uid = extract_pdd_user_id(cookies)
+                        batch_nickname = _resolve_cached_nickname(prev_cand_info, batch_uid)
                         if not cookies.get("PDDAccessToken"):
                             batch_abort_code = "ACCOUNT_OFFLINE"
                             emit_warn(
@@ -2887,6 +3099,10 @@ def run_inspection(
 
                                 if global_idx < total and interval_sec > 0:
                                     time.sleep(float(interval_sec) + random.uniform(0.0, 0.8))
+
+                            if not batch_abort_code and not batch_nickname:
+                                prof_info = fetch_pdd_account_profile(context, page)
+                                batch_nickname = str(prof_info.get("nickname") or "").strip()
                     finally:
                         if context is not None:
                             try:
@@ -2911,10 +3127,12 @@ def run_inspection(
 
         if not batch_abort_code:
             used_user_id = batch_uid
+            used_nickname = batch_nickname
             tried_accounts.append({
                 "account": acct_no,
                 "profile_dir": str(cand_profile),
                 "user_id": batch_uid,
+                "nickname": batch_nickname,
                 "status": "ok",
                 "checked": len(batch_ok_results),
             })
@@ -2924,6 +3142,7 @@ def run_inspection(
                     cand_profile,
                     status="ok",
                     user_id=batch_uid,
+                    nickname=batch_nickname,
                     cooldown_sec=0.0,
                     set_active=is_multi_pool,
                 )
@@ -2939,6 +3158,7 @@ def run_inspection(
             "account": acct_no,
             "profile_dir": str(cand_profile),
             "user_id": batch_uid,
+            "nickname": batch_nickname,
             "status": "risk_blocked" if batch_abort_code == "RISK_BLOCKED" else "offline",
             "error_code": batch_abort_code,
             "checked": len(batch_ok_results),
@@ -2949,13 +3169,20 @@ def run_inspection(
                 cand_profile,
                 status="risk_blocked" if batch_abort_code == "RISK_BLOCKED" else "offline",
                 user_id=batch_uid,
+                nickname=batch_nickname,
                 error=batch_abort_code,
                 cooldown_sec=cooldown_sec,
                 set_active=False,
             )
             if is_multi_pool and has_next_candidate:
+                prev_uid = str(prev_cand_info.get("user_id") or "").strip() if isinstance(prev_cand_info, dict) else ""
+                fail_tag = format_account_display_tag(
+                    nickname=batch_nickname,
+                    user_id=batch_uid or prev_uid,
+                    profile_dir=cand_profile,
+                )
                 emit_warn(
-                    f"[账号自动切换] 账号#{acct_no} ({cand_profile.name}) 异常 ({batch_abort_code})，"
+                    f"[账号自动切换] 账号#{acct_no} ({fail_tag}) 异常 ({batch_abort_code})，"
                     f"自动切换下一个备用账号继续巡检剩余 {len(pending_tasks)} 条..."
                 )
 
@@ -2979,6 +3206,7 @@ def run_inspection(
             all_failed=bool(aborted_offline or aborted_risk),
             used_profile=used_profile,
             used_user_id=used_user_id,
+            used_nickname=used_nickname,
             cooldown_sec=cooldown_sec,
             alert_fn=alert_fn,
             log=log,
@@ -3041,6 +3269,7 @@ def run_inspection(
         "message": msg,
         "profile_dir": str(used_profile),
         "user_id": used_user_id,
+        "nickname": used_nickname,
         "data_dir": str(out_dir) if out_dir else "",
         "summary_file": "",
         "pull_stats": dict(pull_stats or {}),
@@ -3825,48 +4054,70 @@ def main(argv: Optional[List[str]] = None) -> int:
             target_profiles = list(all_profiles)
         target_profile = target_profiles[0]
         if args.check:
-            if len(target_profiles) == 1:
-                res = check_pdd_login_status(
-                    target_profile,
-                    headless=not bool(args.headed),
-                    channel=args.channel,
-                )
-                if res.get("online"):
-                    update_account_pool_state(
-                        data_dir,
-                        target_profile,
-                        status="ok",
-                        user_id=str(res.get("user_id") or ""),
-                        cooldown_sec=0.0,
-                    )
-                if args.json:
-                    print(json.dumps(res, ensure_ascii=False, indent=2))
-                else:
-                    log.info(f"登录态检测: {'在线' if res['online'] else '离线'} | {res['message']} | 目录={res['profile_dir']}")
-                return 0 if res["online"] else 2
+            prev_state = load_account_pool_state(data_dir)
+            prev_profiles = prev_state.get("profiles") if isinstance(prev_state.get("profiles"), dict) else {}
 
-            account_reports: List[Dict[str, Any]] = []
-            online_count = 0
-            for idx, prof in enumerate(target_profiles, start=1):
-                res = check_pdd_login_status(
-                    prof,
-                    headless=not bool(args.headed),
-                    channel=args.channel,
-                )
-                res_row = {"account": idx, **res}
-                account_reports.append(res_row)
+            def _enrich_check_row(prof: Path, res: Dict[str, Any]) -> Dict[str, Any]:
+                prev_info = prev_profiles.get(_norm_profile_key(prof))
+                prev_uid = str(prev_info.get("user_id") or "").strip() if isinstance(prev_info, dict) else ""
+                eff_uid = str(res.get("user_id") or "").strip() or prev_uid
+                eff_nick = str(res.get("nickname") or "").strip() or _resolve_cached_nickname(prev_info, str(res.get("user_id") or ""))
                 if res.get("online"):
-                    online_count += 1
                     update_account_pool_state(
                         data_dir,
                         prof,
                         status="ok",
                         user_id=str(res.get("user_id") or ""),
+                        nickname=eff_nick,
                         cooldown_sec=0.0,
                     )
+                enriched = dict(res)
+                enriched["nickname"] = eff_nick
+                if not enriched.get("user_id") and prev_uid:
+                    enriched["last_known_user_id"] = prev_uid
+                enriched["display_tag"] = format_account_display_tag(
+                    nickname=eff_nick,
+                    user_id=eff_uid,
+                    profile_dir=prof,
+                )
+                return enriched
+
+            if len(target_profiles) == 1:
+                res = _enrich_check_row(
+                    target_profile,
+                    check_pdd_login_status(
+                        target_profile,
+                        headless=not bool(args.headed),
+                        channel=args.channel,
+                    ),
+                )
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    log.info(
+                        f"登录态检测: {'在线' if res['online'] else '离线'} | "
+                        f"账号={res['display_tag']} | {res['message']} | 目录={res['profile_dir']}"
+                    )
+                return 0 if res["online"] else 2
+
+            account_reports: List[Dict[str, Any]] = []
+            online_count = 0
+            for idx, prof in enumerate(target_profiles, start=1):
+                res = _enrich_check_row(
+                    prof,
+                    check_pdd_login_status(
+                        prof,
+                        headless=not bool(args.headed),
+                        channel=args.channel,
+                    ),
+                )
+                res_row = {"account": idx, **res}
+                account_reports.append(res_row)
+                if res.get("online"):
+                    online_count += 1
                 if not args.json:
                     log.info(
-                        f"账号#{idx} 登录态检测: {'在线' if res['online'] else '离线'} | "
+                        f"账号#{idx} ({res['display_tag']}) 登录态检测: {'在线' if res['online'] else '离线'} | "
                         f"{res['message']} | 目录={res['profile_dir']}"
                     )
             multi_res = {
@@ -3897,13 +4148,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             if res.get("logged_in"):
                 uid = str(res.get("user_id") or "").strip()
+                nick = str(res.get("nickname") or "").strip()
                 prev_state = load_account_pool_state(data_dir)
                 login_key = _norm_profile_key(login_profile)
                 if uid:
                     for other_key, other_info in (prev_state.get("profiles") or {}).items():
-                        if other_key != login_key and isinstance(other_info, dict) and str(other_info.get("user_id") or "").strip() == uid:
+                        if (
+                            other_key != login_key
+                            and isinstance(other_info, dict)
+                            and str(other_info.get("user_id") or "").strip() == uid
+                        ):
+                            dup_tag = format_account_display_tag(
+                                nickname=nick or str(other_info.get("nickname") or ""),
+                                user_id=uid,
+                            )
                             log.warning(
-                                f"注意：账号 #{login_no} 登录的拼多多 ID ({uid}) 与另一个备用目录相同，"
+                                f"注意：账号 #{login_no} 登录的拼多多账号 ({dup_tag}) 与另一个备用目录相同，"
                                 "建议改用不同的拼多多账号，才能避免两个目录同时失效。"
                             )
                             break
@@ -3912,6 +4172,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     login_profile,
                     status="ok",
                     user_id=uid,
+                    nickname=nick,
                     cooldown_sec=0.0,
                 )
             if args.json:

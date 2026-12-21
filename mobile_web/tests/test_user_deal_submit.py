@@ -1099,11 +1099,11 @@ def test_audit_fail_closed_retry_source_isolation_and_lifespan(monkeypatch, tmp_
         assert BOOM_SORT_CACHE.get(("all", "desc")) is None
         assert len(woke) == 1
 
-        # 快照无变化时即使超 80h 也不盲删；仅当官方券消失与 user_prod_2 下架后，全局扫库按事实精准摘除
+        # 快照无变化时即使超 80h 也不盲删；仅当官方券消失且实价回升与 user_prod_2 下架后，全局扫库按事实精准摘除
         assert raw_repo.expire_stale_formal_deals() == 0
         raw_repo.formal_col.update_many(
             {"product_id": "crawler_prod_1"},
-            {"$set": {"coupon_amount": 0.0, "has_coupon": False}},
+            {"$set": {"activity_price": 59.9, "coupon_amount": 0.0, "has_coupon": False}},
         )
         raw_repo.formal_col.update_many(
             {"product_id": "user_prod_2"},

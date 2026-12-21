@@ -38,6 +38,7 @@ class ChannelConfig:
     expire_missing_on_sweep: bool = False      # True 且全量巡视完整成功时，自动下架未在列表出现的旧品
     max_pages: int = 1                         # 单轮最大翻页数上限（防无限翻页）
     max_details: int = 50                      # 单轮最多新抓详情条数（0 表示纯列表直出源）
+    sweep_min_cards: int = 0                   # 全量巡视判定「列表完整」的最少卡片数（0 表示不设下限）
     detail_delay_seconds: float = 0.15         # 详情页请求间隔（秒）
     sleep_after: float = 0.3                   # 本频道抓完后安全休眠（秒）
     rate_limit_cooldown_seconds: int = 300     # 触发 429/403/验证码后的同站冷却秒数

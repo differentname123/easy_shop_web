@@ -28,8 +28,11 @@ DEAL_SAME_TIER_PROTECTION_HOURS = 6.0
 DEAL_FORMAL_EXPIRY_HOURS = 72.0
 DEAL_PRICE_INCREASE_RATIO = 0.05
 DEAL_STALE_REFRESH_HOURS = 72.0
+DEAL_FRONTPAGE_GUARD_WINDOW = 60
+DEAL_FRONTPAGE_STALE_REFRESH_HOURS = 12.0
 DEAL_ACTIVE_REFRESH_INTERVAL_SECONDS = 6 * 3600.0
 DEAL_ACTIVE_REFRESH_LIMIT_PER_PLATFORM = 20
+DEAL_COUPON_RECHECK_COOLDOWN_SECONDS = 6 * 3600.0
 DEAL_PRICE_CHEAPER_RATIO = 0.05
 DEAL_PRICE_CHEAPER_MIN_DIFF = 1.0
 DEAL_RAW_TTL_DAYS = 14
@@ -528,7 +531,18 @@ def evaluate_deal_validity_against_snapshot(
     if curr_total is not None and curr_total > 0 and curr_remain is not None and curr_remain <= 0:
         return False, "coupon_exhausted"
 
-    if snap_has_cpn or snap_cpn_amt > 0:
+    snap_price = _coerce_positive_float(snap.get("official_price"))
+    curr_price = _coerce_positive_float(curr.get("official_price"))
+    # 三平台 official_price/activity_price 均为扣除自带官方券后的净实价：
+    # 若商家把“高原价+大券”改为“低标价+小券/直接立减”，或折淘客与官方接口对券额拆解口径不同，
+    # 只要最新官方净实价持平或更低 (<= snap_price + 0.01)，绝不可仅因 coupon_amount 变小/归零误杀好价。
+    price_held_or_dropped = (
+        snap_price is not None
+        and curr_price is not None
+        and curr_price <= snap_price + 0.01
+    )
+
+    if (snap_has_cpn or snap_cpn_amt > 0) and not price_held_or_dropped:
         snap_orig_price = _coerce_positive_float(snap.get("original_price"))
         # 当优惠券面额大于单件原价（如“满199减100”的高门槛店铺券）且未计入单件实价时，
         # 淘宝官方详情接口可能仅返回单件券(0)而实价保持不变；仅单件可用券校验券消失/缩水。
@@ -544,8 +558,6 @@ def evaluate_deal_validity_against_snapshot(
             elif curr_has_cpn is False:
                 return False, "coupon_disappeared"
 
-    snap_price = _coerce_positive_float(snap.get("official_price"))
-    curr_price = _coerce_positive_float(curr.get("official_price"))
     if snap_price is not None and curr_price is not None:
         max_allowed = snap_price * (1.0 + max(0.0, float(price_increase_ratio)))
         if curr_price > max_allowed + 1e-6:

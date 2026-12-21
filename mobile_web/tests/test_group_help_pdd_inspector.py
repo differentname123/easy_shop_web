@@ -2981,6 +2981,189 @@ def test_launch_desktop_alert_detached_nonblocking_and_cli_flag(
     assert captured_kw[-1]["notify_on_account_issue"] is False
 
 
+def test_account_profile_nickname_extraction_display_and_alert_integration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """验证从 personal.html 自动解析拼多多昵称、切换账号不沿用旧昵称、仅缺昵称时补采以及弹窗可读展示。"""
+    # 1. 解析真实 SSR personal.html 结构、DOM 兜底与未登录拦截
+    ssr_html = (
+        '<html><script>window.rawData={"stores":{"store":{"userInfo":'
+        '{"uid":"4268018737684","nickname":"好价商品","has_app":true}}}};</script></html>'
+    )
+    assert mod.extract_pdd_account_profile_from_html(ssr_html) == {
+        "nickname": "好价商品",
+        "user_id": "4268018737684",
+    }
+    dom_html = '<html><body><p class="nickname">张小花 &amp; 买菜</p></body></html>'
+    assert mod.extract_pdd_account_profile_from_html(dom_html) == {
+        "nickname": "张小花 & 买菜",
+        "user_id": "",
+    }
+    offline_html = '<html><body><p class="nickname">点击登录</p></body></html>'
+    assert mod.extract_pdd_account_profile_from_html(offline_html) == {
+        "nickname": "",
+        "user_id": "",
+    }
+
+    # 1b. 同源页面优先走真 Chrome in-page fetch，避免独立 APIRequestContext 被风控挂起
+    class _EvalPage:
+        url = "https://mobile.yangkeduo.com/orders.html"
+        def __init__(self) -> None:
+            self.eval_calls = 0
+        def evaluate(self, _script: str, _timeout: int = 8000) -> Dict[str, Any]:
+            self.eval_calls += 1
+            return {"status": 200, "url": mod.PDD_PERSONAL_URL, "text": ssr_html}
+
+    class _NeverCalledReq:
+        def get(self, *_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("in-page fetch 已成功，不应再走 context.request.get")
+
+    eval_pg = _EvalPage()
+    fake_ctx = _FakeContext()
+    fake_ctx.request = _NeverCalledReq()  # type: ignore[attr-defined]
+    assert mod.fetch_pdd_account_profile(fake_ctx, eval_pg) == {
+        "nickname": "好价商品",
+        "user_id": "4268018737684",
+    }
+    assert eval_pg.eval_calls == 1
+
+    # 2. 展示标签格式校验
+    assert (
+        mod.format_account_display_tag(nickname="好价商品", user_id="4268018737684")
+        == "好价商品 | ID:4268018737684"
+    )
+    assert mod.format_account_display_tag(user_id="4365968471") == "ID:4365968471"
+
+    # 3. 账号池状态：掉线保留旧昵称；同槽位换不同 user_id 绝不沿用旧昵称
+    data_dir = tmp_path / "nick_pool"
+    p1 = tmp_path / "p1"
+    p2 = tmp_path / "p2"
+    for p in (p1, p2):
+        p.mkdir()
+        (p / "Local State").write_text("{}", encoding="utf-8")
+
+    mod.update_account_pool_state(data_dir, p1, status="ok", user_id="4365968471", nickname="主力小明")
+    mod.update_account_pool_state(data_dir, p1, status="offline", error="ACCOUNT_OFFLINE", cooldown_sec=3600)
+    st1 = mod.load_account_pool_state(data_dir)["profiles"][mod._norm_profile_key(p1)]
+    assert st1["user_id"] == "4365968471"
+    assert st1["nickname"] == "主力小明"
+
+    mod.update_account_pool_state(data_dir, p1, status="ok", user_id="999999999", nickname="", cooldown_sec=0.0)
+    st1_switched = mod.load_account_pool_state(data_dir)["profiles"][mod._norm_profile_key(p1)]
+    assert st1_switched["user_id"] == "999999999"
+    assert st1_switched["nickname"] == ""
+
+    # 4. 巡检自动补采昵称（仅首次缺昵称时请求 1 次 personal.html，后续轮次 0 请求）+ 掉线弹窗带昵称
+    mod.update_account_pool_state(data_dir, p1, status="ok", user_id="4365968471", nickname="主力小明", cooldown_sec=0.0)
+    mod.update_account_pool_state(data_dir, p2, status="ok", user_id="4268018737684", nickname="", cooldown_sec=0.0)
+
+    personal_req_count = {"n": 0}
+
+    class _FakeReq:
+        def get(self, url: str, timeout: int = 8000) -> Any:
+            personal_req_count["n"] += 1
+
+            class _R:
+                status = 200
+                def __init__(self, u: str, body: str) -> None:
+                    self.url = u
+                    self._b = body
+                def text(self) -> str:
+                    return self._b
+
+            return _R(url, ssr_html)
+
+    html_ok = (
+        '<html><script>window.rawData={"store":{"goodsInfo":{"goodsId":99,'
+        '"goodsName":"测试商品","activityPrice":"9.9","hdThumbUrl":"https://img.pddpic.com/g.jpg"}},'
+        '"groupInfo":{"groupOrderId":"3523186908735178888","customerNum":3,"memberNumWithoutPromote":2,'
+        '"groupRemainCount":1,"groupStatus":0,"expireTime":2000000000}}};</script></html>'
+    )
+
+    def _ok_route(_u: str, pg: _FakePage, ls: List[Callable[..., None]]) -> None:
+        dest = "https://mobile.yangkeduo.com/pincard_ask.html?group_order_id=3523186908735178888"
+        pg.url = dest
+        for cb in ls:
+            cb(_FakeResp(dest, html_ok))
+
+    class _DummyPW:
+        def __enter__(self) -> Any:
+            return object()
+        def __exit__(self, *_a: Any) -> bool:
+            return False
+
+    def _launch_for_nick(_p: Any, prof: Path | str, **_kw: Any) -> _FakeContext:
+        if Path(prof).resolve() == p1.resolve():
+            return _FakeContext(initial_cookies=[], page=_FakePage())
+        ctx = _FakeContext(
+            initial_cookies=[
+                {"name": "PDDAccessToken", "value": "tok2", "domain": ".yangkeduo.com"},
+                {"name": "pdd_user_id", "value": "4268018737684", "domain": ".yangkeduo.com"},
+            ],
+            page=_FakePage(route_handler=_ok_route),
+        )
+        ctx.request = _FakeReq()  # type: ignore[attr-defined]
+        return ctx
+
+    monkeypatch.setattr(mod, "sync_playwright", lambda: _DummyPW())
+    monkeypatch.setattr(mod, "launch_pdd_context", _launch_for_nick)
+
+    alerts: List[Dict[str, Any]] = []
+    task = [{"group_order_id": "tok_NK1", "share_code": "NK1", "share_text": "1:/⇥NK1⇤"}]
+    s1 = mod.run_inspection(
+        task,
+        profile_dirs=[p1, p2],
+        data_dir=data_dir,
+        save_screenshot=False,
+        interval_sec=0.0,
+        notify_on_account_issue=True,
+        alert_fn=lambda t, m, urgent=False: alerts.append({"title": t, "message": m, "urgent": urgent}) or True,
+    )
+    assert s1["ok"] is True
+    assert s1["nickname"] == "好价商品"
+    assert personal_req_count["n"] == 1
+    assert len(alerts) == 1
+    assert "主力小明 | ID:4365968471" in alerts[0]["message"]
+    assert "好价商品 | ID:4268018737684" in alerts[0]["message"]
+
+    # 下一轮账号#2 已缓存昵称 -> 不再重复打 personal.html
+    s2 = mod.run_inspection(
+        task,
+        profile_dirs=[p1, p2],
+        data_dir=data_dir,
+        save_screenshot=False,
+        interval_sec=0.0,
+    )
+    assert s2["ok"] is True
+    assert s2["nickname"] == "好价商品"
+    assert personal_req_count["n"] == 1
+
+    # 5. CLI --login --account 1 持久化昵称并恢复在线状态
+    monkeypatch.setattr(
+        mod,
+        "open_pdd_login_browser",
+        lambda prof, **_kw: {
+            "ok": True,
+            "profile_dir": str(Path(prof).resolve()),
+            "logged_in": True,
+            "user_id": "4365968471",
+            "nickname": "主力小明",
+        },
+    )
+    assert mod.main([
+        "--profile-dirs", f"{p1};{p2}",
+        "--data-dir", str(data_dir),
+        "--login", "--account", "1", "--json",
+    ]) == 0
+    st_final = mod.load_account_pool_state(data_dir)["profiles"][mod._norm_profile_key(p1)]
+    assert st_final["status"] == "ok"
+    assert st_final["nickname"] == "主力小明"
+    assert st_final["cooldown_until"] == 0
+    _ = capsys.readouterr()
+
+
+
+
 
 
 

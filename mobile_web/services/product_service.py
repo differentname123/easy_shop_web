@@ -21,6 +21,10 @@ from models.product import (
 )
 from repositories.product_repo import ProductRepository
 from services.boom_search import resolve_boom_sort
+from services.deal_validity_service import (
+    has_verifiable_coupon_links,
+    reconcile_product_deal_validity,
+)
 from cache import (
     RECOMMEND_CACHE, SEARCH_CACHE, BOOM_SORT_CACHE,
     MATERIAL_CACHE, SIGN_BY_ID_CACHE,
@@ -126,8 +130,30 @@ class ProductService:
                     channel_type,
                 )
 
+    def _reconcile_deal_validity(self, ref: Optional[ProductRef]) -> Optional[str]:
+        """官网状态刷新或下架落库后，委托单一裁判入口即时完成好价客观核对与摘标。"""
+        if not isinstance(ref, ProductRef) or not ref.platform or (not ref.goods_id and not ref.goods_sign):
+            return None
+        col = getattr(self.repo, "col", None)
+        if col is None or not hasattr(col, "find"):
+            return None
+        try:
+            return reconcile_product_deal_validity(
+                col,
+                ref.platform,
+                ref.goods_id,
+                goods_sign=ref.goods_sign,
+                invalidate_caches=True,
+            )
+        except Exception as exc:
+            logger.debug(
+                "【即时好价裁判异常】不影响商品主流程 | 平台[%s] 商品[%s] 异常<%s>",
+                ref.platform, ref.goods_id or ref.goods_sign, format_exc_summary(exc),
+            )
+            return None
+
     def evict_off_promotion_product(self, ref: ProductRef) -> None:
-        """全链路驱逐已确认取消推广或下架的商品（内存各分域缓存 + 防复活黑名单 + MongoDB物理删除）。"""
+        """全链路驱逐已确认取消推广或下架的商品（内存各分域缓存 + 防复活黑名单 + MongoDB软下架 + 即时摘除好价标）。"""
         if not isinstance(ref, ProductRef) or not ref.key:
             return
         evict_product_from_caches(ref.platform, ref.goods_id, ref.goods_sign)
@@ -138,6 +164,7 @@ class ProductService:
                 "❌ 【失效商品清理异常】物理删除下架商品记录时发生异常 | 平台[%s] 商品[%s] 异常<%s>",
                 ref.platform, ref.key, format_exc_summary(exc),
             )
+        self._reconcile_deal_validity(ref)
 
     def _offer_products(self, items, channel_type=None, snapshots=(), adapter=None, skip_sign_and_prefetch: bool = False):
         # 转链所需公开映射先发布，不能被可丢弃的后台摘要写入或预取开关阻断；同时过滤已在防复活黑名单中的下架商品。
@@ -400,6 +427,18 @@ class ProductService:
         if state != "ok":
             return payload
         data["deal_tip"] = deepcopy(deal_tip) if isinstance(deal_tip, dict) and deal_tip else None
+        if (
+            self.prefetcher is not None
+            and isinstance(deal_tip, dict)
+            and deal_tip.get("is_deal_tip") is True
+            and has_verifiable_coupon_links(deal_tip.get("coupon_links"))
+        ):
+            offer_coupon = getattr(self.prefetcher, "offer_coupon_check", None)
+            if callable(offer_coupon):
+                try:
+                    offer_coupon(plat, pid)
+                except Exception:
+                    pass
         return payload
 
     def _read_detail(self, ref, strict=False):
@@ -469,6 +508,8 @@ class ProductService:
             try:
                 if self.repo.upsert_home_products([snapshot.data]) > 0:
                     clear_product_off_promotion(snapshot.ref.platform, snapshot.ref.goods_id, snapshot.ref.goods_sign)
+                    if self._reconcile_deal_validity(snapshot.ref) and isinstance(public["data"].get("deal_tip"), dict):
+                        public["data"]["deal_tip"]["is_deal_tip"] = False
             except Exception:
                 pass
             return _LoadedDetail(public, snapshot, persisted=False, retryable=False)
@@ -477,6 +518,8 @@ class ProductService:
             written = self.repo.upsert_product_detail(dict(snapshot.data, detail_updated_at=snapshot.fetched_at)) is True
             if written:
                 clear_product_off_promotion(snapshot.ref.platform, snapshot.ref.goods_id, snapshot.ref.goods_sign)
+                if self._reconcile_deal_validity(snapshot.ref) and isinstance(public["data"].get("deal_tip"), dict):
+                    public["data"]["deal_tip"]["is_deal_tip"] = False
                 if (
                     requested_ref
                     and requested_ref.goods_id

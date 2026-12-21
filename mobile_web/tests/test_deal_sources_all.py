@@ -211,12 +211,43 @@ def test_http_client_session_isolation_and_retry(monkeypatch):
     assert r.status_code == 200
     assert calls["n"] == 2
 
-    # HTTP 404 不应触发重试
+    # HTTP 404/403/429/500 不应触发重试
+    for non_retry in (404, 403, 429, 500):
+        calls["n"] = 0
+        mock_sess.get.side_effect = lambda url, _c=non_retry, **kw: (
+            calls.__setitem__("n", calls["n"] + 1) or _mk_resp(_c, "err")
+        )
+        r_nr = request_with_retry(mock_sess, "get", "https://example.com", retries=2, backoff=0.0)
+        assert r_nr.status_code == non_retry
+        assert calls["n"] == 1
+
+    # GET 超时与短暂 502/503/504 自动重试并关闭旧响应；POST 超时不重试
     calls["n"] = 0
-    mock_sess.get.side_effect = lambda url, **kw: (calls.__setitem__("n", calls["n"] + 1) or _mk_resp(404, "not found"))
-    r404 = request_with_retry(mock_sess, "get", "https://example.com", retries=2, backoff=0.0)
-    assert r404.status_code == 404
-    assert calls["n"] == 1
+
+    def timeout_then_ok(url, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise requests.exceptions.ReadTimeout("timed out")
+        return _mk_resp(200, "ok")
+
+    mock_sess.get.side_effect = timeout_then_ok
+    assert request_with_retry(mock_sess, "get", "https://example.com", retries=1, backoff=0.0).status_code == 200
+    assert calls["n"] == 2
+
+    r502 = _mk_resp(502, "Bad Gateway")
+    mock_sess.get.side_effect = [r502, _mk_resp(200, "ok")]
+    assert request_with_retry(mock_sess, "get", "https://example.com", retries=1, backoff=0.0).status_code == 200
+    assert r502.close.call_count == 1
+
+    mock_sess.post.side_effect = requests.exceptions.ReadTimeout("post timeout")
+    try:
+        request_with_retry(mock_sess, "post", "https://example.com", retries=1, backoff=0.0)
+        assert False, "POST timeout should not retry"
+    except requests.exceptions.ReadTimeout:
+        assert mock_sess.post.call_count == 1
+
+    # 0818团源站 Apache Keep-Alive=3s，默认启用 close_connection=True 防复用断连
+    assert next(c for c in DEFAULT_CHANNEL_CONFIGS if c.name == "0818团_最新线报").close_connection is True
 
 
 def test_filters_parsing_and_publish_time_variants():
@@ -1823,5 +1854,87 @@ def test_deal_pipeline_and_repo_persist_reliability_score(monkeypatch, tmp_path)
         "高可靠频道_1": 20,
         "普通频道_1": 10,
     }
+
+
+def test_pipeline_sweep_min_cards_guard_and_guangdiu_verify_isolation(monkeypatch, tmp_path):
+    """验证全量下架下限在总调度层对所有站点统一生效，且逛丢自有列表验证不被公共抓取层截断。"""
+    from services.deal_sources import GuangdiuSource
+
+    _patch_pipeline_log_paths(monkeypatch, tmp_path)
+
+    class _SweepCountSource(BaseDealSource):
+        def __init__(self, site_key: str, raw_cnt: int):
+            self.site_key = site_key
+            self._raw_cnt = raw_cnt
+
+        def fetch(self, ctx: FetchContext) -> FetchResult:
+            return FetchResult(
+                status="ok",
+                http_status=200,
+                request_url=ctx.channel.default_url,
+                elapsed_ms=1.0,
+                raw_list_count=self._raw_cnt,
+                sweep_completed=True,
+                records=[],
+            )
+
+    repo = MagicMock()
+    repo.col = MagicMock()
+    repo.col.count_documents.return_value = 0
+    repo.get_existing_detailed_ids.return_value = set()
+    repo.save_batch.return_value = {"inserted": 0, "updated": 0}
+    repo.generate_pool_summary.return_value = {"total_records": 0}
+    expire_calls = []
+    repo.expire_missing_from_full_sweep.side_effect = lambda **kw: expire_calls.append(kw) or {"raw_expired": 0, "formal_expired": 0}
+
+    ch_low = ChannelConfig(
+        name="特惠采采_残缺测试",
+        site_key="tehuicaicai",
+        default_url="https://xhhcds.cn/",
+        fetch_mode="full_sweep",
+        expire_missing_on_sweep=True,
+        sweep_min_cards=20,
+        sleep_after=0.0,
+    )
+    ch_ok = ChannelConfig(
+        name="好单库_完整测试",
+        site_key="haodanku",
+        default_url="https://www.haodanku.com/activity/tip_off",
+        fetch_mode="full_sweep",
+        expire_missing_on_sweep=True,
+        sweep_min_cards=20,
+        sleep_after=0.0,
+    )
+    out = dp_mod.run_fetch_stage(
+        repo=repo,
+        session=MagicMock(),
+        cycle_num=1,
+        channels=[ch_low, ch_ok],
+        channel_last_run={},
+        source_registry={
+            "tehuicaicai": _SweepCountSource("tehuicaicai", raw_cnt=5),
+            "haodanku": _SweepCountSource("haodanku", raw_cnt=25),
+        },
+        channel_health_tracker={},
+    )
+    assert [c["channel"] for c in expire_calls] == ["好单库_完整测试"]
+    assert out["error_paths"] == []
+
+    # 逛丢列表页返回短 verify.php（含“安全验证”）时，必须由逛丢自身处理并返回 CaptchaChallengeDetected + rate_limited=True
+    short_verify_html = "<html><title>逛丢安全验证</title><body><div id='slidetrack'>请按住滑块</div></body></html>"
+    sess_gd = MagicMock()
+    sess_gd.get.return_value = _mk_resp(200, short_verify_html, url="https://guangdiu.com/verify.php")
+    ch_gd = ChannelConfig(
+        name="逛丢_热门榜",
+        site_key="guangdiu",
+        default_url="https://guangdiu.com/hots.php",
+        params={"channel": "hots", "cookie_file": "", "enable_slider_solver": False},
+        detail_delay_seconds=0.0,
+    )
+    res_gd = GuangdiuSource().fetch(FetchContext(channel=ch_gd, session=sess_gd)).to_dict()
+    assert res_gd["status"] == "error"
+    assert res_gd["rate_limited"] is True
+    assert res_gd["detail_errors"][0]["error_type"] == "CaptchaChallengeDetected"
+
 
 

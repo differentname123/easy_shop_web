@@ -764,7 +764,7 @@ def _match_modifier_head(
     entities_lower: Sequence[str],
     mod_haystack: str,
 ) -> Optional[str]:
-    """检查 '修饰词(>=2字)+核心本体(>=2字)' 拆分（如 苹果+手机、伊利+纯牛奶、生鲜+牛肉）是否命中并返回核心本体词。"""
+    """检查 '修饰词(>=2字)+核心本体(>=2字)' 拆分（如 苹果+手机、伊利+纯牛奶、生鲜+牛肉、整箱+泡面）是否命中并返回核心本体词。"""
     if not entities_lower:
         return None
     for qv in q_variants:
@@ -773,10 +773,105 @@ def _match_modifier_head(
         for split_i in range(2, len(qv) - 1):
             mod = qv[:split_i]
             head = qv[split_i:]
-            if len(head) >= 2 and any(_entity_matches_head(e, head) for e in entities_lower):
-                if mod in mod_haystack:
-                    return head
+            if len(head) >= 2:
+                head_vars = expand_token_variants(head)
+                if any(_entity_matches_head(e, hv) for hv in head_vars for e in entities_lower):
+                    if any(mv in mod_haystack for mv in expand_token_variants(mod)):
+                        return head
     return None
+
+
+def _normalize_query_for_partition(
+    raw_q: str,
+    ql: str,
+    tokens: List[str],
+    items: Sequence[Dict[str, Any]],
+) -> Tuple[List[str], List[List[str]]]:
+    """
+    基于候选商品主本体共识做词序与无空格反序复合词归一（零外部词典、纯候选实证）：
+    1. 多词查询（如 "方便面 康师傅" / "泡面 整箱"）：默认保持中文右中心语（末词）；
+       仅当末词几乎不命中主本体、而前面某词具有压倒性主本体命中时，将该词移至末尾作为中心语。
+    2. 无空格纯中文长词（>=4字，如 "方便面康师傅" / "泡面整箱" / "抽纸维达"）：
+       若整词已在同义词表或直接命中主本体（如 "手机支架" / "手机保护壳" / "牛奶巧克力"），绝不拆分；
+       仅当「左本体 + 右修饰」压倒性胜过整词与右中心语时，拆为 `[右修饰, 左本体]` 参与统一多词匹配。
+    """
+    if not tokens or not items:
+        return tokens, [expand_token_variants(t) for t in tokens]
+
+    e0_list: List[str] = []
+    blobs: List[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        _name, brand, primary, secondary, title_haystack = _extract_item_search_fields(item)
+        if not primary and not secondary:
+            continue
+        dk_bm, var = _extract_dk_identity_attributes(item)
+        e0 = primary[0].lower() if primary else ""
+        all_e = [x.lower() for x in (*primary, *secondary)]
+        own_l = [str(v).lower() for v in (*dk_bm, *var)]
+        e0_list.append(e0)
+        blobs.append(f"{title_haystack} {brand.lower()} {' '.join(all_e)} {' '.join(own_l)}")
+
+    if not e0_list:
+        return tokens, [expand_token_variants(t) for t in tokens]
+
+    def _count_e0(tok: str) -> int:
+        tvs = expand_token_variants(tok)
+        return sum(1 for e0 in e0_list if e0 and any(_entity_matches_head(e0, tv) for tv in tvs))
+
+    def _count_split_pair(head_tok: str, mod_tok: str) -> int:
+        h_vars = expand_token_variants(head_tok)
+        m_vars = expand_token_variants(mod_tok)
+        pair_tokens = (head_tok, mod_tok)
+        cnt = 0
+        for e0, blob in zip(e0_list, blobs):
+            if e0 and any(_entity_matches_head(e0, hv) for hv in h_vars):
+                if any(_token_in_text(mv, blob, pair_tokens) for mv in m_vars):
+                    cnt += 1
+        return cnt
+
+    # 场景 1：多词查询自动识别前置中心语（如 "方便面 康师傅" -> ["康师傅", "方便面"]）
+    if len(tokens) >= 2:
+        counts = [_count_e0(t) for t in tokens]
+        last_cnt = counts[-1]
+        best_idx = max(range(len(tokens) - 1), key=lambda idx: counts[idx])
+        best_other_cnt = counts[best_idx]
+        min_other = 1 if len(e0_list) == 1 else 2
+        if (last_cnt == 0 and best_other_cnt >= min_other) or best_other_cnt >= max(3, last_cnt * 3):
+            reordered = [t for idx, t in enumerate(tokens) if idx != best_idx] + [tokens[best_idx]]
+            return reordered, [expand_token_variants(t) for t in reordered]
+        return tokens, [expand_token_variants(t) for t in tokens]
+
+    # 场景 2：无空格纯中文长词（>=4字），仅当「本体在前 + 修饰在后」具有压倒性共识时才切分重排
+    if (
+        len(ql) >= 4
+        and _PURE_CJK_RE.fullmatch(ql)
+        and raw_q not in DEFAULT_SYNONYMS
+        and ql not in DEFAULT_SYNONYMS
+    ):
+        whole_hits = _count_e0(ql)
+        best_right_hits = 0
+        best_left = (0, 0, "", "")  # (hits, head_len, head, mod)
+        for split_i in range(2, len(ql) - 1):
+            left, right = ql[:split_i], ql[split_i:]
+            r_hits = _count_split_pair(right, left)
+            if r_hits > best_right_hits:
+                best_right_hits = r_hits
+            l_hits = _count_split_pair(left, right)
+            if (l_hits, len(left)) > (best_left[0], best_left[1]):
+                best_left = (l_hits, len(left), left, right)
+
+        min_left_hits = 1 if len(e0_list) <= 2 else 2
+        if (
+            best_left[0] >= min_left_hits
+            and best_left[0] >= whole_hits * 3
+            and best_left[0] >= best_right_hits * 3
+        ):
+            reordered = [best_left[3], best_left[2]]
+            return reordered, [expand_token_variants(t) for t in reordered]
+
+    return tokens, [expand_token_variants(t) for t in tokens]
 
 
 def _matches_brand_identity(
@@ -826,8 +921,8 @@ def partition_search_candidates(
         return list(items), [], []
 
     ql = raw_q.lower()
-    tokens = extract_query_tokens(ql)
-    token_variants_list = [expand_token_variants(t) for t in tokens]
+    raw_tokens = extract_query_tokens(ql)
+    tokens, token_variants_list = _normalize_query_for_partition(raw_q, ql, raw_tokens, items)
     syn_list = [
         str(s).strip().lower()
         for s in DEFAULT_SYNONYMS.get(raw_q, DEFAULT_SYNONYMS.get(ql, []))
@@ -949,7 +1044,7 @@ def partition_search_candidates(
                 pr_direct = any(_entity_matches_head(e, qv) for qv in q_variants for e in p_rest)
                 pr_mod_head = None if pr_direct else _match_modifier_head(q_variants, p_rest, mod_haystack)
                 if pr_direct or pr_mod_head:
-                    match_heads = q_variants if pr_direct else [pr_mod_head]  # type: ignore[list-item]
+                    match_heads = q_variants if pr_direct else expand_token_variants(pr_mod_head)  # type: ignore[arg-type]
                     if any(e0.startswith(mh) for mh in match_heads):
                         tier = 1
                         is_d_e0 = True

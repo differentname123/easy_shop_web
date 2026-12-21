@@ -8,6 +8,9 @@
   - `"single_page"`: 仅拉取第一页最新条目（增量去重跳过已知 ID）
   - `"time_window"`: 按 `lookback_seconds` 回溯时间窗口向后翻页拉取
 - `network_mode`: `"direct"` (国内直连不走系统代理) | `"proxy"` (Telegram 等海外通道自动走代理)
+- `sweep_min_cards`: 仅对 `expire_missing_on_sweep=True` 的频道生效；
+  全量巡视解析到的卡片数低于该下限时，判定为「残缺页」并跳过本轮缺失失效摘除，
+  防止 CDN 半截响应/反爬中间页/改版把仍在架的线报批量误作废。
 ================================================================================
 """
 from __future__ import annotations
@@ -32,6 +35,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         expire_missing_on_sweep=True,
         max_pages=15,
         max_details=150,
+        sweep_min_cards=20,
         detail_delay_seconds=0.05,
         sleep_after=0.3,
         rate_limit_cooldown_seconds=180,
@@ -103,6 +107,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         expire_missing_on_sweep=True,
         max_pages=30,
         max_details=0,
+        sweep_min_cards=20,
         detail_delay_seconds=0.0,
         sleep_after=0.3,
         rate_limit_cooldown_seconds=180,
@@ -121,6 +126,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         expire_missing_on_sweep=True,
         max_pages=30,
         max_details=0,
+        sweep_min_cards=20,
         detail_delay_seconds=0.0,
         sleep_after=0.3,
         rate_limit_cooldown_seconds=180,
@@ -139,6 +145,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         expire_missing_on_sweep=True,
         max_pages=30,
         max_details=0,
+        sweep_min_cards=20,
         detail_delay_seconds=0.0,
         sleep_after=0.3,
         rate_limit_cooldown_seconds=180,
@@ -216,6 +223,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         sleep_after=0.3,
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
+        close_connection=True,
         description="0818团最新线报单页，1小时拉取一次",
     ),
 
@@ -232,6 +240,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         expire_missing_on_sweep=True,
         max_pages=1,
         max_details=90,
+        sweep_min_cards=20,
         detail_delay_seconds=0.15,
         sleep_after=0.3,
         rate_limit_cooldown_seconds=300,

@@ -54,6 +54,8 @@ def _make_repo(initial_products=None, initial_raw=None):
     raw_col = _MemColWithUpdateOne(initial_raw or [])
     db = SimpleNamespace(products=products_col, raw=raw_col)
     db.get_collection = lambda name: db.products if "product" in name else db.raw
+    products_col.database = db
+    raw_col.database = db
     repo = DealRawPoolRepository(db_instance=db)
     repo._indexes_ready = True
     return db, repo
@@ -108,12 +110,17 @@ def test_snapshot_validity_keeps_past_72h_and_enforces_exact_fact_rules():
     assert evaluate_deal_validity_against_snapshot(doc_big_up, now_ts=now_ts) == (False, "price_increased")
 
     # 4. 优惠券缩水 / 消失 / 过期 / 领完
-    doc_shrunk = {**doc_tb, "coupon_amount": 50.0}
+    # 4a. 若商家改为直接降价或小券后“最新官方净实价持平或更低”，绝不误杀！
+    assert evaluate_deal_validity_against_snapshot({**doc_tb, "coupon_amount": 50.0, "activity_price": 58.9}, now_ts=now_ts) == (True, "valid")
+    assert evaluate_deal_validity_against_snapshot({**doc_tb, "coupon_amount": 0.0, "has_coupon": False, "activity_price": 52.7}, now_ts=now_ts) == (True, "valid")
+    # 4b. 券缩水/消失且导致净实价确实上涨（哪怕仅微涨 <=5%），立即判失效
+    doc_shrunk = {**doc_tb, "coupon_amount": 50.0, "activity_price": 60.5}
     assert evaluate_deal_validity_against_snapshot(doc_shrunk, now_ts=now_ts) == (False, "coupon_shrunk")
 
-    doc_no_cpn = {**doc_tb, "coupon_amount": 0.0, "has_coupon": False}
+    doc_no_cpn = {**doc_tb, "coupon_amount": 0.0, "has_coupon": False, "activity_price": 60.5}
     assert evaluate_deal_validity_against_snapshot(doc_no_cpn, now_ts=now_ts) == (False, "coupon_disappeared")
 
+    # 4c. 官方券明确过截止时间 / 库存领光不受净实价豁免，依然立即判失效
     doc_cpn_exp = {**doc_tb, "coupon_info": {"coupon_end_time": int(now_ts - 60)}}
     assert evaluate_deal_validity_against_snapshot(doc_cpn_exp, now_ts=now_ts) == (False, "coupon_expired")
 
@@ -468,8 +475,13 @@ def test_threshold_storewide_coupon_and_scheduler_product_service_builder():
         has_coupon=True,
         captured_at=now_ts,
     )
+    # 商家改直降后净实价仍为 9.9 -> 保持有效不误杀；券消失且净实价涨到 10.2 (+3%) -> 立刻判券消失失效
     assert evaluate_deal_validity_against_snapshot(
         {**doc_refreshed, "deal_info": {"is_deal_tip": True, "official_snapshot": single_snap}},
+        now_ts=now_ts,
+    ) == (True, "valid")
+    assert evaluate_deal_validity_against_snapshot(
+        {**doc_refreshed, "activity_price": 10.2, "deal_info": {"is_deal_tip": True, "official_snapshot": single_snap}},
         now_ts=now_ts,
     ) == (False, "coupon_disappeared")
 
@@ -478,3 +490,479 @@ def test_threshold_storewide_coupon_and_scheduler_product_service_builder():
     ps_custom = build_scheduler_product_service(repo, "products_staging")
     assert ps_default.repo._db is db and ps_default.repo.COLLECTION_NAME == "products"
     assert ps_custom.repo._db is db and ps_custom.repo.COLLECTION_NAME == "products_staging"
+
+
+def test_on_demand_detail_and_prefetch_immediately_reconcile_deal_validity(monkeypatch):
+    from cache import (
+        BOOM_SORT_CACHE,
+        DETAIL_CACHE,
+        clear_cached_deal_tip,
+        clear_product_off_promotion,
+        get_cached_deal_tip,
+    )
+    from services.product_service import ProductService
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    old_utc = now_utc - datetime.timedelta(hours=2)
+    snap_50 = build_deal_official_snapshot(official_price=50.0, activity_price=50.0, coupon_amount=10.0, has_coupon=True)
+
+    db, _deal_repo = _make_repo(
+        initial_products=[
+            {
+                "platform": "taobao",
+                "product_id": "TB_LIVE_UP",
+                "goods_id": "TB_LIVE_UP",
+                "goods_sign": "SIGN_LIVE_UP",
+                "name": "测试涨价商品",
+                "price": 60.0,
+                "activity_price": 50.0,
+                "coupon_amount": 10.0,
+                "has_coupon": True,
+                "image_url": "https://img.example.com/1.jpg",
+                "carousel_images": ["https://img.example.com/1.jpg"],
+                "detail_updated_at": old_utc,
+                "updated_at": old_utc,
+                "deal_info": {
+                    "is_deal_tip": True,
+                    "source_site": "guangdiu",
+                    "source_item_id": "gd_live_up",
+                    "deal_price": 39.9,
+                    "official_snapshot": snap_50,
+                    "updated_at": old_utc,
+                },
+            },
+            {
+                "platform": "taobao",
+                "product_id": "TB_BATCH_OK",
+                "goods_id": "TB_BATCH_OK",
+                "goods_sign": "SIGN_BATCH_OK",
+                "name": "测试稳定商品",
+                "price": 60.0,
+                "activity_price": 50.0,
+                "coupon_amount": 10.0,
+                "has_coupon": True,
+                "image_url": "https://img.example.com/2.jpg",
+                "carousel_images": ["https://img.example.com/2.jpg"],
+                "detail_updated_at": old_utc,
+                "updated_at": old_utc,
+                "deal_info": {
+                    "is_deal_tip": True,
+                    "source_site": "guangdiu",
+                    "source_item_id": "gd_batch_ok",
+                    "deal_price": 39.9,
+                    "official_snapshot": snap_50,
+                    "updated_at": old_utc,
+                },
+            },
+            {
+                "platform": "taobao",
+                "product_id": "TB_BATCH_OFF",
+                "goods_id": "TB_BATCH_OFF",
+                "goods_sign": "SIGN_BATCH_OFF",
+                "name": "测试下架商品",
+                "price": 60.0,
+                "activity_price": 50.0,
+                "coupon_amount": 10.0,
+                "has_coupon": True,
+                "image_url": "https://img.example.com/3.jpg",
+                "carousel_images": ["https://img.example.com/3.jpg"],
+                "detail_updated_at": old_utc,
+                "updated_at": old_utc,
+                "deal_info": {
+                    "is_deal_tip": True,
+                    "source_site": "guangdiu",
+                    "source_item_id": "gd_batch_off",
+                    "deal_price": 39.9,
+                    "official_snapshot": snap_50,
+                    "updated_at": old_utc,
+                },
+            },
+        ],
+        initial_raw=[
+            {"source_site": "guangdiu", "source_item_id": "gd_live_up", "display_started_at": old_utc},
+            {"source_site": "guangdiu", "source_item_id": "gd_batch_off", "display_started_at": old_utc},
+        ],
+    )
+    prod_repo = ProductRepository(db_instance=db)
+    prod_repo._indexes_ready = True
+    ps = ProductService(product_repo=prod_repo)
+
+    def _get_detail(goods_id_or_sign="", goods_id=None, goods_sign=None, uid=None, **kwargs):
+        gid = goods_id or goods_id_or_sign
+        if gid == "TB_LIVE_UP":
+            return {
+                "status": "success",
+                "data": {
+                    "platform": "taobao",
+                    "goods_id": "TB_LIVE_UP",
+                    "goods_sign": "SIGN_LIVE_UP",
+                    "name": "测试涨价商品",
+                    "price": 60.0,  # 适配器标准 DTO: price 为券后实价 (+20% 触发客观涨价摘标)
+                    "original_price": 70.0,
+                    "coupon_amount": 10.0,
+                    "has_coupon": True,
+                    "image_url": "https://img.example.com/1.jpg",
+                    "carousel_images": ["https://img.example.com/1.jpg"],
+                },
+            }
+        return {"status": "error", "error_code": "PRODUCT_OFF_PROMOTION", "error_msg": "已下架"}
+
+    def _batch_details(refs, **kwargs):
+        out = {}
+        for ref in refs:
+            if ref.goods_id == "TB_BATCH_OK":
+                out[ref.key] = {
+                    "status": "success",
+                    "data": {
+                        "platform": "taobao",
+                        "goods_id": "TB_BATCH_OK",
+                        "goods_sign": "SIGN_BATCH_OK",
+                        "name": "测试稳定商品",
+                        "price": 52.0,  # 适配器标准 DTO: price 为券后实价 (+4% <= 5% 不得误杀)
+                        "original_price": 62.0,
+                        "coupon_amount": 10.0,
+                        "has_coupon": True,
+                        "image_url": "https://img.example.com/2.jpg",
+                        "carousel_images": ["https://img.example.com/2.jpg"],
+                    },
+                }
+            elif ref.goods_id == "TB_BATCH_OFF":
+                out[ref.key] = {
+                    "status": "error",
+                    "error_code": "PRODUCT_OFF_PROMOTION",
+                    "error_msg": "商品已取消推广",
+                }
+        return out
+
+    fake_adapter = SimpleNamespace(
+        active=True,
+        platform_name="淘宝",
+        capabilities={"detail": True},
+        batch_detail_includes_gallery=True,
+        resolve_product_ref=lambda key, gid=None, gsign=None: ProductRef("taobao", gid or key, gsign),
+        get_goods_detail=_get_detail,
+        batch_get_goods_details=_batch_details,
+    )
+    monkeypatch.setattr("services.product_service.get_adapter", lambda _plat: fake_adapter)
+
+    DETAIL_CACHE.clear()
+    BOOM_SORT_CACHE.clear()
+    clear_cached_deal_tip()
+    clear_product_off_promotion("taobao", "TB_BATCH_OFF", "SIGN_BATCH_OFF")
+    try:
+        BOOM_SORT_CACHE.set(("all", "kw"), [{"product_id": "TB_LIVE_UP"}])
+
+        # 1. 详情页实时刷新：同一请求返回的 deal_tip 当场已变 False，无需等待后台轮询
+        det = ps.get_goods_detail(platform="taobao", goods_id="TB_LIVE_UP")
+        assert det["status"] == "success"
+        assert det["data"]["deal_tip"]["is_deal_tip"] is False
+        doc_up = db.products.find_one({"product_id": "TB_LIVE_UP"})
+        assert doc_up["deal_info"]["is_deal_tip"] is False
+        assert doc_up["deal_info"]["expire_reason"] == "price_increased"
+        assert db.raw.find_one({"source_item_id": "gd_live_up"}).get("display_ended_at") is not None
+        assert BOOM_SORT_CACHE.get(("all", "kw")) is None
+
+        # 2. 列表/搜索批量预取：<=5% 稳定品保留有效，下架品当场软下架并摘除好价标
+        outcomes = ps.prefetch_product_details_batch(
+            [
+                ProductRef("taobao", "TB_BATCH_OK", "SIGN_BATCH_OK"),
+                ProductRef("taobao", "TB_BATCH_OFF", "SIGN_BATCH_OFF"),
+            ],
+            refresh_ahead_seconds=0.0,
+        )
+        assert outcomes["SIGN_BATCH_OK"].status == "ready"
+        assert db.products.find_one({"product_id": "TB_BATCH_OK"})["deal_info"]["is_deal_tip"] is True
+
+        off_doc = db.products.find_one({"product_id": "TB_BATCH_OFF"})
+        assert off_doc["is_off_promotion"] is True
+        assert off_doc["deal_info"]["is_deal_tip"] is False
+        assert off_doc["deal_info"]["expire_reason"] == "off_promotion"
+        assert db.raw.find_one({"source_item_id": "gd_batch_off"}).get("display_ended_at") is not None
+        assert get_cached_deal_tip("taobao", "TB_BATCH_OFF") is None
+    finally:
+        DETAIL_CACHE.clear()
+        BOOM_SORT_CACHE.clear()
+        clear_cached_deal_tip()
+        clear_product_off_promotion("taobao", "TB_BATCH_OFF", "SIGN_BATCH_OFF")
+
+
+def test_async_on_demand_external_coupon_check_with_cooldown_and_fail_closed(monkeypatch):
+    from cache import BOOM_SORT_CACHE, DETAIL_CACHE, clear_cached_deal_tip
+    from services.detail_prefetch import DetailPrefetcher
+    from services.product_service import ProductService
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    snap = build_deal_official_snapshot(official_price=30.0, activity_price=30.0, coupon_amount=0.0, has_coupon_links=True)
+
+    db, _deal_repo = _make_repo(
+        initial_products=[
+            {
+                "platform": "jd",
+                "product_id": "JD_EXT_DEAD",
+                "goods_id": "JD_EXT_DEAD",
+                "goods_sign": "SIGN_EXT_DEAD",
+                "name": "外链死券测试",
+                "price": 30.0,
+                "activity_price": 30.0,
+                "image_url": "https://img.example.com/jd1.jpg",
+                "carousel_images": ["https://img.example.com/jd1.jpg"],
+                "detail_updated_at": now_utc,
+                "updated_at": now_utc,
+                "deal_info": {
+                    "is_deal_tip": True,
+                    "source_site": "guangdiu",
+                    "source_item_id": "gd_ext_dead",
+                    "official_snapshot": snap,
+                    "coupon_links": [{"label": "满30减15券", "url": "https://u.jd.com/dead_coupon", "platform": "jd"}],
+                },
+            },
+            {
+                "platform": "jd",
+                "product_id": "JD_EXT_FLAKY",
+                "goods_id": "JD_EXT_FLAKY",
+                "goods_sign": "SIGN_EXT_FLAKY",
+                "name": "外链限流波动测试",
+                "price": 30.0,
+                "activity_price": 30.0,
+                "image_url": "https://img.example.com/jd2.jpg",
+                "carousel_images": ["https://img.example.com/jd2.jpg"],
+                "detail_updated_at": now_utc,
+                "updated_at": now_utc,
+                "deal_info": {
+                    "is_deal_tip": True,
+                    "source_site": "guangdiu",
+                    "source_item_id": "gd_ext_flaky",
+                    "official_snapshot": snap,
+                    "coupon_links": [{"label": "限流券", "url": "https://u.jd.com/flaky_coupon", "platform": "jd"}],
+                },
+            },
+            {
+                "platform": "jd",
+                "product_id": "JD_NO_LINK",
+                "goods_id": "JD_NO_LINK",
+                "goods_sign": "SIGN_NO_LINK",
+                "name": "无外链测试",
+                "price": 30.0,
+                "activity_price": 30.0,
+                "image_url": "https://img.example.com/jd3.jpg",
+                "carousel_images": ["https://img.example.com/jd3.jpg"],
+                "detail_updated_at": now_utc,
+                "updated_at": now_utc,
+                "deal_info": {
+                    "is_deal_tip": True,
+                    "official_snapshot": snap,
+                    "coupon_links": [],
+                },
+            },
+        ],
+        initial_raw=[
+            {"source_site": "guangdiu", "source_item_id": "gd_ext_dead", "display_started_at": now_utc},
+        ],
+    )
+    prod_repo = ProductRepository(db_instance=db)
+    prod_repo._indexes_ready = True
+    ps = ProductService(product_repo=prod_repo)
+
+    probed_urls = []
+
+    def _resolve(url):
+        probed_urls.append(url)
+        if "dead_coupon" in url:
+            return {"status": "error", "error_code": "COUPON_EXPIRED", "error_msg": "优惠券已过期"}
+        return {"status": "error", "error_code": "RATE_LIMIT", "detail_lookup_failed": True, "error_msg": "上游限流"}
+
+    fake_adapter = SimpleNamespace(
+        active=True,
+        platform_name="京东",
+        capabilities={"detail": True},
+        resolve_product_ref=lambda key, gid=None, gsign=None: ProductRef("jd", gid or key, gsign),
+        resolve_and_convert_universal=_resolve,
+    )
+    monkeypatch.setattr("services.product_service.get_adapter", lambda _plat: fake_adapter)
+
+    clock_now = [1000.0]
+    prefetcher = DetailPrefetcher(
+        ps,
+        seed_enabled=False,
+        wall_clock=lambda: clock_now[0],
+        adapter_provider=lambda _plat: fake_adapter,
+        coupon_check_cooldown_seconds=3600.0,
+    )
+    ps.prefetcher = prefetcher
+
+    DETAIL_CACHE.clear()
+    BOOM_SORT_CACHE.clear()
+    clear_cached_deal_tip()
+    prefetcher.start()
+    try:
+        # 1. 打开无外链商品详情页 -> 不投递任何外链复核
+        r_nolink = ps.get_goods_detail(platform="jd", goods_id="JD_NO_LINK")
+        assert r_nolink["status"] == "success"
+        assert probed_urls == []
+
+        # 2. 打开死外链商品详情页 -> 非阻塞投递复核，后台确认死券后自动摘标
+        BOOM_SORT_CACHE.set(("all", "jd"), [{"product_id": "JD_EXT_DEAD"}])
+        r_dead = ps.get_goods_detail(platform="jd", goods_id="JD_EXT_DEAD")
+        assert r_dead["status"] == "success"
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and prefetcher.stats()["completed"]["coupon_ready"] < 1:
+            time.sleep(0.02)
+        assert prefetcher.stats()["completed"]["coupon_ready"] == 1
+        dead_doc = db.products.find_one({"product_id": "JD_EXT_DEAD"})
+        assert dead_doc["deal_info"]["is_deal_tip"] is False
+        assert dead_doc["deal_info"]["expire_reason"] == "external_coupon_dead"
+        assert db.raw.find_one({"source_item_id": "gd_ext_dead"}).get("display_ended_at") is not None
+        assert BOOM_SORT_CACHE.get(("all", "jd")) is None
+
+        # 3. 冷却期内重复触发同一商品 -> 直接跳过，零额外上游调用
+        assert prefetcher.offer_coupon_check("jd", "JD_EXT_DEAD") == 0
+        assert len(probed_urls) == 1
+
+        # 4. 打开限流波动外链商品 -> Fail-Closed 绝不误杀，且同样进入冷却防空转
+        r_flaky = ps.get_goods_detail(platform="jd", goods_id="JD_EXT_FLAKY")
+        assert r_flaky["status"] == "success"
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and prefetcher.stats()["completed"]["coupon_ready"] < 2:
+            time.sleep(0.02)
+        assert db.products.find_one({"product_id": "JD_EXT_FLAKY"})["deal_info"]["is_deal_tip"] is True
+        assert prefetcher.offer_coupon_check("jd", "JD_EXT_FLAKY") == 0
+        assert len(probed_urls) == 2
+    finally:
+        prefetcher.stop()
+        DETAIL_CACHE.clear()
+        BOOM_SORT_CACHE.clear()
+        clear_cached_deal_tip()
+
+
+def test_referee_frontpage_guard_ignores_cold_inventory_and_skips_dead_coupon_after_price_expire(monkeypatch):
+    from services.product_service import ProductService
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    fresh_time = now_utc - datetime.timedelta(hours=1)
+    stale_front_time = now_utc - datetime.timedelta(hours=20)
+    stale_cold_time = now_utc - datetime.timedelta(days=10)
+    snap_50 = build_deal_official_snapshot(official_price=50.0, activity_price=50.0, coupon_amount=0.0, has_coupon_links=True)
+
+    db, repo = _make_repo(
+        initial_products=[
+            {
+                "platform": "jd",
+                "product_id": "FRONT_FRESH",
+                "goods_id": "FRONT_FRESH",
+                "goods_sign": "SIGN_FF",
+                "name": "首页新鲜商品",
+                "price": 50.0,
+                "activity_price": 50.0,
+                "user_stats_score": 100.0,
+                "updated_at": fresh_time,
+                "detail_updated_at": fresh_time,
+                "deal_info": {"is_deal_tip": True, "official_snapshot": snap_50},
+            },
+            {
+                "platform": "jd",
+                "product_id": "FRONT_STALE_UP",
+                "goods_id": "FRONT_STALE_UP",
+                "goods_sign": "SIGN_FSU",
+                "name": "首页陈旧涨价商品",
+                "price": 50.0,
+                "activity_price": 50.0,
+                "user_stats_score": 90.0,
+                "updated_at": stale_front_time,
+                "detail_updated_at": stale_front_time,
+                "deal_info": {
+                    "is_deal_tip": True,
+                    "official_snapshot": snap_50,
+                    "coupon_links": [{"label": "外链券", "url": "https://u.jd.com/should_skip", "platform": "jd"}],
+                },
+            },
+            {
+                "platform": "jd",
+                "product_id": "COLD_1",
+                "goods_id": "COLD_1",
+                "goods_sign": "SIGN_C1",
+                "name": "冷门陈旧品1",
+                "price": 50.0,
+                "activity_price": 50.0,
+                "user_stats_score": 5.0,
+                "updated_at": stale_cold_time,
+                "detail_updated_at": stale_cold_time,
+                "deal_info": {"is_deal_tip": True, "official_snapshot": snap_50},
+            },
+            {
+                "platform": "jd",
+                "product_id": "COLD_2",
+                "goods_id": "COLD_2",
+                "goods_sign": "SIGN_C2",
+                "name": "冷门陈旧品2",
+                "price": 50.0,
+                "activity_price": 50.0,
+                "user_stats_score": 0.0,
+                "updated_at": stale_cold_time,
+                "detail_updated_at": stale_cold_time,
+                "deal_info": {"is_deal_tip": True, "official_snapshot": snap_50},
+            },
+        ]
+    )
+
+    prod_repo = ProductRepository(db_instance=db)
+    prod_repo._indexes_ready = True
+    ps = ProductService(product_repo=prod_repo)
+
+    coupon_probes = []
+    fake_adapter = SimpleNamespace(
+        active=True,
+        platform_name="京东",
+        capabilities={"detail": True},
+        batch_detail_includes_gallery=True,
+        resolve_product_ref=lambda key, gid=None, gsign=None: ProductRef("jd", gid or key, gsign),
+        batch_get_goods_details=lambda refs, **kw: {
+            ref.key: {
+                "status": "success",
+                "data": {
+                    "platform": "jd",
+                    "goods_id": ref.goods_id,
+                    "goods_sign": ref.goods_sign,
+                    "name": "首页陈旧涨价商品",
+                    "price": 65.0,
+                    "activity_price": 65.0,  # +30% 涨价
+                    "original_price": 65.0,
+                    "coupon_amount": 0.0,
+                    "image_url": "https://img.example.com/fsu.jpg",
+                    "carousel_images": ["https://img.example.com/fsu.jpg"],
+                },
+            }
+            for ref in refs
+        },
+        resolve_and_convert_universal=lambda url: coupon_probes.append(url) or {"status": "success"},
+    )
+    monkeypatch.setattr("services.product_service.get_adapter", lambda _plat: fake_adapter)
+
+    woke = []
+    referee = DealValidityReferee(
+        repo,
+        product_service=ps,
+        adapter_getter=lambda _plat: fake_adapter,
+        frontpage_window=2,
+        stale_refresh_hours=12.0,
+        on_formal_updated=lambda: woke.append(1),
+    )
+
+    # 1. 仅选中首页窗口 (前 2 条) 内的陈旧品 FRONT_STALE_UP；冷门品 COLD_1 / COLD_2 完全不碰
+    selected = referee.select_stale_priority_deals(now_utc=now_utc)
+    assert [d["product_id"] for d in selected] == ["FRONT_STALE_UP"]
+
+    # 2. 完整运行一轮：刷新官价即刻由统一闭环摘标，不再浪费外链券查询，且 run_once 准确计数并触发回调
+    res = referee.run_once(now_utc=now_utc)
+    assert res["candidates_checked"] == 1
+    assert res["refreshed_count"] == 1
+    assert res["expired_count"] == 1
+    assert coupon_probes == []  # 涨价已摘标，跳过无意义的外链券查询
+    assert db.products.find_one({"product_id": "FRONT_STALE_UP"})["deal_info"]["is_deal_tip"] is False
+    assert db.products.find_one({"product_id": "FRONT_STALE_UP"})["deal_info"]["expire_reason"] == "price_increased"
+    assert db.products.find_one({"product_id": "COLD_1"})["deal_info"]["is_deal_tip"] is True
+    assert len(woke) == 1
+
+    # 3. 当首页门面窗口内全员新鲜时，绝不越界扫描冷门库（0 候选、0 接口调用）
+    db.products.update_one({"product_id": "COLD_1"}, {"$set": {"updated_at": fresh_time, "detail_updated_at": fresh_time}})
+    assert referee.select_stale_priority_deals(now_utc=now_utc) == []

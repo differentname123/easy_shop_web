@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import html as html_lib
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urljoin, urlsplit
@@ -26,7 +27,7 @@ from urllib.parse import urljoin, urlsplit
 from models.deal_constants import parse_publish_time_epoch
 from models.product import detect_platform_signal
 
-from .base import FetchContext
+from .base import FetchContext, FetchResult
 from .filters import SOURCE_SELF_HOSTS, is_confirmed_unsupported_deal, is_host_match
 from .http_client import DEFAULT_HEADERS, request_with_retry
 from .list_detail_base import ListDetailDealSource, ListPhaseResult, SkipItem, fetch_page_html
@@ -37,6 +38,68 @@ from .parsing import (
     html_to_tutorial_text,
     strip_html_tags,
 )
+
+# ==============================================================================
+# 白菜哦专属反爬（acw_sc__v2 JS 挑战）本地化解
+# ==============================================================================
+# 线上实证（2026-12-20）：命中风控后站点返回仅 4.3KB 的挑战页
+#   `<script>var arg1='<40位十六进制>'; ... document.cookie='acw_sc__v2=...'`
+# 浏览器执行脚本写 Cookie 后自动重载，因此人工浏览器「一切正常」，而裸 requests
+# 只拿到挑战页（列表解析 0 条）；持续不解挑战还会被升级为 TLS 断连(SSLEOF)/
+# HTTP 525/403 —— 这正是该源历史报错的主要来源。
+# 仅在本数据源内部消化，不改动任何公共 HTTP 层与其它数据源行为。
+_ACW_COOKIE_NAME = "acw_sc__v2"
+_ACW_XOR_KEY = "3000176000856006061501533003690027800375"
+_UNSBOX_ORDER = (
+    15, 35, 29, 24, 33, 16, 1, 38, 10, 9,
+    19, 31, 40, 27, 22, 23, 25, 13, 6, 11,
+    39, 18, 20, 8, 14, 21, 32, 26, 2, 30,
+    7, 4, 17, 5, 3, 28, 34, 37, 12, 36,
+)
+_ARG1_RE = re.compile(r"var\s+arg1\s*=\s*['\"]([0-9A-Fa-f]{40})['\"]")
+_challenge_cookie_cache: Dict[str, str] = {}
+_challenge_cookie_cache_lock = threading.Lock()
+
+
+def _host_of(url: str) -> str:
+    try:
+        return (urlsplit(str(url or "")).hostname or "").strip().lower()
+    except ValueError:
+        return ""
+
+
+def _unsbox(text: str) -> str:
+    slots: List[Optional[str]] = [None] * len(_UNSBOX_ORDER)
+    for index, char in enumerate(text or ""):
+        for pos, order in enumerate(_UNSBOX_ORDER):
+            if order == index + 1:
+                slots[pos] = char
+                break
+    return "".join(ch for ch in slots if ch)
+
+
+def _solve_acw_cookie(list_html: str) -> str:
+    """按挑战页内联脚本等价算法（unsbox + 逐字节异或）计算 Cookie 值。"""
+    if not isinstance(list_html, str):
+        return ""
+    m = _ARG1_RE.search(list_html)
+    if not m:
+        return ""
+    arg1 = m.group(1)
+    mixed = _unsbox(arg1)
+    out = []
+    for i in range(0, min(len(mixed), len(_ACW_XOR_KEY)) - 1, 2):
+        out.append("%02x" % (int(mixed[i:i + 2], 16) ^ int(_ACW_XOR_KEY[i:i + 2], 16)))
+    return "".join(out)
+
+
+def _is_acw_challenge(list_html: str) -> bool:
+    if not isinstance(list_html, str) or not list_html or len(list_html) > 20000:
+        return False
+    if _ACW_COOKIE_NAME in list_html:
+        return True
+    return bool(_ARG1_RE.search(list_html)) and "document.cookie" in list_html
+
 
 
 def _parse_nice_list(list_html: str) -> List[Dict[str, Any]]:
@@ -118,6 +181,54 @@ class BaicaioSource(ListDetailDealSource):
 
     BASE_URL = "https://www.baicaio.com"
 
+    def _set_challenge_cookie(self, ctx: FetchContext, url: str, value: str) -> bool:
+        host = _host_of(url)
+        if not host or not value:
+            return False
+        try:
+            ctx.session.cookies.set(_ACW_COOKIE_NAME, value, domain=host, path="/")
+        except Exception:
+            return False
+        return True
+
+    def _prime_challenge_cookie(self, ctx: FetchContext, url: str) -> None:
+        """用本进程已验证过的 Cookie 预热会话（有效期 30 分钟），省掉一次挑战往返。"""
+        host = _host_of(url)
+        if not host:
+            return
+        with _challenge_cookie_cache_lock:
+            cached = _challenge_cookie_cache.get(host) or ""
+        if cached:
+            self._set_challenge_cookie(ctx, url, cached)
+
+    def _absorb_challenge(self, ctx: FetchContext, url: str, list_html: str) -> bool:
+        """识别挑战页并就地求解 Cookie；返回是否值得重放列表请求一次。"""
+        if not _is_acw_challenge(list_html):
+            return False
+        value = _solve_acw_cookie(list_html)
+        if not self._set_challenge_cookie(ctx, url, value):
+            return False
+        host = _host_of(url)
+        with _challenge_cookie_cache_lock:
+            _challenge_cookie_cache[host] = value
+        return True
+
+    @staticmethod
+    def _challenge_error(url: str, http_status: Optional[int], size: int) -> FetchResult:
+        return FetchResult(
+            status="error",
+            http_status=http_status,
+            request_url=url,
+            elapsed_ms=0.0,
+            rate_limited=False,
+            detail_errors=[{
+                "error_url": url,
+                "http_status": http_status,
+                "error_type": "AntiBotChallengeUnsolved",
+                "error": f"白菜哦命中反爬验证中间页（HTML {size} 字节），本地 Cookie 求解未通过",
+            }],
+        )
+
     def _unwrap_tgo_url(self, ctx: FetchContext, raw_url: str, referer_url: str) -> str:
         """解析白菜哦站内 `/?m=item&a=tgo&to=...` 跳板，获取真实的电商直达链接。"""
         u = html_lib.unescape(str(raw_url or "")).strip()
@@ -151,9 +262,29 @@ class BaicaioSource(ListDetailDealSource):
         list_url = str(
             ctx.channel.default_url or (f"{self.BASE_URL}/hour/" if mode == "hour" else f"{self.BASE_URL}/nice/")
         )
+        # 白菜哦命中风控后会返回 acw_sc__v2 JS 挑战页：先用本进程已验证的 Cookie 预热，
+        # 拿到挑战页则就地求解 Cookie 并重放一次列表请求（仅本源码内处理，不影响其它数据源）。
+        self._prime_challenge_cookie(ctx, list_url)
         resp, list_html, err = fetch_page_html(ctx, list_url, t0=t0)
         if err is not None:
             return ListPhaseResult(request_url=list_url, http_status=err.http_status, error_result=err)
+
+        if _is_acw_challenge(list_html):
+            if not self._absorb_challenge(ctx, list_url, list_html):
+                return ListPhaseResult(
+                    request_url=list_url,
+                    http_status=resp.status_code,
+                    error_result=self._challenge_error(list_url, resp.status_code, len(list_html)),
+                )
+            resp, list_html, err = fetch_page_html(ctx, list_url, t0=t0)
+            if err is not None:
+                return ListPhaseResult(request_url=list_url, http_status=err.http_status, error_result=err)
+            if _is_acw_challenge(list_html):
+                return ListPhaseResult(
+                    request_url=list_url,
+                    http_status=resp.status_code,
+                    error_result=self._challenge_error(list_url, resp.status_code, len(list_html)),
+                )
 
         cards = _parse_hour_list(list_html) if mode == "hour" else _parse_nice_list(list_html)
         pages_crawled = 1

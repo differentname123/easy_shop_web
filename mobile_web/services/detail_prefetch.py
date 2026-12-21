@@ -15,7 +15,9 @@ from cache import is_product_off_promotion
 from config import logger
 from infrastructure.api_governance import api_caller_context
 from infrastructure.logging_utils import format_exc_summary
-from models.product import DetailPrefetchResult, DetailSnapshot, ProductRef
+from models.deal_constants import DEAL_COUPON_RECHECK_COOLDOWN_SECONDS
+from models.product import DetailPrefetchResult, DetailSnapshot, ProductRef, normalize_platform
+from services.deal_validity_service import verify_and_reconcile_external_coupons
 
 
 QUEUE_CAPACITY = 128
@@ -27,8 +29,9 @@ RETRY_BACKOFF_SECONDS = 0.25
 FAILURE_COOLDOWN_SECONDS = 60
 RATE_LIMIT_COOLDOWN_SECONDS = 600
 COOLDOWN_CAPACITY = QUEUE_CAPACITY * 2
+COUPON_COOLDOWN_CAPACITY = 2048
 _COMPLETION_STATUSES = ("ready", "persist_failed", "error", "skipped", "superseded", "stopped",
-                        "summary_ready", "summary_error")
+                        "summary_ready", "summary_error", "coupon_ready", "coupon_error")
 
 
 def _primary_key(ref):
@@ -70,6 +73,13 @@ class _SummaryTask:
     channel_type: object
 
 
+@dataclass
+class _CouponCheckTask:
+    key: tuple
+    platform: str
+    product_id: str
+
+
 class DetailPrefetcher:
     """单 worker、有界队列；offer 不等待网络、数据库或空闲队列槽。
 
@@ -81,12 +91,14 @@ class DetailPrefetcher:
                  interval_seconds=DEFAULT_INTERVAL_SECONDS, queue_capacity=QUEUE_CAPACITY,
                  clock=None, wall_clock=None, retry_backoff_seconds=RETRY_BACKOFF_SECONDS,
                  platform_provider=None, adapter_provider=None,
-                 deep_seed_enabled=True, max_rank_limit=DEFAULT_MAX_RANK_LIMIT):
+                 deep_seed_enabled=True, max_rank_limit=DEFAULT_MAX_RANK_LIMIT,
+                 coupon_check_cooldown_seconds=DEAL_COUPON_RECHECK_COOLDOWN_SECONDS):
         self.service = service
         self.seed_enabled = seed_enabled
         self.interval_seconds = interval_seconds
         self.deep_seed_enabled = deep_seed_enabled
         self.max_rank_limit = max_rank_limit
+        self.coupon_check_cooldown_seconds = max(0.0, float(coupon_check_cooldown_seconds))
         self._capacity = queue_capacity
         self._clock = clock or time.monotonic
         self._wall_clock = wall_clock or time.time
@@ -97,6 +109,7 @@ class DetailPrefetcher:
         self._stop_event = threading.Event()
         self._pending = OrderedDict()
         self._cooldowns = OrderedDict()
+        self._coupon_cooldowns = OrderedDict()
         self._inflight = None
         self._summary_sequence = 0
         self._accepting = False
@@ -186,6 +199,32 @@ class DetailPrefetcher:
                 self._admitted += accepted
                 self._condition.notify()
         return accepted
+
+    def offer_coupon_check(self, platform: str, product_id: str) -> int:
+        """非阻塞投递单品外链优惠券按需复核任务；带冷却去重，不阻塞请求线程。"""
+        if self._stop_event.is_set():
+            return 0
+        plat = normalize_platform(platform, default="")
+        pid = str(product_id or "").strip()
+        if not plat or not pid:
+            return 0
+        key = ("coupon", plat, pid)
+        with self._condition:
+            if not self._accepting or self._stop_event.is_set():
+                return 0
+            if key in self._pending or any(
+                isinstance(t, _CouponCheckTask) and t.key == key for t in self._inflight_tasks()
+            ):
+                return 0
+            until = self._coupon_cooldowns.get(key)
+            if until is not None and self._wall_clock() < until:
+                return 0
+            if not self._has_capacity():
+                return 0
+            self._pending[key] = _CouponCheckTask(key, plat, pid)
+            self._admitted += 1
+            self._condition.notify()
+            return 1
 
     def _offer_detail(self, ref, snapshot=None):
         """调用者持有 condition；不做任何外部 I/O。"""
@@ -479,6 +518,35 @@ class DetailPrefetcher:
                 return "stopped", "", ""
         return self._record_detail_outcome(task, result, snapshot, last_exc_summary)
 
+    def _execute_coupon_check(self, task: _CouponCheckTask):
+        until = self._wall_clock() + self.coupon_check_cooldown_seconds
+        with self._condition:
+            self._coupon_cooldowns[task.key] = until
+            self._coupon_cooldowns.move_to_end(task.key)
+            while len(self._coupon_cooldowns) > COUPON_COOLDOWN_CAPACITY:
+                self._coupon_cooldowns.popitem(last=False)
+        repo = getattr(self.service, "repo", None)
+        col = getattr(repo, "col", None) if repo is not None else None
+        if col is None:
+            return "coupon_ready", "", ""
+        try:
+            with api_caller_context("background"):
+                verify_and_reconcile_external_coupons(
+                    col,
+                    task.platform,
+                    task.product_id,
+                    self._adapter,
+                    stop_event=self._stop_event,
+                )
+            return "coupon_ready", "", ""
+        except Exception as exc:
+            exc_summary = format_exc_summary(exc)
+            logger.warning(
+                "❌ 【外链优惠券复核异常】不影响在线服务 | 平台[%s] 商品[%s] 异常<%s>",
+                task.platform, task.product_id, exc_summary,
+            )
+            return "coupon_error", "INTERNAL_ERROR", exc_summary
+
     def _execute(self, task):
         if isinstance(task, _SummaryTask):
             try:
@@ -490,6 +558,8 @@ class DetailPrefetcher:
                     task.channel_type, format_exc_summary(exc),
                 )
                 return "summary_error", "PERSIST_FAILED", format_exc_summary(exc)
+        if isinstance(task, _CouponCheckTask):
+            return self._execute_coupon_check(task)
         return self._execute_detail(task)
 
     def _pop_same_platform_batch_locked(self, first_task, max_batch: int = PAGE_LIMIT):

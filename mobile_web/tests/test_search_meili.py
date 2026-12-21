@@ -1137,6 +1137,85 @@ class TestProductRepoMeiliIntegration(unittest.TestCase):
         self.assertEqual([d["product_id"] for d in l1_rice], ["RICE_2"])
         self.assertEqual([d["product_id"] for d in l3_rice], ["RICE_2026"])
 
+    def test_partition_query_word_order_and_unspaced_compound_normalization(self):
+        """验证反序无空格/有空格查询（如 方便面康师傅 / 方便面 康师傅 / 泡面整箱）统一对齐，同时不误伤配件与复合实体词。"""
+        # 1. 方便面康师傅 / 方便面 康师傅 / 康师傅方便面 / 康师傅 方便面：含 1 条脏本体也不误杀其余 3 条真品
+        ksf_docs = [
+            {
+                "product_id": "KSF_DIRTY",
+                "name": "康师傅方便面泡面劲爽桶装红烧牛肉面",
+                "brand": "",
+                "core_entities_raw": ["方便面", "康师傅"],  # 脏数据：品牌误入次主本体
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "康师傅"}]},
+            },
+            {
+                "product_id": "KSF_1",
+                "name": "康师傅方便面经典红烧牛肉面24袋整箱",
+                "brand": "康师傅",
+                "core_entities_raw": ["方便面", "泡面"],
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "康师傅"}]},
+            },
+            {
+                "product_id": "KSF_2",
+                "name": "康师傅方便面老坛酸菜牛肉桶面12桶",
+                "brand": "康师傅",
+                "core_entities_raw": ["方便面"],
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "康师傅"}]},
+            },
+            {
+                "product_id": "KSF_3",
+                "name": "康师傅经典红烧牛肉12桶装整箱泡面",
+                "brand": "康师傅",
+                "core_entities_raw": ["桶装方便面", "方便面"],
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "康师傅"}]},
+            },
+            {
+                "product_id": "KSF_GIFT_NOISE",
+                "name": "巨型康师傅方便面网红生日礼盒空箱",
+                "brand": "",
+                "core_entities_raw": ["生日礼盒"],
+                "format_info": {"decision_keywords": [{"attribute_name": "品牌", "attribute_value": "康师傅"}]},
+            },
+        ]
+        for kw in ("方便面康师傅", "方便面 康师傅", "康师傅方便面", "康师傅 方便面"):
+            l1, _l2, l3 = partition_search_candidates(kw, ksf_docs)
+            self.assertEqual(
+                {d["product_id"] for d in l1},
+                {"KSF_DIRTY", "KSF_1", "KSF_2", "KSF_3"},
+                kw,
+            )
+            self.assertIn("KSF_GIFT_NOISE", [d["product_id"] for d in l3], kw)
+
+        # 2. 泡面整箱 / 方便面整箱 / 整箱泡面 / 泡面 整箱：无空格与同义词反序均不误杀
+        box_noodle_docs = [
+            {"product_id": "BN1", "name": "【整箱24袋】经典红烧牛肉面方便面整箱批发泡面", "core_entities_raw": ["方便面", "泡面"]},
+            {"product_id": "BN2", "name": "白象方便面大骨面整箱批发24袋", "core_entities_raw": ["方便面"]},
+            {"product_id": "BN3", "name": "统一老坛酸菜牛肉面24袋整箱装", "core_entities_raw": ["方便面", "泡面"]},
+        ]
+        for kw in ("泡面整箱", "泡面 整箱", "方便面整箱", "方便面 整箱", "整箱泡面", "整箱方便面"):
+            l1, _l2, l3 = partition_search_candidates(kw, box_noodle_docs)
+            self.assertEqual({d["product_id"] for d in l1}, {"BN1", "BN2", "BN3"}, kw)
+            self.assertEqual(l3, [], kw)
+
+        # 3. 反例安全保护：手机支架 / 牛奶巧克力 / 牛肉方便面绝不被反拆而放进手机/纯牛奶/生鲜牛肉
+        bracket_docs = [
+            {"product_id": "STAND_1", "name": "铝合金桌面手机支架折叠懒人支架", "core_entities_raw": ["手机支架"]},
+            {"product_id": "STAND_2", "name": "磁吸车载手机支架导航架", "core_entities_raw": ["手机支架"]},
+            {"product_id": "PHONE_TRAP", "name": "小米5G智能手机买即送桌面支架", "core_entities_raw": ["手机"]},
+        ]
+        l1_st, _l2_st, l3_st = partition_search_candidates("手机支架", bracket_docs)
+        self.assertEqual({d["product_id"] for d in l1_st}, {"STAND_1", "STAND_2"})
+        self.assertEqual([d["product_id"] for d in l3_st], ["PHONE_TRAP"])
+
+        choco_docs = [
+            {"product_id": "CH1", "name": "德芙丝滑牛奶巧克力252g", "core_entities_raw": ["牛奶巧克力", "巧克力"]},
+            {"product_id": "CH2", "name": "健达缤纷乐牛奶巧克力零食", "core_entities_raw": ["牛奶巧克力"]},
+            {"product_id": "MILK_TRAP", "name": "伊利纯牛奶巧克力风味早餐奶", "core_entities_raw": ["牛奶"]},
+        ]
+        l1_ch, _l2_ch, l3_ch = partition_search_candidates("牛奶巧克力", choco_docs)
+        self.assertEqual({d["product_id"] for d in l1_ch}, {"CH1", "CH2"})
+        self.assertEqual([d["product_id"] for d in l3_ch], ["MILK_TRAP"])
+
 
 if __name__ == "__main__":
     unittest.main()

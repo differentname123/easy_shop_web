@@ -41,7 +41,6 @@ from models.deal_constants import (
     MAX_CLEAN_RETRIES,
     MAX_JSONL_FILE_BYTES,
     UPSTREAM_DISAPPEARED,
-    evaluate_deal_validity_against_snapshot,
     get_default_site_max_age_days_map,
     parse_publish_time_epoch,
     resolve_deal_max_age_days,
@@ -305,114 +304,25 @@ class DealRawPoolRepository:
         dead_coupon_keys: Optional[Set[Tuple[str, str]]] = None,
         price_increase_ratio: float = DEAL_PRICE_INCREASE_RATIO,
     ) -> int:
-        """基于官方快照与客观状态变化仲裁并摘除失效正式好价 (`deal_info.is_deal_tip = False`)；不再按固定小时数盲删。"""
+        """委托统一好价客观有效性裁判入口 (`arbitrate_and_expire_formal_deals`) 执行零接口本地算账摘标。"""
         del max_age_hours
-        ref_now = now_utc or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-        if ref_now.tzinfo is not None:
-            ref_now = ref_now.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-        ref_now_ts = ref_now.replace(tzinfo=datetime.timezone.utc).timestamp()
+        from services.deal_validity_service import arbitrate_and_expire_formal_deals
 
-        clean_site = str(source_site or "").strip()
-        dead_set = {
-            (str(p or "").strip().lower(), str(pid or "").strip())
-            for p, pid in (dead_coupon_keys or set())
-            if p and pid
-        }
         flt: Dict[str, Any] = {"deal_info.is_deal_tip": True}
+        clean_site = str(source_site or "").strip()
         if clean_site:
             flt["deal_info.source_site"] = clean_site
 
-        proj = {
-            "_id": 1,
-            "platform": 1,
-            "product_id": 1,
-            "activity_price": 1,
-            "price": 1,
-            "original_price": 1,
-            "coupon_amount": 1,
-            "saved_price": 1,
-            "has_coupon": 1,
-            "coupon_info": 1,
-            "is_off_promotion": 1,
-            "deal_info.source_site": 1,
-            "deal_info.source_item_id": 1,
-            "deal_info.official_snapshot": 1,
-        }
-        try:
-            expiring_keys: List[Tuple[str, str]] = []
-            seen_keys: Set[Tuple[str, str]] = set()
-            exp_ops: List[UpdateOne] = []
-            for exp_doc in self.formal_col.find(flt, proj):
-                if not isinstance(exp_doc, dict):
-                    continue
-                plat = str(exp_doc.get("platform") or "").strip().lower()
-                pid = str(exp_doc.get("product_id") or "").strip()
-                is_valid, reason = evaluate_deal_validity_against_snapshot(
-                    exp_doc,
-                    now_ts=ref_now_ts,
-                    dead_coupon=((plat, pid) in dead_set) if plat and pid else False,
-                    price_increase_ratio=price_increase_ratio,
-                )
-                if is_valid:
-                    continue
-
-                if "_id" in exp_doc and exp_doc["_id"] is not None:
-                    target_flt: Dict[str, Any] = {"_id": exp_doc["_id"]}
-                elif plat and pid:
-                    target_flt = {"platform": plat, "product_id": pid}
-                else:
-                    continue
-
-                exp_ops.append(
-                    UpdateOne(
-                        target_flt,
-                        {
-                            "$set": {
-                                "deal_info.is_deal_tip": False,
-                                "deal_info.expired_at": ref_now,
-                                "deal_info.expire_reason": reason,
-                                "deal_info.updated_at": ref_now,
-                            }
-                        },
-                        upsert=False,
-                    )
-                )
-                di = exp_doc.get("deal_info") if isinstance(exp_doc.get("deal_info"), dict) else None
-                if isinstance(di, dict):
-                    s_site = str(di.get("source_site") or "").strip()
-                    s_id = str(di.get("source_item_id") or "").strip()
-                    if s_site and s_id and (s_site, s_id) not in seen_keys:
-                        seen_keys.add((s_site, s_id))
-                        expiring_keys.append((s_site, s_id))
-
-            if not exp_ops:
-                return 0
-
-            res = self.formal_col.bulk_write(exp_ops, ordered=False)
-            modified = int(getattr(res, "modified_count", 0) or 0)
-            if modified > 0 and expiring_keys and self.col is not None:
-                try:
-                    end_ops = [
-                        UpdateOne(
-                            {
-                                "source_site": s_site,
-                                "source_item_id": s_id,
-                                "display_started_at": {"$exists": True},
-                                "display_ended_at": {"$exists": False},
-                            },
-                            {"$set": {"display_ended_at": ref_now}},
-                            upsert=False,
-                        )
-                        for s_site, s_id in expiring_keys
-                    ]
-                    if end_ops:
-                        self.col.bulk_write(end_ops, ordered=False)
-                except Exception as exc_raw:
-                    logger.warning("回写失效好价结束展示时间 (`display_ended_at`) 异常: %s", exc_raw)
-            return modified
-        except Exception as e:
-            logger.warning("清理失效好价标识 (`deal_info.is_deal_tip`) 异常: %s", e)
-            return 0
+        expired = arbitrate_and_expire_formal_deals(
+            self.formal_col,
+            raw_col=self.col,
+            query_filter=flt,
+            now_utc=now_utc,
+            dead_coupon_keys=dead_coupon_keys,
+            price_increase_ratio=price_increase_ratio,
+            invalidate_caches=False,
+        )
+        return len(expired)
 
     def reset_raw_collection(self) -> int:
         """清空初步表，并彻底清除正式表内的好价线报单品及重叠推荐流单品上的好价清洗字段。"""

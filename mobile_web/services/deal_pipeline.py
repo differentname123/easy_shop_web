@@ -427,6 +427,7 @@ def run_fetch_stage(
                     if res_dict.get("raw_list_count") is not None
                     else len(raw_records)
                 )
+                sweep_min_cards = max(0, int(getattr(ch, "sweep_min_cards", 0) or 0))
                 if (
                     ch.expire_missing_on_sweep
                     and res_dict.get("status") == "ok"
@@ -434,11 +435,19 @@ def run_fetch_stage(
                     and not is_rate_limited
                     and raw_list_cnt > 0
                 ):
-                    repo.expire_missing_from_full_sweep(
-                        source_site=site_key,
-                        channel=task_name,
-                        sweep_start_time=sweep_start_time,
-                    )
+                    if sweep_min_cards > 0 and raw_list_cnt < sweep_min_cards:
+                        logger.warning(
+                            "  🛡️ [全量下架保护] [%-22s] 本轮仅抓到 %d 条（低于下限 %d 条），跳过缺失失效摘除",
+                            task_name,
+                            raw_list_cnt,
+                            sweep_min_cards,
+                        )
+                    else:
+                        repo.expire_missing_from_full_sweep(
+                            source_site=site_key,
+                            channel=task_name,
+                            sweep_start_time=sweep_start_time,
+                        )
 
                 cost_ms = round((time.perf_counter() - t0) * 1000, 1)
                 ins = db_res.get("inserted", 0)
