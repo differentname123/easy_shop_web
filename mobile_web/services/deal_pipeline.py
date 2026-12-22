@@ -479,8 +479,9 @@ def run_fetch_stage(
                         r.pop("publish_time", None)
                     records.append(r)
 
-                if pipeline_rejected_ids:
-                    reject_cache.add_many(site_key, pipeline_rejected_ids)
+                source_rejected_ids = res_dict.get("rejected_ids") or []
+                if source_rejected_ids or pipeline_rejected_ids:
+                    reject_cache.add_many(site_key, (*source_rejected_ids, *pipeline_rejected_ids))
 
                 if site_dedup is not None:
                     for r in records:
@@ -582,6 +583,7 @@ def run_fetch_stage(
                 skipped_known = int(res_dict.get("skipped_known") or 0) + pipeline_skipped_known
                 skipped_unsup = int(res_dict.get("skipped_unsupported") or 0) + pipeline_filtered
                 skipped_nodet = int(res_dict.get("skipped_no_detail") or 0)
+                skipped_oow = int(res_dict.get("skipped_out_of_window") or 0)
 
                 with lock:
                     last_run_map[task_name] = now_done
@@ -628,6 +630,7 @@ def run_fetch_stage(
                         "skipped_known": skipped_known,
                         "skipped_unsupported": skipped_unsup,
                         "skipped_no_detail": skipped_nodet,
+                        "skipped_out_of_window": skipped_oow,
                         "skipped_no_signal": skipped_no_signal,
                         "skipped_duplicate": skipped_duplicate,
                         "detail_error_count": len(detail_errors),
@@ -694,7 +697,7 @@ def run_fetch_stage(
                     )
                 else:
                     logger.info(
-                        "  🟢 [阶段1-拉取 %02d/%02d(剩%02d)] [%-22s] 列表=%02d | 跳过(已抓=%02d, 非淘京拼=%02d, 无详情=%02d, 无强链=%02d, 24h复读=%02d) | 新入=%02d (新增=%02d, 耗时=%.1fms)",
+                        "  🟢 [阶段1-拉取 %02d/%02d(剩%02d)] [%-22s] 列表=%02d | 跳过(已抓=%02d, 非淘京拼=%02d, 无详情=%02d, 超时间窗=%02d, 无强链=%02d, 24h复读=%02d) | 新入=%02d (新增=%02d, 耗时=%.1fms)",
                         task_idx,
                         total_channels,
                         rem_tasks,
@@ -703,6 +706,7 @@ def run_fetch_stage(
                         skipped_known,
                         skipped_unsup,
                         skipped_nodet,
+                        skipped_oow,
                         skipped_no_signal,
                         skipped_duplicate,
                         cnt,

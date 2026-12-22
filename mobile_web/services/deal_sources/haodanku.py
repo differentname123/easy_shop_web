@@ -15,9 +15,10 @@ import time
 from typing import Any, Dict, List, Optional, Set
 
 from infrastructure.jd_client import is_encrypted_jd_item_id
+from models.deal_constants import parse_publish_time_epoch
 from models.product import extract_all_tokens
 
-from .base import BaseDealSource, FetchContext, FetchResult
+from .base import BaseDealSource, FetchContext, FetchResult, has_reached_known_history
 from .filters import (
     has_valid_detail_and_tutorial,
     is_confirmed_unsupported_deal,
@@ -139,11 +140,12 @@ class HaodankuSource(BaseDealSource):
                 break
 
             pages_crawled += 1
-            ctx.prefetch_known_ids(
+            page_wire_ids = [
                 str(item.get("wire_id") or "").strip()
                 for item in items
-                if isinstance(item, dict)
-            )
+                if isinstance(item, dict) and str(item.get("wire_id") or "").strip()
+            ]
+            ctx.prefetch_known_ids(page_wire_ids)
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -310,6 +312,13 @@ class HaodankuSource(BaseDealSource):
                 if item.get("starttime"):
                     hot_metrics["upstream_starttime"] = item.get("starttime")
 
+                upstream_pub_ts = parse_publish_time_epoch(item.get("starttime"))
+                eff_pub_ts = (
+                    time.time()
+                    if ch.use_fetch_time_as_publish_time
+                    else (upstream_pub_ts if upstream_pub_ts is not None else time.time())
+                )
+
                 rec = build_deal_record(
                     source_site="haodanku",
                     source_channel=ch.name,
@@ -322,7 +331,7 @@ class HaodankuSource(BaseDealSource):
                     price=price,
                     image_url=img_list[0] if img_list else "",
                     mall_name=platform_name,
-                    publish_ts=time.time(),
+                    publish_ts=eff_pub_ts,
                     explicit_platform=platform_code,
                     hot_metrics=hot_metrics,
                     tutorial_text=tutorial_text,
@@ -336,6 +345,9 @@ class HaodankuSource(BaseDealSource):
                     skipped_no_detail += 1
                     continue
                 records.append(rec)
+
+            if not full_sweep and has_reached_known_history(page_wire_ids, skip_set):
+                break
 
             next_min_id = body.get("min_id")
             if not next_min_id or next_min_id == min_id:

@@ -23,7 +23,7 @@ from urllib.parse import urljoin
 
 from models.deal_constants import parse_publish_time_epoch
 
-from .base import FetchContext
+from .base import FetchContext, has_reached_known_history
 from .filters import SOURCE_SELF_HOSTS, is_confirmed_unsupported_deal
 from .http_client import DEFAULT_HEADERS, request_with_retry
 from .list_detail_base import ListDetailDealSource, ListPhaseResult, SkipItem, fetch_page_html
@@ -122,8 +122,12 @@ class IthomeLapinSource(ListDetailDealSource):
         bl_fragment = extract_balanced_tag(first_html, "ul", r'\bclass=["\'][^"\']*\bbl\b') or first_html
         collected: List[Dict[str, Any]] = _parse_ithome_list_items(bl_fragment)
         seen_list_ids: Set[str] = {it["item_id"] for it in collected}
+        cur_page_ids: List[str] = [it["item_id"] for it in collected]
+        ctx.prefetch_known_ids(cur_page_ids)
 
         while pages_crawled < max_pages and collected:
+            if has_reached_known_history(cur_page_ids, ctx.known_ids):
+                break
             last_ot_ts = collected[-1].get("publish_ts")
             if last_ot_ts is None:
                 break
@@ -154,14 +158,16 @@ class IthomeLapinSource(ListDetailDealSource):
                 if cnt <= 0 or not more_html:
                     break
                 pages_crawled += 1
-                added = 0
+                next_page_ids: List[str] = []
                 for mi in _parse_ithome_list_items(more_html):
                     if mi["item_id"] not in seen_list_ids:
                         seen_list_ids.add(mi["item_id"])
                         collected.append(mi)
-                        added += 1
-                if added == 0:
+                        next_page_ids.append(mi["item_id"])
+                if not next_page_ids:
                     break
+                cur_page_ids = next_page_ids
+                ctx.prefetch_known_ids(cur_page_ids)
             except Exception:
                 break
 

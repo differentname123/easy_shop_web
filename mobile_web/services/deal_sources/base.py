@@ -30,7 +30,7 @@ class ChannelConfig:
     default_url: str                           # 源站监控地址（展示与排障参考）
     source_key: str = ""                       # 绑定插件键名；留空则默认复用 site_key
     params: Dict[str, Any] = field(default_factory=dict)  # 频道专有参数（如 label_id/type_id/mode/tg_channel）
-    fetch_mode: str = "single_page"            # "full_sweep" | "single_page" | "time_window"
+    fetch_mode: str = "single_page"            # "full_sweep" | "incremental" | "single_page" | "time_window"
     enabled: bool = True                       # True 开启监控 / False 停用
     interval_seconds: int = 1800               # 拉取间隔（秒）
     lookback_seconds: Optional[int] = None     # 时间窗口模式下的回溯秒数（如 3600 / 900 / 172800）
@@ -105,6 +105,7 @@ class FetchResult:
     skipped_out_of_window: int = 0
     pages_crawled: int = 0
     touch_ids: List[str] = field(default_factory=list)
+    rejected_ids: List[str] = field(default_factory=list)
     sweep_completed: bool = False
     rate_limited: bool = False
     allow_empty_ok: bool = False
@@ -125,12 +126,35 @@ class FetchResult:
             "skipped_out_of_window": self.skipped_out_of_window,
             "pages_crawled": self.pages_crawled,
             "touch_ids": list(self.touch_ids),
+            "rejected_ids": list(self.rejected_ids),
             "sweep_completed": self.sweep_completed,
             "rate_limited": self.rate_limited,
             "allow_empty_ok": self.allow_empty_ok,
             "detail_errors": list(self.detail_errors),
             "records": self.records,
         }
+
+
+def has_reached_known_history(
+    page_item_ids: Iterable[Any],
+    known_ids: Any,
+    *,
+    min_known: int = 3,
+) -> bool:
+    """判断按时间倒序（最新在前）排列的当前页是否已接上历史老编号（页尾已已知，或本页已命中足够多老编号）。"""
+    ids = [str(i).strip() for i in (page_item_ids or ()) if str(i or "").strip()]
+    if not ids or not known_ids:
+        return False
+    if ids[-1] in known_ids:
+        return True
+    threshold = max(1, int(min_known))
+    known_cnt = 0
+    for sid in ids:
+        if sid in known_ids:
+            known_cnt += 1
+            if known_cnt >= threshold:
+                return True
+    return False
 
 
 class BaseDealSource(ABC):

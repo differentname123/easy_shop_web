@@ -25,7 +25,7 @@ from urllib.parse import urlencode
 from models.deal_constants import parse_publish_time_epoch
 from models.product import is_standalone_ecommerce_token
 
-from .base import BaseDealSource, FetchContext, FetchResult
+from .base import BaseDealSource, FetchContext, FetchResult, has_reached_known_history
 from .filters import (
     SOURCE_SELF_HOSTS,
     has_strong_ecommerce_anchor,
@@ -222,11 +222,12 @@ class DataokeSource(BaseDealSource):
 
             pages_crawled += 1
             page_oldest_ts: Optional[float] = None
-            ctx.prefetch_known_ids(
+            page_item_ids = [
                 f"{group_id}_{str(it.get('id') or it.get('data_id') or '').strip()}"
                 for it in raw_items
                 if isinstance(it, dict) and str(it.get("id") or it.get("data_id") or "").strip()
-            )
+            ]
+            ctx.prefetch_known_ids(page_item_ids)
 
             for item in raw_items:
                 if not isinstance(item, dict):
@@ -316,6 +317,8 @@ class DataokeSource(BaseDealSource):
                 records.append(rec)
 
             if cutoff_ts is not None and page_oldest_ts is not None and page_oldest_ts < cutoff_ts:
+                break
+            if has_reached_known_history(page_item_ids, skip_set):
                 break
             if len(raw_items) < page_size:
                 break

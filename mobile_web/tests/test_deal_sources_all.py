@@ -90,6 +90,7 @@ def test_catalog_and_registry_completeness():
     # #1 特惠采采
     assert by_name["特惠采采_首页精选"].interval_seconds == 1200
     assert by_name["特惠采采_首页精选"].fetch_mode == "full_sweep"
+    assert by_name["特惠采采_首页精选"].max_pages == 30
     assert by_name["特惠采采_首页精选"].use_fetch_time_as_publish_time is True
     assert by_name["特惠采采_首页精选"].expire_missing_on_sweep is True
     assert by_name["特惠采采_首页精选"].reliability_score == 20
@@ -101,14 +102,23 @@ def test_catalog_and_registry_completeness():
 
     # #2 逛丢
     assert by_name["逛丢_首页实时流"].interval_seconds == 180
+    assert by_name["逛丢_首页实时流"].fetch_mode == "incremental"
+    assert by_name["逛丢_首页实时流"].max_pages == 5
+    assert by_name["逛丢_首页实时流"].max_details == 60
     assert by_name["逛丢_热门榜"].interval_seconds == 1200
     assert by_name["逛丢_小时风云榜"].interval_seconds == 1200
 
-    # #3 好单库
-    for n in ("好单库_淘宝实时线报", "好单库_京东实时线报", "好单库_淘宝百亿补贴"):
+    # #3 好单库（淘宝/京东实时线报为增量遇老即停，百亿补贴维持真全量）
+    for n in ("好单库_淘宝实时线报", "好单库_京东实时线报"):
         assert by_name[n].interval_seconds == 1800
-        assert by_name[n].fetch_mode == "full_sweep"
-        assert by_name[n].use_fetch_time_as_publish_time is True
+        assert by_name[n].fetch_mode == "incremental"
+        assert by_name[n].max_pages == 10
+        assert by_name[n].use_fetch_time_as_publish_time is False
+        assert by_name[n].expire_missing_on_sweep is False
+    assert by_name["好单库_淘宝百亿补贴"].interval_seconds == 1800
+    assert by_name["好单库_淘宝百亿补贴"].fetch_mode == "full_sweep"
+    assert by_name["好单库_淘宝百亿补贴"].use_fetch_time_as_publish_time is True
+    assert by_name["好单库_淘宝百亿补贴"].expire_missing_on_sweep is True
 
     # #4 选单网
     for n in ("选单网_社群文案榜", "选单网_隐藏券销量榜", "选单网_低价销量榜"):
@@ -129,6 +139,7 @@ def test_catalog_and_registry_completeness():
     # #7 #13 #14 Telegram
     assert by_name["TG_真正值得买"].lookback_seconds == 3600
     assert by_name["TG_真正值得买"].interval_seconds == 1800
+    assert by_name["TG_真正值得买"].max_pages == 12
     assert by_name["TG_真正值得买"].network_mode == "proxy"
     assert by_name["TG_彼岸情报"].lookback_seconds == 900
     assert by_name["TG_彼岸情报"].interval_seconds == 600
@@ -209,6 +220,7 @@ def test_catalog_and_registry_completeness():
         assert ch_xb.site_key == "xianbaofun"
         assert ch_xb.params["cate"] == cate
     assert by_name["线报酷_微博精选买手"].params["author_whitelist"] == ["蘑菇小牙牙", "光芒呀shine"]
+    assert by_name["线报酷_微博精选买手"].interval_seconds == 300
 
     # #19 Telegram 新增高密度频道
     assert by_name["TG_LIHAI收藏夹"].params["tg_channel"] == "lihai"
@@ -2493,6 +2505,238 @@ def test_unified_front_gate_on_demand_point_lookup_and_terminal_dedup(monkeypatc
     # user_submit 完整保留不剥离
     assert "combined_raw_text" in by_sid["done_user"]["ai_stage1_result"]
     assert "official_product" in by_sid["done_user"]["converted_links"][0]
+
+
+def test_unified_stop_on_known_history_helper_and_incremental_sources():
+    """验证统一公共「遇老即停」判定在好单库、逛丢、TG、大淘客、IT之家辣品上高内聚一致生效。"""
+    from services.deal_sources.base import has_reached_known_history
+    from services.deal_sources.guangdiu import GuangdiuSource
+    from services.deal_sources.haodanku import HaodankuSource
+    from services.deal_sources.ithome_lapin import IthomeLapinSource
+
+    # 1. 公共判定函数边界：空集不早停；单条跨频道重合（非页尾）不早停；页尾已知或命中>=3条已知即停
+    assert has_reached_known_history([], {"1"}) is False
+    assert has_reached_known_history(["10", "9", "8", "7"], set()) is False
+    assert has_reached_known_history(["10", "9", "8", "7"], {"9"}) is False
+    assert has_reached_known_history(["10", "9", "8", "7"], {"7"}) is True
+    assert has_reached_known_history(["10", "9", "8", "7"], {"10", "9", "8"}) is True
+
+    # 2. 好单库增量模式：使用接口原始 starttime；第 1 页全满新货自动翻第 2 页，第 2 页撞见老编号即停（不翻第 3 页）
+    hdk_calls = []
+
+    def fake_hdk_get(url, **_kw):
+        hdk_calls.append(url)
+        if "min_id=1" in url:
+            return _mk_resp(200, json_data={
+                "code": 200,
+                "min_id": 2,
+                "data": [
+                    {"wire_id": "2001", "platform": "1", "starttime": "1760000100", "list": [{"content": "新货A 19.9元"}, {"item_id": "https://u.jd.com/newA"}]},
+                    {"wire_id": "2000", "platform": "1", "starttime": "1760000050", "list": [{"content": "新货B 29.9元"}, {"item_id": "https://u.jd.com/newB"}]},
+                ],
+            })
+        if "min_id=2" in url:
+            return _mk_resp(200, json_data={
+                "code": 200,
+                "min_id": 3,
+                "data": [
+                    {"wire_id": "1999", "platform": "1", "starttime": "1760000020", "list": [{"content": "新货C 9.9元"}, {"item_id": "https://u.jd.com/newC"}]},
+                    {"wire_id": "1998", "platform": "1", "starttime": "1760000000", "list": [{"content": "老货D 5.9元"}, {"item_id": "https://u.jd.com/oldD"}]},
+                ],
+            })
+        raise AssertionError(f"不应继续翻到第 3 页: {url}")
+
+    hdk_sess = MagicMock()
+    hdk_sess.get.side_effect = fake_hdk_get
+    hdk_ch = ChannelConfig(
+        name="好单库_淘宝实时线报",
+        site_key="haodanku",
+        default_url="https://www.haodanku.com/activity/tip_off",
+        params={"label_id": 10003},
+        fetch_mode="incremental",
+        use_fetch_time_as_publish_time=False,
+        expire_missing_on_sweep=False,
+        max_pages=10,
+    )
+    hdk_res = HaodankuSource().fetch(FetchContext(channel=hdk_ch, session=hdk_sess, known_ids={"1998"}))
+    assert hdk_res.status == "ok"
+    assert hdk_res.pages_crawled == 2
+    assert len(hdk_calls) == 2
+    assert [r["source_item_id"] for r in hdk_res.records] == ["2001", "2000", "1999"]
+    assert hdk_res.records[0]["publish_ts"] == 1760000100.0
+
+    # 3. 逛丢首页增量模式：平峰第 1 页页尾已知 -> 仅抓 1 页；高峰第 1 页全满新货 -> 自动补翻第 2 页遇老即停
+    gd_p1 = (
+        '<div class="gooditem"><a class="goodname" href="detail.php?id=501">高峰新货1</a><a class="rightmallname">京东</a></div>'
+        '<div class="gooditem"><a class="goodname" href="detail.php?id=500">高峰新货2</a><a class="rightmallname">京东</a></div>'
+    )
+    gd_p2 = (
+        '<div class="gooditem"><a class="goodname" href="detail.php?id=499">挤出新货3</a><a class="rightmallname">京东</a></div>'
+        '<div class="gooditem"><a class="goodname" href="detail.php?id=498">历史老货4</a><a class="rightmallname">京东</a></div>'
+    )
+    gd_det = '<div class="dabstract" id="dabstract">实付9.9元 <a href="https://u.jd.com/gdok">直达</a></div>'
+    gd_urls = []
+
+    def fake_gd_get(url, **_kw):
+        gd_urls.append(url)
+        if "detail.php" in url:
+            return _mk_resp(200, gd_det, url=url)
+        if "p=2" in url:
+            return _mk_resp(200, gd_p2, url=url)
+        if "p=3" in url:
+            raise AssertionError("遇历史老货后不应继续翻第 3 页")
+        return _mk_resp(200, gd_p1, url=url)
+
+    gd_sess = MagicMock()
+    gd_sess.get.side_effect = fake_gd_get
+    gd_ch = ChannelConfig(
+        name="逛丢_首页实时流",
+        site_key="guangdiu",
+        default_url="https://guangdiu.com/",
+        params={"channel": "latest", "cookie_file": ""},
+        fetch_mode="incremental",
+        max_pages=5,
+        max_details=10,
+        detail_delay_seconds=0.0,
+    )
+    # 爆发：501/500 全新，498 已知 -> 翻 2 页捞回 501/500/499 后停手
+    gd_res = GuangdiuSource().fetch(FetchContext(channel=gd_ch, session=gd_sess, known_ids={"498"}))
+    assert gd_res.pages_crawled == 2
+    assert [r["source_item_id"] for r in gd_res.records] == ["501", "500", "499"]
+    # 平峰：第 1 页页尾 500 已知 -> 仅翻 1 页即停，不请求 ?p=2
+    gd_urls.clear()
+    gd_res_calm = GuangdiuSource().fetch(FetchContext(channel=gd_ch, session=gd_sess, known_ids={"500"}))
+    assert gd_res_calm.pages_crawled == 1
+    assert not any("p=2" in u for u in gd_urls)
+
+    # 4. TG 遇老即停（网页顺序旧->新，倒序检查确保第 1 页已接上老编号就不翻第 2 页）
+    now_ts = 1_760_000_000.0
+    t_recent = datetime.datetime.fromtimestamp(now_ts - 120, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    tg_p1 = f"""
+    <section class="tgme_channel_history">
+      <div class="tgme_widget_message_wrap" data-post="zzzdm/300">
+        <div class="tgme_widget_message_text">老消息 <a href="https://u.jd.com/tg300">购买</a></div>
+        <time datetime="{t_recent}"></time>
+      </div>
+      <div class="tgme_widget_message_wrap" data-post="zzzdm/301">
+        <div class="tgme_widget_message_text">新消息 <a href="https://u.jd.com/tg301">购买</a></div>
+        <time datetime="{t_recent}"></time>
+      </div>
+      <a href="/s/zzzdm?before=300">older</a>
+    </section>
+    """
+    tg_sess = MagicMock()
+    tg_sess.get.return_value = _mk_resp(200, tg_p1)
+    tg_ch = ChannelConfig(
+        name="TG_真正值得买", site_key="telegram", default_url="https://t.me/s/zzzdm",
+        params={"tg_channel": "zzzdm"}, fetch_mode="time_window", lookback_seconds=3600, max_pages=12, detail_delay_seconds=0.0,
+    )
+    tg_res = TelegramChannelSource().fetch(FetchContext(channel=tg_ch, session=tg_sess, known_ids={"zzzdm_300"}, now_ts=now_ts))
+    assert tg_res.pages_crawled == 1
+    assert tg_sess.get.call_count == 1
+    assert [r["source_item_id"] for r in tg_res.records] == ["zzzdm_301"]
+
+    # 5. IT之家辣品遇老即停：即使仍在 48 小时窗口内，第 1 页页尾已知就不发 domainpage POST
+    it_html = f"""
+    <ul class="bl">
+      <li><a class="title" href="https://digi.ithome.com/0/100/801.htm">新品</a><span data-ot="{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now_ts - 60))}"></span></li>
+      <li><a class="title" href="https://digi.ithome.com/0/100/800.htm">老品</a><span data-ot="{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now_ts - 120))}"></span></li>
+    </ul>
+    """
+    it_det = '<div id="paragraph"><p>好价 19.9元 <a href="https://u.jd.com/it801">直达</a></p></div>'
+    it_sess = MagicMock()
+    it_sess.get.side_effect = lambda url, **_kw: _mk_resp(200, it_det if "801.htm" in url else it_html)
+    it_ch = ChannelConfig(
+        name="IT之家辣品_好物", site_key="ithome_lapin", default_url="https://digi.ithome.com/lapin",
+        fetch_mode="time_window", lookback_seconds=172800, max_pages=10, detail_delay_seconds=0.0,
+    )
+    it_res = IthomeLapinSource().fetch(FetchContext(channel=it_ch, session=it_sess, known_ids={"800"}, now_ts=now_ts))
+    assert it_res.pages_crawled == 1
+    assert it_sess.post.call_count == 0
+    assert [r["source_item_id"] for r in it_res.records] == ["801"]
+
+
+def test_list_detail_rejected_ids_cached_in_memory_blacklist_and_transient_errors_not_blacklisted():
+    """验证两步抓取站点详情无链/非淘京拼拒收进入现有内存黑名单，下轮零重抓；网络/500异常绝不拉黑。"""
+    from services.deal_pipeline import BoundedSiteRejectCache, run_fetch_stage
+    from services.deal_sources.tuan0818 import Tuan0818Source
+
+    list_html = (
+        '<a href="/xbhd/901.html" title="纯聊水帖"><span>14:00</span>纯聊水帖</a>'
+        '<a href="/xbhd/902.html" title="银行外链帖"><span>14:01</span>银行外链帖</a>'
+        '<a href="/xbhd/903.html" title="偶发500商品"><span>14:02</span>偶发500商品</a>'
+    )
+    detail_hits = []
+    attempt_903 = {"n": 0}
+
+    def fake_get(url, **_kw):
+        if "list-1-0.html" in url:
+            return _mk_resp(200, list_html, url=url)
+        detail_hits.append(url)
+        if "901.html" in url:
+            return _mk_resp(200, '<div id="xbcontent"><p>今年一分钱没赚到纯吐槽，无任何链接</p></div>', url=url)
+        if "902.html" in url:
+            return _mk_resp(200, '<div id="xbcontent"><p>去 <a href="https://click.meituan.com/abc">美团</a> 领券</p></div>', url=url)
+        if "903.html" in url:
+            attempt_903["n"] += 1
+            if attempt_903["n"] == 1:
+                return _mk_resp(500, "Server Error", url=url)
+            return _mk_resp(200, '<div id="xbcontent"><p>恢复正常的京东好价 <a href="https://u.jd.com/ok903">直达</a></p></div>', url=url)
+        return _mk_resp(404, "", url=url)
+
+    ch = ChannelConfig(
+        name="0818团_最新线报", site_key="0818tuan", default_url="http://www.0818tuan.com/list-1-0.html",
+        fetch_mode="single_page", interval_seconds=10, max_details=10, detail_delay_seconds=0.0, sleep_after=0.0,
+    )
+    repo = MagicMock()
+    repo.col.count_documents.return_value = 0
+    repo.filter_existing_detailed_ids.return_value = set()
+    repo.save_batch.side_effect = lambda recs, **_kw: {
+        "inserted": len(recs), "updated": 0, "skipped_no_signal": 0, "skipped_duplicate": 0, "skipped_no_signal_ids": [], "total": len(recs)
+    }
+
+    reject_cache = BoundedSiteRejectCache()
+    sess = MagicMock()
+    sess.get.side_effect = fake_get
+
+    # 第 1 轮：901（无链）、902（美团非淘京拼）被拒并写入内存黑名单；903 返回 500 绝不拉黑
+    run_fetch_stage(
+        repo=repo, session=sess, cycle_num=1, channels=[ch], channel_last_run={},
+        source_registry={"0818tuan": Tuan0818Source()}, rejected_ids_cache=reject_cache,
+    )
+    assert reject_cache.contains("0818tuan", "901") is True
+    assert reject_cache.contains("0818tuan", "902") is True
+    assert reject_cache.contains("0818tuan", "903") is False
+    assert len(detail_hits) == 3
+
+    # 第 2 轮：901/902 直接从列表跳过零详情请求；仅重抓未拉黑的 903 并成功入库
+    detail_hits.clear()
+    res2 = run_fetch_stage(
+        repo=repo, session=sess, cycle_num=2, channels=[ch], channel_last_run={},
+        source_registry={"0818tuan": Tuan0818Source()}, rejected_ids_cache=reject_cache,
+    )
+    assert len(detail_hits) == 1 and "903.html" in detail_hits[0]
+    assert res2["total_inserted"] == 1
+
+
+def test_detect_candidate_platform_checks_hostname_not_query_tracking_params():
+    """验证网址尾巴含 weibo.com/douyin.com 等跟踪参数时不再误判京东/淘宝主域名为非支持平台。"""
+    from services.deal_cleaning.url_venue import detect_candidate_platform
+
+    jd_with_weibo_utm = (
+        "https://item.jd.com/100339992743.html?unionMediaTag=2_0_1&cu=true"
+        "&utm_source=lianmeng__9__kong__shop.sc.weibo.com&utm_medium=tuiguang"
+    )
+    assert detect_candidate_platform(jd_with_weibo_utm, default_plat="unknown") == "jd"
+    assert detect_candidate_platform("https://u.jd.com/abc123?from=weibo.com&ref=douyin.com") == "jd"
+    assert detect_candidate_platform("https://m.tb.cn/h.abc123?utm_source=xiaohongshu.com") == "taobao"
+
+    # 真正的非支持外站域名及带路径的 guangdiu.com/go.php 依然准确拦截
+    assert detect_candidate_platform("https://weibo.com/123456/post", default_plat="jd") == "unsupported_other"
+    assert detect_candidate_platform("https://shop.sc.weibo.com/xyz", default_plat="jd") == "unsupported_other"
+    assert detect_candidate_platform("https://guangdiu.com/go.php?id=123", default_plat="jd") == "unsupported_other"
+    assert detect_candidate_platform("https://click.meituan.com/t?a=1", default_plat="jd") == "unsupported_other"
+
 
 
 

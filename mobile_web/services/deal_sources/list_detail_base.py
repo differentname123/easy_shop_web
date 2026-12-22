@@ -184,6 +184,7 @@ class ListDetailDealSource(BaseDealSource):
         detail_errors: List[Dict[str, Any]] = []
         seen_ids: Set[str] = set()
         touch_ids: Set[str] = set()
+        rejected_ids: List[str] = []
         raw_list_count = 0
         detail_fetched = 0
         detail_attempted = 0
@@ -274,6 +275,8 @@ class ListDetailDealSource(BaseDealSource):
                 _consume_extra_state()
                 if rec is None or not has_valid_detail_and_tutorial(rec):
                     skipped_no_detail += 1
+                    if not detail_circuit_broken:
+                        rejected_ids.append(item_id)
                     continue
 
                 detail_fetched += 1
@@ -294,10 +297,13 @@ class ListDetailDealSource(BaseDealSource):
                 _consume_extra_state()
                 if sk.reason == "unsupported":
                     skipped_unsupported += 1
+                    rejected_ids.append(item_id)
                 elif sk.reason == "out_of_window":
                     skipped_out_of_window += 1
                 else:
                     skipped_no_detail += 1
+                    if not detail_circuit_broken:
+                        rejected_ids.append(item_id)
                 continue
             except Exception as exc:
                 _consume_extra_state()
@@ -330,7 +336,8 @@ class ListDetailDealSource(BaseDealSource):
             skipped_out_of_window=skipped_out_of_window,
             pages_crawled=list_res.pages_crawled,
             touch_ids=sorted(touch_ids),
-            sweep_completed=bool(full_sweep and list_res.reached_end and raw_list_count > 0 and not rate_limited),
+            rejected_ids=rejected_ids,
+            sweep_completed=bool(full_sweep and list_res.reached_end and not rate_limited and raw_list_count > 0),
             rate_limited=rate_limited,
             allow_empty_ok=bool(list_res.allow_empty_ok),
             detail_errors=detail_errors,

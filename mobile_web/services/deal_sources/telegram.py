@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Set
 from models.deal_constants import parse_publish_time_epoch
 from models.product import is_standalone_ecommerce_token
 
-from .base import BaseDealSource, FetchContext, FetchResult
+from .base import BaseDealSource, FetchContext, FetchResult, has_reached_known_history
 from .filters import (
     SOURCE_SELF_HOSTS,
     has_valid_detail_and_tutorial,
@@ -248,8 +248,10 @@ class TelegramChannelSource(BaseDealSource):
 
                 records.append(rec)
 
-            # 若本页最旧消息已经早于时间窗口，则停止继续向前翻页
+            # 若本页最旧消息已早于时间窗口，或已接上历史老编号（Telegram 页内按旧->新排列，需倒序对齐），则停止向前翻页
             if cutoff_ts is not None and page_oldest_ts is not None and page_oldest_ts < cutoff_ts:
+                break
+            if has_reached_known_history(reversed(page_item_ids), skip_set):
                 break
 
             m_before = re.search(rf'href="(/s/{re.escape(tg_channel)}\?before=\d+)"', html_text)

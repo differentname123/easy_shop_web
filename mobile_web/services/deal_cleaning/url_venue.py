@@ -111,6 +111,28 @@ _UNWRAP_MOBILE_UA = (
 _TUN_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 
 
+def _matches_unsupported_external_domain(raw_lower: str) -> bool:
+    """判断输入是否指向不支持的非淘京拼外站：HTTP(S) 链接仅比对主域名（及带路径规则），忽略查询参数。"""
+    if raw_lower.startswith(("http://", "https://")):
+        try:
+            parts = urlsplit(raw_lower)
+        except Exception:
+            return False
+        host = (parts.hostname or "").strip().lower()
+        path = parts.path or ""
+        if not host:
+            return False
+        for dom in _UNSUPPORTED_EXTERNAL_DOMAINS:
+            if "/" in dom:
+                dom_host, dom_path = dom.split("/", 1)
+                if (host == dom_host or host.endswith(f".{dom_host}")) and path.startswith(f"/{dom_path}"):
+                    return True
+            elif host == dom or host.endswith(f".{dom}"):
+                return True
+        return False
+    return any(d in raw_lower for d in _UNSUPPORTED_EXTERNAL_DOMAINS)
+
+
 def detect_candidate_platform(raw_input: str, default_plat: str = "unknown") -> str:
     """判断单条链接或口令所属平台（jd / taobao / pdd）。"""
     s = (raw_input or "").strip().lower()
@@ -118,7 +140,7 @@ def detect_candidate_platform(raw_input: str, default_plat: str = "unknown") -> 
         path_only = s.split("?", 1)[0].split("#", 1)[0]
         if path_only.endswith((".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg")):
             return "unsupported_other"
-    if any(d in s for d in _UNSUPPORTED_EXTERNAL_DOMAINS):
+    if _matches_unsupported_external_domain(s):
         return "unsupported_other"
     sig = detect_platform_signal(raw_input)
     if sig in ("jd", "taobao", "pdd"):

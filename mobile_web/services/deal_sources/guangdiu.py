@@ -31,7 +31,7 @@ import requests
 from infrastructure.runtime_io import atomic_write_json, should_write_runtime_artifact
 from models.product import detect_platform_signal
 
-from .base import FetchContext, FetchResult
+from .base import FetchContext, FetchResult, has_reached_known_history
 from .filters import (
     SOURCE_SELF_HOSTS,
     is_confirmed_unsupported_deal,
@@ -654,16 +654,13 @@ class GuangdiuSource(ListDetailDealSource):
             error_result=captcha_err,
         )
 
-    def fetch_list_cards(self, ctx: FetchContext, t0: float) -> ListPhaseResult:
-        params = ctx.channel.params or {}
-        channel_kind = str(params.get("channel") or "latest").strip()
-        if channel_kind == "rank":
-            list_url = f"{self.BASE_URL}/rank.php"
-        elif channel_kind == "hots":
-            list_url = f"{self.BASE_URL}/hots.php"
-        else:
-            list_url = f"{self.BASE_URL}/"
-
+    def _fetch_single_list_page(
+        self,
+        ctx: FetchContext,
+        list_url: str,
+        channel_kind: str,
+        t0: float,
+    ) -> Tuple[Optional[Any], List[Dict[str, Any]], Optional[ListPhaseResult]]:
         eff_timeout = self.get_detail_timeout(ctx)
         resp, list_html, err = fetch_page_html(
             ctx,
@@ -673,13 +670,13 @@ class GuangdiuSource(ListDetailDealSource):
             error_prefix="逛丢列表页网络异常",
         )
         if err is not None:
-            return ListPhaseResult(request_url=list_url, http_status=err.http_status, error_result=err)
+            return None, [], ListPhaseResult(request_url=list_url, http_status=err.http_status, error_result=err)
 
         resp_url = getattr(resp, "url", list_url) or list_url
         if is_guangdiu_captcha_page(resp_url, list_html):
             solved, solve_err = self._solve_captcha(ctx, list_url, resp_url)
             if not solved:
-                return self._captcha_error_result(
+                return None, [], self._captcha_error_result(
                     list_url,
                     resp,
                     resp_url,
@@ -695,10 +692,10 @@ class GuangdiuSource(ListDetailDealSource):
                 error_prefix="逛丢列表页滑块通过后重拉异常",
             )
             if err is not None:
-                return ListPhaseResult(request_url=list_url, http_status=err.http_status, error_result=err)
+                return None, [], ListPhaseResult(request_url=list_url, http_status=err.http_status, error_result=err)
             resp_url = getattr(resp, "url", list_url) or list_url
             if is_guangdiu_captcha_page(resp_url, list_html):
-                return self._captcha_error_result(
+                return None, [], self._captcha_error_result(
                     list_url,
                     resp,
                     resp_url,
@@ -707,11 +704,60 @@ class GuangdiuSource(ListDetailDealSource):
                 )
 
         cards = _parse_guangdiu_list_cards(list_html, self.BASE_URL, channel_kind)
+        return resp, cards, None
+
+    def fetch_list_cards(self, ctx: FetchContext, t0: float) -> ListPhaseResult:
+        params = ctx.channel.params or {}
+        channel_kind = str(params.get("channel") or "latest").strip()
+        if channel_kind == "rank":
+            first_url = f"{self.BASE_URL}/rank.php"
+        elif channel_kind == "hots":
+            first_url = f"{self.BASE_URL}/hots.php"
+        else:
+            first_url = f"{self.BASE_URL}/"
+
+        max_pages = max(1, int(ctx.channel.max_pages or 1)) if channel_kind == "latest" else 1
+        all_cards: List[Dict[str, Any]] = []
+        seen_card_ids = set()
+        pages_crawled = 0
+        last_http_status: Optional[int] = None
+
+        for page in range(1, max_pages + 1):
+            page_url = first_url if page == 1 else f"{self.BASE_URL}/index.php?p={page}"
+            resp, page_cards, err_phase = self._fetch_single_list_page(ctx, page_url, channel_kind, t0)
+            if err_phase is not None:
+                if pages_crawled == 0:
+                    return err_phase
+                break
+
+            pages_crawled += 1
+            last_http_status = getattr(resp, "status_code", 200)
+            if not page_cards:
+                break
+
+            page_ids: List[str] = []
+            for card in page_cards:
+                cid = str(card.get("item_id") or "").strip()
+                if not cid:
+                    continue
+                page_ids.append(cid)
+                if cid not in seen_card_ids:
+                    seen_card_ids.add(cid)
+                    all_cards.append(card)
+
+            if max_pages <= 1:
+                break
+            ctx.prefetch_known_ids(page_ids)
+            if has_reached_known_history(page_ids, ctx.known_ids):
+                break
+            if page < max_pages:
+                self.sleep_before_detail(ctx)
+
         return ListPhaseResult(
-            cards=cards,
-            request_url=list_url,
-            http_status=resp.status_code,
-            pages_crawled=1,
+            cards=all_cards,
+            request_url=first_url,
+            http_status=last_http_status,
+            pages_crawled=pages_crawled,
             reached_end=False,
         )
 
