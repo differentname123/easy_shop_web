@@ -74,7 +74,9 @@ def _mk_resp(status_code: int = 200, text: str = "", url: str = "", json_data=No
 def test_catalog_and_registry_completeness():
     assert len(DEFAULT_CHANNEL_CONFIGS) == 42
     active = get_active_channels(DEFAULT_CHANNEL_CONFIGS)
-    assert len(active) == 42
+    assert len(active) == 40
+    disabled_names = {c.name for c in DEFAULT_CHANNEL_CONFIGS if not c.enabled}
+    assert disabled_names == {"逛丢_热门榜", "选单网_社群文案榜"}
 
     names = [c.name for c in DEFAULT_CHANNEL_CONFIGS]
     assert len(set(names)) == 42
@@ -100,12 +102,15 @@ def test_catalog_and_registry_completeness():
         if ch.name != "特惠采采_首页精选"
     )
 
-    # #2 逛丢
+    # #2 逛丢（热门榜因与3分钟增量首页实时流100%重叠已停用，小时风云榜保留）
+    assert by_name["逛丢_首页实时流"].enabled is True
     assert by_name["逛丢_首页实时流"].interval_seconds == 180
     assert by_name["逛丢_首页实时流"].fetch_mode == "incremental"
     assert by_name["逛丢_首页实时流"].max_pages == 5
     assert by_name["逛丢_首页实时流"].max_details == 60
+    assert by_name["逛丢_热门榜"].enabled is False
     assert by_name["逛丢_热门榜"].interval_seconds == 1200
+    assert by_name["逛丢_小时风云榜"].enabled is True
     assert by_name["逛丢_小时风云榜"].interval_seconds == 1200
 
     # #3 好单库（淘宝/京东实时线报为增量遇老即停，百亿补贴维持真全量）
@@ -120,9 +125,11 @@ def test_catalog_and_registry_completeness():
     assert by_name["好单库_淘宝百亿补贴"].use_fetch_time_as_publish_time is True
     assert by_name["好单库_淘宝百亿补贴"].expire_missing_on_sweep is True
 
-    # #4 选单网
-    for n in ("选单网_社群文案榜", "选单网_隐藏券销量榜", "选单网_低价销量榜"):
-        assert by_name[n].interval_seconds == 1800
+    # #4 选单网（社群文案榜已停用；隐藏券/低价销量榜2小时全量翻页）
+    assert by_name["选单网_社群文案榜"].enabled is False
+    for n in ("选单网_隐藏券销量榜", "选单网_低价销量榜"):
+        assert by_name[n].enabled is True
+        assert by_name[n].interval_seconds == 7200
         assert by_name[n].fetch_mode == "full_sweep"
         assert by_name[n].use_fetch_time_as_publish_time is True
 
@@ -1395,12 +1402,24 @@ def test_run_fetch_stage_concurrency_cooldown_and_incremental_dedup(monkeypatch,
         def fetch(self, ctx: FetchContext) -> FetchResult:
             return FetchResult(status="ok", http_status=200, request_url="https://xhhcds.cn/", elapsed_ms=1.0, raw_list_count=50, skipped_known=50, sweep_completed=True)
 
+    from dataclasses import replace as dc_replace
+    gd_th_channels = [
+        dc_replace(c, enabled=True)
+        for c in DEFAULT_CHANNEL_CONFIGS
+        if c.site_key in ("guangdiu", "tehuicaicai")
+    ]
+    gd_only_channels = [
+        dc_replace(c, enabled=True)
+        for c in DEFAULT_CHANNEL_CONFIGS
+        if c.site_key == "guangdiu"
+    ]
+
     cooldown_map = {}
     out_captcha = run_fetch_stage(
         repo=repo,
         session=MagicMock(),
         cycle_num=1,
-        channels=[c for c in DEFAULT_CHANNEL_CONFIGS if c.site_key in ("guangdiu", "tehuicaicai")],
+        channels=gd_th_channels,
         channel_last_run={},
         site_cooldown_until=cooldown_map,
         source_registry={"guangdiu": _GdChannelCaptchaSrc(), "tehuicaicai": _ThOkSrc()},
@@ -1416,7 +1435,7 @@ def test_run_fetch_stage_concurrency_cooldown_and_incremental_dedup(monkeypatch,
         repo=repo,
         session=MagicMock(),
         cycle_num=2,
-        channels=[c for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "guangdiu"],
+        channels=gd_only_channels,
         channel_last_run={},
         site_cooldown_until=cooldown_map,
         source_registry={"guangdiu": _GdChannelCaptchaSrc()},
@@ -1443,7 +1462,7 @@ def test_run_fetch_stage_concurrency_cooldown_and_incremental_dedup(monkeypatch,
         repo=repo,
         session=MagicMock(),
         cycle_num=3,
-        channels=[c for c in DEFAULT_CHANNEL_CONFIGS if c.site_key in ("guangdiu", "tehuicaicai")],
+        channels=gd_th_channels,
         channel_last_run={},
         site_cooldown_until=site_cooldown_map,
         source_registry={"guangdiu": _Gd429Src(), "tehuicaicai": _ThOkSrc()},
