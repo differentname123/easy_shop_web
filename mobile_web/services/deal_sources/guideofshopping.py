@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, urljoin
 
 from models.deal_constants import parse_publish_time_epoch
@@ -37,6 +37,12 @@ GOS_GO_LINK_API = f"{GOS_BASE_URL}/api/go/link"
 
 _PRICE_NUM_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)")
 _MAIN_BLOCK_RE = re.compile(r"<main\b[^>]*>(.*?)</main>", re.S | re.I)
+_H1_START_RE = re.compile(r"<h1\b", re.I)
+_IMG_SRC_RE = re.compile(r'<img\b[^>]*\bsrc=["\']([^"\']+)["\']', re.I)
+_IMG_SIZE_SUFFIX_RE = re.compile(
+    r"(?:\?x-oss-process=[^\s]+|_(?:\d{2,4}x\d{2,4}(?:q\d+)?)(?:\.[a-z]+)*(?:_\.webp)?)$",
+    re.I,
+)
 
 
 def _parse_gos_price(raw: Any) -> Optional[float]:
@@ -50,27 +56,67 @@ def _parse_gos_price(raw: Any) -> Optional[float]:
         return None
 
 
-def _extract_gos_detail_snippet(detail_html: str) -> str:
-    """从 `/deal/{id}` `<main>` 区域提取历史最低价对比与省钱步骤（剥离站点导航与 App 下载文案）。"""
+def _slice_gos_core_html(detail_html: str) -> Tuple[str, bool]:
+    """精准切出当前商品核心详情块（从 `<h1>` 到购买按钮之前），彻底隔离过期页顶部的「相似在售好价推荐」。"""
     if not detail_html:
-        return ""
+        return "", False
     m = _MAIN_BLOCK_RE.search(detail_html)
     raw = m.group(1) if m else detail_html
-    cleaned = re.sub(r"<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>", " ", raw, flags=re.S | re.I)
+    price_unverified = ("发布已满 24 小时" in raw) or ("当前价格未核实" in raw)
+    # 关键防串货隔离：24h+ 历史页会在 <h1> 之前插入「相似在售好价推荐」3 张其他商品卡片，必须从 <h1> 起切！
+    m_h1 = _H1_START_RE.search(raw)
+    if m_h1 is not None:
+        raw = raw[m_h1.start():]
+    for cut_marker in ("直接购买", "查看当前价", "扫码下载购买更方便", "返利说明", "相似在售好价推荐"):
+        idx = raw.find(cut_marker)
+        if idx > 20:
+            raw = raw[:idx]
+            break
+    return raw, price_unverified
+
+
+def _extract_gos_detail_snippet(detail_html: str) -> str:
+    """从 `/deal/{id}` 核心区块提取历史最低价对比与省钱步骤（零相似推荐串货，剥离站内引导文案）。"""
+    core_html, _ = _slice_gos_core_html(detail_html)
+    if not core_html:
+        return ""
+    cleaned = re.sub(r"<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>", " ", core_html, flags=re.S | re.I)
     text = strip_html_tags(cleaned)
     if not text:
         return ""
-    # 截断尾部「直接购买 › / 扫码下载购买更方便 / 返利说明」等站内引导段落
-    for cut_marker in ("直接购买", "扫码下载购买更方便", "返利说明"):
-        idx = text.find(cut_marker)
-        if idx > 20:
-            text = text[:idx].strip()
-    # 剔除面包屑前导与看图提示
     text = re.sub(r"^粉象好价\s*[›>].*?好价\s*[›>]\s*", "", text).strip()
     text = re.sub(r"\b\d+\s*/\s*\d+\s*·\s*点击看大图\b", " ", text)
     text = text.replace("点击看大图", " ")
+    text = re.sub(r"更多[^\s›>]{1,16}好价\s*[›>]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
-    return text[:450]
+    return text[:550]
+
+
+def _extract_gos_detail_images(detail_html: str) -> List[str]:
+    """从当前商品核心区块提取高清画廊图（按底图去重，优先 600px 大图，严禁抓入侧栏/相似推荐图）。"""
+    core_html, _ = _slice_gos_core_html(detail_html)
+    if not core_html:
+        return []
+    by_base: Dict[str, str] = {}
+    order: List[str] = []
+    for raw_u in _IMG_SRC_RE.findall(core_html):
+        u = str(raw_u or "").strip()
+        if not u or u.startswith("data:") or "/w_240/" in u:
+            continue
+        if u.startswith("//"):
+            u = "https:" + u
+        if not u.startswith(("http://", "https://")):
+            continue
+        # 将 120x120 缩略图还原为清晰 600x600 版本（同源 CDN 仅缩放后缀不同）
+        if "_120x120q80.jpg_.webp" in u:
+            u = u.replace("_120x120q80.jpg_.webp", "_600x600q80.jpg_.webp")
+        base = _IMG_SIZE_SUFFIX_RE.sub("", u)
+        if base not in by_base:
+            by_base[base] = u
+            order.append(base)
+        elif ("w_600" in u or "600x600" in u) and ("w_600" not in by_base[base] and "600x600" not in by_base[base]):
+            by_base[base] = u
+    return [by_base[b] for b in order][:5]
 
 
 class GuideOfShoppingSource(BaseDealSource):
@@ -280,8 +326,10 @@ class GuideOfShoppingSource(BaseDealSource):
             if full_sweep:
                 touch_ids.add(item_id)
 
-            # 2. 抓取详情页提取历史最低价对比与省钱步骤（失败时安全退回结构化文案）
+            # 2. 抓取详情页提取历史最低价对比、省钱步骤与高清画廊图（失败时安全退回结构化文案）
             detail_snippet = ""
+            detail_images: List[str] = []
+            price_unverified = False
             if fetch_detail:
                 try:
                     self.sleep_detail_delay(ctx)
@@ -294,9 +342,12 @@ class GuideOfShoppingSource(BaseDealSource):
                     )
                     if r_det.status_code == 200:
                         r_det.encoding = "utf-8"
+                        _, price_unverified = _slice_gos_core_html(r_det.text)
                         detail_snippet = _extract_gos_detail_snippet(r_det.text)
+                        detail_images = _extract_gos_detail_images(r_det.text)
                 except Exception:
                     detail_snippet = ""
+                    detail_images = []
 
             title = str(item.get("title") or "").strip()[:120]
             price_str = str(item.get("price") or "").strip()
@@ -304,26 +355,43 @@ class GuideOfShoppingSource(BaseDealSource):
             remark = str(item.get("remark") or "").strip()
             discount_ratio = round(price_val / origin_price, 3) if (price_val and origin_price) else None
 
-            summary_parts = [f"【{plat_raw or '电商'}·{shop}】{title}" if shop else title]
-            price_line = f"到手价：{price_str}"
-            if orig_str:
-                price_line += f"（面价：{orig_str}"
-                if discount_ratio is not None:
-                    price_line += f"，约 {discount_ratio * 10:.1f} 折"
-                price_line += "）"
-            if price_tag:
-                price_line += f" · {price_tag}"
-            if remark:
-                price_line += f" · {remark}"
-            summary_parts.append(price_line)
             if detail_snippet:
+                summary_parts: List[str] = []
+                if price_unverified and "历史好价" not in detail_snippet and "价格未核实" not in detail_snippet:
+                    summary_parts.append("【历史好价·当前价格未核实】")
                 summary_parts.append(detail_snippet)
-            summary_parts.append(f"购买链接：{resolved_url}")
+                if remark and remark not in detail_snippet:
+                    summary_parts.append(f"补充说明：{remark}")
+                summary_parts.append(f"购买链接：{resolved_url}")
+            else:
+                summary_parts = [f"【{plat_raw or '电商'}·{shop}】{title}" if shop else title]
+                price_line = f"到手价：{price_str}"
+                if orig_str:
+                    price_line += f"（面价：{orig_str}"
+                    if discount_ratio is not None:
+                        price_line += f"，约 {discount_ratio * 10:.1f} 折"
+                    price_line += "）"
+                if price_tag:
+                    price_line += f" · {price_tag}"
+                if remark:
+                    price_line += f" · {remark}"
+                summary_parts.append(price_line)
+                summary_parts.append(f"购买链接：{resolved_url}")
             tutorial_text = "\n".join(summary_parts).strip()
 
             pic_url = str(item.get("pic") or "").strip()
             if pic_url.startswith("//"):
                 pic_url = "https:" + pic_url
+            all_imgs: List[str] = []
+            for im in detail_images:
+                if im and im not in all_imgs:
+                    all_imgs.append(im)
+            if pic_url:
+                pic_base = _IMG_SIZE_SUFFIX_RE.sub("", pic_url)
+                if not any(_IMG_SIZE_SUFFIX_RE.sub("", x) == pic_base for x in all_imgs):
+                    all_imgs.append(pic_url)
+            if all_imgs:
+                pic_url = all_imgs[0]
             pub_time = str(item.get("publishTime") or "").strip()
             pub_ts = parse_publish_time_epoch(pub_time)
 
@@ -346,9 +414,11 @@ class GuideOfShoppingSource(BaseDealSource):
                     "discount_ratio": discount_ratio,
                     "price_tag": price_tag,
                     "multi_step": bool(item.get("multiStep")),
+                    "conditional_price": bool(item.get("conditionalPrice")),
+                    "price_unverified": price_unverified,
                 },
                 tutorial_text=tutorial_text,
-                tutorial_images=[pic_url] if pic_url else [],
+                tutorial_images=all_imgs,
                 extracted_links=links,
                 extracted_tokens=[],
                 raw_payload={

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -76,7 +77,7 @@ def test_catalog_and_registry_completeness():
     active = get_active_channels(DEFAULT_CHANNEL_CONFIGS)
     assert len(active) == 40
     disabled_names = {c.name for c in DEFAULT_CHANNEL_CONFIGS if not c.enabled}
-    assert disabled_names == {"逛丢_热门榜", "选单网_社群文案榜"}
+    assert disabled_names == {"逛丢_热门榜", "选单网_低价销量榜"}
 
     names = [c.name for c in DEFAULT_CHANNEL_CONFIGS]
     assert len(set(names)) == 42
@@ -125,11 +126,18 @@ def test_catalog_and_registry_completeness():
     assert by_name["好单库_淘宝百亿补贴"].use_fetch_time_as_publish_time is True
     assert by_name["好单库_淘宝百亿补贴"].expire_missing_on_sweep is True
 
-    # #4 选单网（社群文案榜已停用；隐藏券/低价销量榜2小时全量翻页）
-    assert by_name["选单网_社群文案榜"].enabled is False
-    for n in ("选单网_隐藏券销量榜", "选单网_低价销量榜"):
-        assert by_name[n].enabled is True
-        assert by_name[n].interval_seconds == 7200
+    # #4 选单网（2026-12-23 上游直连实证修正：恢复社群文案榜并配1h优先拉取聊天记录实拍；隐藏券榜同步开启 pyq；低价榜50%无素材停用）
+    assert by_name["选单网_社群文案榜"].enabled is True
+    assert by_name["选单网_社群文案榜"].interval_seconds == 3600
+    assert by_name["选单网_社群文案榜"].params.get("fetch_pyq") is True
+    assert by_name["选单网_社群文案榜"].max_details == 80
+    assert by_name["选单网_隐藏券销量榜"].enabled is True
+    assert by_name["选单网_隐藏券销量榜"].interval_seconds == 7200
+    assert by_name["选单网_隐藏券销量榜"].params.get("fetch_pyq") is True
+    assert by_name["选单网_隐藏券销量榜"].max_details == 120
+    assert by_name["选单网_低价销量榜"].enabled is False
+    assert by_name["选单网_低价销量榜"].params.get("require_pyq") is True
+    for n in ("选单网_社群文案榜", "选单网_隐藏券销量榜", "选单网_低价销量榜"):
         assert by_name[n].fetch_mode == "full_sweep"
         assert by_name[n].use_fetch_time_as_publish_time is True
 
@@ -214,6 +222,7 @@ def test_catalog_and_registry_completeness():
     assert ch_gos.site_key == "guideofshopping"
     assert ch_gos.fetch_mode == "full_sweep"
     assert ch_gos.use_fetch_time_as_publish_time is True
+    assert ch_gos.params.get("fetch_detail") is True
 
     # #18 线报酷精选 (5 高密度源)
     for cname, cate in (
@@ -391,7 +400,7 @@ def test_xuandan_source_inline_parsing_and_pagination():
         name="选单网_社群文案榜",
         site_key="xuandan",
         default_url="https://www.xuandan.com/allList.html?type=8",
-        params={"type_id": 8},
+        params={"type_id": 8, "fetch_pyq": False},
         fetch_mode="full_sweep",
         max_pages=5,
         detail_delay_seconds=0.0,
@@ -408,6 +417,130 @@ def test_xuandan_source_inline_parsing_and_pagination():
     assert rec501["image_url"] == "https://img.alicdn.com/501.jpg"
     assert "GIF16.gif" not in rec501["image_url"]
     assert any("uland.taobao.com/item/edetail" in lk["url"] for lk in rec501["extracted_links"])
+
+
+def test_xuandan_source_pyq_material_require_pyq_cap_and_rate_limit():
+    list_html = """
+    <div class="card">
+        <a href="/Detail.html?id=601"><img src="/GIF16.gif" data-original="//img.alicdn.com/601_cover.jpg"></a>
+        <div class="liLayer hide" id="go_601">
+            三只松鼠迁西燕山甘栗仁共40gX11袋<br>
+            原价52.8元 【券后19.8元】包邮<br>
+            领券: <a href="https://uland.taobao.com/quan/detail?sellerId=1&activityId=601">领券</a><br>
+            抢购: <a href="https://uland.taobao.com/item/edetail?id=ed601">下单</a>
+        </div>
+    </div>
+    <div class="card">
+        <a href="/Detail.html?id=602"><img data-original="https://img.alicdn.com/602_cover.jpg"></a>
+        <div class="liLayer hide" id="go_602">
+            纯官卡无社群素材单品<br>
+            原价39.9元 【券后19.9元】包邮<br>
+            抢购: <a href="https://uland.taobao.com/item/edetail?id=ed602">下单</a>
+        </div>
+    </div>
+    <div class="card">
+        <a href="/Detail.html?id=603"><img data-original="https://img.alicdn.com/603_cover.jpg"></a>
+        <div class="liLayer hide" id="go_603">
+            超配额等待下轮商品<br>
+            抢购: <a href="https://uland.taobao.com/item/edetail?id=ed603">下单</a>
+        </div>
+    </div>
+    """
+    pyq_601 = {
+        "error": 0,
+        "msg": "",
+        "data": json.dumps({
+            "tk_GoodsId": 601,
+            "List": [
+                {"type": 1, "data": ["❣️💕❣️—✦🅼🅾︎🆁🅽🅸🅽🅶✦—❣️💕❣️"]},
+                {
+                    "type": 2,
+                    "data": [
+                        "http://img.xuandan.net/realimg/601_hand_1.jpg",
+                        "http://img.xuandan.net/realimg/601_hand_2.jpg",
+                    ],
+                    "copy": ["http://img.xuandan.net/realimg/601_hand_1.jpg_400.png"],
+                },
+                {"type": 1, "data": ["拍11件💰19.8亓 折1.8/包\n#淘口令# AA11\n<span></span>"]},
+            ],
+        }),
+        "GoodsData": {
+            "GoodsName": "三只松鼠迁西燕山甘栗仁共40gX11袋",
+            "LastPrice": "19.8",
+            "GoodsPrice": "52.8",
+            "TjRemark": "线下1袋12.8，咱们11袋只要19.8！",
+            "ActLink": "https://uland.taobao.com/quan/detail?sellerId=1&activityId=601",
+            "GoodsLink": "https://uland.taobao.com/item/edetail?id=SALTED_DUP_ed601",
+        },
+    }
+    pyq_602_empty = {"error": 1, "msg": "暂无数据"}
+
+    def fake_get(url, **kw):
+        if "/NewHome/pyqInfov3?id=601" in url:
+            return _mk_resp(200, json_data=pyq_601, url=url)
+        if "/NewHome/pyqInfov3?id=602" in url:
+            return _mk_resp(200, json_data=pyq_602_empty, url=url)
+        return _mk_resp(200, text=list_html, url=url)
+
+    sess = MagicMock()
+    sess.get.side_effect = fake_get
+
+    # 1. require_pyq=True + max_details=2：601 拿到实拍+聊天文案，602 因无社群素材被拦截，603 触及 max_details 留待下轮
+    ch = ChannelConfig(
+        name="选单网_低价销量榜",
+        site_key="xuandan",
+        default_url="https://www.xuandan.com/allList.html?type=11",
+        params={"type_id": 11, "fetch_pyq": True, "require_pyq": True},
+        fetch_mode="full_sweep",
+        max_pages=1,
+        max_details=2,
+        detail_delay_seconds=0.0,
+    )
+    res = XuandanSource().fetch(FetchContext(channel=ch, session=sess))
+    assert res.status == "ok"
+    assert [r["source_item_id"] for r in res.records] == ["601"]
+    assert res.skipped_no_detail == 1
+    assert res.sweep_completed is False  # 因 603 被 max_details 截断，不可标记全量扫完
+    rec = res.records[0]
+    assert rec["title"] == "三只松鼠迁西燕山甘栗仁共40gX11袋"
+    assert rec["price"] == 19.8
+    assert rec["image_url"] == "https://img.alicdn.com/601_cover.jpg"
+    assert "http://img.xuandan.net/realimg/601_hand_1.jpg" in rec["tutorial_images"]
+    assert "http://img.xuandan.net/realimg/601_hand_2.jpg" in rec["tutorial_images"]
+    assert all("_400.png" not in u for u in rec["tutorial_images"])
+    assert "折1.8/包" in rec["tutorial_text"]
+    assert "线下1袋12.8" in rec["tutorial_text"]
+    assert "#淘口令#" not in rec["tutorial_text"]
+    assert "<span>" not in rec["tutorial_text"]
+    assert rec["hot_metrics"]["has_pyq_material"] is True
+    assert rec["hot_metrics"]["pyq_image_count"] == 2
+    assert any("uland.taobao.com/quan/detail" in lk["url"] for lk in rec["extracted_links"])
+    assert any("uland.taobao.com/item/edetail" in lk["url"] for lk in rec["extracted_links"])
+    # 验证动态加盐的同类 GoodsLink 副本不会被重复并入，避免下游 AI-1 误判为两个商品
+    assert len([lk for lk in rec["extracted_links"] if "edetail" in lk["url"]]) == 1
+    assert all("SALTED_DUP_ed601" not in lk["url"] for lk in rec["extracted_links"])
+
+    # 2. pyqInfov3 触发 HTTP 429 频控时必须 Fail-Closed 立即中止，绝不降级成纯机器官卡
+    sess_rl = MagicMock()
+    sess_rl.get.side_effect = lambda url, **kw: (
+        _mk_resp(429, text="rate limited", url=url)
+        if "/NewHome/pyqInfov3" in url
+        else _mk_resp(200, text=list_html, url=url)
+    )
+    ch_rl = ChannelConfig(
+        name="选单网_社群文案榜",
+        site_key="xuandan",
+        default_url="https://www.xuandan.com/allList.html?type=8",
+        params={"type_id": 8, "fetch_pyq": True},
+        fetch_mode="full_sweep",
+        max_pages=1,
+        max_details=10,
+        detail_delay_seconds=0.0,
+    )
+    res_rl = XuandanSource().fetch(FetchContext(channel=ch_rl, session=sess_rl))
+    assert res_rl.status == "error"
+    assert res_rl.rate_limited is True
+    assert res_rl.records == []
 
 
 def test_m_zzzdm_source_isolates_red_envelope_banner():
@@ -468,6 +601,83 @@ def test_m_zzzdm_source_isolates_red_envelope_banner():
     assert "https://u.jd.com/FGpTvZF" not in urls
     assert "https://m.tb.cn/h.jbIMh5M" not in urls
     assert "双11惊喜大礼盒" not in rec["tutorial_text"]
+
+
+def test_m_zzzdm_source_extracts_order_shots_votes_and_sanitized_comments():
+    rank_html = """
+    <a href="/posts/view?sid=s201" class="rank-card">
+        <img src="https://y.zdmimg.com/cover201.jpg" alt="酷态科 40W充电器">
+        <span>🏬 拼多多</span>
+        <span>￥26.4</span>
+    </a>
+    """
+    det_html = """
+    <html><body>
+        <!-- 价格标题 -->
+        <section>
+            <span>比上次发布低7%</span>
+            <button><span>👍</span><span>571</span></button>
+            <button><span>👎</span><span>13</span></button>
+        </section>
+        <!-- 优惠详情 -->
+        <section>
+            <p>百亿补贴叠福袋券到手26.4元。</p>
+        </section>
+        <!-- 订单截图 -->
+        <section>
+            <div class="order-shot-strip">
+                <a class="js-order-shot-thumb" href="https://y.zdmimg.com/shot1.jpg" data-full-src="https://y.zdmimg.com/shot1.jpg">
+                    <img src="https://y.zdmimg.com/shot1.jpg">
+                </a>
+                <a class="js-order-shot-thumb" href="https://y.zdmimg.com/shot2.jpg" data-full-src="https://y.zdmimg.com/shot2.jpg">
+                    <img src="https://y.zdmimg.com/shot2.jpg">
+                </a>
+            </div>
+        </section>
+        <!-- 评论 -->
+        <section>
+            <h2>用户评价 <span>(47)</span></h2>
+            <div><p class="text-sm text-gray-800">345930965</p><span>❤️</span><span>99</span></div>
+            <div><p class="text-sm text-gray-800">[图片]</p><span>❤️</span><span>20</span></div>
+            <div><p class="text-sm text-gray-800">40W双口这个价确实不错，确认膨胀后再下单 https://evil.spam/x ￥SPAMTOKEN11￥</p><span>❤️</span><span>18</span></div>
+            <div><p class="text-sm text-gray-800">彻底没有叠加券了，已黄别去了[皱眉]</p><span>❤️</span><span>192</span></div>
+        </section>
+        <a href="https://mobile.yangkeduo.com/goods.html?goods_id=88888">🛒 立即购买</a>
+    </body></html>
+    """
+    sess = MagicMock()
+    sess.get.side_effect = lambda url, **kw: _mk_resp(200, det_html if "view?sid=s201" in url else rank_html)
+    ch = ChannelConfig(
+        name="值值得买_24小时热榜",
+        site_key="zzzdm",
+        source_key="m_zzzdm",
+        default_url="https://m.zzzdm.com/posts/ranking.html",
+        fetch_mode="full_sweep",
+        max_details=10,
+        detail_delay_seconds=0.0,
+    )
+    res = MZzzdmSource().fetch(FetchContext(channel=ch, session=sess))
+    assert res.status == "ok" and len(res.records) == 1
+    rec = res.records[0]
+    assert "https://y.zdmimg.com/shot1.jpg" in rec["tutorial_images"]
+    assert "https://y.zdmimg.com/shot2.jpg" in rec["tutorial_images"]
+    hm = rec["hot_metrics"]
+    assert hm["order_shot_count"] == 2
+    assert hm["likes"] == 571 and hm["dislikes"] == 13
+    assert hm["worthy_ratio"] == round(571 / 584, 3)
+    assert hm["price_tag"] == "比上次发布低7%"
+    assert hm["comment_count"] == 47
+    assert len(hm["top_comments"]) == 2
+    # 高赞排第一且纯数字/纯[图片]已被过滤
+    assert "彻底没有叠加券了" in hm["top_comments"][0]["text"]
+    assert "345930965" not in rec["tutorial_text"]
+    assert "价格标签：比上次发布低7%" in rec["tutorial_text"]
+    assert "【网友实测反馈】" in rec["tutorial_text"]
+    # 严防评论内恶意链接与口令泄漏到商品链接/口令池！
+    assert all("evil.spam" not in lk["url"] for lk in rec["extracted_links"])
+    assert all("SPAMTOKEN" not in tk for tk in rec["extracted_tokens"])
+    assert "evil.spam" not in rec["tutorial_text"]
+    assert "SPAMTOKEN" not in rec["tutorial_text"]
 
 
 def test_telegram_source_time_window_photos_and_filters():
@@ -2147,14 +2357,31 @@ def test_guideofshopping_source_raw_rank_302_and_detail():
             ]
         },
     }
-    detail_html = "<html><body><main>粉象好价 › 京东好价 › 省钱步骤：京东自营领券立减 直接购买 › 扫码下载</main></body></html>"
+    detail_html_active = (
+        "<html><body><main>粉象好价 › 京东好价 › "
+        "<h1>华为nova16Pro 256G</h1>"
+        "<img src='https://static.fenxianglife.com/1.jpg?x-oss-process=image/resize,m_lfit,w_600/quality,q_80/format,webp'>"
+        "<p>省钱步骤：京东自营领券立减</p> 直接购买 › 扫码下载</main></body></html>"
+    )
+    detail_html_expired = (
+        "<html><body><main>"
+        "<div>发布已满 24 小时，当前价格未核实，价格可能已失效</div>"
+        "<div>相似在售好价推荐 萨洛蒙户外羽绒服 ¥2,114 <img src='https://static.fenxianglife.com/other.jpg?x-oss-process=image/resize,m_lfit,w_240'></div>"
+        "<h1>得力航天联名刷题笔</h1>"
+        "<img src='https://gw.alicdn.com/imgextra/O1CN01Test_600x600q80.jpg_.webp'>"
+        "<img src='https://gw.alicdn.com/imgextra/O1CN01Test_120x120q80.jpg_.webp'>"
+        "<img src='https://gw.alicdn.com/imgextra/O1CN01Gallery2_120x120q80.jpg_.webp'>"
+        "<p>历史好价，当前价格未核实。需叠券（消费券+金币）。</p> 查看当前价 › 扫码下载</main></body></html>"
+    )
 
     def _fake_get(url, **kwargs):
         if "/api/rank" in url:
             return _mk_resp(200, json_data=rank_json, url=url)
         if "/api/go/link" in url:
             return _mk_resp(302, headers={"Location": "https://u.jd.com/gos123"}, url=url)
-        return _mk_resp(200, text=detail_html, url=url)
+        if "good2_notag" in url:
+            return _mk_resp(200, text=detail_html_expired, url=url)
+        return _mk_resp(200, text=detail_html_active, url=url)
 
     sess = MagicMock()
     sess.get.side_effect = _fake_get
@@ -2171,6 +2398,16 @@ def test_guideofshopping_source_raw_rank_302_and_detail():
     assert [r["source_item_id"] for r in res.records] == ["good1", "good2_notag"]
     assert res.records[0]["extracted_links"][0]["url"] == "https://u.jd.com/gos123"
     assert "京东自营领券立减" in res.records[0]["tutorial_text"]
+    assert "w_600" in res.records[0]["image_url"]
+    # 验证 24h+ 历史页绝不把 <h1> 之前的「相似在售好价推荐（萨洛蒙）」串货进正文或图片！
+    rec2 = res.records[1]
+    assert "萨洛蒙" not in rec2["tutorial_text"]
+    assert "相似在售好价推荐" not in rec2["tutorial_text"]
+    assert "需叠券（消费券+金币）" in rec2["tutorial_text"]
+    assert rec2["hot_metrics"]["price_unverified"] is True
+    assert all("other.jpg" not in u for u in rec2["tutorial_images"])
+    assert any("O1CN01Gallery2_600x600q80.jpg_.webp" in u for u in rec2["tutorial_images"])
+    assert len([u for u in rec2["tutorial_images"] if "O1CN01Test" in u]) == 1
     assert res.skipped_unsupported == 1
     assert res.touch_ids == ["good1", "good2_notag"]
 
