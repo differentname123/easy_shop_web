@@ -41,7 +41,8 @@ class ChannelConfig:
     sweep_min_cards: int = 0                   # 全量巡视判定「列表完整」的最少卡片数（0 表示不设下限）
     detail_delay_seconds: float = 0.15         # 详情页请求间隔（秒）
     sleep_after: float = 0.3                   # 本频道抓完后安全休眠（秒）
-    rate_limit_cooldown_seconds: int = 300     # 触发 429/403/验证码后的同站冷却秒数
+    rate_limit_cooldown_seconds: int = 300     # 触发 429/403/验证码后的冷却秒数
+    rate_limit_scope: str = "site"             # "site" (同站冷却保护IP) | "channel" (仅冷却本频道，绝不连坐同站)
     max_age_days: float = 2.0                  # 爆料有效保鲜期（天）
     reliability_score: int = DEFAULT_NORMAL_RELIABILITY_SCORE  # 渠道可靠分（普通默认10，严选20）
     network_mode: str = "direct"               # "direct" (直连不走系统代理) | "proxy" (走系统/环境变量代理)

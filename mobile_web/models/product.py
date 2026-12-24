@@ -101,6 +101,12 @@ SOURCE_SITE_NAMES: Dict[str, str] = {
     "dataoke": "大淘客线报",
     "guideofshopping": "粉象好价",
     "xianbaofun": "线报酷精选",
+    "zhetaoke": "折淘客线报",
+    "manmanbuy": "慢慢买",
+    "jingxianbao": "鲸线报",
+    "queshu": "缺书网",
+    "jingtuitui": "京推推",
+    "pconline": "太平洋聚超值",
     "user_submit": "用户爆料",
 }
 

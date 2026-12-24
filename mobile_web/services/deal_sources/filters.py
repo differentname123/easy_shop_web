@@ -121,6 +121,14 @@ SOURCE_SELF_HOSTS: frozenset = frozenset({
     "fenxianglife.com",
     "xianbao.fun",
     "new.xianbao.fun",
+    "zhetaoke.com",
+    "manmanbuy.com",
+    "cu.manmanbuy.com",
+    "xianbao.icu",
+    "queshu.com",
+    "jingtuitui.com",
+    "best.pconline.com.cn",
+    "pconline.com.cn",
 })
 
 CONFIRMED_UNSUPPORTED_HOSTS: Tuple[str, ...] = tuple(

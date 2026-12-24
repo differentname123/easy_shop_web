@@ -45,6 +45,7 @@ from services.deal_pipeline import (
     print_stats_report,
     run_fetch_stage,
     run_stage_pipeline_drain,
+    stagger_initial_channel_last_run,
 )
 from services.deal_pool_cleaner import DealPoolCleaner
 from services.deal_validity_service import build_scheduler_product_service
@@ -192,6 +193,7 @@ def _run_scheduler_body(
         return
 
     start_wall = time.time()
+    channel_last_run.update(stagger_initial_channel_last_run(enabled_channels, now_ts=start_wall))
     duration_hours = float(cfg.get("duration_hours") or 0.0)
     max_cycles = int(cfg.get("max_cycles") or 0)
     fetch_tick_seconds = max(5, int(cfg.get("fetch_tick_seconds") or 15))

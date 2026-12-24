@@ -37,14 +37,20 @@ from services.deal_sources import (
     GuideOfShoppingSource,
     HaodankuSource,
     IthomeLapinSource,
+    JingtuituiSource,
+    JingxianbaoSource,
     KieesSource,
     LanpixiaSource,
     MZzzdmSource,
+    ManmanbuySource,
     NiuzaSource,
+    PconlineSource,
+    QueshuSource,
     TelegramChannelSource,
     XianbaoFunSource,
     XuandanSource,
     ZdzdmSource,
+    ZhetaokeSource,
     create_site_session,
     extract_balanced_tag,
     extract_div_by_id,
@@ -55,6 +61,7 @@ from services.deal_sources import (
     is_confirmed_unsupported_deal,
     list_sources,
     request_with_retry,
+    resolve_redirect_url,
 )
 
 
@@ -70,19 +77,21 @@ def _mk_resp(status_code: int = 200, text: str = "", url: str = "", json_data=No
 
 
 # ------------------------------------------------------------------------------
-# 1. 注册表与 42 频道配置中心完整性验证
+# 1. 注册表与 124 频道（22 站点）配置中心完整性验证
 # ------------------------------------------------------------------------------
 def test_catalog_and_registry_completeness():
-    assert len(DEFAULT_CHANNEL_CONFIGS) == 42
+    assert len(DEFAULT_CHANNEL_CONFIGS) == 124
     active = get_active_channels(DEFAULT_CHANNEL_CONFIGS)
-    assert len(active) == 40
+    assert len(active) == 122
     disabled_names = {c.name for c in DEFAULT_CHANNEL_CONFIGS if not c.enabled}
     assert disabled_names == {"逛丢_热门榜", "选单网_低价销量榜"}
 
     names = [c.name for c in DEFAULT_CHANNEL_CONFIGS]
-    assert len(set(names)) == 42
+    assert len(set(names)) == 124
 
     sources = list_sources()
+    site_keys = {ch.site_key for ch in DEFAULT_CHANNEL_CONFIGS}
+    assert len(site_keys) == 22
     for ch in DEFAULT_CHANNEL_CONFIGS:
         assert ch.resolved_source_key in sources
         assert get_source(ch.resolved_source_key) is not None
@@ -224,9 +233,10 @@ def test_catalog_and_registry_completeness():
     assert ch_gos.use_fetch_time_as_publish_time is True
     assert ch_gos.params.get("fetch_detail") is True
 
-    # #18 线报酷精选 (5 高密度源)
+    # #18 线报酷精选 (6 频道：微博11位买手白名单 + 酷安 + 豆瓣3组 + 新赚吧)
     for cname, cate in (
         ("线报酷_微博精选买手", "weibo"),
+        ("线报酷_酷安", "kuan"),
         ("线报酷_豆瓣买组", "douban-maizu"),
         ("线报酷_豆瓣拼组", "douban-pinzu"),
         ("线报酷_豆瓣狗组", "douban-gouzu"),
@@ -235,13 +245,34 @@ def test_catalog_and_registry_completeness():
         ch_xb = by_name[cname]
         assert ch_xb.site_key == "xianbaofun"
         assert ch_xb.params["cate"] == cate
-    assert by_name["线报酷_微博精选买手"].params["author_whitelist"] == ["蘑菇小牙牙", "光芒呀shine"]
+    wb_wl = by_name["线报酷_微博精选买手"].params["author_whitelist"]
+    assert len(wb_wl) == 11
+    assert {"蘑菇小牙牙", "光芒呀shine", "小屁屁挖白菜", "佩奇线报", "丐帮羊毛日记"} <= set(wb_wl)
+    assert by_name["线报酷_微博精选买手"].params["limit"] == 50
     assert by_name["线报酷_微博精选买手"].interval_seconds == 300
 
-    # #19 Telegram 新增高密度频道
+    # #19 Telegram (5 频道含新增彼岸宇宙)
     assert by_name["TG_LIHAI收藏夹"].params["tg_channel"] == "lihai"
     assert by_name["TG_LIHAI收藏夹"].lookback_seconds == 259200
-    assert "TG_彼岸宇宙" not in by_name
+    assert by_name["TG_彼岸宇宙"].params["tg_channel"] == "LycorisWorld"
+    assert by_name["TG_彼岸宇宙"].network_mode == "proxy"
+
+    # #20-#25 新增 6 大独立站点适配器与多群去重校验
+    lpx_sids = [c.params["source_id"] for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "lanpixia"]
+    assert len(lpx_sids) == len(set(lpx_sids)) == 54
+    dtk_gids = [c.params["group_id"] for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "dataoke"]
+    assert len(dtk_gids) == len(set(dtk_gids)) == 7 and 127 in dtk_gids
+    ztk_gids = [c.params["group_id"] for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "zhetaoke"]
+    assert len(ztk_gids) == len(set(ztk_gids)) == 22
+    assert {c.name for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "manmanbuy"} == {
+        "慢慢买_好价排行榜", "慢慢买_白菜排行榜", "慢慢买_热评排行榜"
+    }
+    assert {c.name for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "jingxianbao"} == {
+        "鲸线报_微博线报", "鲸线报_淘宝购物", "鲸线报_京东购物"
+    }
+    assert by_name["缺书网_捡漏专区"].site_key == "queshu"
+    assert by_name["京推推_实时线报"].site_key == "jingtuitui"
+    assert by_name["太平洋聚超值_优惠专区"].site_key == "pconline"
 
 
 # ------------------------------------------------------------------------------
@@ -2992,6 +3023,323 @@ def test_detect_candidate_platform_checks_hostname_not_query_tracking_params():
     assert detect_candidate_platform("https://shop.sc.weibo.com/xyz", default_plat="jd") == "unsupported_other"
     assert detect_candidate_platform("https://guangdiu.com/go.php?id=123", default_plat="jd") == "unsupported_other"
     assert detect_candidate_platform("https://click.meituan.com/t?a=1", default_plat="jd") == "unsupported_other"
+
+
+# ------------------------------------------------------------------------------
+# 7. 新增 6 大独立站点适配器（折淘客/慢慢买/鲸线报/缺书网/京推推/太平洋聚超值）与故障隔离验证
+# ------------------------------------------------------------------------------
+def test_zhetaoke_source_parsing_cutoff_known_and_ratelimit():
+    now_ts = time.time()
+    fresh_ts = datetime.datetime.fromtimestamp(now_ts - 300).strftime("%Y-%m-%d %H:%M:%S")
+    old_ts = datetime.datetime.fromtimestamp(now_ts - 7200).strftime("%Y-%m-%d %H:%M:%S")
+    html = f"""
+    <table><tr><td><div class="sc-product">
+      <div class="product-img"><img src="//img.alicdn.com/a.jpg"></div>
+      <div class="product-tit1">维达抽纸24包 19.9元<br>https://s.click.taobao.com/abc123</div>
+      <span data-id="9001">{fresh_ts}</span>
+    </div></div></td></tr>
+    <tr><td><div class="sc-product">
+      <div class="product-img"><img src="https://img.alicdn.com/b.jpg"></div>
+      <div class="product-tit1">已抓老品 9.9元<br>https://u.jd.com/old9002</div>
+      <span data-id="9002">{fresh_ts}</span>
+    </div></div></td></tr>
+    <tr><td><div class="sc-product">
+      <div class="product-img"><img src="https://img.alicdn.com/c.jpg"></div>
+      <div class="product-tit1">超时旧品 8.8元<br>https://u.jd.com/exp9003</div>
+      <span data-id="9003">{old_ts}</span>
+    </div></div></td></tr></table>
+    """
+    sess = MagicMock()
+    sess.get.return_value = _mk_resp(200, html)
+    ch = ChannelConfig(
+        name="折淘客_测试群", site_key="zhetaoke",
+        default_url="https://www.zhetaoke.com/xianbao.aspx?id=10000110&page=1&q=&plat=",
+        params={"group_id": "10000110"}, fetch_mode="time_window",
+        lookback_seconds=3600, max_pages=3, detail_delay_seconds=0.0,
+    )
+    res = ZhetaokeSource().fetch(FetchContext(channel=ch, session=sess, known_ids={"10000110_9002"}, now_ts=now_ts))
+    assert res.status == "ok"
+    assert res.pages_crawled == 1  # 命中 cutoff_ts 早停，绝不翻第 2 页
+    assert [r["source_item_id"] for r in res.records] == ["10000110_9001"]
+    assert res.records[0]["image_url"] == "https://img.alicdn.com/a.jpg"
+    assert res.skipped_known == 1
+    assert res.skipped_out_of_window == 1
+
+    # 429 限流透出
+    sess_429 = MagicMock()
+    sess_429.get.return_value = _mk_resp(429, "Too Many Requests")
+    res_429 = ZhetaokeSource().fetch(FetchContext(channel=ch, session=sess_429, known_ids=set(), now_ts=now_ts))
+    assert res_429.status == "error" and res_429.rate_limited is True
+
+
+def test_manmanbuy_source_gb18030_and_302_redirect_unwrap():
+    board_html = """
+    <li>
+      <img src="https://img14.360buyimg.com/good1.jpg" onerror="this.src='kong.gif'">
+      <a href="/discuxiao_1001.aspx">京东自营纯牛奶 29.9元</a>
+    </li>
+    <li>
+      <img src="https://img.vipstatic.com/vip.jpg">
+      <a href="/discuxiao_1002.aspx">唯品会服饰特卖 99元</a>
+    </li>
+    """
+
+    def fake_get(url, **_kw):
+        if "Default.aspx" in url:
+            return _mk_resp(200, board_html, headers={"Content-Type": "text/html; charset=gb2312"})
+        if "goto_1001.aspx" in url:
+            return _mk_resp(302, "", headers={"Location": "https://u.jd.com/mmb1001"})
+        return _mk_resp(404, "")
+
+    sess = MagicMock()
+    sess.get.side_effect = fake_get
+    ch = ChannelConfig(
+        name="慢慢买_好价排行榜", site_key="manmanbuy",
+        default_url="https://cu.manmanbuy.com/zhuanti/rank/Default.aspx?page=hjphb",
+        params={"board": "hjphb"}, fetch_mode="full_sweep",
+        use_fetch_time_as_publish_time=True, max_details=10, detail_delay_seconds=0.0,
+    )
+    res = ManmanbuySource().fetch(FetchContext(channel=ch, session=sess, known_ids=set()))
+    assert res.status == "ok"
+    assert [r["source_item_id"] for r in res.records] == ["1001"]
+    assert res.records[0]["extracted_links"][0]["url"] == "https://u.jd.com/mmb1001"
+    assert res.records[0]["image_url"] == "https://img14.360buyimg.com/good1.jpg"
+    assert res.skipped_unsupported == 1
+    assert "1002" in res.rejected_ids
+
+
+def test_jingxianbao_source_sidebar_stripping_img_proxy_and_strong_anchor():
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    list_html = '<a href="/xianbao/detail/501">帖1</a><a href="/xianbao/detail/502">帖2</a>'
+    det_501 = f"""
+    <html><body>
+      <h1>好价耳机 19.9元</h1>
+      <article>
+        <p>{now_str} 实测可拍 https://s.click.taobao.com/jxb501</p>
+        <img src="/img-proxy?url=https%3A%2F%2Fimg.alicdn.com%2Freal501.jpg">
+        <div>相关推荐 https://u.jd.com/leaked_sidebar_item</div>
+      </article>
+      <aside><a href="https://u.jd.com/aside_leak">侧栏广告</a></aside>
+    </body></html>
+    """
+    det_502 = f"<html><body><h1>纯讨论无链</h1><article><p>{now_str} 大家今天领到红包了吗</p></article></body></html>"
+
+    sess = MagicMock()
+    sess.get.side_effect = lambda url, **_kw: _mk_resp(
+        200, det_501 if "501" in url else (det_502 if "502" in url else list_html)
+    )
+    ch = ChannelConfig(
+        name="鲸线报_微博线报", site_key="jingxianbao", default_url="https://xianbao.icu/xianbao/wb",
+        params={"path": "/xianbao/wb", "require_strong_anchor": True},
+        fetch_mode="single_page", max_details=10, detail_delay_seconds=0.0,
+    )
+    res = JingxianbaoSource().fetch(FetchContext(channel=ch, session=sess, known_ids=set()))
+    assert res.status == "ok"
+    assert [r["source_item_id"] for r in res.records] == ["xianbao_501"]
+    urls = [x["url"] for x in res.records[0]["extracted_links"]]
+    assert urls == ["https://s.click.taobao.com/jxb501"]
+    assert res.records[0]["image_url"] == "https://img.alicdn.com/real501.jpg"
+    assert res.skipped_no_detail == 1
+
+
+def test_queshu_source_redirect_jd_vs_dangdang_rejection():
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    list_html = f"""
+    <div id="jianlou_book">
+      <a href="/book/8001/"><strong>经典算法书</strong></a>
+      <img class="img120" src="https://img14.360buyimg.com/b8001.jpg">
+      <span>{now_str} 19.9元</span>
+    </div>
+    <div id="jianlou_book">
+      <a href="/book/8002/"><strong>当当专享图书</strong></a>
+      <img class="img120" src="https://img3m2.ddimg.cn/b8002.jpg">
+      <span>{now_str} 15.0元</span>
+    </div>
+    """
+
+    def fake_get(url, **_kw):
+        if "/jianlou/" in url:
+            return _mk_resp(200, list_html)
+        if "/link/8001/" in url:
+            return _mk_resp(302, "", headers={"Location": "https://union-click.jd.com/jdc?p=ok8001"})
+        if "/link/8002/" in url:
+            return _mk_resp(
+                200,
+                "<html><script>document.location='https://tb.jiuxinban.com/c?t=https://product.dangdang.com/298.html'</script></html>",
+            )
+        return _mk_resp(404, "")
+
+    sess = MagicMock()
+    sess.get.side_effect = fake_get
+    ch = ChannelConfig(
+        name="缺书网_捡漏专区", site_key="queshu", default_url="https://www.queshu.com/jianlou/",
+        fetch_mode="incremental", max_pages=1, max_details=10, detail_delay_seconds=0.0,
+    )
+    res = QueshuSource().fetch(FetchContext(channel=ch, session=sess, known_ids=set()))
+    assert res.status == "ok"
+    assert [r["source_item_id"] for r in res.records] == ["8001"]
+    assert res.records[0]["extracted_links"][0]["url"] == "https://union-click.jd.com/jdc?p=ok8001"
+    assert res.skipped_unsupported == 1
+    assert "8002" in res.rejected_ids
+
+
+def test_jingtuitui_source_intro_card_parsing_and_final_price():
+    jtt_html = """
+    <div class="intro word-break" id="intro_1">
+      <img width="50" height="50" src="https://img14.360buyimg.com/pop/test1.jpg">
+      <div>吟美护发精油栀子花白茶香氛150ml×2瓶</div>
+      <div>京东价：29.9元</div>
+      <div>到手价：9.9元</div>
+      <div><span>领券：</span>https://coupon.m.jd.com/coupons/show.action?key=k1</div>
+      <div><span>抢购：</span>http://item.jd.com/10223722555766.html</div>
+    </div>
+    """
+    sess = MagicMock()
+    sess.get.return_value = _mk_resp(200, jtt_html)
+    ch = ChannelConfig(
+        name="京推推_实时线报", site_key="jingtuitui", default_url="https://www.jingtuitui.com/real",
+        fetch_mode="full_sweep", use_fetch_time_as_publish_time=True, max_details=0,
+    )
+    res = JingtuituiSource().fetch(FetchContext(channel=ch, session=sess, known_ids=set()))
+    assert res.status == "ok"
+    assert len(res.records) == 1
+    rec = res.records[0]
+    assert rec["source_item_id"] == "10223722555766"
+    assert rec["title"] == "吟美护发精油栀子花白茶香氛150ml×2瓶"
+    assert rec["price"] == 9.9
+    assert "<" not in rec["title"]
+    assert len(rec["extracted_links"]) == 2
+
+
+def test_pconline_source_detail_links_and_load_jsp_fallback():
+    now_str = datetime.datetime.now().strftime("%m-%d %H:%M")
+    list_html = '<a href="//best.pconline.com.cn/youhui/701.html">1</a><a href="//best.pconline.com.cn/youhui/702.html">2</a>'
+    det_701 = f"""
+    <html><head><title>海天酱油组合装多少钱-聚超值</title></head><body>
+      <div class="art-txt">{now_str} 京东直降 12.9元 <a href="https://u.jd.com/pc701">领劵购买</a></div>
+      <img src="//img14.360buyimg.com/pc701.jpg">
+    </body></html>
+    """
+    det_702 = f"""
+    <html><head><title>大米5kg多少钱-聚超值</title></head><body>
+      <div class="art-txt">{now_str} 天猫超市特价 24.9元</div>
+      <img src="//img.alicdn.com/pc702.jpg">
+    </body></html>
+    """
+
+    def fake_get(url, **_kw):
+        if url.endswith("/youhui/"):
+            return _mk_resp(200, list_html)
+        if "701.html" in url:
+            return _mk_resp(200, det_701)
+        if "702.html" in url:
+            return _mk_resp(200, det_702)
+        if "load.jsp?topicId=702" in url:
+            return _mk_resp(302, "", headers={"Location": "https://s.click.taobao.com/pc702"})
+        return _mk_resp(404, "")
+
+    sess = MagicMock()
+    sess.get.side_effect = fake_get
+    ch = ChannelConfig(
+        name="太平洋聚超值_优惠专区", site_key="pconline",
+        default_url="https://best.pconline.com.cn/youhui/",
+        params={"section": "youhui", "referer_tag": "YH"},
+        fetch_mode="incremental", max_pages=1, max_details=10, detail_delay_seconds=0.0,
+    )
+    res = PconlineSource().fetch(FetchContext(channel=ch, session=sess, known_ids=set()))
+    assert res.status == "ok"
+    assert [r["source_item_id"] for r in res.records] == ["701", "702"]
+    assert res.records[0]["title"] == "海天酱油组合装"
+    assert "领券购买" in res.records[0]["tutorial_text"]
+    assert res.records[1]["extracted_links"][0]["url"] == "https://s.click.taobao.com/pc702"
+
+
+def test_fault_isolation_channel_scope_consec_backoff_and_startup_staggering(monkeypatch, tmp_path):
+    """验证单频道限流隔离、连续报错自动单频道退避、跨站故障零扩散，以及多群站点启动波次错峰。"""
+    from services.deal_pipeline import run_fetch_stage, stagger_initial_channel_last_run
+
+    _patch_pipeline_log_paths(monkeypatch, tmp_path)
+
+    # 1. 启动错峰：12 群大站点保留前 6 群立即可抓，后 6 群平滑分散在未来窗口内；小站点全部立即可抓
+    now_ts = 1_800_000_000.0
+    big_chs = [
+        ChannelConfig(name=f"BIG_{i}", site_key="bigsite", default_url="https://b.test", interval_seconds=1200)
+        for i in range(12)
+    ]
+    small_chs = [
+        ChannelConfig(name=f"SM_{i}", site_key="smallsite", default_url="https://s.test", interval_seconds=1200)
+        for i in range(3)
+    ]
+    staggered = stagger_initial_channel_last_run(big_chs + small_chs, now_ts=now_ts, burst_threshold=8, immediate_wave=6)
+    for i in range(6):
+        assert f"BIG_{i}" not in staggered
+    for i in range(6, 12):
+        assert f"BIG_{i}" in staggered
+        # 尚未到期（距到期剩余 > 0）
+        assert (now_ts - staggered[f"BIG_{i}"]) < 1200
+    for i in range(3):
+        assert f"SM_{i}" not in staggered
+
+    # 2. rate_limit_scope="channel"：仅冷却故障频道，绝不连坐同站健康频道
+    class _Partial429Src(BaseDealSource):
+        site_key = "multi"
+
+        def fetch(self, ctx: FetchContext) -> FetchResult:
+            if ctx.channel.name == "CH_BAD":
+                return FetchResult(status="error", http_status=429, request_url="https://m.test/bad", elapsed_ms=1.0, rate_limited=True)
+            return FetchResult(status="ok", http_status=200, request_url="https://m.test/ok", elapsed_ms=1.0, allow_empty_ok=True)
+
+    repo = MagicMock()
+    repo.col.count_documents.return_value = 0
+    repo.get_existing_detailed_ids.return_value = set()
+    repo.save_batch.return_value = {"inserted": 0, "updated": 0}
+    repo.generate_pool_summary.return_value = {"total_records": 0}
+
+    cooldown_map = {}
+    chs = [
+        ChannelConfig(name="CH_BAD", site_key="multi", default_url="https://m.test/bad", sleep_after=0.0, rate_limit_scope="channel"),
+        ChannelConfig(name="CH_OK", site_key="multi", default_url="https://m.test/ok", sleep_after=0.0, rate_limit_scope="channel"),
+    ]
+    out = run_fetch_stage(
+        repo=repo, session=MagicMock(), cycle_num=1, channels=chs,
+        channel_last_run={}, site_cooldown_until=cooldown_map,
+        source_registry={"multi": _Partial429Src()},
+    )
+    assert "multi" not in cooldown_map
+    assert cooldown_map.get("CH_BAD", 0) > 0
+    assert next(t for t in out["tasks"] if t["task_name"] == "CH_OK")["status"] == "success"
+
+    # 3. 连续 3 轮非限流失败：自动单频道退避隔离，同站其他频道完全不受影响
+    class _BrokenOneSrc(BaseDealSource):
+        site_key = "iso"
+
+        def fetch(self, ctx: FetchContext) -> FetchResult:
+            if ctx.channel.name == "ISO_BROKEN":
+                return FetchResult(status="error", http_status=500, request_url="https://i.test/b", elapsed_ms=1.0)
+            return FetchResult(status="ok", http_status=200, request_url="https://i.test/ok", elapsed_ms=1.0, allow_empty_ok=True)
+
+    tracker = {}
+    cd2 = {}
+    iso_chs = [
+        ChannelConfig(name="ISO_BROKEN", site_key="iso", default_url="https://i.test/b", interval_seconds=10, sleep_after=0.0),
+        ChannelConfig(name="ISO_GOOD", site_key="iso", default_url="https://i.test/ok", interval_seconds=10, sleep_after=0.0),
+    ]
+    for cyc in (1, 2, 3):
+        run_fetch_stage(
+            repo=repo, session=MagicMock(), cycle_num=cyc, channels=iso_chs,
+            channel_health_tracker=tracker, channel_last_run={}, site_cooldown_until=cd2,
+            source_registry={"iso": _BrokenOneSrc()},
+        )
+    assert "iso" not in cd2
+    assert cd2.get("ISO_BROKEN", 0) > time.time()
+    out4 = run_fetch_stage(
+        repo=repo, session=MagicMock(), cycle_num=4, channels=iso_chs,
+        channel_health_tracker=tracker, channel_last_run={}, site_cooldown_until=cd2,
+        source_registry={"iso": _BrokenOneSrc()},
+    )
+    assert next(t for t in out4["tasks"] if t["task_name"] == "ISO_BROKEN")["status"] == "cooldown_skipped"
+    assert next(t for t in out4["tasks"] if t["task_name"] == "ISO_GOOD")["status"] == "success"
+
 
 
 

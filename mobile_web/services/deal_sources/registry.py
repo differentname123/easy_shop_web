@@ -14,14 +14,20 @@ from .guangdiu import GuangdiuSource
 from .guideofshopping import GuideOfShoppingSource
 from .haodanku import HaodankuSource
 from .ithome_lapin import IthomeLapinSource
+from .jingtuitui import JingtuituiSource
+from .jingxianbao import JingxianbaoSource
 from .lanpixia import LanpixiaSource
 from .m_zzzdm import MZzzdmSource
+from .manmanbuy import ManmanbuySource
+from .pconline import PconlineSource
+from .queshu import QueshuSource
 from .tehuicaicai import TehuicaicaiSource
 from .telegram import TelegramChannelSource
 from .tuan0818 import Tuan0818Source
 from .xianbaofun import XianbaoFunSource
 from .xuandan import XuandanSource
 from .zdzdm import ZdzdmSource
+from .zhetaoke import ZhetaokeSource
 
 _SOURCE_REGISTRY: Dict[str, BaseDealSource] = {}
 
@@ -54,6 +60,12 @@ def _init_builtin_sources() -> None:
     register_source(DataokeSource())
     register_source(GuideOfShoppingSource())
     register_source(XianbaoFunSource())
+    register_source(ZhetaokeSource())
+    register_source(ManmanbuySource())
+    register_source(JingxianbaoSource())
+    register_source(QueshuSource())
+    register_source(JingtuituiSource())
+    register_source(PconlineSource())
 
 
 def get_source(source_key: str) -> Optional[BaseDealSource]:

@@ -43,11 +43,15 @@ from .http_client import (
     create_site_session,
     is_rate_limit_status,
     request_with_retry,
+    resolve_redirect_url,
 )
 from .ithome_lapin import IthomeLapinSource
+from .jingtuitui import JingtuituiSource
+from .jingxianbao import JingxianbaoSource
 from .lanpixia import LanpixiaSource
 from .list_detail_base import DetailCircuitBreak, ListDetailDealSource, ListPhaseResult, SkipItem
 from .m_zzzdm import MZzzdmSource
+from .manmanbuy import ManmanbuySource
 from .parsing import (
     build_deal_record,
     extract_balanced_tag,
@@ -58,6 +62,8 @@ from .parsing import (
     strip_html_tags,
     utc_now_iso,
 )
+from .pconline import PconlineSource
+from .queshu import QueshuSource
 from .registry import get_source, get_source_troubleshooting, list_sources, register_source
 from .tehuicaicai import TehuicaicaiSource
 from .telegram import TelegramChannelSource
@@ -65,6 +71,7 @@ from .tuan0818 import Tuan0818Source
 from .xianbaofun import XianbaoFunSource
 from .xuandan import XuandanSource
 from .zdzdm import ZdzdmSource
+from .zhetaoke import ZhetaokeSource
 
 __all__ = [
     "BaseDealSource",
@@ -85,6 +92,7 @@ __all__ = [
     "create_site_session",
     "is_rate_limit_status",
     "request_with_retry",
+    "resolve_redirect_url",
     "utc_now_iso",
     "strip_html_tags",
     "extract_first_price",
@@ -132,4 +140,10 @@ __all__ = [
     "DataokeSource",
     "GuideOfShoppingSource",
     "XianbaoFunSource",
+    "ZhetaokeSource",
+    "ManmanbuySource",
+    "JingxianbaoSource",
+    "QueshuSource",
+    "JingtuituiSource",
+    "PconlineSource",
 ]

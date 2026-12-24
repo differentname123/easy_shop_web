@@ -229,6 +229,42 @@ def _write_json_artifact(path: str, payload: Any) -> None:
         atomic_write_json(path, payload)
 
 
+def stagger_initial_channel_last_run(
+    channels: List[ChannelConfig],
+    *,
+    now_ts: Optional[float] = None,
+    burst_threshold: int = 8,
+    immediate_wave: int = 6,
+    max_spread_seconds: float = 600.0,
+) -> Dict[str, float]:
+    """
+    多频道站点启动错峰排布器（纯函数、确定性、零副作用）：
+    - 站点下已启用频道数 <= `burst_threshold` 时保持全部立即可抓；
+    - 超过 `burst_threshold` 的大型多群站点（如蓝皮虾 54 群、折淘客 22 群），保留前 `immediate_wave`
+      个核心频道首轮立即可抓，其余频道在 `min(interval_seconds, max_spread_seconds)` 内平滑错开，
+      彻底消除常驻进程冷启动瞬间的同站请求风暴。
+    """
+    now = float(now_ts) if now_ts is not None else time.time()
+    by_site: Dict[str, List[ChannelConfig]] = defaultdict(list)
+    for ch in channels:
+        if ch.enabled:
+            by_site[ch.site_key].append(ch)
+
+    staggered: Dict[str, float] = {}
+    keep_now = max(1, int(immediate_wave))
+    for _, chs in by_site.items():
+        if len(chs) <= max(1, int(burst_threshold)):
+            continue
+        deferred = chs[keep_now:]
+        total_def = len(deferred)
+        for idx, ch in enumerate(deferred):
+            interval = float(max(60, int(ch.interval_seconds)))
+            spread = min(interval * 0.85, float(max_spread_seconds))
+            delay = max(15.0, ((idx + 1) / (total_def + 1)) * spread)
+            staggered[ch.name] = now - interval + delay
+    return staggered
+
+
 def run_fetch_stage(
     repo: DealRawPoolRepository,
     session: Optional[requests.Session] = None,
@@ -589,8 +625,9 @@ def run_fetch_stage(
                     last_run_map[task_name] = now_done
                     if is_rate_limited:
                         cooldown_sec = max(30, int(getattr(ch, "rate_limit_cooldown_seconds", 300)))
-                        if has_captcha_err and not is_http_rate_limited:
-                            # 页面级验证码仅冷却触发验证的当前频道，避免连坐同站健康实时流频道
+                        scope = str(getattr(ch, "rate_limit_scope", "site") or "site").strip().lower()
+                        if (has_captcha_err and not is_http_rate_limited) or scope == "channel":
+                            # 页面级验证码或显式声明频道级隔离时，仅冷却当前频道，避免连坐同站健康频道
                             rate_limited_channels.add(task_name)
                             cooldown_map[task_name] = now_done + cooldown_sec
                         else:
@@ -617,6 +654,12 @@ def run_fetch_stage(
                         ch_state["consecutive_failures"] = 0
                         status_label = "success"
                     consec_fail = ch_state["consecutive_failures"]
+
+                    if status_label == "error" and consec_fail >= 3 and not is_rate_limited:
+                        # 单频道连续非限流失败 ≥3 轮：自动仅隔离该故障频道（退避冷却，绝不连坐同站其他健康频道）
+                        backoff_sec = min(3600, max(int(ch.interval_seconds) * 2, 600))
+                        rate_limited_channels.add(task_name)
+                        cooldown_map[task_name] = now_done + backoff_sec
 
                     task_report = {
                         "task_name": task_name,
@@ -723,6 +766,10 @@ def run_fetch_stage(
                     ch_state["total_errors"] += 1
                     ch_state["last_error_url"] = default_url
                     consec_fail = ch_state["consecutive_failures"]
+                    if consec_fail >= 3:
+                        backoff_sec = min(3600, max(int(ch.interval_seconds) * 2, 600))
+                        rate_limited_channels.add(task_name)
+                        cooldown_map[task_name] = now_done + backoff_sec
                     advice = get_ops_troubleshooting_advice(
                         site_key=site_key,
                         http_status=None,
@@ -786,13 +833,20 @@ def run_fetch_stage(
                 time.sleep(pause_sec)
 
     if len(site_items) > 1:
-        with ThreadPoolExecutor(max_workers=min(12, len(site_items)), thread_name_prefix="DealFetchSite") as pool:
-            futures = [pool.submit(_execute_site_lane, sk, chs) for sk, chs in site_items]
-            for fut in as_completed(futures):
-                fut.result()
+        with ThreadPoolExecutor(max_workers=min(24, len(site_items)), thread_name_prefix="DealFetchSite") as pool:
+            fut_to_site = {pool.submit(_execute_site_lane, sk, chs): sk for sk, chs in site_items}
+            for fut in as_completed(fut_to_site):
+                sk = fut_to_site[fut]
+                try:
+                    fut.result()
+                except Exception as lane_exc:
+                    logger.exception("🚨 [站点车道故障隔离] 站点 [%s] 执行发生未捕获异常，已隔离不影响其余站点: %s", sk, lane_exc)
     else:
         for sk, chs in site_items:
-            _execute_site_lane(sk, chs)
+            try:
+                _execute_site_lane(sk, chs)
+            except Exception as lane_exc:
+                logger.exception("🚨 [站点车道故障隔离] 站点 [%s] 执行发生未捕获异常: %s", sk, lane_exc)
 
     append_error_records_jsonl(cycle_error_paths, path=ERROR_LOG_JSONL_PATH)
     fetch_elapsed_s = round(time.perf_counter() - fetch_start, 2)
