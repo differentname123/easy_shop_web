@@ -13,6 +13,7 @@ import html as html_lib
 import re
 import time
 from typing import Any, Dict, List, Optional, Set
+from urllib.parse import urlsplit
 
 from models.deal_constants import parse_publish_time_epoch
 
@@ -37,6 +38,19 @@ _SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>"
 _TIME_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}|\d+分钟前|\d+小时前|今天\s*\d{2}:\d{2}|昨天\s*\d{2}:\d{2})"
 )
+# 缺书网列表封面图床可 100% 确定当当/亚马逊非淘京拼商城（仅预筛确凿非目标图床，未知图床一律放行校验）
+_UNSUPPORTED_COVER_HOST_SUFFIXES = ("ddimg.cn", "images-amazon.com", "media-amazon.com")
+
+
+def _is_confirmed_unsupported_cover(images: List[str]) -> bool:
+    for u in images or ():
+        try:
+            host = (urlsplit(u).hostname or "").strip().lower()
+        except Exception:
+            continue
+        if any(host == sfx or host.endswith("." + sfx) for sfx in _UNSUPPORTED_COVER_HOST_SUFFIXES):
+            return True
+    return False
 
 
 def parse_queshu_page(page_html: str) -> List[Dict[str, Any]]:
@@ -199,6 +213,12 @@ class QueshuSource(BaseDealSource):
 
                 if bid in skip_set:
                     skipped_known += 1
+                    continue
+
+                # 列表页零请求前置排除确凿当当/亚马逊封面图床图书，不消耗跳转配额且彻底避免触发源站限流
+                if _is_confirmed_unsupported_cover(it["images"]):
+                    skipped_unsupported += 1
+                    rejected_ids.append(bid)
                     continue
 
                 if circuit_broken or (max_details > 0 and detail_attempted >= max_details):

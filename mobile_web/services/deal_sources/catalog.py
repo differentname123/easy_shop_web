@@ -708,7 +708,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://new.xianbao.fun/category-weibo/",
         params={
             "cate": "weibo",
-            "limit": 50,
+            "limit": 20,
             "author_whitelist": [
                 "蘑菇小牙牙",
                 "光芒呀shine",
@@ -733,7 +733,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="线报酷微博买手白名单（11位高质低撞车独立买手，单次拉取50条零额外请求），免登录直链",
+        description="线报酷微博买手白名单（11位高质低撞车独立买手，服务端单页上限20条实测覆盖约22分钟，5分钟一轮零漏单），免登录直链",
     ),
     ChannelConfig(
         name="线报酷_豆瓣买组",
@@ -1715,7 +1715,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         name="线报酷_酷安",
         site_key="xianbaofun",
         default_url="https://new.xianbao.fun/category-kuan/",
-        params={"cate": "kuan", "limit": 30},
+        params={"cate": "kuan", "limit": 20},
         fetch_mode="single_page",
         enabled=True,
         interval_seconds=900,
@@ -1726,7 +1726,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="线报酷酷安分类（强电商锚点自动过滤82%纯讨论帖，实看83%真购截图，重合仅10%）",
+        description="线报酷酷安分类（服务端单页上限20条实测覆盖约90分钟，强电商锚点自动过滤82%纯讨论帖，重合仅10%）",
     ),
 
     # --- Telegram 新增彼岸宇宙频道（V3 82.1分，重合41.2%） ---
@@ -2279,14 +2279,14 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         description="缺书网图书捡漏专区（重合0%，1秒礼貌间隔防源站突发限流，免登302解包京东图书低价直链）",
     ),
 
-    # 24. 京推推实时京东线报（独立适配器 jingtuitui.py，重合0%，单页免登直出全量京东卡片）
+    # 24. 京推推实时京东线报（2026-12-24 实跑 80/80 全报 ERR_JD_NUMERIC_SKU 实证停用：免登页仅暴露裸数字 item.jd.com，无短链/推广链）
     ChannelConfig(
         name="京推推_实时线报",
         site_key="jingtuitui",
         default_url="https://www.jingtuitui.com/real",
         params={},
         fetch_mode="full_sweep",
-        enabled=True,
+        enabled=False,
         interval_seconds=1800,
         use_fetch_time_as_publish_time=True,
         expire_missing_on_sweep=False,
@@ -2297,10 +2297,10 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="京推推实时京东线报（重合0%，单页直出京东直链与券链，自动剥离后台按钮词）",
+        description="【2026-12-24 实证停用】免登页全量 157 条均为裸京东数字商品链 (0条u.jd.com/union-click)，京东官方禁转致80/80全败；仅当未来源站开放免登推广短链时再评估恢复",
     ),
 
-    # 25. 太平洋聚超值优惠专区（独立适配器 pconline.py，重合34.4%，抓详情拿真时间与直链）
+    # 25. 太平洋聚超值优惠专区（独立适配器 pconline.py，剔除店铺主页链，强制由 load.jsp 解包真实单品主链）
     ChannelConfig(
         name="太平洋聚超值_优惠专区",
         site_key="pconline",
@@ -2310,13 +2310,13 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         enabled=True,
         interval_seconds=1800,
         max_pages=2,
-        max_details=25,
-        detail_delay_seconds=0.2,
+        max_details=15,
+        detail_delay_seconds=0.3,
         sleep_after=0.5,
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="太平洋聚超值优惠专区（抓详情页拿回真实发布时间、完整正文与电商直链）",
+        description="太平洋聚超值优惠专区（剔除店铺首页链，带Referer由load.jsp解包真实单品直链并保留正文优惠券链）",
     ),
 ]
 

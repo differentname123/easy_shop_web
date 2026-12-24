@@ -17,9 +17,9 @@ from typing import Any, Dict, List, Optional, Set
 from models.deal_constants import parse_publish_time_epoch
 
 from .base import FetchContext, has_reached_known_history
-from .filters import SOURCE_SELF_HOSTS, is_confirmed_unsupported_deal
-from .http_client import resolve_redirect_url
-from .list_detail_base import ListDetailDealSource, ListPhaseResult, SkipItem, fetch_page_html
+from .filters import SOURCE_SELF_HOSTS, has_strong_ecommerce_anchor, is_confirmed_unsupported_deal
+from .http_client import is_rate_limit_status, resolve_redirect_url
+from .list_detail_base import DetailCircuitBreak, ListDetailDealSource, ListPhaseResult, SkipItem, fetch_page_html
 from .parsing import (
     build_deal_record,
     extract_first_price,
@@ -33,6 +33,7 @@ _PC_EXCLUDE_HOSTS = set(SOURCE_SELF_HOSTS) | {"best.pconline.com.cn", "pconline.
 _TITLE_TAG_RE = re.compile(r"<title>(.*?)</title>", re.S | re.I)
 _TITLE_SUFFIX_RE = re.compile(r"多少钱-聚超值.*$")
 _ART_TXT_RE = re.compile(r'<div[^>]+class="[^"]*art-txt[^"]*"[^>]*>(.*?)</div>\s*(?:<div|<script)', re.S | re.I)
+_STORE_SPAN_RE = re.compile(r'<span\b[^>]*class=["\'][^"\']*\bstore\b[^"\']*["\'][^>]*>.*?</span>', re.S | re.I)
 _SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", re.S | re.I)
 _TIME_RE = re.compile(r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}|\d{2}-\d{2}\s+\d{2}:\d{2})")
 _IMG_ATTR_RE = re.compile(
@@ -150,25 +151,64 @@ class PconlineSource(ListDetailDealSource):
                 mall = mk
                 break
 
-        links, _, tokens = extract_links_images_and_tokens(
-            art_html,
+        # 剔除「购买店铺」店铺首页链接区块，防止店铺主页被误判为单品主链导致下游全量 ERR_EMPTY_PRODUCT_IDENTITY
+        art_no_store = _STORE_SPAN_RE.sub(" ", art_html)
+        extra_links, _, tokens = extract_links_images_and_tokens(
+            art_no_store,
             base_url=PC_BASE_URL,
             exclude_hosts=_PC_EXCLUDE_HOSTS,
         )
-        if not links and not tokens:
-            go_url = f"{PC_BASE_URL}/load.jsp?topicId={tid}&referer={card['referer_tag']}"
-            resolved, status_tag, _ = resolve_redirect_url(
-                ctx.session,
-                go_url,
-                timeout=4.0,
-                max_hops=3,
-                referer=card["detail_url"],
+        # 清理聚超值 HTML 中带查询参数外链偶发黏附的末尾斜杠（如 coupon.m.jd.com/...hQ/）
+        cleaned_extras: List[Dict[str, Any]] = []
+        seen_urls: Set[str] = set()
+        for lk in extra_links:
+            u = str(lk.get("url") or "").strip()
+            if "?" in u and u.endswith("/"):
+                u = u.rstrip("/")
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                cleaned_extras.append({**lk, "url": u})
+
+        # 始终优先从「直接购买」按钮 (load.jsp) 携带详情页 Referer 解包真实单品主链
+        go_url = f"{PC_BASE_URL}/load.jsp?topicId={tid}&referer={card['referer_tag']}"
+        resolved, status_tag, redir_http = resolve_redirect_url(
+            ctx.session,
+            go_url,
+            timeout=min(8.0, float(ctx.timeout)),
+            max_hops=4,
+            referer=card["detail_url"],
+        )
+        if redir_http is not None and is_rate_limit_status(redir_http):
+            raise DetailCircuitBreak(
+                error_entry={
+                    "item_id": tid,
+                    "error_url": go_url,
+                    "http_status": redir_http,
+                    "error_type": f"HTTP_{redir_http}",
+                    "error": f"聚超值跳转解包触发频控 ({status_tag})",
+                },
+                rate_limited=True,
+                stop_loop=True,
             )
-            if status_tag in ("already_direct", "redirect_ok", "js_or_meta_ok"):
-                links = [{"url": resolved, "label": "去购买"}]
+        if status_tag == "unsupported_host":
+            raise SkipItem("unsupported")
+        if status_tag.startswith("error:"):
+            # 暂态超时/断连直接抛出由基类记入 detail_errors，绝不拉黑 rejected_ids 以便下轮正常重试
+            raise RuntimeError(f"聚超值 load.jsp 暂态失败 ({status_tag})")
+
+        links: List[Dict[str, Any]] = []
+        if status_tag in ("already_direct", "redirect_ok", "js_or_meta_ok"):
+            primary_u = resolved.rstrip("/") if ("?" in resolved and resolved.endswith("/")) else resolved
+            links.append({"url": primary_u, "label": "去购买"})
+            seen_urls.add(primary_u)
+        for lk in cleaned_extras:
+            if lk["url"] not in {x["url"] for x in links}:
+                links.append(lk)
 
         if is_confirmed_unsupported_deal(mall_name=mall, links=links, tokens=tokens):
             raise SkipItem("unsupported")
+        if not has_strong_ecommerce_anchor(links=links, tokens=tokens):
+            raise SkipItem("no_detail")
 
         imgs: List[str] = []
         for raw_u in _IMG_ATTR_RE.findall((det_html or "")[:45000]):

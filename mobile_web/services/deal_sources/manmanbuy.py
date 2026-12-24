@@ -40,6 +40,8 @@ _DISCUXIAO_ID_RE = re.compile(r"discuxiao_(\d+)\.aspx", re.I)
 _ONERROR_ATTR_RE = re.compile(r'\bonerror\s*=\s*(?:"[^"]*"|\'[^\']*\')', re.I)
 _IMG_TAG_RE = re.compile(r"<img\b[^>]+>", re.I)
 _SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", re.S | re.I)
+# 剥离慢慢买排行榜卡片头部的 CSS iconfont 私用区图标及紧邻赞/踩/评计数（如 "39 \ue627 5 \ue625 3 \ue626 0 "），绝不误删正文标题数字
+_MMB_ICON_COUNTER_RE = re.compile(r"(?:\b\d+\s*)?(?:[\ue000-\uf8ff]\s*\d*\s*)+")
 _KNOWN_MALL_KEYWORDS = (
     "京东",
     "天猫",
@@ -83,7 +85,8 @@ _LI_BLOCK_RE = re.compile(r"<li\b[^>]*>(.*?)</li>", re.S | re.I)
 
 
 def _parse_single_mmb_card(did: str, blk: str) -> Dict[str, Any]:
-    plain = strip_html_tags(_SCRIPT_STYLE_RE.sub(" ", blk)).strip()
+    raw_plain = strip_html_tags(_SCRIPT_STYLE_RE.sub(" ", blk)).strip()
+    plain = re.sub(r"\s+", " ", _MMB_ICON_COUNTER_RE.sub(" ", raw_plain)).strip()
 
     m_anchor = re.search(
         rf'href=["\'][^"\']*discuxiao_{re.escape(did)}\.aspx["\'][^>]*>(.*?)</a>',

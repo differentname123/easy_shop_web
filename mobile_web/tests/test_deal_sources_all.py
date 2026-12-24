@@ -82,9 +82,9 @@ def _mk_resp(status_code: int = 200, text: str = "", url: str = "", json_data=No
 def test_catalog_and_registry_completeness():
     assert len(DEFAULT_CHANNEL_CONFIGS) == 124
     active = get_active_channels(DEFAULT_CHANNEL_CONFIGS)
-    assert len(active) == 122
+    assert len(active) == 121
     disabled_names = {c.name for c in DEFAULT_CHANNEL_CONFIGS if not c.enabled}
-    assert disabled_names == {"逛丢_热门榜", "选单网_低价销量榜"}
+    assert disabled_names == {"逛丢_热门榜", "选单网_低价销量榜", "京推推_实时线报"}
 
     names = [c.name for c in DEFAULT_CHANNEL_CONFIGS]
     assert len(set(names)) == 124
@@ -248,7 +248,8 @@ def test_catalog_and_registry_completeness():
     wb_wl = by_name["线报酷_微博精选买手"].params["author_whitelist"]
     assert len(wb_wl) == 11
     assert {"蘑菇小牙牙", "光芒呀shine", "小屁屁挖白菜", "佩奇线报", "丐帮羊毛日记"} <= set(wb_wl)
-    assert by_name["线报酷_微博精选买手"].params["limit"] == 50
+    assert by_name["线报酷_微博精选买手"].params["limit"] == 20
+    assert by_name["线报酷_酷安"].params["limit"] == 20
     assert by_name["线报酷_微博精选买手"].interval_seconds == 300
 
     # #19 Telegram (5 频道含新增彼岸宇宙)
@@ -271,8 +272,14 @@ def test_catalog_and_registry_completeness():
         "鲸线报_微博线报", "鲸线报_淘宝购物", "鲸线报_京东购物"
     }
     assert by_name["缺书网_捡漏专区"].site_key == "queshu"
+    assert by_name["缺书网_捡漏专区"].max_details == 12
+    assert by_name["缺书网_捡漏专区"].detail_delay_seconds == 1.0
+    assert by_name["缺书网_捡漏专区"].close_connection is True
     assert by_name["京推推_实时线报"].site_key == "jingtuitui"
+    assert by_name["京推推_实时线报"].enabled is False
     assert by_name["太平洋聚超值_优惠专区"].site_key == "pconline"
+    assert by_name["太平洋聚超值_优惠专区"].max_details == 15
+    assert by_name["太平洋聚超值_优惠专区"].detail_delay_seconds == 0.3
 
 
 # ------------------------------------------------------------------------------
@@ -3076,7 +3083,8 @@ def test_manmanbuy_source_gb18030_and_302_redirect_unwrap():
     board_html = """
     <li>
       <img src="https://img14.360buyimg.com/good1.jpg" onerror="this.src='kong.gif'">
-      <a href="/discuxiao_1001.aspx">京东自营纯牛奶 29.9元</a>
+      <span>39 \ue627 5 \ue625 3 \ue626 0</span>
+      <a href="/discuxiao_1001.aspx">1号牧场 京东自营纯牛奶 29.9元</a>
     </li>
     <li>
       <img src="https://img.vipstatic.com/vip.jpg">
@@ -3104,6 +3112,10 @@ def test_manmanbuy_source_gb18030_and_302_redirect_unwrap():
     assert [r["source_item_id"] for r in res.records] == ["1001"]
     assert res.records[0]["extracted_links"][0]["url"] == "https://u.jd.com/mmb1001"
     assert res.records[0]["image_url"] == "https://img14.360buyimg.com/good1.jpg"
+    # PUA 图标字体与计数字样被剥离，但商品标题数字 "1号牧场" 完整保留
+    assert "\ue627" not in res.records[0]["tutorial_text"]
+    assert "39" not in res.records[0]["tutorial_text"]
+    assert "1号牧场 京东自营纯牛奶 29.9元" in res.records[0]["tutorial_text"]
     assert res.skipped_unsupported == 1
     assert "1002" in res.rejected_ids
 
@@ -3117,6 +3129,7 @@ def test_jingxianbao_source_sidebar_stripping_img_proxy_and_strong_anchor():
       <article>
         <p>{now_str} 实测可拍 https://s.click.taobao.com/jxb501</p>
         <img src="/img-proxy?url=https%3A%2F%2Fimg.alicdn.com%2Freal501.jpg">
+        <div>复制 每日 收藏 版权与来源 来源网址：<a href="https://weibo.com/589425/Rxp1">原帖</a> 免责声明：本站仅汇总公开线报 1000元免责</div>
         <div>相关推荐 https://u.jd.com/leaked_sidebar_item</div>
       </article>
       <aside><a href="https://u.jd.com/aside_leak">侧栏广告</a></aside>
@@ -3138,6 +3151,9 @@ def test_jingxianbao_source_sidebar_stripping_img_proxy_and_strong_anchor():
     assert [r["source_item_id"] for r in res.records] == ["xianbao_501"]
     urls = [x["url"] for x in res.records[0]["extracted_links"]]
     assert urls == ["https://s.click.taobao.com/jxb501"]
+    assert "免责声明" not in res.records[0]["tutorial_text"]
+    assert "版权与来源" not in res.records[0]["tutorial_text"]
+    assert "复制 每日 收藏" not in res.records[0]["tutorial_text"]
     assert res.records[0]["image_url"] == "https://img.alicdn.com/real501.jpg"
     assert res.skipped_no_detail == 1
 
@@ -3146,23 +3162,30 @@ def test_queshu_source_redirect_jd_vs_dangdang_rejection():
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     list_html = f"""
     <div id="jianlou_book">
+      <a href="/book/8002/"><strong>当当专享图书1</strong></a>
+      <img class="img120" src="https://img3m2.ddimg.cn/b8002.jpg">
+      <span>{now_str} 15.0元</span>
+    </div>
+    <div id="jianlou_book">
       <a href="/book/8001/"><strong>经典算法书</strong></a>
       <img class="img120" src="https://img14.360buyimg.com/b8001.jpg">
       <span>{now_str} 19.9元</span>
     </div>
     <div id="jianlou_book">
-      <a href="/book/8002/"><strong>当当专享图书</strong></a>
-      <img class="img120" src="https://img3m2.ddimg.cn/b8002.jpg">
-      <span>{now_str} 15.0元</span>
+      <a href="/book/8003/"><strong>未知图床重定向当当书</strong></a>
+      <img class="img120" src="https://www.queshu.com/images/default.jpg">
+      <span>{now_str} 12.0元</span>
     </div>
     """
+    requested_urls = []
 
     def fake_get(url, **_kw):
+        requested_urls.append(url)
         if "/jianlou/" in url:
             return _mk_resp(200, list_html)
         if "/link/8001/" in url:
             return _mk_resp(302, "", headers={"Location": "https://union-click.jd.com/jdc?p=ok8001"})
-        if "/link/8002/" in url:
+        if "/link/8003/" in url:
             return _mk_resp(
                 200,
                 "<html><script>document.location='https://tb.jiuxinban.com/c?t=https://product.dangdang.com/298.html'</script></html>",
@@ -3171,16 +3194,20 @@ def test_queshu_source_redirect_jd_vs_dangdang_rejection():
 
     sess = MagicMock()
     sess.get.side_effect = fake_get
+    # max_details=2：8002 为 ddimg.cn 零请求预筛且不消耗配额，8001 与 8003 均可正常走完跳转校验
     ch = ChannelConfig(
         name="缺书网_捡漏专区", site_key="queshu", default_url="https://www.queshu.com/jianlou/",
-        fetch_mode="incremental", max_pages=1, max_details=10, detail_delay_seconds=0.0,
+        fetch_mode="incremental", max_pages=1, max_details=2, detail_delay_seconds=0.0,
     )
     res = QueshuSource().fetch(FetchContext(channel=ch, session=sess, known_ids=set()))
     assert res.status == "ok"
     assert [r["source_item_id"] for r in res.records] == ["8001"]
     assert res.records[0]["extracted_links"][0]["url"] == "https://union-click.jd.com/jdc?p=ok8001"
-    assert res.skipped_unsupported == 1
-    assert "8002" in res.rejected_ids
+    # 关键验证：当当封面 8002 在列表页直接跳过，从未发起 /link/8002/ 请求！
+    assert not any("/link/8002/" in u for u in requested_urls)
+    assert any("/link/8003/" in u for u in requested_urls)
+    assert res.skipped_unsupported == 2
+    assert {"8002", "8003"} <= set(res.rejected_ids)
 
 
 def test_jingtuitui_source_intro_card_parsing_and_final_price():
@@ -3213,10 +3240,19 @@ def test_jingtuitui_source_intro_card_parsing_and_final_price():
 
 def test_pconline_source_detail_links_and_load_jsp_fallback():
     now_str = datetime.datetime.now().strftime("%m-%d %H:%M")
-    list_html = '<a href="//best.pconline.com.cn/youhui/701.html">1</a><a href="//best.pconline.com.cn/youhui/702.html">2</a>'
+    list_html = (
+        '<a href="//best.pconline.com.cn/youhui/701.html">1</a>'
+        '<a href="//best.pconline.com.cn/youhui/702.html">2</a>'
+        '<a href="//best.pconline.com.cn/youhui/703.html">3</a>'
+        '<a href="//best.pconline.com.cn/youhui/704.html">4</a>'
+    )
     det_701 = f"""
     <html><head><title>海天酱油组合装多少钱-聚超值</title></head><body>
-      <div class="art-txt">{now_str} 京东直降 12.9元 <a href="https://u.jd.com/pc701">领劵购买</a></div>
+      <div class="art-txt">
+        {now_str} 京东直降 12.9元
+        <span class="store">购买店铺：<a href="https://union-click.jd.com/jdc?e=&p=STORE_HOMEPAGE_ONLY/">海天旗舰店</a></span>
+        <a href="https://coupon.m.jd.com/coupons/show.action?linkKey=COUP701/">领劵购买</a>
+      </div>
       <img src="//img14.360buyimg.com/pc701.jpg">
     </body></html>
     """
@@ -3224,6 +3260,18 @@ def test_pconline_source_detail_links_and_load_jsp_fallback():
     <html><head><title>大米5kg多少钱-聚超值</title></head><body>
       <div class="art-txt">{now_str} 天猫超市特价 24.9元</div>
       <img src="//img.alicdn.com/pc702.jpg">
+    </body></html>
+    """
+    det_703 = f"""
+    <html><head><title>仅优惠券无商品主链多少钱-聚超值</title></head><body>
+      <div class="art-txt">{now_str} 京东 <a href="https://coupon.m.jd.com/coupons/show.action?linkKey=ONLYCOUP/">领券</a></div>
+      <img src="//img14.360buyimg.com/pc703.jpg">
+    </body></html>
+    """
+    det_704 = f"""
+    <html><head><title>跳转暂态超时商品多少钱-聚超值</title></head><body>
+      <div class="art-txt">{now_str} 京东特价 39.9元</div>
+      <img src="//img14.360buyimg.com/pc704.jpg">
     </body></html>
     """
 
@@ -3234,8 +3282,18 @@ def test_pconline_source_detail_links_and_load_jsp_fallback():
             return _mk_resp(200, det_701)
         if "702.html" in url:
             return _mk_resp(200, det_702)
+        if "703.html" in url:
+            return _mk_resp(200, det_703)
+        if "704.html" in url:
+            return _mk_resp(200, det_704)
+        if "load.jsp?topicId=701" in url:
+            return _mk_resp(200, "<script>location.href='https://union-click.jd.com/jdc?e=&p=REAL_PROD_701'</script>")
         if "load.jsp?topicId=702" in url:
             return _mk_resp(302, "", headers={"Location": "https://s.click.taobao.com/pc702"})
+        if "load.jsp?topicId=703" in url:
+            return _mk_resp(200, "<html>no redirect</html>")
+        if "load.jsp?topicId=704" in url:
+            raise requests.exceptions.ReadTimeout("timeout")
         return _mk_resp(404, "")
 
     sess = MagicMock()
@@ -3249,9 +3307,18 @@ def test_pconline_source_detail_links_and_load_jsp_fallback():
     res = PconlineSource().fetch(FetchContext(channel=ch, session=sess, known_ids=set()))
     assert res.status == "ok"
     assert [r["source_item_id"] for r in res.records] == ["701", "702"]
-    assert res.records[0]["title"] == "海天酱油组合装"
+    # 701: 店铺首页链被剔除，load.jsp 真商品链居首，且券链末尾斜杠已洗净
+    urls_701 = [x["url"] for x in res.records[0]["extracted_links"]]
+    assert urls_701 == [
+        "https://union-click.jd.com/jdc?e=&p=REAL_PROD_701",
+        "https://coupon.m.jd.com/coupons/show.action?linkKey=COUP701",
+    ]
     assert "领券购买" in res.records[0]["tutorial_text"]
     assert res.records[1]["extracted_links"][0]["url"] == "https://s.click.taobao.com/pc702"
+    # 703 仅含纯券无商品主链被 Fail-Closed 拦截进 rejected_ids；704 暂态超时仅记 detail_errors、绝不拉黑 rejected_ids！
+    assert "703" in res.rejected_ids
+    assert "704" not in res.rejected_ids
+    assert any(e.get("item_id") == "704" for e in res.detail_errors)
 
 
 def test_fault_isolation_channel_scope_consec_backoff_and_startup_staggering(monkeypatch, tmp_path):

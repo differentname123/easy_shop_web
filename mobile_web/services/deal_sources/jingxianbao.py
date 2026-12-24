@@ -45,6 +45,8 @@ _NAV_PREFIX_RE = re.compile(
     r"^全部\s+(?:淘宝\s+京东\s+拼多多\s+抖音\s+唯品会\s+其他|鲸线报\s+赚客吧\s+新赚吧\s+小嘀咕\s+微博\s+豆瓣线报\s+酷安)\s*"
 )
 _CUT_MARKERS = ("相关推荐", "最新线报", "热门线报", "最新购物", "相似商品", "猜你喜欢", "上一篇", "下一篇")
+_FOOTER_CUT_MARKERS = ("版权与来源", "来源网址：", "来源网址:", "免责声明")
+_TRAILING_UI_RE = re.compile(r"(?:\s*(?:复制|每日|收藏|举报|分享|点赞))+\s*$")
 _BAD_IMG_HINTS = ("logo", "avatar", "icon", "qrcode", "blank.gif", "loading")
 
 
@@ -146,9 +148,14 @@ class JingxianbaoSource(ListDetailDealSource):
             pos = body_html.find(kw)
             if pos > 120:
                 body_html = body_html[:pos]
+        for fkw in _FOOTER_CUT_MARKERS:
+            pos = body_html.find(fkw)
+            if pos > 20:
+                body_html = body_html[:pos]
 
         body_clean = strip_html_tags(_SCRIPT_STYLE_RE.sub(" ", body_html)).strip()
         body_clean = _NAV_PREFIX_RE.sub("", body_clean).strip()
+        body_clean = _TRAILING_UI_RE.sub("", body_clean).strip()
 
         m_tm = _PUB_TIME_RE.search(body_clean or plain_full)
         pub_raw = m_tm.group(1) if m_tm else ""
