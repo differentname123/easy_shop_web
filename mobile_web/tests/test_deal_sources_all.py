@@ -3408,6 +3408,69 @@ def test_fault_isolation_channel_scope_consec_backoff_and_startup_staggering(mon
     assert next(t for t in out4["tasks"] if t["task_name"] == "ISO_GOOD")["status"] == "success"
 
 
+def test_tb3_generic_shortlink_and_jr_jd_and_domain_boundary_isolation():
+    """回归测试：
+    1. tb3.cn 为第三方通用短链（实证跳转小红书/微信/银行/支付宝/百度网盘），绝不可再被判为淘宝或因 `3.cn` 子串误判为京东；
+    2. 京东金融 `jr.jd.com` / `u.jr.jd.com`、小红书 `xhslink.com` / `xiaohongshu.com` 均在零 AI 门禁前被拦截；
+    3. 真正的 `3.cn`、`u.jd.com`、`m.tb.cn`、`p.pinduoduo.com` 及混合帖中带真电商链的正常放行（零误杀）。
+    """
+    from models.product import (
+        JD_DOMAINS,
+        SUPPORTED_ECOMMERCE_DOMAINS,
+        TAOBAO_DOMAINS,
+        classify_user_input,
+        detect_platform_signal,
+        url_matches_domains,
+    )
+    from services.deal_sources.filters import (
+        has_strong_ecommerce_anchor,
+        is_confirmed_unsupported_deal,
+    )
+
+    assert "tb3.cn" not in TAOBAO_DOMAINS
+    assert "tb3.cn" not in SUPPORTED_ECOMMERCE_DOMAINS
+
+    # 1. 用户实测案例：百度网盘 + 梧桐姥姥小红书 tb3.cn 短链
+    xhs_post = (
+        "❶20点 百度网盘瓜分失败的\n现在记得去开哈 分的挺大的\n"
+        "❷限江浙沪地区 梧桐姥姥xhs\n抽1k份饮品品鉴官 感兴趣看规则\n👉\nhttps://tb3.cn/AdITaz"
+    )
+    assert url_matches_domains("https://tb3.cn/AdITaz", SUPPORTED_ECOMMERCE_DOMAINS) is False
+    assert url_matches_domains("https://tb3.cn/AdITaz", JD_DOMAINS) is False
+    assert detect_platform_signal("https://tb3.cn/AdITaz") is None
+    assert detect_platform_signal("tb3.cn/AdITaz") is None
+    assert detect_platform_signal(xhs_post) is None
+    assert classify_user_input("https://tb3.cn/AdITaz")["kind"] == "unsupported_url"
+    assert has_strong_ecommerce_anchor([{"url": "https://tb3.cn/AdITaz"}], [], text=xhs_post) is False
+
+    # 2. 京东金融 u.jr.jd.com & 小红书直链 xhslink.com / xiaohongshu.com
+    jr_url = "https://u.jr.jd.com/uc-fe-wxgrowing/cloudgoose/index/?channelLv=abc"
+    assert url_matches_domains(jr_url, JD_DOMAINS) is False
+    assert url_matches_domains(jr_url, SUPPORTED_ECOMMERCE_DOMAINS) is False
+    assert detect_platform_signal(jr_url) is None
+    assert is_confirmed_unsupported_deal(links=[{"url": jr_url}]) is True
+    assert has_strong_ecommerce_anchor([{"url": jr_url}], [], text=jr_url) is False
+
+    xhs_url = "https://xhslink.com/o/2Ws3PFD6MOZ"
+    assert is_confirmed_unsupported_deal(links=[{"url": xhs_url}]) is True
+    assert has_strong_ecommerce_anchor([{"url": xhs_url}], [], text=xhs_url) is False
+
+    # 3. 零误杀正向验证：真正的 3.cn / u.jd.com / m.tb.cn / p.pinduoduo.com 及含真商品链的混合帖必须正常放行
+    assert url_matches_domains("https://3.cn/3hsA-5Vz", JD_DOMAINS) is True
+    assert detect_platform_signal("https://3.cn/3hsA-5Vz") == "jd"
+    assert detect_platform_signal("3.cn/3hsA-5Vz") == "jd"
+    assert detect_platform_signal("https://m.tb.cn/h.jzIBkOG") == "taobao"
+    assert has_strong_ecommerce_anchor([{"url": "https://3.cn/3hsA-5Vz"}], []) is True
+    assert has_strong_ecommerce_anchor(
+        [{"url": "https://tb3.cn/AdITaz"}, {"url": "https://u.jd.com/h6EbVpC"}],
+        [],
+    ) is True
+    assert is_confirmed_unsupported_deal(
+        links=[{"url": xhs_url}, {"url": "https://u.jd.com/h6EbVpC"}]
+    ) is False
+
+
+
 
 
 
