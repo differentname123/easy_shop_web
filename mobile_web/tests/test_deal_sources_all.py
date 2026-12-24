@@ -77,17 +77,53 @@ def _mk_resp(status_code: int = 200, text: str = "", url: str = "", json_data=No
 
 
 # ------------------------------------------------------------------------------
-# 1. 注册表与 124 频道（22 站点）配置中心完整性验证
+# 1. 注册表与 131 频道（22 站点：98 启用 / 33 停用）配置中心完整性验证
 # ------------------------------------------------------------------------------
 def test_catalog_and_registry_completeness():
-    assert len(DEFAULT_CHANNEL_CONFIGS) == 124
+    assert len(DEFAULT_CHANNEL_CONFIGS) == 131
     active = get_active_channels(DEFAULT_CHANNEL_CONFIGS)
-    assert len(active) == 121
+    assert len(active) == 98
     disabled_names = {c.name for c in DEFAULT_CHANNEL_CONFIGS if not c.enabled}
-    assert disabled_names == {"逛丢_热门榜", "选单网_低价销量榜", "京推推_实时线报"}
+    assert disabled_names == {
+        # 历史实证停用 (3)
+        "逛丢_热门榜",
+        "选单网_低价销量榜",
+        "京推推_实时线报",
+        # 2026-12-24 首批100%零风险实证停用 (30)
+        "牛杂网_首页",
+        "牛杂网_24H热榜",
+        "发现值得买_首页",
+        "发现值得买_24H热榜",
+        "折淘客_群8综合",
+        "折淘客_群1综合",
+        "折淘客_京东凑单秒杀线报群12",
+        "鲸线报_淘宝购物",
+        "鲸线报_京东购物",
+        "太平洋聚超值_优惠专区",
+        "折淘客_京东首发家电线报群11",
+        "折淘客_京东首发家电线报群12",
+        "折淘客_26考研正版书籍群6",
+        "线报酷_豆瓣狗组",
+        "TG_LIHAI收藏夹",
+        "蓝皮虾_严选私家车运营群",
+        "蓝皮虾_啾妈官旗母婴优选G14",
+        "蓝皮虾_羊都怕我们4",
+        "折淘客_猫猫的校园超市",
+        "折淘客_熊猫数码分享",
+        "折淘客_公牛数码低价通知39群",
+        "蓝皮虾_果冻验货素材群",
+        "蓝皮虾_小白素材群禁言",
+        "蓝皮虾_草莓百宝箱6",
+        "蓝皮虾_爱我禁私加",
+        "蓝皮虾_樱桃毛攻略",
+        "蓝皮虾_皮蛋低价羊毛群7",
+        "蓝皮虾_宝妈仙女源头群",
+        "折淘客_小可爱捡漏1群",
+        "线报酷_新赚吧好价",
+    }
 
     names = [c.name for c in DEFAULT_CHANNEL_CONFIGS]
-    assert len(set(names)) == 124
+    assert len(set(names)) == 131
 
     sources = list_sources()
     site_keys = {ch.site_key for ch in DEFAULT_CHANNEL_CONFIGS}
@@ -246,8 +282,18 @@ def test_catalog_and_registry_completeness():
         assert ch_xb.site_key == "xianbaofun"
         assert ch_xb.params["cate"] == cate
     wb_wl = by_name["线报酷_微博精选买手"].params["author_whitelist"]
-    assert len(wb_wl) == 11
-    assert {"蘑菇小牙牙", "光芒呀shine", "小屁屁挖白菜", "佩奇线报", "丐帮羊毛日记"} <= set(wb_wl)
+    assert len(wb_wl) == 15
+    assert {
+        "蘑菇小牙牙",
+        "光芒呀shine",
+        "小屁屁挖白菜",
+        "佩奇线报",
+        "丐帮羊毛日记",
+        "白菜",
+        "是蛋小蛋鸭",
+        "奶奶扣今天买买买了吗",
+        "天涯花花的百宝袋",
+    } <= set(wb_wl)
     assert by_name["线报酷_微博精选买手"].params["limit"] == 20
     assert by_name["线报酷_酷安"].params["limit"] == 20
     assert by_name["线报酷_微博精选买手"].interval_seconds == 300
@@ -258,13 +304,13 @@ def test_catalog_and_registry_completeness():
     assert by_name["TG_彼岸宇宙"].params["tg_channel"] == "LycorisWorld"
     assert by_name["TG_彼岸宇宙"].network_mode == "proxy"
 
-    # #20-#25 新增 6 大独立站点适配器与多群去重校验
+    # #20-#25 多群去重与独立适配器校验（含 2026-12-24 首批换血新增 7 群）
     lpx_sids = [c.params["source_id"] for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "lanpixia"]
-    assert len(lpx_sids) == len(set(lpx_sids)) == 54
+    assert len(lpx_sids) == len(set(lpx_sids)) == 55 and 283 in lpx_sids
     dtk_gids = [c.params["group_id"] for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "dataoke"]
-    assert len(dtk_gids) == len(set(dtk_gids)) == 7 and 127 in dtk_gids
+    assert len(dtk_gids) == len(set(dtk_gids)) == 12 and {127, 276, 121, 310, 313, 123} <= set(dtk_gids)
     ztk_gids = [c.params["group_id"] for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "zhetaoke"]
-    assert len(ztk_gids) == len(set(ztk_gids)) == 22
+    assert len(ztk_gids) == len(set(ztk_gids)) == 23 and "10000156" in ztk_gids
     assert {c.name for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "manmanbuy"} == {
         "慢慢买_好价排行榜", "慢慢买_白菜排行榜", "慢慢买_热评排行榜"
     }
