@@ -97,7 +97,7 @@ SCAN_HOURS_WINDOW = 72
 DEAL_SCAN_HOURS_WINDOW = 48
 MAX_CATEGORIES_PER_ROUND = 10
 MAX_XIANYU_SEARCH_ITEMS = 30
-MAX_DETAIL_CHECKS_PER_CATEGORY = 2
+MAX_DETAIL_CHECKS_PER_CATEGORY = 1
 MAX_LIVE_H5_DETAILS_PER_ROUND = 18
 MIN_CANDIDATE_COMMISSION_AMOUNT = 1.0
 MIN_CANDIDATE_ACTIVITY_PRICE = 5.0
@@ -116,6 +116,7 @@ LLM_MAX_RETRIES_PER_MODEL = 1
 OFFICIAL_PRICE_VERIFY_ATTEMPTS_PER_CAT = 3
 
 _LAST_CYCLE_ABORTED_BY_RISK: bool = False
+_LAST_CYCLE_ABORT_REASON: str = ""
 _CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
 
 PRECISE_PHYSICAL_UNITS = {"g", "kg", "斤", "两", "mg", "ml", "l", "L", "m", "cm", "mm"}
@@ -171,6 +172,63 @@ def attach_xianyu_warning_forwarder(target_logger: logging.Logger) -> None:
 def was_last_cycle_aborted_by_risk() -> bool:
     """返回上一轮是否触发了闲鱼限流/掉线/连续失败熔断保护。"""
     return bool(_LAST_CYCLE_ABORTED_BY_RISK)
+
+
+def get_last_cycle_abort_reason() -> str:
+    """返回上一轮熔断的具体中文原因（未熔断返回空字符串）。"""
+    return _LAST_CYCLE_ABORT_REASON
+
+
+def _describe_cycle_abort_reason(audit: Dict[str, Any], consecutive_fails: int = 0) -> str:
+    """按底层审计字段给出单一故障域中文原因，避免把免登录详情限流误写成账号掉线。"""
+    if audit.get("is_account_offline"):
+        return "搜索小号已掉线（请重新扫码登录）"
+    if audit.get("is_risk_blocked"):
+        if not audit.get("search_ok", True):
+            return "搜索小号触发风控滑块（账号未掉线）"
+        return "免登录详情触发限流（小号在线，无需重登）"
+    return f"连续浏览器检索失败({consecutive_fails}次，非账号掉线)"
+
+
+def _can_use_search_card_as_detail(raw_card: Dict[str, Any]) -> bool:
+    """Fail-Closed 门禁：仅当列表卡不含店铺「条评价」标签、包邮且标题与售价有效时，免拉详情直接复用列表信息。"""
+    if not isinstance(raw_card, dict):
+        return False
+    tags = raw_card.get("seller_tags")
+    if not isinstance(tags, list):
+        return False
+    if any("条评价" in str(t) for t in tags):
+        return False
+    if not bool(raw_card.get("is_free_shipping")):
+        return False
+    return _num(raw_card.get("price"), 0.0) > 0 and bool(str(raw_card.get("title") or "").strip())
+
+
+def _build_detail_from_search_card(raw_card: Dict[str, Any]) -> Dict[str, Any]:
+    """将确认单规格包邮的个人列表卡转为终审统一详情结构（仅用于本次比价，不写回详情缓存库）。"""
+    iid = str(raw_card.get("item_id") or "").strip()
+    price = round(_num(raw_card.get("price"), 0.0), 2)
+    title = str(raw_card.get("title") or "").strip()
+    img = str(raw_card.get("image_url") or "").strip()
+    return {
+        "ok": True,
+        "item_id": iid,
+        "item_url": str(raw_card.get("item_url") or f"https://www.goofish.com/item?id={iid}").strip(),
+        "title": title,
+        "desc": title,
+        "price": price,
+        "original_price": raw_card.get("original_price"),
+        "transport_fee": 0.0,
+        "is_free_shipping": True,
+        "min_price": price,
+        "max_price": price,
+        "has_multi_sku": False,
+        "sku_list": [],
+        "cpv_labels": [],
+        "want_cnt": raw_card.get("want_cnt"),
+        "images": [img] if img else [],
+        "_from_search_card": True,
+    }
 
 
 logger = logging.getLogger("xianyu_deal_discovery")
@@ -1905,22 +1963,37 @@ def compare_candidate_with_xianyu(
             llm_aborted=step2_llm_failed,
         )
 
-    # 仅保留前 max_detail_checks（默认前 2 个）可比商品补充详情：7天内库里有详情直接复用，缺失才拉取
+    # 仅保留前 max_detail_checks（默认第 1 个）可比商品：优先复用 7 天缓存；普通个人单规格包邮卡免拉详情直接复用；其余才走无痕 H5 拉取
     ids_to_fetch = step2_comp_ids[:max_detail_checks] if max_detail_checks > 0 else step2_comp_ids
     cached_details_by_id = _load_cached_xianyu_details(
         items_col=items_col,
         item_ids=ids_to_fetch,
         cache_days=detail_cache_days,
     )
-    missing_ids = [iid for iid in ids_to_fetch if iid not in cached_details_by_id]
+    card_reused_by_id: Dict[str, Dict[str, Any]] = {}
+    missing_ids: List[str] = []
+    for iid in ids_to_fetch:
+        if iid in cached_details_by_id:
+            continue
+        raw_card = raw_card_map.get(iid) or {}
+        if _can_use_search_card_as_detail(raw_card):
+            card_reused_by_id[iid] = _build_detail_from_search_card(raw_card)
+        else:
+            missing_ids.append(iid)
     detail_cache_hit_count = len(cached_details_by_id)
     detail_live_fetched_count = 0
 
     if not missing_ids:
-        logger.info(
-            f"⚡ [步骤3/闲鱼详情库缓存全命中] 分类=【{cat_name}】 | 前 {len(ids_to_fetch)} 款同款在 {detail_cache_days} 天内均有完整详情，"
-            f"直接复用数据库详情（0 次 H5 详情页请求）！"
-        )
+        if card_reused_by_id and not cached_details_by_id:
+            logger.info(
+                f"⚡ [步骤3/普通个人包邮卡免拉详情] 分类=【{cat_name}】 | 前 {len(ids_to_fetch)} 款不含店铺评价标签且包邮，"
+                f"直接复用列表信息进入终审（0 次 H5 详情页请求）！"
+            )
+        else:
+            logger.info(
+                f"⚡ [步骤3/免拉详情全就绪] 分类=【{cat_name}】 | 前 {len(ids_to_fetch)} 款由库内缓存({detail_cache_hit_count}款)"
+                f"与列表直用({len(card_reused_by_id)}款)覆盖（0 次 H5 详情页请求）！"
+            )
         batch_det_res: Dict[str, Any] = {
             "ok": True,
             "is_offline": False,
@@ -1929,10 +2002,10 @@ def compare_candidate_with_xianyu(
             "details_by_id": dict(cached_details_by_id),
         }
     else:
-        if detail_cache_hit_count > 0:
+        if detail_cache_hit_count > 0 or card_reused_by_id:
             logger.info(
-                f"📦 [步骤3/详情缓存复用+无痕H5按需补拉] 分类=【{cat_name}】 | 保留前 {len(ids_to_fetch)} 款 "
-                f"(库内{detail_cache_days}天缓存复用={detail_cache_hit_count}款，仅需补拉={len(missing_ids)}款)..."
+                f"📦 [步骤3/复用+无痕H5按需补拉] 分类=【{cat_name}】 | 保留前 {len(ids_to_fetch)} 款 "
+                f"(库内{detail_cache_days}天缓存={detail_cache_hit_count}款，列表直用={len(card_reused_by_id)}款，需补拉={len(missing_ids)}款)..."
             )
         else:
             logger.info(
@@ -1959,7 +2032,7 @@ def compare_candidate_with_xianyu(
                 f"已完成={len(live_details_map)}/{len(missing_ids)} | 原因={batch_det_res.get('message')}"
             )
 
-    details_by_id = {**cached_details_by_id, **(batch_det_res.get("details_by_id") or {})}
+    details_by_id = {**cached_details_by_id, **card_reused_by_id, **(batch_det_res.get("details_by_id") or {})}
     detailed_items_for_llm: List[Dict[str, Any]] = []
     valid_detailed_ids: Set[str] = set()
     detail_failed_count = 0
@@ -2011,7 +2084,11 @@ def compare_candidate_with_xianyu(
         })
         cached_at = det.get("_detail_updated_at")
         cached_at_str = cached_at.astimezone(_CN_TZ).strftime("%Y-%m-%d %H:%M:%S") if isinstance(cached_at, datetime.datetime) else ""
-        src_badge = f"库缓存:{cached_at_str}" if det.get("_from_db_cache") else "H5新拉"
+        src_badge = (
+            f"库缓存:{cached_at_str}"
+            if det.get("_from_db_cache")
+            else ("列表直用" if det.get("_from_search_card") else "H5新拉")
+        )
         logger.info(
             f"   ├─ ✅ ({idx}/{len(ids_to_fetch)}) 详情就绪 [XY:{iid}][{src_badge}] | "
             f"详情价=¥{det.get('price')} (区间:¥{det.get('min_price')}~¥{det.get('max_price')}) | "
@@ -2642,8 +2719,9 @@ def run_discovery_cycle(
     max_live_h5_details: Optional[int] = None,
     screenshot_dir: Optional[str] = DEFAULT_SCREENSHOT_DIR,
 ) -> List[Dict[str, Any]]:
-    global _LAST_CYCLE_ABORTED_BY_RISK
+    global _LAST_CYCLE_ABORTED_BY_RISK, _LAST_CYCLE_ABORT_REASON
     _LAST_CYCLE_ABORTED_BY_RISK = False
+    _LAST_CYCLE_ABORT_REASON = ""
 
     if not enable_official and not enable_deal_tip:
         logger.warning("⚠️ [未启用任何商品源] ENABLE_OFFICIAL 与 ENABLE_DEAL_TIP 均为 False，本轮直接退出。")
@@ -2751,10 +2829,11 @@ def run_discovery_cycle(
 
                     if is_hard_stop or consecutive_fails >= max_fails:
                         _LAST_CYCLE_ABORTED_BY_RISK = True
+                        _LAST_CYCLE_ABORT_REASON = _describe_cycle_abort_reason(audit, consecutive_fails)
                         remaining = total_candidates - idx
                         logger.error(
                             f"\n{'!' * 96}\n"
-                            f"🛑 [整轮熔断保护已触发] 分类=【{rec['category_name']}】检测到风控/掉线或连续失败({consecutive_fails}次)！\n"
+                            f"🛑 [整轮熔断保护已触发] 分类=【{rec['category_name']}】原因：{_LAST_CYCLE_ABORT_REASON}！\n"
                             f"   └── 已立即停止本轮剩余 {remaining}/{total_candidates} 个候选商品的后续处理，进入静默冷却保护！\n"
                             f"{'!' * 96}"
                         )
@@ -2767,10 +2846,11 @@ def run_discovery_cycle(
                     logger.info(_format_single_comparison_card(idx, total_candidates, rec))
                     if is_hard_stop:
                         _LAST_CYCLE_ABORTED_BY_RISK = True
+                        _LAST_CYCLE_ABORT_REASON = _describe_cycle_abort_reason(audit)
                         remaining = total_candidates - idx
                         logger.error(
                             f"\n{'!' * 96}\n"
-                            f"🛑 [详情风控熔断保护已触发] 分类=【{rec['category_name']}】详情拉取期间检测到闲鱼风控拦截！\n"
+                            f"🛑 [详情风控熔断保护已触发] 分类=【{rec['category_name']}】原因：{_LAST_CYCLE_ABORT_REASON}！\n"
                             f"   └── 立即停止本轮剩余 {remaining}/{total_candidates} 个候选商品处理，进入静默冷却保护！\n"
                             f"{'!' * 96}"
                         )
@@ -2785,10 +2865,11 @@ def run_discovery_cycle(
                     logger.info(_format_single_comparison_card(idx, total_candidates, rec))
                     if is_hard_stop:
                         _LAST_CYCLE_ABORTED_BY_RISK = True
+                        _LAST_CYCLE_ABORT_REASON = _describe_cycle_abort_reason(audit)
                         remaining = total_candidates - idx
                         logger.error(
                             f"\n{'!' * 96}\n"
-                            f"🛑 [详情风控熔断保护已触发] 分类=【{rec['category_name']}】详情拉取期间检测到闲鱼风控拦截！\n"
+                            f"🛑 [详情风控熔断保护已触发] 分类=【{rec['category_name']}】原因：{_LAST_CYCLE_ABORT_REASON}！\n"
                             f"   └── 当前已比价结果已保存，立即停止本轮剩余 {remaining}/{total_candidates} 个候选商品处理，进入静默冷却保护！\n"
                             f"{'!' * 96}"
                         )

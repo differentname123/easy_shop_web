@@ -173,6 +173,23 @@ CONFIRMED_UNSUPPORTED_HOSTS: Tuple[str, ...] = tuple(
             "mcdonalds.com.cn",
             "kfc.com.cn",
             "starbucks.com.cn",
+            "jr.jd.com",
+            "xhslink.com",
+            "xiaohongshu.com",
+            "pan.baidu.com",
+            "ur.alipay.com",
+            "zfb.p8k.cn",
+            "o.youku.com",
+            "cmbt.cn",
+            "cmpay.com",
+            "10086.cn",
+            "189.cn",
+            "139.com",
+            "dmsp.ccb.com",
+            "cebbank.com",
+            "pingan.com.cn",
+            "spdb.com.cn",
+            "qm.qq.com",
         ]
     )
 )
@@ -262,6 +279,9 @@ def is_confirmed_unsupported_deal(
         if not host or path_low.endswith(_IMAGE_EXTENSIONS):
             continue
         if any(is_host_match(host, self_h) for self_h in SOURCE_SELF_HOSTS):
+            continue
+        if any(is_host_match(host, bad) for bad in CONFIRMED_UNSUPPORTED_HOSTS):
+            dest_hosts.append(host)
             continue
         if detect_platform_signal(u) in SUPPORTED_PLATFORMS:
             return False
@@ -397,6 +417,8 @@ def has_strong_ecommerce_anchor(
         if not host or path_low.endswith(_IMAGE_EXTENSIONS):
             return False
         if any(is_host_match(host, self_h) for self_h in SOURCE_SELF_HOSTS):
+            return False
+        if any(is_host_match(host, bad) for bad in CONFIRMED_UNSUPPORTED_HOSTS):
             return False
         if url_matches_domains(u, SUPPORTED_ECOMMERCE_DOMAINS) or "goods_sign=" in u.lower():
             has_supported_url = True

@@ -456,30 +456,72 @@ JD_DOMAINS = (
     "u.jd.com", "jingfen.jd.com", "jingfen.com", "union-click.jd.com",
     "item.jd.com", "m.jd.com", "3.cn", "jingxi.com", "jd.com",
 )
+# 注意：tb3.cn 实证 30/30 为第三方通用短链（跳转小红书/微信/银行/支付宝/百度网盘等，非淘宝官方域名），严禁列入
 TAOBAO_DOMAINS = (
-    "m.tb.cn", "e.tb.cn", "s.tb.cn", "tb.cn", "tb3.cn", "s.click.taobao.com",
+    "m.tb.cn", "e.tb.cn", "s.tb.cn", "tb.cn", "s.click.taobao.com",
     "uland.taobao.com", "item.taobao.com", "detail.tmall.com", "taobao.com", "tmall.com", "alimama.com",
 )
 PDD_DOMAINS = ("p.pinduoduo.com", "mobile.pinduoduo.com", "yangkeduo.com", "pinduoduo.com")
 SUPPORTED_ECOMMERCE_DOMAINS = (
     "jd.com", "jingfen.com", "3.cn", "jingxi.com",
-    "tb.cn", "tb3.cn", "taobao.com", "tmall.com", "alimama.com",
+    "tb.cn", "taobao.com", "tmall.com", "alimama.com",
     "pinduoduo.com", "yangkeduo.com",
+)
+# 属于主域后缀但明确非实物电商购物的子域（如京东金融 jr.jd.com）
+NON_SHOPPING_SUBDOMAINS = (
+    "jr.jd.com",
 )
 
 
+def _host_matches_domain_root(host: str, root: str) -> bool:
+    return bool(host and root and (host == root or host.endswith("." + root)))
+
+
 def url_matches_domains(url: Any, domains: Sequence[str]) -> bool:
-    """严格按 URL 主机名后缀匹配官方域名白名单（SSOT，供三平台适配器共用）。"""
+    """严格按 URL 主机名后缀匹配官方域名白名单（SSOT，供三平台适配器与门禁共用）。"""
     try:
         parsed = urlsplit(str(url or "").strip())
         host = (parsed.hostname or "").lower()
-        return parsed.scheme in ("http", "https") and any(
-            host == root or host.endswith("." + root)
-            for root in domains
-            if root
-        )
+        if parsed.scheme not in ("http", "https") or not host:
+            return False
+        if any(
+            _host_matches_domain_root(host, ex) and ex not in domains
+            for ex in NON_SHOPPING_SUBDOMAINS
+        ):
+            return False
+        return any(_host_matches_domain_root(host, root) for root in domains if root)
     except Exception:
         return False
+
+
+def _text_matches_domains(text: Any, domains: Sequence[str]) -> bool:
+    """严格域名边界匹配（既支持完整 URL，也支持无协议裸域如 `3.cn/xxx`，杜绝 `3.cn` 误中 `tb3.cn`）。"""
+    s = str(text or "").strip()
+    if not s:
+        return False
+    urls = [u.rstrip(".,!?)];'\"，。；！…】）") for u in URL_RE.findall(s)]
+    if any(url_matches_domains(u, domains) for u in urls):
+        return True
+    # 剥离已检 URL 后再做裸域边界匹配（避免非支持 URL 中的子串如 tb3.cn 干扰）
+    residual = URL_RE.sub(" ", s).lower()
+    if not residual.strip():
+        return False
+    for ex in NON_SHOPPING_SUBDOMAINS:
+        if ex not in domains:
+            residual = re.sub(
+                rf"(?<![a-z0-9-])(?:[a-z0-9-]+\.)*{re.escape(ex)}(?=/|\?|#|$|[^a-z0-9.-])",
+                " ",
+                residual,
+            )
+    for root in domains:
+        if not root:
+            continue
+        if re.search(
+            rf"(?<![a-z0-9.-])(?:[a-z0-9-]+\.)*{re.escape(root.lower())}(?=/|\?|#|$|[^a-z0-9.-])",
+            residual,
+        ):
+            return True
+    return False
 
 
 def text_has_disallowed_url(text: Any, allowed_domains: Sequence[str]) -> bool:
@@ -668,12 +710,12 @@ def detect_platform_signal(raw_text: Any) -> Optional[str]:
         return None
     lower = text.lower()
 
-    # 1. 显式域名特征识别
-    if any(d in lower for d in JD_DOMAINS):
+    # 1. 显式域名特征识别（严格域名边界，杜绝 `3.cn` 误命中 `tb3.cn` 与京东金融 `jr.jd.com` 误判）
+    if _text_matches_domains(text, JD_DOMAINS):
         return "jd"
-    if any(d in lower for d in TAOBAO_DOMAINS):
+    if _text_matches_domains(text, TAOBAO_DOMAINS):
         return "taobao"
-    if any(d in lower for d in PDD_DOMAINS) or "goods_sign=" in lower:
+    if _text_matches_domains(text, PDD_DOMAINS) or "goods_sign=" in lower:
         return "pdd"
 
     # 2. 口令与文案特征识别（统一复用 extract_taobao_token_core 单一真源）
@@ -712,7 +754,7 @@ def classify_user_input(raw_text: Any) -> Dict[str, Any]:
 
     lower = text.lower()
     has_http = bool(re.search(r"https?://", lower))
-    has_supported_domain = any(d in lower for d in SUPPORTED_ECOMMERCE_DOMAINS)
+    has_supported_domain = _text_matches_domains(text, SUPPORTED_ECOMMERCE_DOMAINS)
     if has_http and not has_supported_domain:
         return {
             "kind": "unsupported_url",

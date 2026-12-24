@@ -400,9 +400,9 @@ def test_step1_single_item_eligibility_llm_and_ineligible_skip():
 
 
 def test_top2_detail_cap_and_7day_xianyu_items_cache_reuse():
-    """验证按 MAX_DETAIL_CHECKS_PER_CATEGORY 截断可比商品详情拉取，且 xianyu_items 表 7 天内详情直接复用、搜索概览绝不覆盖旧详情。"""
-    cap = sched.MAX_DETAIL_CHECKS_PER_CATEGORY
-    assert cap >= 2
+    """验证按 max_detail_checks 截断可比商品详情拉取（默认 1 款），且 xianyu_items 表 7 天内详情直接复用、搜索概览绝不覆盖旧详情。"""
+    assert sched.MAX_DETAIL_CHECKS_PER_CATEGORY == 1
+    cap = 2
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     two_days_ago = now_utc - datetime.timedelta(days=2)
@@ -517,6 +517,7 @@ def test_top2_detail_cap_and_7day_xianyu_items_cache_reuse():
             candidate=cand,
             search_user_data_dir=r"W:\temp\xianyu_xiaohao",
             guest_user_data_dir=r"W:\temp\xianyu_guest",
+            max_detail_checks=cap,
             items_col=fake_items_col,
             detail_cache_days=7,
         )
@@ -1993,6 +1994,110 @@ def test_discovery_records_price_basis_and_blocks_inflated_or_expired_deals():
     assert deal_proj["deal_info.official_price"] == 1
     assert deal_proj["deal_info.expired_at"] == 1
     assert deal_proj["deal_info.expire_time"] == 1
+
+
+def test_personal_free_card_skips_h5_detail_while_shop_or_nonfree_fetches_top1():
+    """验证无「条评价」店铺标签且包邮的普通个人卡免拉 H5 详情直通终审（且不污染详情缓存库）；带「条评价」或不包邮仍拉取第 1 款详情。"""
+    assert sched._can_use_search_card_as_detail({"title": "维达抽纸24包", "price": 18.0, "is_free_shipping": True, "seller_tags": []}) is True
+    assert sched._can_use_search_card_as_detail({"title": "维达抽纸24包", "price": 18.0, "is_free_shipping": True, "seller_tags": ["120条评价", "好评率99%"]}) is False
+    assert sched._can_use_search_card_as_detail({"title": "维达抽纸24包", "price": 18.0, "is_free_shipping": False, "seller_tags": []}) is False
+    assert sched._can_use_search_card_as_detail({"title": "维达抽纸24包", "price": 18.0, "is_free_shipping": True}) is False  # Fail-Closed
+
+    cand = _make_sample_candidate(1, with_keyword=True)
+    fake_items_col = _InMemoryXianyuItemsCol()
+    personal_search = {
+        "ok": True,
+        "items": [
+            {"item_id": "7001", "title": "维达抽纸24包全新包邮", "price": 16.0, "want_cnt": 3, "is_free_shipping": True, "seller_tags": [], "image_url": "https://img/7001.jpg"},
+            {"item_id": "7002", "title": "维达抽纸24包", "price": 17.0, "want_cnt": 2, "is_free_shipping": True, "seller_tags": ["50条评价"]},
+        ],
+    }
+    step3_res = {
+        "status": "成功",
+        "content": json.dumps(
+            {
+                "has_comparable_item": True,
+                "comparable_item_ids": ["7001"],
+                "best_xianyu_item_id": "7001",
+                "best_xianyu_price": 16.0,
+                "best_xianyu_spec": "24包包邮16元",
+                "matched_unit": "包",
+                "my_unit_quantity": 24.0,
+                "my_unit_cost_performance": round(24.0 / 19.9, 6),
+                "xianyu_unit_quantity": 24.0,
+                "xianyu_unit_cost_performance": round(24.0 / 16.0, 6),
+                "cost_performance_ratio": round(16.0 / 19.9, 4),
+                "llm_winner": "xianyu_product",
+                "llm_reason": "闲鱼个人单规格16元包邮更便宜",
+            },
+            ensure_ascii=False,
+        ),
+        "metrics": {"model_used": "unit_test"},
+    }
+    with patch.object(sched, "search_xianyu_items", return_value=personal_search), patch.object(
+        sched, "_filter_comparable_xianyu_items_by_llm", return_value=(["7001", "7002"], {}, "ok")
+    ), patch.object(sched, "get_xianyu_item_details_batch") as mock_det, patch.object(
+        sched, "generate_content", return_value=step3_res
+    ):
+        rec = sched.compare_candidate_with_xianyu(candidate=cand, items_col=fake_items_col)
+
+    assert mock_det.call_count == 0
+    assert rec["final_winner"] == "xianyu_product"
+    assert rec["best_xianyu_product"]["images"] == ["https://img/7001.jpg"]
+    assert rec["xianyu_audit_trail"]["step3_detail_live_fetched_count"] == 0
+    assert fake_items_col.docs["7001"]["has_detail"] is False  # 不向详情缓存库写假详情
+
+    # 带「条评价」店铺标签时必须拉取详情，且默认仅拉排第 1 的 1 款
+    shop_search = {
+        "ok": True,
+        "items": [
+            {"item_id": "7011", "title": "维达抽纸24包", "price": 9.9, "want_cnt": 20, "is_free_shipping": True, "seller_tags": ["200条评价", "好评率98%"]},
+            {"item_id": "7012", "title": "维达抽纸24包", "price": 19.0, "want_cnt": 5, "is_free_shipping": True, "seller_tags": ["80条评价"]},
+        ],
+    }
+    shop_det = {
+        "ok": True,
+        "details_by_id": {
+            "7011": {
+                "ok": True, "item_id": "7011", "title": "维达抽纸24包", "desc": "多规格",
+                "price": 9.9, "transport_fee": 0.0, "is_free_shipping": True,
+                "has_multi_sku": True, "min_price": 9.9, "max_price": 26.0,
+                "sku_list": [{"spec_text": "24包", "price": 26.0, "quantity": 10}],
+            }
+        },
+    }
+    step3_shop = {
+        "status": "成功",
+        "content": json.dumps(
+            {
+                "has_comparable_item": True, "comparable_item_ids": ["7011"],
+                "best_xianyu_item_id": "7011", "best_xianyu_price": 26.0, "best_xianyu_spec": "24包26元",
+                "matched_unit": "包", "my_unit_quantity": 24.0, "my_unit_cost_performance": round(24.0 / 19.9, 6),
+                "xianyu_unit_quantity": 24.0, "xianyu_unit_cost_performance": round(24.0 / 26.0, 6),
+                "cost_performance_ratio": round(26.0 / 19.9, 4), "llm_winner": "my_product", "llm_reason": "多规格实价26元",
+            },
+            ensure_ascii=False,
+        ),
+        "metrics": {"model_used": "unit_test"},
+    }
+    with patch.object(sched, "search_xianyu_items", return_value=shop_search), patch.object(
+        sched, "_filter_comparable_xianyu_items_by_llm", return_value=(["7011", "7012"], {}, "ok")
+    ), patch.object(sched, "get_xianyu_item_details_batch", return_value=shop_det) as mock_shop_det, patch.object(
+        sched, "generate_content", return_value=step3_shop
+    ):
+        rec_shop = sched.compare_candidate_with_xianyu(candidate=cand, items_col=fake_items_col)
+
+    assert mock_shop_det.call_count == 1
+    assert mock_shop_det.call_args.kwargs["item_ids"] == ["7011"]
+    assert rec_shop["final_winner"] == "my_product"
+
+    # 验证熔断原因明确区分免登录详情限流与小号真掉线
+    h5_msg = sched._describe_cycle_abort_reason({"is_risk_blocked": True, "search_ok": True, "is_account_offline": False})
+    assert "免登录详情触发限流" in h5_msg and "小号在线" in h5_msg and "掉线" not in h5_msg
+    off_msg = sched._describe_cycle_abort_reason({"is_account_offline": True, "search_ok": False})
+    assert "搜索小号已掉线" in off_msg
+    sr_msg = sched._describe_cycle_abort_reason({"is_risk_blocked": True, "search_ok": False, "is_account_offline": False})
+    assert "风控滑块" in sr_msg and "未掉线" in sr_msg
 
 
 

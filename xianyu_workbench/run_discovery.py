@@ -133,8 +133,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if xd.was_last_cycle_aborted_by_risk():
             sleep_hours = max(eff_interval_hours or 1.0, eff_risk_cooldown_hours or 2.0)
+            reason = xd.get_last_cycle_abort_reason() or "闲鱼检索保护"
             logger.warning(
-                f"🛑 本轮触发闲鱼限流/掉线保护，进入静默冷却：等待 {sleep_hours} 小时后再执行下一轮..."
+                f"🛑 本轮因【{reason}】进入静默冷却：等待 {sleep_hours} 小时后再执行下一轮..."
             )
         else:
             sleep_hours = eff_interval_hours or 1.0
