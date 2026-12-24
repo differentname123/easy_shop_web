@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-数据源 21：慢慢买三大免登排行榜 (`https://cu.manmanbuy.com/zhuanti/rank/Default.aspx?page=...`)
+数据源 21：慢慢买免登频道（精选折扣首页 + 三大排行榜）
 ================================================================================
-- 仅采集免登录可读的 3 个精选排行榜（`hjphb` 好价榜 / `bcphb` 白菜榜 / `rpphb` 热评榜）；
+- 支持声明式切换 4 个免登可读入口（统一走一套卡片解析、零请求非支持平台预筛与 302 直解链路）：
+  - `board="main"`：精选折扣首页 (`https://cu.manmanbuy.com/`)，仅解析 `<li class="item">` 实时主信息流并提取原生发布时间与商城标签，自动隔离顶部榜单轮播与侧栏；
+  - `board="hjphb" | "bcphb" | "rpphb"`：好价榜 / 白菜榜 / 热评榜 (`https://cu.manmanbuy.com/zhuanti/rank/Default.aspx?page=...`)；
 - 服务端原生响应字符集为 `gb2312` / `GB18030`，强制按 `gb18030` 解码确保中文零乱码；
-- 仅对未入库的新增榜单条目调用 `goto_{id}.aspx` 免登 302 跳转解包拿回真实淘宝/京东/拼多多直链，
+- 仅对未入库的新增条目调用 `goto_{id}.aspx` 免登 302 跳转解包拿回真实淘宝/京东/拼多多直链，
   绝不触碰受人机核验保护的 `discuxiao_{id}.aspx` 详情页；单站独立隔离，互不连坐。
 ================================================================================
 """
@@ -14,6 +16,8 @@ import html as html_lib
 import re
 import time
 from typing import Any, Dict, List, Optional, Set
+
+from models.deal_constants import parse_publish_time_epoch
 
 from .base import BaseDealSource, FetchContext, FetchResult
 from .filters import (
@@ -82,48 +86,105 @@ def _extract_mmb_images(block_html: str) -> List[str]:
 
 
 _LI_BLOCK_RE = re.compile(r"<li\b[^>]*>(.*?)</li>", re.S | re.I)
+_MAIN_ITEM_LI_RE = re.compile(r'<li\b[^>]*\bclass\s*=\s*(["\'])[^"\']*\bitem\b[^"\']*\1[^>]*>(.*?)</li>', re.S | re.I)
+_ITEM_TITLE_RE = re.compile(r'<a\b[^>]*\bclass\s*=\s*["\'][^"\']*\bitemTitle\b[^"\']*["\'][^>]*>(.*?)</a>', re.S | re.I)
+_ITEM_SUBTITLE_RE = re.compile(r'<a\b[^>]*\bclass\s*=\s*["\'][^"\']*\bitemSubTitle\b[^"\']*["\'][^>]*>(.*?)</a>', re.S | re.I)
+_SPAN_MALL_RE = re.compile(r'<span\b[^>]*\bclass\s*=\s*["\'][^"\']*\bmall\b[^"\']*["\'][^>]*>(.*?)</span>', re.S | re.I)
+_SPAN_TIME_RE = re.compile(r'<span\b[^>]*\bclass\s*=\s*["\'][^"\']*\btime\b[^"\']*["\'][^>]*>(.*?)</span>', re.S | re.I)
+
+
+def _clean_mmb_text(raw: str) -> str:
+    txt = strip_html_tags(_SCRIPT_STYLE_RE.sub(" ", raw or "")).strip()
+    return re.sub(r"\s+", " ", _MMB_ICON_COUNTER_RE.sub(" ", txt)).strip()
 
 
 def _parse_single_mmb_card(did: str, blk: str) -> Dict[str, Any]:
-    raw_plain = strip_html_tags(_SCRIPT_STYLE_RE.sub(" ", blk)).strip()
-    plain = re.sub(r"\s+", " ", _MMB_ICON_COUNTER_RE.sub(" ", raw_plain)).strip()
+    plain = _clean_mmb_text(blk)
+    plain = re.sub(r"\s*去看看(?:\s+去看看)*\s*$", "", plain).strip()
 
-    m_anchor = re.search(
-        rf'href=["\'][^"\']*discuxiao_{re.escape(did)}\.aspx["\'][^>]*>(.*?)</a>',
-        blk,
-        re.S | re.I,
-    )
-    title = strip_html_tags(m_anchor.group(1)).strip() if m_anchor else ""
+    title = ""
+    m_it = _ITEM_TITLE_RE.search(blk)
+    if m_it:
+        main_t = _clean_mmb_text(m_it.group(1))
+        m_sub = _ITEM_SUBTITLE_RE.search(blk)
+        sub_t = _clean_mmb_text(m_sub.group(1)) if m_sub else ""
+        if len(main_t) >= 3:
+            title = f"{main_t} {sub_t}".strip() if sub_t and sub_t not in main_t else main_t
+
+    if len(title) < 4:
+        for m_anchor in re.finditer(
+            rf'href=["\'][^"\']*discuxiao_{re.escape(did)}\.aspx["\'][^>]*>(.*?)</a>',
+            blk,
+            re.S | re.I,
+        ):
+            cand = _clean_mmb_text(m_anchor.group(1))
+            if len(cand) >= 4 and not re.fullmatch(r"[\d\s.,+\-/]+", cand) and cand != "去看看":
+                title = cand
+                break
     if len(title) < 4:
         m_title_attr = re.search(
-            rf'href=["\'][^"\']*discuxiao_{re.escape(did)}\.aspx["\'][^>]*\btitle=["\']([^"\']{{4,140}})["\']',
+            rf'href=["\'][^"\']*discuxiao_{re.escape(did)}\.aspx["\'][^>]*\btitle=(["\'])(.{{4,160}}?)\1',
             blk,
             re.I,
         )
-        title = html_lib.unescape(m_title_attr.group(1)).strip() if m_title_attr else ""
+        title = html_lib.unescape(m_title_attr.group(2)).strip() if m_title_attr else ""
     if len(title) < 4:
-        m_alt = re.search(r'alt=["\']([^"\']{4,140})["\']', blk, re.I)
-        title = html_lib.unescape(m_alt.group(1)).strip() if m_alt else plain[:80]
+        m_alt = re.search(r'\balt=(["\'])(.{4,160}?)\1', blk, re.I)
+        title = html_lib.unescape(m_alt.group(2)).strip() if m_alt else plain[:80]
 
     mall = ""
-    for mk in _KNOWN_MALL_KEYWORDS:
-        if mk in plain or mk in title:
-            mall = mk
-            break
+    m_mall = _SPAN_MALL_RE.search(blk)
+    if m_mall:
+        mall = _clean_mmb_text(m_mall.group(1))[:30]
+    if not mall:
+        for mk in _KNOWN_MALL_KEYWORDS:
+            if mk in plain or mk in title:
+                mall = mk
+                break
+
+    publish_ts: Optional[float] = None
+    m_time = _SPAN_TIME_RE.search(blk)
+    if m_time:
+        t_str = _clean_mmb_text(m_time.group(1))
+        if t_str:
+            publish_ts = parse_publish_time_epoch(t_str)
 
     imgs = _extract_mmb_images(blk)
-    price_val, price_txt = extract_first_price(title, plain)
+    tutorial_text = plain[:420] if len(plain) >= 6 else title[:420]
+    price_val, price_txt = extract_first_price(title, tutorial_text)
     return {
         "item_id": did,
         "title": title[:120],
-        "tutorial_text": plain[:420],
+        "tutorial_text": tutorial_text,
         "mall_name": mall,
+        "publish_ts": publish_ts,
         "price": price_val,
         "price_text": price_txt,
         "images": imgs,
         "goto_url": f"{MMB_BASE_URL}/goto_{did}.aspx",
         "post_url": f"{MMB_BASE_URL}/discuxiao_{did}.aspx",
     }
+
+
+def parse_manmanbuy_main_cards(page_html: str, *, max_cards: int = 40) -> List[Dict[str, Any]]:
+    """仅解析慢慢买精选折扣首页 `<li class='item'>` 实时主信息流，天然隔离顶部榜单轮播与侧栏。"""
+    if not page_html:
+        return []
+    cards: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+
+    for _, li_html in _MAIN_ITEM_LI_RE.findall(page_html):
+        m = _DISCUXIAO_ID_RE.search(li_html)
+        if not m:
+            continue
+        did = m.group(1)
+        if did in seen:
+            continue
+        seen.add(did)
+        cards.append(_parse_single_mmb_card(did, li_html))
+        if len(cards) >= max_cards:
+            break
+    return cards
 
 
 def parse_manmanbuy_rank_cards(page_html: str, *, max_cards: int = 60) -> List[Dict[str, Any]]:
@@ -164,9 +225,9 @@ class ManmanbuySource(BaseDealSource):
     site_key = "manmanbuy"
     source_key = "manmanbuy"
     troubleshooting = {
-        "endpoint": f"{MMB_RANK_URL}?page={{board}} | {MMB_BASE_URL}/goto_{{id}}.aspx",
+        "endpoint": f"{MMB_BASE_URL}/ (board=main) | {MMB_RANK_URL}?page={{board}} | {MMB_BASE_URL}/goto_{{id}}.aspx",
         "http_403_429": "慢慢买返回频控：请调大 interval_seconds 或降低 max_details。",
-        "empty_or_parse": "慢慢买榜单解析为 0 条：请核查榜单 HTML 结构或编码。",
+        "empty_or_parse": "慢慢买解析为 0 条：请核查页面 HTML 结构或编码。",
         "timeout_or_conn": "慢慢买连接超时：下轮将自动重试。",
     }
 
@@ -175,8 +236,9 @@ class ManmanbuySource(BaseDealSource):
         params = ch.params or {}
         t0 = time.perf_counter()
 
-        board = str(params.get("board") or "hjphb").strip()
-        req_url = f"{MMB_RANK_URL}?page={board}"
+        board = str(params.get("board") or "hjphb").strip().lower()
+        is_main = board == "main"
+        req_url = f"{MMB_BASE_URL}/" if is_main else f"{MMB_RANK_URL}?page={board}"
         full_sweep = ch.fetch_mode == "full_sweep"
         max_details = ctx.effective_max_details
         skip_set = ctx.known_ids
@@ -217,7 +279,7 @@ class ManmanbuySource(BaseDealSource):
                 }],
             )
 
-        cards = parse_manmanbuy_rank_cards(page_html)
+        cards = parse_manmanbuy_main_cards(page_html) if is_main else parse_manmanbuy_rank_cards(page_html)
         if not cards:
             return FetchResult(
                 status="ok",
@@ -315,7 +377,7 @@ class ManmanbuySource(BaseDealSource):
                 price=card["price"],
                 image_url=imgs[0] if imgs else "",
                 mall_name=mall_name,
-                publish_ts=float(ctx.now_ts),
+                publish_ts=float(card["publish_ts"]) if card.get("publish_ts") else float(ctx.now_ts),
                 tutorial_text=card["tutorial_text"],
                 tutorial_images=imgs,
                 extracted_links=links,

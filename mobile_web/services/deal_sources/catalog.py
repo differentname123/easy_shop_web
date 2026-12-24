@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-好价线报采集频道配置中心（单一真源 · 131 频道 / 22 站点：98 启用 · 33 停用）。
+好价线报采集频道配置中心（单一真源 · 182 频道 / 22 站点：149 启用 · 33 停用）。
 ================================================================================
 声明式配置全站好价监控来源（各站点适配器职责隔离，零耦合）：
 - `fetch_mode`:
@@ -20,6 +20,138 @@ from typing import Dict, List, Optional
 from models.deal_constants import DEFAULT_RELIABLE_SCORE
 
 from .base import ChannelConfig
+
+
+# ------------------------------------------------------------------------------
+# 站点级高内聚频道构造工厂（单一真源：收口各站 URL 模板、网络模式与礼貌频控默认值，
+# 向上游统一输出标准 ChannelConfig，杜绝跨群重复抄写导致参数漂移）
+# ------------------------------------------------------------------------------
+def _lanpixia_group(
+    name: str,
+    source_id: int,
+    platform: str,
+    *,
+    interval_seconds: int = 1200,
+    max_pages: int = 3,
+    lookback_seconds: int = 3600,
+    sleep_after: float = 0.8,
+    enabled: bool = True,
+    description: str = "",
+) -> ChannelConfig:
+    return ChannelConfig(
+        name=name,
+        site_key="lanpixia",
+        default_url=f"https://www.lanpixia.com/groupDetail/?platform={platform}&source_id={source_id}&sourceType=group",
+        params={"source_id": int(source_id), "platform": platform, "page_size": 50},
+        fetch_mode="time_window",
+        enabled=enabled,
+        interval_seconds=interval_seconds,
+        lookback_seconds=lookback_seconds,
+        max_pages=max_pages,
+        max_details=0,
+        detail_delay_seconds=0.15,
+        sleep_after=sleep_after,
+        rate_limit_cooldown_seconds=300,
+        max_age_days=2.0,
+        network_mode="direct",
+        description=description,
+    )
+
+
+def _dataoke_group(
+    name: str,
+    group_id: int,
+    *,
+    interval_seconds: int = 900,
+    max_pages: int = 2,
+    lookback_seconds: int = 3600,
+    sleep_after: float = 0.35,
+    enabled: bool = True,
+    description: str = "",
+) -> ChannelConfig:
+    return ChannelConfig(
+        name=name,
+        site_key="dataoke",
+        default_url="https://www.dataoke.com/xp/xb",
+        params={"group_id": int(group_id), "page_size": 25},
+        fetch_mode="time_window",
+        enabled=enabled,
+        interval_seconds=interval_seconds,
+        lookback_seconds=lookback_seconds,
+        max_pages=max_pages,
+        max_details=0,
+        detail_delay_seconds=0.15,
+        sleep_after=sleep_after,
+        rate_limit_cooldown_seconds=300,
+        max_age_days=2.0,
+        network_mode="direct",
+        description=description,
+    )
+
+
+def _zhetaoke_group(
+    name: str,
+    group_id: str,
+    *,
+    interval_seconds: int = 1200,
+    max_pages: int = 2,
+    lookback_seconds: int = 3600,
+    sleep_after: float = 0.6,
+    enabled: bool = True,
+    description: str = "",
+) -> ChannelConfig:
+    gid = str(group_id).strip()
+    return ChannelConfig(
+        name=name,
+        site_key="zhetaoke",
+        default_url=f"https://www.zhetaoke.com/xianbao.aspx?id={gid}&page=1&q=&plat=",
+        params={"group_id": gid},
+        fetch_mode="time_window",
+        enabled=enabled,
+        interval_seconds=interval_seconds,
+        lookback_seconds=lookback_seconds,
+        max_pages=max_pages,
+        max_details=0,
+        detail_delay_seconds=0.2,
+        sleep_after=sleep_after,
+        rate_limit_cooldown_seconds=300,
+        max_age_days=2.0,
+        network_mode="direct",
+        description=description,
+    )
+
+
+def _telegram_channel(
+    name: str,
+    tg_channel: str,
+    *,
+    interval_seconds: int = 900,
+    lookback_seconds: int = 3600,
+    max_pages: int = 5,
+    max_age_days: float = 2.0,
+    enabled: bool = True,
+    description: str = "",
+) -> ChannelConfig:
+    slug = str(tg_channel).strip().lstrip("@")
+    return ChannelConfig(
+        name=name,
+        site_key="telegram",
+        default_url=f"https://t.me/s/{slug}",
+        params={"tg_channel": slug},
+        fetch_mode="time_window",
+        enabled=enabled,
+        interval_seconds=interval_seconds,
+        lookback_seconds=lookback_seconds,
+        max_pages=max_pages,
+        max_details=0,
+        detail_delay_seconds=0.15,
+        sleep_after=0.3,
+        rate_limit_cooldown_seconds=300,
+        max_age_days=max_age_days,
+        network_mode="proxy",
+        description=description,
+    )
+
 
 DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
     # 1. 特惠采采 (https://xhhcds.cn/)
@@ -725,6 +857,11 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
                 "是蛋小蛋鸭",
                 "奶奶扣今天买买买了吗",
                 "天涯花花的百宝袋",
+                "买白菜的妹妹",
+                "败家少女的日常",
+                "我是白菜菌",
+                "白菜省钱君",
+                "拼夕夕零食bot",
             ],
         },
         fetch_mode="single_page",
@@ -737,7 +874,28 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="线报酷微博买手白名单（15位高质独立买手，2026-12-24 首批增配@白菜/@是蛋小蛋鸭/@奶奶扣/@天涯花花4位顶流买手，5分钟一轮单页20条直出），免登录直链",
+        description="线报酷微博买手白名单（20位高质独立买手：含2026-12-24 ABC三档宽进增配@买白菜的妹妹/@败家少女的日常/@我是白菜菌/@白菜省钱君/@拼夕夕零食bot，5分钟一轮单页20条直出零额外请求）",
+    ),
+    ChannelConfig(
+        name="线报酷_好单线报_发报员Y",
+        site_key="xianbaofun",
+        default_url="https://new.xianbao.fun/category-haodan/",
+        params={
+            "cate": "haodan",
+            "limit": 20,
+            "author_whitelist": ["发报员Y"],
+        },
+        fetch_mode="single_page",
+        enabled=True,
+        interval_seconds=300,
+        max_pages=1,
+        max_details=0,
+        detail_delay_seconds=0.1,
+        sleep_after=0.3,
+        rate_limit_cooldown_seconds=300,
+        max_age_days=2.0,
+        network_mode="direct",
+        description="【2026-12-24 白名单精准接入】仅放行发报员Y（悦买聚合源，覆盖什么值得买/精写京淘拼单品，0/20机器大批量垃圾）；刻意排除G(逛丢)/M(慢慢买)/D(大淘客)重复搬运及Z/T(含下31-109件机器扫折)/W/F(纯官图)，详见README决策12",
     ),
     ChannelConfig(
         name="线报酷_豆瓣买组",
@@ -1713,6 +1871,35 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         description="蓝皮虾群号283（文案大师精选①：8.0分、90%实拍、87%零门槛直买，日产≈38，平替26考研与果冻验货）",
     ),
 
+    # --- 2026-12-24 ABC三档宽进试跑：蓝皮虾新增 24 个非克隆高质群（统一通过 _lanpixia_group 声明） ---
+    # A档 (8群)
+    _lanpixia_group("蓝皮虾_每日活动预告", 420, "jingdong", interval_seconds=900, max_pages=4, description="A档·7.5分·62%直买·独106，贝肽斯/振德/FILA/森马/当当书/花胶大牌刚需"),
+    _lanpixia_group("蓝皮虾_56群禁言超市一手线报", 809, "jingdong", interval_seconds=1200, max_pages=3, description="A档·7.5分·94%直买·独41，金龙鱼/清风/三只松鼠/雪中飞商超硬通货"),
+    _lanpixia_group("蓝皮虾_商超便利店线上进货源头群", 556, "jingdong", interval_seconds=900, max_pages=3, description="A档·7.5分·84%直买·独67，京东自营粮油酒水年货极省心"),
+    _lanpixia_group("蓝皮虾_超市便利店炒货禁言群", 596, "jingdong", interval_seconds=1200, max_pages=3, description="A档·7.5分·83%直买·独39，必品阁/特仑苏/汤达人/娃哈哈/金龙鱼"),
+    _lanpixia_group("蓝皮虾_佛爷线报采集群13精选", 592, "taobao", interval_seconds=1200, max_pages=3, description="A档·7.5分·80%实拍·独38，春光椰汁/维达/正大酥肉/绘本熟牌"),
+    _lanpixia_group("蓝皮虾_欣欣品牌母婴1群", 597, "jingdong", interval_seconds=1200, max_pages=3, description="A档·7.5分·61%实拍·57%直买·独23，雪中飞/鸭鸭/蓝莓/费列罗/碧芭"),
+    _lanpixia_group("蓝皮虾_宝妈仙女源头335", 335, "jingdong", interval_seconds=1200, max_pages=3, description="A档·6.5分·96%实拍·独79，超市货架比价实拍（远强于已停用749群）"),
+    _lanpixia_group("蓝皮虾_七七吞金兽拔毛5", 658, "taobao", interval_seconds=900, max_pages=4, description="A档·6.5分·重合56.8%·独239，伯希和/珀芙研/英氏/Kissy少碎片"),
+    # B档 (11群)
+    _lanpixia_group("蓝皮虾_西瓜母婴好物五十六群", 174, "taobao", interval_seconds=900, max_pages=4, description="B档·6.0分品7·68%实拍·63%直买·独228，迷你巴拉/骆驼/A2/贝亲"),
+    _lanpixia_group("蓝皮虾_地表母婴生活群", 648, "taobao", interval_seconds=900, max_pages=3, description="B档·6.5分·54%实拍·65%直买·独62，金领冠/雪中飞/车厘子/巴布豆"),
+    _lanpixia_group("蓝皮虾_紫母婴好物2群", 373, "jingdong", interval_seconds=1200, max_pages=3, description="B档·6.5分·62%实拍·独20，bbc/艾惟诺/泰兰尼斯/a2奶粉"),
+    _lanpixia_group("蓝皮虾_拼夕夕爆款攻略群", 704, "jingdong", interval_seconds=1200, max_pages=2, description="B档·7.0分·59%实拍·67%直买·独10，京东极米/惠普/怡颗莓/雅诗兰黛"),
+    _lanpixia_group("蓝皮虾_E95佩奇好物分享群", 709, "taobao", interval_seconds=900, max_pages=3, description="B档·6.0分品7·56%实拍·独79，兰蔻粉水/黄天鹅/骆驼/贝肽斯"),
+    _lanpixia_group("蓝皮虾_棉花好物6群", 682, "taobao", interval_seconds=900, max_pages=4, description="B档·6.0分品7·55%实拍·独107，维达/斐乐/森马/洁成大牌刚需"),
+    _lanpixia_group("蓝皮虾_超市信息共享3群", 642, "jingdong", interval_seconds=900, max_pages=3, description="B档·6.5分·90%直买·独73，金龙鱼/陶陶居/富安娜/星巴克"),
+    _lanpixia_group("蓝皮虾_猫车1", 668, "taobao", interval_seconds=1200, max_pages=2, description="B档·7.5分·67%实拍·独13，巅峰罐头/蓝氏/海乐妙/朗诺冻干"),
+    _lanpixia_group("蓝皮虾_小水猫短精选采集", 217, "taobao", interval_seconds=1200, max_pages=3, description="B档·6.5分·重合63.2%·独77，自然光环/红狗/希尔思/鲜朗"),
+    _lanpixia_group("蓝皮虾_猫车捡漏15群", 503, "taobao", interval_seconds=1200, max_pages=3, description="B档·6.5分·41%实拍·独57，许翠花猫砂/唯特适鱼油/地狱厨房"),
+    _lanpixia_group("蓝皮虾_精致女孩的宝藏衣橱", 837, "pinduoduo", interval_seconds=1800, max_pages=2, description="B档·6.0分·重合59.5%·独15，ubras/三枪/GOSO贴身保暖刚需"),
+    # C档 (5群)
+    _lanpixia_group("蓝皮虾_宠物采集群222", 222, "taobao", interval_seconds=1200, max_pages=3, description="C档·6.5分·独56，鲜朗/素力高/pidan宠物刚需"),
+    _lanpixia_group("蓝皮虾_小蒋2猫车精选采集", 276, "taobao", interval_seconds=900, max_pages=3, description="C档·6.5分·独62，顽皮/宽福/网易猫粮"),
+    _lanpixia_group("蓝皮虾_睿妈宝藏好物分享", 348, "jingdong", interval_seconds=900, max_pages=3, description="C档·6.0分·66%实拍·独122，舒客/富安娜/罗莱（孤立凑单由清洗自动拦）"),
+    _lanpixia_group("蓝皮虾_皮卡丘母婴素材", 187, "taobao", interval_seconds=1200, max_pages=3, description="C档·6.0分·79%实拍·独61，富安娜/小仙炖/Q21（孤立凑单由清洗自动拦）"),
+    _lanpixia_group("蓝皮虾_小猪拼夕夕捡漏5群", 698, "jingdong", interval_seconds=1200, max_pages=2, description="C档·6.0分·90%直买·独41，金典/百草味/片仔癀直买"),
+
     # --- 大淘客新增群（复用 dataoke.py 零修改，均经现有清洗实测直通 88%-96%） ---
     ChannelConfig(
         name='大淘客_挑战者狗车',
@@ -1822,6 +2009,18 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         network_mode="direct",
         description="大淘客单品群（group_id=123，7.0分、宠物猫粮独家多、0条88VIP连坐，日产≈67，实测现有清洗直通88%）",
     ),
+    # --- 2026-12-24 ABC三档宽进试跑：大淘客新增 11 个高实拍大牌群（统一通过 _dataoke_group 声明） ---
+    _dataoke_group("大淘客_挑战者猫车跟推群", 128, interval_seconds=900, description="A档·8.0分全宠第1·67%实拍·重合57.5%·独45，绿福摩/自然光环/网易/帕特"),
+    _dataoke_group("大淘客_小兔gogogo线报", 272, interval_seconds=900, description="A档·7.5分·100%实拍·独35，骆驼/长寿花/清风/悦鲜活居家刚需"),
+    _dataoke_group("大淘客_哆咪线报爆款源头群", 375, interval_seconds=900, description="A档·7.5分·100%实拍·独6，美力城/骆驼/雅鹿冬装大牌"),
+    _dataoke_group("大淘客_欧尼爆款跟推群", 314, interval_seconds=900, description="A档·7.0分·83%实拍·独45，伯希和/全棉时代/百菲酪/大希地"),
+    _dataoke_group("大淘客_小米线报跟推群", 336, interval_seconds=900, description="A档·7.0分·83%实拍·独39，飞利浦/维达/芬达/骆驼"),
+    _dataoke_group("大淘客_阿菜羊毛线报", 339, interval_seconds=900, description="A档·7.0分·100%实拍·独15，速度快，伊利/洁柔/高露洁/雪中飞"),
+    _dataoke_group("大淘客_阿南线报跟推群", 338, interval_seconds=900, description="A档·6.5分·100%实拍·独75，哥伦比亚/伯希和/五常大米/特仑苏"),
+    _dataoke_group("大淘客_选单省好物精推群", 356, interval_seconds=900, description="A档·6.5分·83%实拍·独36，探路者/骆驼/飞利浦/舒客"),
+    _dataoke_group("大淘客_大G线报跟推群", 370, interval_seconds=900, description="A档·6.0分品7·83%实拍·独34，贝肽斯/骆驼/雪中飞/千味央厨"),
+    _dataoke_group("大淘客_拉面说专业户精选群", 225, interval_seconds=900, description="B档·6.0分品7·100%实拍·重合58.4%·独57，骆驼/伯希和/安踏/斐乐冬装（已踢克隆316）"),
+    _dataoke_group("大淘客_微博超快神单线报", 309, interval_seconds=1200, description="C档·5.5分品7·100%实拍·日22独8，伊利金典/十月稻田/资生堂"),
 
     # --- 线报酷新增酷安分类（实看83%真购图，重合仅10.0%） ---
     ChannelConfig(
@@ -1860,6 +2059,14 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         max_age_days=2.0,
         network_mode="proxy",
         description="Telegram @LycorisWorld（彼岸宇宙，V3 82.1分，48%实图+史低对比，自动过滤非淘京拼）",
+    ),
+    _telegram_channel(
+        "TG_彼岸羊毛薅到底",
+        "LycorisStore",
+        interval_seconds=900,
+        lookback_seconds=3600,
+        max_pages=5,
+        description="A档·Telegram @LycorisStore（6.5分品7·日独83，万益蓝/斐乐/王麻子/可复美/官栈花胶）",
     ),
 
     # 20. 折淘客云线报群（独立适配器 zhetaoke.py，22 个低撞车达标群，按活跃度三级调度）
@@ -2278,8 +2485,44 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         network_mode="direct",
         description="折淘客云线报群10000156（7.0分、50%首发率、京东大牌刚需补盲，日产≈26，实测现有清洗直通93.3%）",
     ),
+    # --- 2026-12-24 ABC三档宽进试跑：折淘客新增 13 个非克隆高质群（统一通过 _zhetaoke_group 声明） ---
+    # A档 (6群)
+    _zhetaoke_group("折淘客_one京东vip线报采集群", "10000109", interval_seconds=1800, max_pages=2, description="A档·8.0分·81%直买·独11，京东自营三元/车厘子/千禾/润本零凑单"),
+    _zhetaoke_group("折淘客_多啦A梦的人物罐", "10000074", interval_seconds=1200, max_pages=2, description="A档·7.5分·61%直买·独23，滋源/安井/车厘子家庭刚需"),
+    _zhetaoke_group("折淘客_捡漏大攻略", "10000103", interval_seconds=1200, max_pages=2, description="A档·7.0分·重合52.5%·独38，海天7件套/心相印/雪中飞/回力"),
+    _zhetaoke_group("折淘客_好价汇总A11群", "10000178", interval_seconds=1200, max_pages=2, description="A档·6.5分·61%直买·独23，千味央厨/金龙鱼/光明/洁厕灵直买"),
+    _zhetaoke_group("折淘客_Tzz宠物圈线报直播", "10000163", interval_seconds=900, max_pages=3, description="A档·7.5分·独166，渴望/弗列加特/朗诺/帕特/pidan中高端宠品"),
+    _zhetaoke_group("折淘客_宠优汇同步采集群", "10000118", interval_seconds=900, max_pages=3, description="A档·7.5分·重合65%·独142，网易猫粮/福丸猫砂/VE冻干"),
+    # B档 (4群)
+    _zhetaoke_group("折淘客_京东活动群A3", "10000067", interval_seconds=900, max_pages=3, description="B档·6.5分品8·独88，心相印/盼盼/斐乐/沃隆刚需"),
+    _zhetaoke_group("折淘客_静静的自习室", "10000147", interval_seconds=1200, max_pages=2, description="B档·6.5分·重合68.4%·独50，斐乐/百草味/三只松鼠/瑞士莲"),
+    _zhetaoke_group("折淘客_京东猫超小苏群", "10000124", interval_seconds=900, max_pages=3, description="B档·6.0分品7·独112，维达/良品铺子/蓝莓/牛腱子（4互抄猫超群取最优1个）"),
+    _zhetaoke_group("折淘客_甜的情报局", "10000071", interval_seconds=1200, max_pages=2, description="B档·6.0分品7·62%直买·独16，倩碧黄油/卓诗尼/安井/探拓"),
+    # C档 (3群)
+    _zhetaoke_group("折淘客_Snoopy大白菜2", "10000057", interval_seconds=900, max_pages=3, description="C档·6.0分品7·独287，大流量综合池试跑1天"),
+    _zhetaoke_group("折淘客_多啦C梦线报采集群", "10000042", interval_seconds=900, max_pages=3, description="C档·6.0分品7·独51，代表3个87–89%高重综合群最稳1个"),
+    _zhetaoke_group("折淘客_2023茅台手机VIP线报", "10000102", interval_seconds=1800, max_pages=2, description="C档·5.5分品7·94%直买·日16独8，华为/联想平板/荣耀手机国补"),
 
-    # 21. 慢慢买三大免登排行榜（独立适配器 manmanbuy.py，gb18030 解码 + 302 直解电商原链）
+    # 21. 慢慢买免登频道（独立适配器 manmanbuy.py，精选折扣首页实时流 + 三大排行榜，gb18030 解码 + 302 直解电商原链）
+    ChannelConfig(
+        name="慢慢买_精选折扣首页",
+        site_key="manmanbuy",
+        default_url="https://cu.manmanbuy.com/",
+        params={"board": "main"},
+        fetch_mode="single_page",
+        enabled=True,
+        interval_seconds=600,
+        use_fetch_time_as_publish_time=False,
+        expire_missing_on_sweep=False,
+        max_pages=1,
+        max_details=20,
+        detail_delay_seconds=0.35,
+        sleep_after=0.5,
+        rate_limit_cooldown_seconds=600,
+        max_age_days=2.0,
+        network_mode="direct",
+        description="A档·慢慢买精选折扣首页主信息流（重合38.9%·日独991，隔离<li class='item'>+真实发布时间+0请求预筛非三平台+每10分钟最多20条302礼貌解包）",
+    ),
     ChannelConfig(
         name='慢慢买_好价排行榜',
         site_key="manmanbuy",

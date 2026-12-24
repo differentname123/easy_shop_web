@@ -77,12 +77,12 @@ def _mk_resp(status_code: int = 200, text: str = "", url: str = "", json_data=No
 
 
 # ------------------------------------------------------------------------------
-# 1. 注册表与 131 频道（22 站点：98 启用 / 33 停用）配置中心完整性验证
+# 1. 注册表与 182 频道（22 站点：149 启用 / 33 停用）配置中心完整性验证
 # ------------------------------------------------------------------------------
 def test_catalog_and_registry_completeness():
-    assert len(DEFAULT_CHANNEL_CONFIGS) == 131
+    assert len(DEFAULT_CHANNEL_CONFIGS) == 182
     active = get_active_channels(DEFAULT_CHANNEL_CONFIGS)
-    assert len(active) == 98
+    assert len(active) == 149
     disabled_names = {c.name for c in DEFAULT_CHANNEL_CONFIGS if not c.enabled}
     assert disabled_names == {
         # 历史实证停用 (3)
@@ -123,7 +123,7 @@ def test_catalog_and_registry_completeness():
     }
 
     names = [c.name for c in DEFAULT_CHANNEL_CONFIGS]
-    assert len(set(names)) == 131
+    assert len(set(names)) == 182
 
     sources = list_sources()
     site_keys = {ch.site_key for ch in DEFAULT_CHANNEL_CONFIGS}
@@ -269,9 +269,10 @@ def test_catalog_and_registry_completeness():
     assert ch_gos.use_fetch_time_as_publish_time is True
     assert ch_gos.params.get("fetch_detail") is True
 
-    # #18 线报酷精选 (6 频道：微博11位买手白名单 + 酷安 + 豆瓣3组 + 新赚吧)
+    # #18 线报酷精选 (7 频道：微博15位买手白名单 + 好单线报发报员Y白名单 + 酷安 + 豆瓣3组 + 新赚吧)
     for cname, cate in (
         ("线报酷_微博精选买手", "weibo"),
+        ("线报酷_好单线报_发报员Y", "haodan"),
         ("线报酷_酷安", "kuan"),
         ("线报酷_豆瓣买组", "douban-maizu"),
         ("线报酷_豆瓣拼组", "douban-pinzu"),
@@ -281,8 +282,13 @@ def test_catalog_and_registry_completeness():
         ch_xb = by_name[cname]
         assert ch_xb.site_key == "xianbaofun"
         assert ch_xb.params["cate"] == cate
+    hd_y = by_name["线报酷_好单线报_发报员Y"]
+    assert hd_y.enabled is True
+    assert hd_y.params["limit"] == 20
+    assert hd_y.params["author_whitelist"] == ["发报员Y"]
+    assert hd_y.interval_seconds == 300
     wb_wl = by_name["线报酷_微博精选买手"].params["author_whitelist"]
-    assert len(wb_wl) == 15
+    assert len(wb_wl) == 20
     assert {
         "蘑菇小牙牙",
         "光芒呀shine",
@@ -293,27 +299,39 @@ def test_catalog_and_registry_completeness():
         "是蛋小蛋鸭",
         "奶奶扣今天买买买了吗",
         "天涯花花的百宝袋",
+        "买白菜的妹妹",
+        "败家少女的日常",
+        "我是白菜菌",
+        "白菜省钱君",
+        "拼夕夕零食bot",
     } <= set(wb_wl)
     assert by_name["线报酷_微博精选买手"].params["limit"] == 20
     assert by_name["线报酷_酷安"].params["limit"] == 20
     assert by_name["线报酷_微博精选买手"].interval_seconds == 300
 
-    # #19 Telegram (5 频道含新增彼岸宇宙)
+    # #19 Telegram (6 频道含新增彼岸宇宙与彼岸羊毛薅到底)
     assert by_name["TG_LIHAI收藏夹"].params["tg_channel"] == "lihai"
     assert by_name["TG_LIHAI收藏夹"].lookback_seconds == 259200
     assert by_name["TG_彼岸宇宙"].params["tg_channel"] == "LycorisWorld"
     assert by_name["TG_彼岸宇宙"].network_mode == "proxy"
+    assert by_name["TG_彼岸羊毛薅到底"].params["tg_channel"] == "LycorisStore"
+    assert by_name["TG_彼岸羊毛薅到底"].network_mode == "proxy"
+    assert by_name["TG_彼岸羊毛薅到底"].enabled is True
 
-    # #20-#25 多群去重与独立适配器校验（含 2026-12-24 首批换血新增 7 群）
+    # #20-#25 多群去重与独立适配器校验（含 2026-12-24 ABC 三档宽进新增 50 频道）
     lpx_sids = [c.params["source_id"] for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "lanpixia"]
-    assert len(lpx_sids) == len(set(lpx_sids)) == 55 and 283 in lpx_sids
+    assert len(lpx_sids) == len(set(lpx_sids)) == 79 and {283, 420, 809, 556, 335, 658, 174, 837} <= set(lpx_sids)
     dtk_gids = [c.params["group_id"] for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "dataoke"]
-    assert len(dtk_gids) == len(set(dtk_gids)) == 12 and {127, 276, 121, 310, 313, 123} <= set(dtk_gids)
+    assert len(dtk_gids) == len(set(dtk_gids)) == 23 and {127, 276, 121, 310, 313, 123, 128, 272, 375, 314, 336, 225, 309} <= set(dtk_gids)
     ztk_gids = [c.params["group_id"] for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "zhetaoke"]
-    assert len(ztk_gids) == len(set(ztk_gids)) == 23 and "10000156" in ztk_gids
+    assert len(ztk_gids) == len(set(ztk_gids)) == 36 and {"10000156", "10000109", "10000163", "10000118", "10000124", "10000057", "10000102"} <= set(ztk_gids)
     assert {c.name for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "manmanbuy"} == {
-        "慢慢买_好价排行榜", "慢慢买_白菜排行榜", "慢慢买_热评排行榜"
+        "慢慢买_精选折扣首页", "慢慢买_好价排行榜", "慢慢买_白菜排行榜", "慢慢买_热评排行榜"
     }
+    assert by_name["慢慢买_精选折扣首页"].params["board"] == "main"
+    assert by_name["慢慢买_精选折扣首页"].fetch_mode == "single_page"
+    assert by_name["慢慢买_精选折扣首页"].use_fetch_time_as_publish_time is False
+    assert by_name["慢慢买_精选折扣首页"].interval_seconds == 600
     assert {c.name for c in DEFAULT_CHANNEL_CONFIGS if c.site_key == "jingxianbao"} == {
         "鲸线报_微博线报", "鲸线报_淘宝购物", "鲸线报_京东购物"
     }
@@ -3164,6 +3182,84 @@ def test_manmanbuy_source_gb18030_and_302_redirect_unwrap():
     assert "1号牧场 京东自营纯牛奶 29.9元" in res.records[0]["tutorial_text"]
     assert res.skipped_unsupported == 1
     assert "1002" in res.rejected_ids
+
+
+def test_manmanbuy_main_feed_item_isolation_real_time_and_title_fixes():
+    main_html = """
+    <div class="zhekou-rank-box"><ul>
+      <li><a href="https://cu.manmanbuy.com/discuxiao_9999.aspx" title="顶部轮播榜单品_不应混入主信息流">顶部轮播</a></li>
+    </ul></div>
+    <ul class="main-feed">
+      <li class="item">
+        <div class="cover"><a href="discuxiao_2001.aspx" title="BEN &amp; JERRY'S 巧克力布朗尼冰淇淋 473mL"><img src="https://img14.360buyimg.com/bj.jpg"></a></div>
+        <div class="content">
+          <h2>
+            <a class="itemTitle" href="discuxiao_2001.aspx">BEN &amp; JERRY'S 巧克力布朗尼冰淇淋 473mL</a>
+            <a class="itemSubTitle highlight" href="discuxiao_2001.aspx">29.6元/件</a>
+          </h2>
+          <div class="frinf"><span class="time">12-24 20:57</span><span class="mall">京东自营</span><a href="discuxiao_2001.aspx">去看看</a></div>
+        </div>
+      </li>
+      <li class="item">
+        <div class="cover"><a href="discuxiao_2002.aspx" title="唯品会李宁专场 99元"><img src="https://img.vipstatic.com/vip2.jpg"></a></div>
+        <div class="content">
+          <h2><a class="itemTitle" href="discuxiao_2002.aspx">唯品会李宁专场</a><a class="itemSubTitle" href="discuxiao_2002.aspx">99元</a></h2>
+          <div class="frinf"><span class="time">12-24 20:56</span><span class="mall">唯品会</span></div>
+        </div>
+      </li>
+    </ul>
+    <div class="sidebar"><ul><li><a href="https://cu.manmanbuy.com/discuxiao_8888.aspx">侧栏推荐_不应混入</a></li></ul></div>
+    """
+    rank_icon_html = """
+    <li>
+      <a href="/discuxiao_3001.aspx"><i class="mmb-iconfont">\ue627</i> 12</a>
+      <a href="/discuxiao_3001.aspx" title="真维斯 四件套保暖组合 38.04元"><img src="https://img.alicdn.com/jws.jpg" alt="真维斯 四件套保暖组合 38.04元"></a>
+      <p>闭眼买：真维斯 四件套保暖组合 38.04元</p>
+    </li>
+    """
+    requested_urls = []
+
+    def fake_get(url, **_kw):
+        requested_urls.append(url)
+        if url == "https://cu.manmanbuy.com/":
+            return _mk_resp(200, main_html, headers={"Content-Type": "text/html; charset=gb2312"})
+        if "Default.aspx" in url:
+            return _mk_resp(200, rank_icon_html, headers={"Content-Type": "text/html; charset=gb2312"})
+        if "goto_2001.aspx" in url:
+            return _mk_resp(302, "", headers={"Location": "https://union-click.jd.com/jdc?e=2001"})
+        if "goto_3001.aspx" in url:
+            return _mk_resp(302, "", headers={"Location": "https://uland.taobao.com/coupon/edetail?e=3001"})
+        return _mk_resp(404, "")
+
+    sess = MagicMock()
+    sess.get.side_effect = fake_get
+
+    ch_main = ChannelConfig(
+        name="慢慢买_精选折扣首页", site_key="manmanbuy",
+        default_url="https://cu.manmanbuy.com/",
+        params={"board": "main"}, fetch_mode="single_page",
+        use_fetch_time_as_publish_time=False, max_details=20, detail_delay_seconds=0.0,
+    )
+    res_main = ManmanbuySource().fetch(FetchContext(channel=ch_main, session=sess, known_ids=set(), now_ts=1700000000.0))
+    assert res_main.status == "ok"
+    assert res_main.raw_list_count == 2  # 仅解析 <li class="item">，忽略 9999 顶部轮播与 8888 侧栏
+    assert [r["source_item_id"] for r in res_main.records] == ["2001"]
+    assert "BEN & JERRY'S" in res_main.records[0]["title"]  # 英文撇号不截断
+    assert res_main.records[0]["mall_name"] == "京东自营"
+    assert res_main.records[0]["publish_ts"] != 1700000000.0  # 使用真实 <span class="time"> 发布时间
+    assert res_main.skipped_unsupported == 1 and "2002" in res_main.rejected_ids
+    assert not any("goto_2002.aspx" in u for u in requested_urls)  # 唯品会 0 请求提前预筛
+
+    ch_rank = ChannelConfig(
+        name="慢慢买_好价排行榜", site_key="manmanbuy",
+        default_url="https://cu.manmanbuy.com/zhuanti/rank/Default.aspx?page=hjphb",
+        params={"board": "hjphb"}, fetch_mode="full_sweep",
+        use_fetch_time_as_publish_time=True, max_details=10, detail_delay_seconds=0.0,
+    )
+    res_rank = ManmanbuySource().fetch(FetchContext(channel=ch_rank, session=sess, known_ids=set()))
+    assert res_rank.status == "ok" and len(res_rank.records) == 1
+    assert "\ue627" not in res_rank.records[0]["title"]
+    assert "真维斯 四件套保暖组合" in res_rank.records[0]["title"]
 
 
 def test_jingxianbao_source_sidebar_stripping_img_proxy_and_strong_anchor():
