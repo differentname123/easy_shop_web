@@ -38,7 +38,11 @@ _SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>"
 _TIME_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}|\d+分钟前|\d+小时前|今天\s*\d{2}:\d{2}|昨天\s*\d{2}:\d{2})"
 )
-# 缺书网列表封面图床可 100% 确定当当/亚马逊非淘京拼商城（仅预筛确凿非目标图床，未知图床一律放行校验）
+# 缺书网列表卡片原生「捡漏价：118.6 [ 当当 ]」结构：精准锚定捡漏价后的真实商城，绝不误匹配译著作者国籍（如 [ 法 ]/[ 日 ]）
+_JIANLOU_PRICE_MALL_RE = re.compile(
+    r"捡漏价\s*[：:]\s*(\d+(?:\.\d{1,2})?)\s*(?:\[\s*([^\[\]]{1,12})\s*\])?"
+)
+# 封面图床兜底预筛：当列表未显式出现 [ 商城 ] 标签时，仍可零请求排除当当/亚马逊图床图书
 _UNSUPPORTED_COVER_HOST_SUFFIXES = ("ddimg.cn", "images-amazon.com", "media-amazon.com")
 
 
@@ -79,12 +83,28 @@ def parse_queshu_page(page_html: str) -> List[Dict[str, Any]]:
         m_t = _TIME_RE.search(plain)
         pub_raw = m_t.group(1) if m_t else ""
         pub_ts = parse_publish_time_epoch(pub_raw) if pub_raw else None
-        price_val, price_txt = extract_first_price(title, plain)
+
+        mall_name = ""
+        price_val: Optional[float] = None
+        price_txt = ""
+        m_pm = _JIANLOU_PRICE_MALL_RE.search(plain)
+        if m_pm:
+            try:
+                price_val = float(m_pm.group(1))
+                price_txt = f"{m_pm.group(1)}元"
+            except ValueError:
+                price_val = None
+                price_txt = ""
+            if m_pm.group(2):
+                mall_name = m_pm.group(2).strip()
+        if price_val is None:
+            price_val, price_txt = extract_first_price(title, plain)
 
         items.append({
             "item_id": bid,
             "title": title[:120],
             "tutorial_text": plain[:420],
+            "mall_name": mall_name,
             "publish_time": pub_raw,
             "publish_ts": pub_ts,
             "price": price_val,
@@ -215,8 +235,10 @@ class QueshuSource(BaseDealSource):
                     skipped_known += 1
                     continue
 
-                # 列表页零请求前置排除确凿当当/亚马逊封面图床图书，不消耗跳转配额且彻底避免触发源站限流
-                if _is_confirmed_unsupported_cover(it["images"]):
+                # 列表页零请求前置排除确凿当当/亚马逊图书（优先按原生 [ 商城 ] 标签，辅以封面图床兜底），
+                # 彻底杜绝当当低价错配 /link/{bid}/{bid}/ 京东高价链，且不消耗跳转配额
+                list_mall = str(it.get("mall_name") or "").strip()
+                if is_confirmed_unsupported_deal(mall_name=list_mall) or _is_confirmed_unsupported_cover(it["images"]):
                     skipped_unsupported += 1
                     rejected_ids.append(bid)
                     continue
@@ -258,7 +280,7 @@ class QueshuSource(BaseDealSource):
                     continue
 
                 links = [{"url": resolved_url, "label": "去购买"}]
-                mall_name = "京东" if "jd.com" in resolved_url.lower() else ""
+                mall_name = list_mall or ("京东" if "jd.com" in resolved_url.lower() else "")
                 if is_confirmed_unsupported_deal(mall_name=mall_name, links=links):
                     skipped_unsupported += 1
                     rejected_ids.append(bid)

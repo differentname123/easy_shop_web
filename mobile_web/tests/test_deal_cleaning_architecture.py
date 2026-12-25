@@ -1420,3 +1420,103 @@ def test_ai2_blind_input_and_independent_price_reliability():
     assert di_3["price_is_reliable"] is None
     assert di_3["price_reliability_reason"] == ""
 
+
+def test_normalize_cps_short_url_and_convert_handoff():
+    from services.deal_cleaning.url_venue import normalize_cps_short_url
+
+    assert normalize_cps_short_url("https://u.jd.com/../h6lBGqY") == "https://u.jd.com/h6lBGqY"
+    assert normalize_cps_short_url("https://u.jd.com/./hDlDo0F") == "https://u.jd.com/hDlDo0F"
+    assert normalize_cps_short_url("https://u.jd.com////h6lpj0v") == "https://u.jd.com/h6lpj0v"
+    # 正常短链、带查询参数链接及其他域名均原样不动
+    assert normalize_cps_short_url("https://u.jd.com/h6lBGqY") == "https://u.jd.com/h6lBGqY"
+    assert normalize_cps_short_url("https://u.jd.com/jda?e=1000576645&p=abc") == "https://u.jd.com/jda?e=1000576645&p=abc"
+    assert normalize_cps_short_url("https://example.com/../foo") == "https://example.com/../foo"
+
+    # 端到端验证：convert 阶段将标准化后的 u.jd.com/h6lBGqY 传给京东适配器，同时保留原始 clean_input 不破坏原文核对
+    seen_inputs = []
+    cleaner = DealPoolCleaner(ai_batch_size=2, ai_max_workers=1, convert_max_workers=1)
+    cleaner.adapters["jd"] = SimpleNamespace(
+        resolve_and_convert_universal=lambda inp: (
+            seen_inputs.append(inp),
+            {
+                "status": "success",
+                "goods_id": "JD_XIFENG_1",
+                "goods_sign": "SIG_XF",
+                "final_link": "https://u.jd.com/out_xf",
+                "promotion_token": "",
+                "product": {"platform": "jd", "product_id": "JD_XIFENG_1", "name": "西凤匠酿", "price": 69.8},
+            },
+        )[1]
+    )
+    doc = {
+        "source_site": "lanpixia",
+        "source_channel": "蓝皮虾_A小蓝C01久友撸酒撸货",
+        "source_item_id": "obf_jd_1",
+        "platform": "jd",
+        "title": "自营西凤",
+        "ai_stage1_result": {
+            "main_tip_id": "obf_jd_1",
+            "is_standalone_deal": True,
+            "merged_tip_ids": ["obf_jd_1"],
+            "deal_price": 69.8,
+            "combined_raw_text": "西凤匠酿 [#L1]",
+            "extracted_targets": [
+                {
+                    "link_id": "L1",
+                    "raw_span": "https://u.jd.com/../h6lBGqY",
+                    "clean_input": "https://u.jd.com/../h6lBGqY",
+                    "platform": "jd",
+                    "text_role_hint": "main_candidate",
+                }
+            ],
+        },
+    }
+    outcomes, _ = cleaner.process_convert_unit([doc], formal_col=None, quiet_sub_logs=True)
+    assert outcomes[0]["stage_outcome"] == "advance_to_ai2"
+    assert seen_inputs == ["https://u.jd.com/h6lBGqY"]
+
+
+def test_strip_taokou_random_digit_prefix_preserves_real_prices():
+    from services.deal_cleaning.text_sanitizer import (
+        build_clean_original_copywriting,
+        format_raw_message_for_ai1,
+    )
+
+    bare_doc = {
+        "source_item_id": "bare_1",
+        "title": "48￥ CZ356 /pfQ36qJhyJq//   立白亮白洗衣粉5kg*2袋",
+        "tutorial_text": "48￥ CZ356 /pfQ36qJhyJq//   立白亮白洗衣粉5kg*2袋",
+        "extracted_links": [],
+        "extracted_tokens": ["/pfQ36qJhyJq/"],
+    }
+    ai1_msg = format_raw_message_for_ai1(bare_doc, is_target=True)
+    assert "48￥" not in ai1_msg["content"]
+    assert "CZ356 /pfQ36qJhyJq//" in ai1_msg["content"]
+    assert "立白亮白洗衣粉5kg*2袋" in ai1_msg["content"]
+
+    bare_doc2 = {
+        "source_item_id": "bare_2",
+        "title": "17￥ HU293/oKJt6qI3sG4/ /jiDL6qIWPJC/ 滋源洗发水",
+        "tutorial_text": "17￥ HU293/oKJt6qI3sG4/ /jiDL6qIWPJC/ 滋源洗发水",
+        "extracted_links": [],
+        "extracted_tokens": ["/jiDL6qIWPJC/"],
+    }
+    ai1_msg2 = format_raw_message_for_ai1(bare_doc2, is_target=True)
+    assert "17￥" not in ai1_msg2["content"]
+    assert "HU293/oKJt6qI3sG4/" in ai1_msg2["content"]
+    copy_clean = build_clean_original_copywriting(["bare_2"], {"bare_2": bare_doc2}, [])
+    assert "17￥" not in copy_clean
+    assert "滋源洗发水" in copy_clean
+
+    # 严防误伤：正常价格行（非裸口令行首前缀）必须原样保留
+    normal_doc = {
+        "source_item_id": "norm_1",
+        "title": "立白洗衣粉到手48元",
+        "tutorial_text": "48￥拍2件 立白洗衣粉\n领券下单 /pfQ36qJhyJq/",
+        "extracted_links": [],
+        "extracted_tokens": ["/pfQ36qJhyJq/"],
+    }
+    ai1_norm = format_raw_message_for_ai1(normal_doc, is_target=True)
+    assert "48￥拍2件" in ai1_norm["content"]
+
+

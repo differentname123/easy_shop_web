@@ -75,6 +75,7 @@ from services.deal_cleaning.url_venue import (
     is_explicit_coupon_target,
     is_official_cps_http_url,
     is_shop_homepage_url,
+    normalize_cps_short_url,
     rebuild_clean_official_venue_url,
     resolve_non_cps_http_url,
     unwrap_to_official_public_venue_url,
@@ -876,7 +877,7 @@ def convert_single_target(
         return copy.deepcopy(out)
 
     orig_input = clean_input
-    effective_input = clean_input
+    effective_input = normalize_cps_short_url(clean_input)
 
     # 统一前置处理所有非官方联盟 HTTP 入口（3.cn / llipin.cn / kurl07.cn / t.cn / 店铺等）：
     # 免费解包分流 venue / cps_redirect / numeric_item / dead(0重试) / transient(可重试)

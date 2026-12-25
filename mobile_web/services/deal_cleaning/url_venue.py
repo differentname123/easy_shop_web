@@ -101,6 +101,26 @@ _PLATFORM_HOMEPAGE_HOSTS = frozenset({
     "www.pinduoduo.com",
 })
 
+_JD_OBFUSCATED_SHORT_PATH_RE = re.compile(r"^(?:(?:\.\.?/+)|/+)+([A-Za-z0-9]{4,24})$")
+
+
+def normalize_cps_short_url(raw_url: str) -> str:
+    """将防屏蔽干扰短链路径（如 https://u.jd.com/../h6lBGqY）按标准路径规则还原为规范短链。"""
+    u = str(raw_url or "").strip()
+    if not u.lower().startswith(("http://", "https://")):
+        return u
+    try:
+        parts = urlsplit(u)
+    except ValueError:
+        return u
+    host = (parts.hostname or "").strip().lower()
+    path = parts.path or ""
+    if host == "u.jd.com" and not parts.query and not parts.fragment and ("/." in path or "//" in path):
+        m = _JD_OBFUSCATED_SHORT_PATH_RE.match(path)
+        if m:
+            return f"https://u.jd.com/{m.group(1)}"
+    return u
+
 _JD_NUMERIC_PATH_RE = re.compile(r"^/(?:product/)?\d+\.html$", re.IGNORECASE)
 
 _UNWRAP_MOBILE_UA = (

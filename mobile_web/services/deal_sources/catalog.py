@@ -993,7 +993,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.lanpixia.com/groupDetail/?platform=jingdong&source_id=613&sourceType=group",
         params={"source_id": 613, "platform": 'jingdong', "page_size": 50},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-25 15h/7d实看停用：100%失败零产出，7天全为纯服饰会场券与得物搬砖碎帖
         interval_seconds=1800,
         lookback_seconds=5400,
         max_pages=2,
@@ -1227,7 +1227,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.lanpixia.com/groupDetail/?platform=taobao&source_id=649&sourceType=group",
         params={"source_id": 649, "platform": 'taobao', "page_size": 50},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-25 零损停用：89/89=100%被地表母婴/日用宝藏全覆盖，24h独家0/实拍独家0
         interval_seconds=900,
         lookback_seconds=3600,
         max_pages=4,
@@ -1407,7 +1407,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.lanpixia.com/groupDetail/?platform=jingdong&source_id=549&sourceType=group",
         params={"source_id": 549, "platform": 'jingdong', "page_size": 50},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-25 实看停用：7天100%为职业刷佣/黄牛回收车（含“佣补/禁止自推自买”毒卡源头）
         interval_seconds=1800,
         lookback_seconds=5400,
         max_pages=2,
@@ -1892,7 +1892,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
     _lanpixia_group("蓝皮虾_猫车1", 668, "taobao", interval_seconds=1200, max_pages=2, description="B档·7.5分·67%实拍·独13，巅峰罐头/蓝氏/海乐妙/朗诺冻干"),
     _lanpixia_group("蓝皮虾_小水猫短精选采集", 217, "taobao", interval_seconds=1200, max_pages=3, description="B档·6.5分·重合63.2%·独77，自然光环/红狗/希尔思/鲜朗"),
     _lanpixia_group("蓝皮虾_猫车捡漏15群", 503, "taobao", interval_seconds=1200, max_pages=3, description="B档·6.5分·41%实拍·独57，许翠花猫砂/唯特适鱼油/地狱厨房"),
-    _lanpixia_group("蓝皮虾_精致女孩的宝藏衣橱", 837, "pinduoduo", interval_seconds=1800, max_pages=2, description="B档·6.0分·重合59.5%·独15，ubras/三枪/GOSO贴身保暖刚需"),
+    _lanpixia_group("蓝皮虾_精致女孩的宝藏衣橱", 837, "pinduoduo", interval_seconds=1800, max_pages=2, enabled=False, description="2026-12-25 实看停用：15h/7d零新卡零实拍，83.3%纯88VIP领券废帖"),
     # C档 (5群)
     _lanpixia_group("蓝皮虾_宠物采集群222", 222, "taobao", interval_seconds=1200, max_pages=3, description="C档·6.5分·独56，鲜朗/素力高/pidan宠物刚需"),
     _lanpixia_group("蓝皮虾_小蒋2猫车精选采集", 276, "taobao", interval_seconds=900, max_pages=3, description="C档·6.5分·独62，顽皮/宽福/网易猫粮"),
@@ -2020,7 +2020,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
     _dataoke_group("大淘客_选单省好物精推群", 356, interval_seconds=900, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 43/43品与43/43实拍图100%被存留源(蓝皮虾每日活动预告42/43 + 大淘客_大G + Snoopy)逐字覆盖，且0胜卡、慢14.4分钟，0损品0损图"),
     _dataoke_group("大淘客_大G线报跟推群", 370, interval_seconds=900, description="A档·6.0分品7·83%实拍·独34，贝肽斯/骆驼/雪中飞/千味央厨"),
     _dataoke_group("大淘客_拉面说专业户精选群", 225, interval_seconds=900, description="B档·6.0分品7·100%实拍·重合58.4%·独57，骆驼/伯希和/安踏/斐乐冬装（已踢克隆316）"),
-    _dataoke_group("大淘客_微博超快神单线报", 309, interval_seconds=1200, description="C档·5.5分品7·100%实拍·日22独8，伊利金典/十月稻田/资生堂"),
+    _dataoke_group("大淘客_微博超快神单线报", 309, interval_seconds=1200, enabled=False, description="2026-12-25 零损停用：7/7=100%被微博存留源覆盖，0新卡0胜出0实拍独家"),
 
     # --- 线报酷新增酷安分类（实看83%真购图，重合仅10.0%） ---
     ChannelConfig(
@@ -2130,7 +2130,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.zhetaoke.com/xianbao.aspx?id=10000070&page=1&q=&plat=",
         params={"group_id": '10000070'},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-25 零损停用：8/8=100%被存留源覆盖，0新卡0实拍，失败全为残缺凑单条
         interval_seconds=1800,
         lookback_seconds=5400,
         max_pages=2,
@@ -2238,7 +2238,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.zhetaoke.com/xianbao.aspx?id=10000181&page=1&q=&plat=",
         params={"group_id": '10000181'},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-25 零损停用：22/22=100%重复0实拍，且放出“佣补15.68元”刷佣毒卡
         interval_seconds=1800,
         lookback_seconds=5400,
         max_pages=2,

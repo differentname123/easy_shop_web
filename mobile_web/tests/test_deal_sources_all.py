@@ -77,12 +77,12 @@ def _mk_resp(status_code: int = 200, text: str = "", url: str = "", json_data=No
 
 
 # ------------------------------------------------------------------------------
-# 1. 注册表与 182 频道（22 站点：138 启用 / 44 停用）配置中心完整性验证
+# 1. 注册表与 182 频道（22 站点：131 启用 / 51 停用）配置中心完整性验证
 # ------------------------------------------------------------------------------
 def test_catalog_and_registry_completeness():
     assert len(DEFAULT_CHANNEL_CONFIGS) == 182
     active = get_active_channels(DEFAULT_CHANNEL_CONFIGS)
-    assert len(active) == 138
+    assert len(active) == 131
     disabled_names = {c.name for c in DEFAULT_CHANNEL_CONFIGS if not c.enabled}
     assert disabled_names == {
         # 历史实证停用 (3)
@@ -132,6 +132,14 @@ def test_catalog_and_registry_completeness():
         "折淘客_静静的自习室",
         "折淘客_京东猫超小苏群",
         "折淘客_多啦C梦线报采集群",
+        # 2026-12-25 15小时全量复核100%确凿停用 (7: 4纯零损重复 + 3纯刷佣/搬砖/纯券零产出)
+        "蓝皮虾_招财猫生活日用",
+        "折淘客_数码美妆日用线报群",
+        "折淘客_托托的吃土兽收容所",
+        "大淘客_微博超快神单线报",
+        "蓝皮虾_新凯梦全品私家车言",
+        "蓝皮虾_Slpy球鞋搬砖10",
+        "蓝皮虾_精致女孩的宝藏衣橱",
     }
 
     names = [c.name for c in DEFAULT_CHANNEL_CONFIGS]
@@ -3362,6 +3370,49 @@ def test_queshu_source_redirect_jd_vs_dangdang_rejection():
     assert any("/link/8003/" in u for u in requested_urls)
     assert res.skipped_unsupported == 2
     assert {"8002", "8003"} <= set(res.rejected_ids)
+
+
+def test_queshu_source_rejects_dangdang_mall_tag_even_with_jd_cover():
+    """缺书网当当图书常借用京东封面图床，必须直接凭「捡漏价：X [ 当当 ]」零请求拦截，且不误伤译著国籍 [ 法 ]。"""
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    list_html = f"""
+    <div id="jianlou_book">
+      <a href="/book/9001/"><strong>醉东方</strong></a>
+      <img class="img120" src="http://img11.360buyimg.com/n3/g5/M02/02/07/fake_dd.jpg">
+      <span>{now_str} 捡漏价： 118.6 [ 当当 ] 35折</span>
+    </div>
+    <div id="jianlou_book">
+      <a href="/book/9002/"><strong>小王子</strong></a>
+      <img class="img120" src="http://img11.360buyimg.com/n3/g5/M02/02/07/fake_jd.jpg">
+      <span>[ 法 ] 圣埃克苏佩里 {now_str} 捡漏价： 22.1 [ 京东 ] 45折</span>
+    </div>
+    """
+    requested_urls = []
+
+    def fake_get(url, **_kw):
+        requested_urls.append(url)
+        if "/jianlou/" in url:
+            return _mk_resp(200, list_html)
+        if "/link/9002/" in url:
+            return _mk_resp(302, "", headers={"Location": "https://union-click.jd.com/jdc?p=ok9002"})
+        return _mk_resp(404, "")
+
+    sess = MagicMock()
+    sess.get.side_effect = fake_get
+    ch = ChannelConfig(
+        name="缺书网_捡漏专区", site_key="queshu", default_url="https://www.queshu.com/jianlou/",
+        fetch_mode="incremental", max_pages=1, max_details=5, detail_delay_seconds=0.0,
+    )
+    res = QueshuSource().fetch(FetchContext(channel=ch, session=sess, known_ids=set()))
+    assert res.status == "ok"
+    assert [r["source_item_id"] for r in res.records] == ["9002"]
+    assert res.records[0]["price"] == 22.1
+    assert res.records[0]["price_text"] == "22.1元"
+    assert res.records[0]["mall_name"] == "京东"
+    # 9001 虽托管在 360buyimg.com 图床，仍须零请求直接拦截，严禁请求 /link/9001/ 错配京东链！
+    assert not any("/link/9001/" in u for u in requested_urls)
+    assert res.skipped_unsupported == 1
+    assert "9001" in res.rejected_ids
 
 
 def test_jingtuitui_source_intro_card_parsing_and_final_price():

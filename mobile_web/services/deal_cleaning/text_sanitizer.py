@@ -18,6 +18,10 @@ _COMPETITOR_ZZZDM_JIFEN_RE = re.compile(
 _TG_ZZZDM_BOT_MARKER_RE = re.compile(
     r"(?m)^[ \t]*(?:值率\s*[:：]\s*值\s*[:：]\s*\d+|商家\s*[:：]\s*\[[^\]]+\])"
 )
+# 淘宝 App 复制裸口令自带的行首随机 1~2 位数字防屏蔽头（如 "48￥ CZ356 /pfQ36qJhyJq//"、"17￥ HU293/oKJt6qI3sG4/"）
+_TAOKOU_RANDOM_DIGIT_PREFIX_RE = re.compile(
+    r"(?m)^([ \t]*)\d{1,2}[￥¥][ \t]*(?=(?:[A-Z]{2}\d{3,4}\b|tG-#)[^\n]{0,40}[/￥¥()\$][A-Za-z0-9]{8,14}[/￥¥()\$])"
+)
 _CARD_HIGHLIGHT_NULL_TOKENS = frozenset({
     "null",
     "none",
@@ -53,6 +57,13 @@ def clean_coupon_label(label: str) -> str:
     if not s or s in ("领券", "领", "券"):
         return "优惠券"
     return s
+
+
+def _strip_taokou_random_digit_prefix(text: str) -> str:
+    """剥离行首裸淘口令自带的随机 1~2 位数字干扰前缀（避免下游误将口令随机前缀当作商品到手价）。"""
+    if not text:
+        return ""
+    return _TAOKOU_RANDOM_DIGIT_PREFIX_RE.sub(r"\1", text)
 
 
 def _strip_collector_prefixes(text: str) -> str:
@@ -142,8 +153,8 @@ def build_clean_original_copywriting(
     raw_blocks: List[str] = []
     doc_foreign_spans: List[str] = []
     for nd in ordered_docs:
-        tut = normalize_inline_spaces(str(nd.get("tutorial_text") or "")).strip()
-        ttl = normalize_inline_spaces(str(nd.get("title") or "")).strip()
+        tut = _strip_taokou_random_digit_prefix(normalize_inline_spaces(str(nd.get("tutorial_text") or "")).strip())
+        ttl = _strip_taokou_random_digit_prefix(normalize_inline_spaces(str(nd.get("title") or "")).strip())
         ttl_cmp = re.sub(r"\s+", "", strip_ecommerce_tokens_and_urls(ttl)).rstrip("….")
         tut_cmp = re.sub(r"\s+", "", strip_ecommerce_tokens_and_urls(tut))
         if tut and ttl and (not ttl_cmp or ttl_cmp not in tut_cmp):
@@ -249,8 +260,8 @@ def extract_doc_images(msg_doc: Dict[str, Any]) -> List[str]:
 
 def format_raw_message_for_ai1(msg_doc: Dict[str, Any], is_target: bool = False) -> Dict[str, Any]:
     """将单条 `deal_raw_tips` 文档格式化为 Stage 1 AI 标准输入的 `raw_messages` 元素。"""
-    title = normalize_inline_spaces(str(msg_doc.get("title") or "")).strip()
-    tut = normalize_inline_spaces(str(msg_doc.get("tutorial_text") or "")).strip()
+    title = _strip_taokou_random_digit_prefix(normalize_inline_spaces(str(msg_doc.get("title") or "")).strip())
+    tut = _strip_taokou_random_digit_prefix(normalize_inline_spaces(str(msg_doc.get("tutorial_text") or "")).strip())
     content = tut if tut else title
     if title and title not in content:
         content = f"【标题】{title}\n{content}".strip()
