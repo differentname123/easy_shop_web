@@ -77,12 +77,12 @@ def _mk_resp(status_code: int = 200, text: str = "", url: str = "", json_data=No
 
 
 # ------------------------------------------------------------------------------
-# 1. 注册表与 182 频道（22 站点：149 启用 / 33 停用）配置中心完整性验证
+# 1. 注册表与 182 频道（22 站点：138 启用 / 44 停用）配置中心完整性验证
 # ------------------------------------------------------------------------------
 def test_catalog_and_registry_completeness():
     assert len(DEFAULT_CHANNEL_CONFIGS) == 182
     active = get_active_channels(DEFAULT_CHANNEL_CONFIGS)
-    assert len(active) == 149
+    assert len(active) == 138
     disabled_names = {c.name for c in DEFAULT_CHANNEL_CONFIGS if not c.enabled}
     assert disabled_names == {
         # 历史实证停用 (3)
@@ -120,6 +120,18 @@ def test_catalog_and_registry_completeness():
         "蓝皮虾_宝妈仙女源头群",
         "折淘客_小可爱捡漏1群",
         "线报酷_新赚吧好价",
+        # 2026-12-25 严格100%完全替代零误杀停用 (11: 0损品/0损实拍图)
+        "蓝皮虾_小水优质长采集跟发群",
+        "大淘客_小米线报跟推群",
+        "大淘客_选单省好物精推群",
+        "折淘客_A20神车首发",
+        "折淘客_精选猫车采集群",
+        "折淘客_多啦A梦的人物罐",
+        "折淘客_好价汇总A11群",
+        "折淘客_京东活动群A3",
+        "折淘客_静静的自习室",
+        "折淘客_京东猫超小苏群",
+        "折淘客_多啦C梦线报采集群",
     }
 
     names = [c.name for c in DEFAULT_CHANNEL_CONFIGS]

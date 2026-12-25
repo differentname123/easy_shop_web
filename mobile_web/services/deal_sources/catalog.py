@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-好价线报采集频道配置中心（单一真源 · 182 频道 / 22 站点：149 启用 · 33 停用）。
+好价线报采集频道配置中心（单一真源 · 182 频道 / 22 站点：138 启用 · 44 停用）。
 ================================================================================
 声明式配置全站好价监控来源（各站点适配器职责隔离，零耦合）：
 - `fetch_mode`:
@@ -1785,7 +1785,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.lanpixia.com/groupDetail/?platform=taobao&source_id=216&sourceType=group",
         params={"source_id": 216, "platform": 'taobao', "page_size": 50},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,
         interval_seconds=1200,
         lookback_seconds=3600,
         max_pages=3,
@@ -1795,7 +1795,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description='蓝皮虾群号216（V3 62.4分，日进AI≈210，重合40.0%）',
+        description='【2026-12-25 100%完全替代停用】13.5h 41/41品与31/31实拍图100%被同站蓝皮虾_猫车捡漏15群(43品)逐字覆盖，0损品0损图（若未来停用猫车捡漏15群可恢复）',
     ),
     ChannelConfig(
         name='蓝皮虾_小白素材群禁言',
@@ -2014,10 +2014,10 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
     _dataoke_group("大淘客_小兔gogogo线报", 272, interval_seconds=900, description="A档·7.5分·100%实拍·独35，骆驼/长寿花/清风/悦鲜活居家刚需"),
     _dataoke_group("大淘客_哆咪线报爆款源头群", 375, interval_seconds=900, description="A档·7.5分·100%实拍·独6，美力城/骆驼/雅鹿冬装大牌"),
     _dataoke_group("大淘客_欧尼爆款跟推群", 314, interval_seconds=900, description="A档·7.0分·83%实拍·独45，伯希和/全棉时代/百菲酪/大希地"),
-    _dataoke_group("大淘客_小米线报跟推群", 336, interval_seconds=900, description="A档·7.0分·83%实拍·独39，飞利浦/维达/芬达/骆驼"),
+    _dataoke_group("大淘客_小米线报跟推群", 336, interval_seconds=900, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 43/43品与40/40实拍图100%被存留源(同站大淘客_大G 41/43 + Snoopy 42/43 + 蓝皮虾每日活动预告)逐字覆盖，0损品0损图"),
     _dataoke_group("大淘客_阿菜羊毛线报", 339, interval_seconds=900, description="A档·7.0分·100%实拍·独15，速度快，伊利/洁柔/高露洁/雪中飞"),
     _dataoke_group("大淘客_阿南线报跟推群", 338, interval_seconds=900, description="A档·6.5分·100%实拍·独75，哥伦比亚/伯希和/五常大米/特仑苏"),
-    _dataoke_group("大淘客_选单省好物精推群", 356, interval_seconds=900, description="A档·6.5分·83%实拍·独36，探路者/骆驼/飞利浦/舒客"),
+    _dataoke_group("大淘客_选单省好物精推群", 356, interval_seconds=900, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 43/43品与43/43实拍图100%被存留源(蓝皮虾每日活动预告42/43 + 大淘客_大G + Snoopy)逐字覆盖，且0胜卡、慢14.4分钟，0损品0损图"),
     _dataoke_group("大淘客_大G线报跟推群", 370, interval_seconds=900, description="A档·6.0分品7·83%实拍·独34，贝肽斯/骆驼/雪中飞/千味央厨"),
     _dataoke_group("大淘客_拉面说专业户精选群", 225, interval_seconds=900, description="B档·6.0分品7·100%实拍·重合58.4%·独57，骆驼/伯希和/安踏/斐乐冬装（已踢克隆316）"),
     _dataoke_group("大淘客_微博超快神单线报", 309, interval_seconds=1200, description="C档·5.5分品7·100%实拍·日22独8，伊利金典/十月稻田/资生堂"),
@@ -2094,7 +2094,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.zhetaoke.com/xianbao.aspx?id=10000135&page=1&q=&plat=",
         params={"group_id": '10000135'},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,
         interval_seconds=1200,
         lookback_seconds=3600,
         max_pages=2,
@@ -2104,7 +2104,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description='折淘客云线报群10000135（V3 85.0分，日进AI≈114，重合39.5%）',
+        description='【2026-12-25 100%完全替代停用】13.5h 40/40品100%在同站折淘客_Snoopy大白菜2内，0%实拍图、原文一致且慢2.3分钟，0损品0损图',
     ),
     ChannelConfig(
         name='折淘客_群10球鞋',
@@ -2454,7 +2454,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.zhetaoke.com/xianbao.aspx?id=10000161&page=1&q=&plat=",
         params={"group_id": '10000161'},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,
         interval_seconds=1800,
         lookback_seconds=5400,
         max_pages=2,
@@ -2464,7 +2464,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description='折淘客云线报群10000161（V3 45.8分，日进AI≈96，重合43.8%）',
+        description='【2026-12-25 100%完全替代停用】预热后连续20.5h 51/51品(13.5h 25/25品)100%被蓝皮虾_喵小可精选跟发采集群(96%实拍且快7.1分钟)逐字覆盖，本群0%实拍，0损品0损图',
     ),
     # 2026-12-24 首批稳妥换血新增：折淘客高首发京东大牌补盲群（实测现有清洗直通 93.3%）
     ChannelConfig(
@@ -2488,19 +2488,19 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
     # --- 2026-12-24 ABC三档宽进试跑：折淘客新增 13 个非克隆高质群（统一通过 _zhetaoke_group 声明） ---
     # A档 (6群)
     _zhetaoke_group("折淘客_one京东vip线报采集群", "10000109", interval_seconds=1800, max_pages=2, description="A档·8.0分·81%直买·独11，京东自营三元/车厘子/千禾/润本零凑单"),
-    _zhetaoke_group("折淘客_多啦A梦的人物罐", "10000074", interval_seconds=1200, max_pages=2, description="A档·7.5分·61%直买·独23，滋源/安井/车厘子家庭刚需"),
+    _zhetaoke_group("折淘客_多啦A梦的人物罐", "10000074", interval_seconds=1200, max_pages=2, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 35/35品100%在同站折淘客_Snoopy大白菜2内，0%实拍图、原文逐字一致且慢11.0分钟，0损品0损图"),
     _zhetaoke_group("折淘客_捡漏大攻略", "10000103", interval_seconds=1200, max_pages=2, description="A档·7.0分·重合52.5%·独38，海天7件套/心相印/雪中飞/回力"),
-    _zhetaoke_group("折淘客_好价汇总A11群", "10000178", interval_seconds=1200, max_pages=2, description="A档·6.5分·61%直买·独23，千味央厨/金龙鱼/光明/洁厕灵直买"),
+    _zhetaoke_group("折淘客_好价汇总A11群", "10000178", interval_seconds=1200, max_pages=2, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 41/41品100%被存留源覆盖(39/39在同站Snoopy且与A20一字不差)，0%实拍图且慢4.8分钟，0损品0损图"),
     _zhetaoke_group("折淘客_Tzz宠物圈线报直播", "10000163", interval_seconds=900, max_pages=3, description="A档·7.5分·独166，渴望/弗列加特/朗诺/帕特/pidan中高端宠品"),
     _zhetaoke_group("折淘客_宠优汇同步采集群", "10000118", interval_seconds=900, max_pages=3, description="A档·7.5分·重合65%·独142，网易猫粮/福丸猫砂/VE冻干"),
     # B档 (4群)
-    _zhetaoke_group("折淘客_京东活动群A3", "10000067", interval_seconds=900, max_pages=3, description="B档·6.5分品8·独88，心相印/盼盼/斐乐/沃隆刚需"),
-    _zhetaoke_group("折淘客_静静的自习室", "10000147", interval_seconds=1200, max_pages=2, description="B档·6.5分·重合68.4%·独50，斐乐/百草味/三只松鼠/瑞士莲"),
-    _zhetaoke_group("折淘客_京东猫超小苏群", "10000124", interval_seconds=900, max_pages=3, description="B档·6.0分品7·独112，维达/良品铺子/蓝莓/牛腱子（4互抄猫超群取最优1个）"),
+    _zhetaoke_group("折淘客_京东活动群A3", "10000067", interval_seconds=900, max_pages=3, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 204/204品100%被存留源覆盖(202在同站Snoopy+2在既有主力)，0%实拍图、原文一致，0损品0损图"),
+    _zhetaoke_group("折淘客_静静的自习室", "10000147", interval_seconds=1200, max_pages=2, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 14/14品100%在同站折淘客_Snoopy大白菜2内，0%实拍图、原文一致且慢8.1分钟，0损品0损图"),
+    _zhetaoke_group("折淘客_京东猫超小苏群", "10000124", interval_seconds=900, max_pages=3, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 95/95品100%被存留源覆盖(93在同站Snoopy+2在棉花/E95佩奇/每日活动预告)，0%实拍图、原文一致，0损品0损图"),
     _zhetaoke_group("折淘客_甜的情报局", "10000071", interval_seconds=1200, max_pages=2, description="B档·6.0分品7·62%直买·独16，倩碧黄油/卓诗尼/安井/探拓"),
     # C档 (3群)
     _zhetaoke_group("折淘客_Snoopy大白菜2", "10000057", interval_seconds=900, max_pages=3, description="C档·6.0分品7·独287，大流量综合池试跑1天"),
-    _zhetaoke_group("折淘客_多啦C梦线报采集群", "10000042", interval_seconds=900, max_pages=3, description="C档·6.0分品7·独51，代表3个87–89%高重综合群最稳1个"),
+    _zhetaoke_group("折淘客_多啦C梦线报采集群", "10000042", interval_seconds=900, max_pages=3, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 167/167品100%被存留源覆盖(166在同站Snoopy+1在既有主力)，0胜卡、0%实拍图、原文一致，0损品0损图"),
     _zhetaoke_group("折淘客_2023茅台手机VIP线报", "10000102", interval_seconds=1800, max_pages=2, description="C档·5.5分品7·94%直买·日16独8，华为/联想平板/荣耀手机国补"),
 
     # 21. 慢慢买免登频道（独立适配器 manmanbuy.py，精选折扣首页实时流 + 三大排行榜，gb18030 解码 + 302 直解电商原链）
