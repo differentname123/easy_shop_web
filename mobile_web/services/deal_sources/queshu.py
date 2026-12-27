@@ -77,6 +77,8 @@ def parse_queshu_page(page_html: str) -> List[Dict[str, Any]]:
             img = "https:" + img
         elif img.startswith("/"):
             img = QUESHU_BASE_URL + img
+        elif img.startswith("http://") and ".360buyimg.com/" in img.lower():
+            img = "https://" + img[len("http://") :]
         images = [img] if img.startswith(("http://", "https://")) else []
 
         plain = strip_html_tags(_SCRIPT_STYLE_RE.sub(" ", blk)).strip()

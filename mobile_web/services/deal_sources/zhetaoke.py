@@ -43,6 +43,10 @@ _PRODUCT_IMG_RE = re.compile(
     re.S | re.I,
 )
 _PRODUCT_TIT_RE = re.compile(r'<div class="product-tit1">(.*?)</div>', re.S | re.I)
+_QQ_REPLY_PREFIX_RE = re.compile(
+    r"^\s*\[Reply,MsgID=[^\]]*?\](?:\s*\[@[^\]]{1,40}\])?\s*",
+    re.S | re.I,
+)
 _TIMESTAMP_RE = re.compile(r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})")
 
 
@@ -82,7 +86,10 @@ def parse_zhetaoke_page(page_html: str, group_id: str, page_url: str) -> List[Di
 
         m_tit = _PRODUCT_TIT_RE.search(blk)
         tit_html = m_tit.group(1) if m_tit else ""
+        if tit_html:
+            tit_html = _QQ_REPLY_PREFIX_RE.sub("", tit_html)
         tutorial_text = html_to_tutorial_text(tit_html, base_url=ZTK_BASE_URL, keep_images=False).strip()
+        tutorial_text = _QQ_REPLY_PREFIX_RE.sub("", tutorial_text).strip()
         links, _, tokens = extract_links_images_and_tokens(
             tit_html,
             base_url=ZTK_BASE_URL,

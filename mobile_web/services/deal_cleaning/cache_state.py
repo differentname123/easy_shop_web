@@ -156,6 +156,7 @@ def query_active_formal_products(
                 "deal_info.reliability_score": 1,
                 "deal_info.deal_price": 1,
                 "deal_info.updated_at": 1,
+                "deal_info.official_snapshot": 1,
             },
         )
         for d in cursor:
@@ -171,6 +172,7 @@ def query_active_formal_products(
                     "official_price": d.get("price"),
                     "deal_price": di.get("deal_price"),
                     "updated_at": di.get("updated_at"),
+                    "official_snapshot": di.get("official_snapshot") if isinstance(di.get("official_snapshot"), dict) else None,
                     "source_site": str(di.get("source_site") or d.get("deal_source") or ""),
                     "reliability_score": resolve_reliability_score(
                         di.get("reliability_score"),

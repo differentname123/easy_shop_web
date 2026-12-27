@@ -419,6 +419,7 @@ _SHARE_CODE_PREFIXES = r"(?:CZ|CA|AC|ZH|MF|HU|TG|AA|SY|YD|TK|MU|CB)"
 _SHARE_CODE_PAT = rf"{_SHARE_CODE_PREFIXES}\s*\d{{2,6}}"
 _SHARE_CODE_HSPACE_PAT = rf"{_SHARE_CODE_PREFIXES}[ \t]*\d{{2,6}}"
 _SHARE_CODE_RE = re.compile(rf"\b{_SHARE_CODE_PAT}\b", re.IGNORECASE)
+_SHARE_CODE_SUFFIX_RE = re.compile(rf"(?:^|[^A-Za-z0-9._-]){_SHARE_CODE_PAT}$", re.IGNORECASE)
 _TB_UNIFIED_TOKEN_RE = re.compile(
     rf"([{_TB_WRAP_CHARS}])\s*(?:{_SHARE_CODE_PAT}\s+)?([A-Za-z0-9]{{8,15}})\s*(?:{_SHARE_CODE_PAT}\s*)?([{_TB_WRAP_CHARS}])",
     re.IGNORECASE,
@@ -430,7 +431,7 @@ _BARE_ENCRYPTED_ID_RE = re.compile(r"^[A-Za-z0-9_-]{25,}$")
 _BARE_ENCRYPTED_TOKEN_RE = re.compile(
     r"(?:\b[A-Za-z0-9_-]{24,28}-[A-Za-z0-9_]{16,22}\b|\b[A-Za-z0-9]{25,35}_[A-Za-z0-9]{15,22}\b)"
 )
-URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+")
+URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+", re.IGNORECASE)
 PDD_GOODS_SIGN_RE = re.compile(r"^[EYc][A-Za-z0-9_-]{25,}$")
 JD_JINGFEN_ID_RE = re.compile(r"jingfen\.jd\.com/detail/([A-Za-z0-9_]{20,})\.html", re.IGNORECASE)
 _SHORTLINK_DOMAIN_RE = re.compile(
@@ -553,9 +554,14 @@ def _iter_taobao_token_matches(no_urls: str):
             if left_ch == "/" or right_ch == "/":
                 before_ch = no_urls[m.start() - 1] if m.start() > 0 else ""
                 after_ch = no_urls[m.end()] if m.end() < len(no_urls) else ""
-                if (before_ch and re.match(r"[A-Za-z0-9:/._-]", before_ch)) or (
-                    after_ch and re.match(r"[A-Za-z0-9_.-]", after_ch)
-                ):
+                before_is_share_code = bool(
+                    left_ch == "/" and _SHARE_CODE_SUFFIX_RE.search(no_urls[: m.start()])
+                )
+                if (
+                    before_ch
+                    and re.match(r"[A-Za-z0-9:/._-]", before_ch)
+                    and not before_is_share_code
+                ) or (after_ch and re.match(r"[A-Za-z0-9_.-]", after_ch)):
                     continue
         yield tok_core, m.group(0)
 

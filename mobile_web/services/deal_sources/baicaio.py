@@ -380,6 +380,16 @@ class BaicaioSource(ListDetailDealSource):
         if not con_html:
             return None
 
+        # 剥离富文本编辑器残留的无字无图空壳锚点（如 <a href="..."></a>），
+        # 既不白耗 tgo 302 解包请求，也杜绝隐藏跨平台旧链接混入 extracted_links 与教程文案
+        def _keep_visible_anchor(match: re.Match) -> str:
+            full_tag, inner = match.group(0), match.group(1)
+            if "<img" in inner.lower() or "data-clipboard-text" in full_tag.lower() or strip_html_tags(inner):
+                return full_tag
+            return ""
+
+        con_html = re.sub(r"<a\b[^>]*>(.*?)</a>", _keep_visible_anchor, con_html, flags=re.S | re.I)
+
         # 解包所有内部 tgo 跳板链接（先替换正文中的 tgo，确保 tutorial_text 也拿到真实短链）
         tgo_cache: Dict[str, str] = {}
 

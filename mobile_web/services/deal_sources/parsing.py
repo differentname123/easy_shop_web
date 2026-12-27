@@ -17,6 +17,7 @@ from urllib.parse import urljoin, urlsplit
 
 from models.deal_constants import parse_publish_time_epoch
 from models.product import (
+    URL_RE,
     detect_platform_signal,
     extract_all_tokens,
     extract_jd_image_key,
@@ -29,8 +30,6 @@ _EXPLICIT_YUAN_RE = re.compile(
     r"(?:(?:￥|¥|💰)\s*(\d+(?:\.\d{1,2})?)|(\d+(?:\.\d{1,2})?)\s*(?:元|r\b|R\b|块|亓))",
     re.IGNORECASE,
 )
-
-_RAW_URL_RE = re.compile(r"https?://[^\s<>\"'\]）】]+", re.IGNORECASE)
 
 
 def utc_now_iso() -> str:
@@ -155,8 +154,8 @@ def extract_links_images_and_tokens(
 
     raw_url_html = re.sub(r"<a\b([^>]*)>(.*?)</a>", _drop_truncated_anchor_text, html_str, flags=re.S | re.I)
     stripped_tags = re.sub(r"<[^>]+>", " ", raw_url_html)
-    for m_url in _RAW_URL_RE.finditer(html_lib.unescape(stripped_tags)):
-        u = m_url.group(0).rstrip(".,;，。；!！…")
+    for m_url in URL_RE.finditer(html_lib.unescape(stripped_tags)):
+        u = m_url.group(0).rstrip(".,;，。；!！…])）")
         if excl and _host_matches_any(u, excl):
             continue
         if u not in seen_urls:
@@ -176,7 +175,8 @@ def extract_links_images_and_tokens(
             m_attr = re.search(rf'{attr_name}=["\']([^"\']+)["\']', attrs, re.I)
             if m_attr and m_attr.group(1).strip() and not m_attr.group(1).strip().startswith("data:"):
                 val = html_lib.unescape(m_attr.group(1).strip())
-                if "GIF16.gif" in val or "loading.png" in val or "loading_" in val:
+                val_low = val.lower()
+                if "gif16.gif" in val_low or "loading.png" in val_low or "loading_" in val_low or "spacer.gif" in val_low:
                     continue
                 img_candidate = val
                 break

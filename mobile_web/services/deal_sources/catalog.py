@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-好价线报采集频道配置中心（单一真源 · 182 频道 / 22 站点：138 启用 · 44 停用）。
+好价线报采集频道配置中心（单一真源 · 182 频道 / 22 站点：110 启用 · 72 停用）。
 ================================================================================
 声明式配置全站好价监控来源（各站点适配器职责隔离，零耦合）：
 - `fetch_mode`:
@@ -349,7 +349,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         site_key="0818tuan",
         default_url="http://www.0818tuan.com/list-1-0.html",
         fetch_mode="single_page",
-        enabled=True,
+        enabled=False,  # 2026-12-27 34h全量复核停用：99.4%覆盖、0%实拍图、通过率63.8%、仅1活跃独家
         interval_seconds=3600,
         max_pages=1,
         max_details=50,
@@ -358,7 +358,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         close_connection=True,
-        description="0818团最新线报单页，1小时拉取一次",
+        description="【2026-12-27 实证停用】34h 99.4%覆盖、0%实拍图、通过率63.8%、仅1活跃独家",
     ),
 
     # 6. 值值得买热榜 (https://m.zzzdm.com/posts/ranking.html)
@@ -506,7 +506,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         site_key="zdzdm",
         default_url="https://www.zdzdm.com/youhui",
         fetch_mode="single_page",
-        enabled=True,
+        enabled=False,  # 2026-12-27 34h全量零损停用：34h仅6条且100%覆盖、0独家0胜卡
         interval_seconds=1800,
         max_pages=1,
         max_details=25,
@@ -514,7 +514,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         sleep_after=0.3,
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
-        description="真的值得买国内优惠第一页，30分钟拉取一次",
+        description="【2026-12-27 零损停用】34h仅6条且100%覆盖、0独家0胜出卡",
     ),
 
     # 12. 白菜哦 (https://www.baicaio.com/)
@@ -578,7 +578,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://t.me/s/Pojieapp",
         params={"tg_channel": "Pojieapp"},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-27 34h全量零损停用：34h原帖100%覆盖(0独家)、低实拍率(68.6%)且水贴多
         interval_seconds=600,
         lookback_seconds=900,
         max_pages=5,
@@ -588,7 +588,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="proxy",
-        description="Telegram Pojieapp 频道，10分钟执行一次，获取最近 15 分钟电商线报",
+        description="【2026-12-27 零损停用】34h原帖100%覆盖(0独家)、实拍率低(68.6%)且活动水贴多",
     ),
 
     # 15. 蓝皮虾微信群实时线报流 (https://www.lanpixia.com/)
@@ -727,7 +727,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.dataoke.com/xp/xb",
         params={"group_id": 264, "page_size": 25},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-27 34h双胞胎去重停用：98.7%覆盖且存在大淘客拼帖污染，已保留干净主力蓝皮虾_福妈母婴可跟群6
         interval_seconds=600,
         lookback_seconds=3600,
         max_pages=2,
@@ -737,7 +737,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="大淘客单品群（福妈源头跟推群 group_id=264，实测 96% 纯单品，母婴日用高频好价）",
+        description="【2026-12-27 实证停用】34h 98.7%覆盖且存在上游拼帖串货污染，已保留更全更干净的蓝皮虾_福妈母婴可跟群6",
     ),
     ChannelConfig(
         name="大淘客_芬芬精选",
@@ -799,7 +799,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.dataoke.com/xp/xb",
         params={"group_id": 372, "page_size": 25},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-27 34h全量零损停用：134/134=100%覆盖(0独家)，已保留同源95%实拍主力蓝皮虾_小水狗采集跟发群
         interval_seconds=900,
         lookback_seconds=3600,
         max_pages=2,
@@ -809,7 +809,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="大淘客单品群（小水狗车精选跟推群 group_id=372，实测 94% 纯单品，狗粮零食刚需）",
+        description="【2026-12-27 零损停用】34h 134/134=100%覆盖(0独家)，已保留覆盖133/133且实拍率95%的蓝皮虾_小水狗采集跟发群",
     ),
 
     # 17. 粉象好价 TOP50 精选榜 (https://www.guideofshopping.com/rank)
@@ -903,7 +903,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://new.xianbao.fun/category-douban-maizu/",
         params={"cate": "douban-maizu", "limit": 20},
         fetch_mode="single_page",
-        enabled=True,
+        enabled=False,  # 2026-12-27 合规停用：34h仅6张卡中4张将站外个人返利/一淘/联盟计入到手价并透出步骤
         interval_seconds=1800,
         max_pages=1,
         max_details=0,
@@ -912,7 +912,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="豆瓣买组（强电商锚点 + 2天发布时间门禁拦截跨年挖坟旧帖与无链杂音）",
+        description="【2026-12-27 合规停用】34h仅14条(6张卡)，其中4/6张将站外个人返利/一淘/联盟算进到手价并透出给普通买家",
     ),
     ChannelConfig(
         name="线报酷_豆瓣拼组",
@@ -920,7 +920,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://new.xianbao.fun/category-douban-pinzu/",
         params={"cate": "douban-pinzu", "limit": 20},
         fetch_mode="single_page",
-        enabled=True,
+        enabled=False,  # 2026-12-27 零损+合规停用：34h仅4条且100%覆盖(0独家)，唯一胜卡透出“返利8.62元”
         interval_seconds=1800,
         max_pages=1,
         max_details=0,
@@ -929,7 +929,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description="豆瓣拼组（强电商锚点 + 2天发布时间门禁，自动拦光无链刷券与支付宝杂音）",
+        description="【2026-12-27 零损+合规停用】34h仅4条且100%覆盖(0独家)，唯一胜出卡透出站外返利8.62元",
     ),
     ChannelConfig(
         name="线报酷_豆瓣狗组",
@@ -1191,7 +1191,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.lanpixia.com/groupDetail/?platform=jingdong&source_id=591&sourceType=group",
         params={"source_id": 591, "platform": 'jingdong', "page_size": 50},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-26 26.5h全量零损停用：47/47=100%被存留源覆盖(46/47与蓝皮虾_拼夕夕爆款攻略群逐字同源)，0活跃独家0实拍独家
         interval_seconds=1200,
         lookback_seconds=3600,
         max_pages=3,
@@ -1201,7 +1201,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description='蓝皮虾群号591（V3 83.6分，日进AI≈100，重合49.0%）',
+        description='【2026-12-26 零损停用】26.5h 47/47=100%被存留源覆盖(46/47与蓝皮虾_拼夕夕爆款攻略群逐字同源)，0活跃独家0实拍独家（若未来停用拼夕夕爆款攻略群可恢复）',
     ),
     ChannelConfig(
         name='蓝皮虾_福妈母婴可跟群6',
@@ -1623,7 +1623,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.lanpixia.com/groupDetail/?platform=taobao&source_id=641&sourceType=group",
         params={"source_id": 641, "platform": 'taobao', "page_size": 50},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-26 26.5h全量零损停用：72/72=100%被存留源覆盖(71/72与蓝皮虾_猫车1逐字双胞胎)，0活跃独家0实拍独家
         interval_seconds=1200,
         lookback_seconds=3600,
         max_pages=3,
@@ -1633,7 +1633,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description='蓝皮虾群号641（V3 71.6分，日进AI≈104，重合48.1%）',
+        description='【2026-12-26 零损停用】26.5h 72/72=100%被存留源覆盖(71/72与蓝皮虾_猫车1逐字同源)，0活跃独家0实拍独家（若未来停用猫车1可恢复）',
     ),
     ChannelConfig(
         name='蓝皮虾_豪冲鸭冲',
@@ -1888,14 +1888,14 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
     _lanpixia_group("蓝皮虾_拼夕夕爆款攻略群", 704, "jingdong", interval_seconds=1200, max_pages=2, description="B档·7.0分·59%实拍·67%直买·独10，京东极米/惠普/怡颗莓/雅诗兰黛"),
     _lanpixia_group("蓝皮虾_E95佩奇好物分享群", 709, "taobao", interval_seconds=900, max_pages=3, description="B档·6.0分品7·56%实拍·独79，兰蔻粉水/黄天鹅/骆驼/贝肽斯"),
     _lanpixia_group("蓝皮虾_棉花好物6群", 682, "taobao", interval_seconds=900, max_pages=4, description="B档·6.0分品7·55%实拍·独107，维达/斐乐/森马/洁成大牌刚需"),
-    _lanpixia_group("蓝皮虾_超市信息共享3群", 642, "jingdong", interval_seconds=900, max_pages=3, description="B档·6.5分·90%直买·独73，金龙鱼/陶陶居/富安娜/星巴克"),
+    _lanpixia_group("蓝皮虾_超市信息共享3群", 642, "jingdong", interval_seconds=900, max_pages=3, enabled=False, description="【2026-12-27 实证停用】47.9%(249/520)为无价裸淘口令水贴，酿出13/33张无到手价水卡且0真实价活跃独家；京东商超已由蓝皮虾_超市便利店炒货禁言群完整保留"),
     _lanpixia_group("蓝皮虾_猫车1", 668, "taobao", interval_seconds=1200, max_pages=2, description="B档·7.5分·67%实拍·独13，巅峰罐头/蓝氏/海乐妙/朗诺冻干"),
     _lanpixia_group("蓝皮虾_小水猫短精选采集", 217, "taobao", interval_seconds=1200, max_pages=3, description="B档·6.5分·重合63.2%·独77，自然光环/红狗/希尔思/鲜朗"),
     _lanpixia_group("蓝皮虾_猫车捡漏15群", 503, "taobao", interval_seconds=1200, max_pages=3, description="B档·6.5分·41%实拍·独57，许翠花猫砂/唯特适鱼油/地狱厨房"),
     _lanpixia_group("蓝皮虾_精致女孩的宝藏衣橱", 837, "pinduoduo", interval_seconds=1800, max_pages=2, enabled=False, description="2026-12-25 实看停用：15h/7d零新卡零实拍，83.3%纯88VIP领券废帖"),
     # C档 (5群)
     _lanpixia_group("蓝皮虾_宠物采集群222", 222, "taobao", interval_seconds=1200, max_pages=3, description="C档·6.5分·独56，鲜朗/素力高/pidan宠物刚需"),
-    _lanpixia_group("蓝皮虾_小蒋2猫车精选采集", 276, "taobao", interval_seconds=900, max_pages=3, description="C档·6.5分·独62，顽皮/宽福/网易猫粮"),
+    _lanpixia_group("蓝皮虾_小蒋2猫车精选采集", 276, "taobao", interval_seconds=900, max_pages=3, enabled=False, description="【2026-12-27 双胞胎去重停用】34h 99.5%覆盖(207/208与保留主力蓝皮虾_小蒋精选采集跟发群逐字镜像)、0活跃独家"),
     _lanpixia_group("蓝皮虾_睿妈宝藏好物分享", 348, "jingdong", interval_seconds=900, max_pages=3, description="C档·6.0分·66%实拍·独122，舒客/富安娜/罗莱（孤立凑单由清洗自动拦）"),
     _lanpixia_group("蓝皮虾_皮卡丘母婴素材", 187, "taobao", interval_seconds=1200, max_pages=3, description="C档·6.0分·79%实拍·独61，富安娜/小仙炖/Q21（孤立凑单由清洗自动拦）"),
     _lanpixia_group("蓝皮虾_小猪拼夕夕捡漏5群", 698, "jingdong", interval_seconds=1200, max_pages=2, description="C档·6.0分·90%直买·独41，金典/百草味/片仔癀直买"),
@@ -2018,8 +2018,8 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
     _dataoke_group("大淘客_阿菜羊毛线报", 339, interval_seconds=900, description="A档·7.0分·100%实拍·独15，速度快，伊利/洁柔/高露洁/雪中飞"),
     _dataoke_group("大淘客_阿南线报跟推群", 338, interval_seconds=900, description="A档·6.5分·100%实拍·独75，哥伦比亚/伯希和/五常大米/特仑苏"),
     _dataoke_group("大淘客_选单省好物精推群", 356, interval_seconds=900, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 43/43品与43/43实拍图100%被存留源(蓝皮虾每日活动预告42/43 + 大淘客_大G + Snoopy)逐字覆盖，且0胜卡、慢14.4分钟，0损品0损图"),
-    _dataoke_group("大淘客_大G线报跟推群", 370, interval_seconds=900, description="A档·6.0分品7·83%实拍·独34，贝肽斯/骆驼/雪中飞/千味央厨"),
-    _dataoke_group("大淘客_拉面说专业户精选群", 225, interval_seconds=900, description="B档·6.0分品7·100%实拍·重合58.4%·独57，骆驼/伯希和/安踏/斐乐冬装（已踢克隆316）"),
+    _dataoke_group("大淘客_大G线报跟推群", 370, interval_seconds=900, enabled=False, description="【2026-12-27 零损停用】34h 222/222=100%覆盖(217在Snoopy、209在棉花好物)、0独家0实拍独家"),
+    _dataoke_group("大淘客_拉面说专业户精选群", 225, interval_seconds=900, enabled=False, description="【2026-12-26 实测上游断更停用】实时直连返回 total=0/list=[]，已连续50轮空响应(告警2651次)、近7天0产出"),
     _dataoke_group("大淘客_微博超快神单线报", 309, interval_seconds=1200, enabled=False, description="2026-12-25 零损停用：7/7=100%被微博存留源覆盖，0新卡0胜出0实拍独家"),
 
     # --- 线报酷新增酷安分类（实看83%真购图，重合仅10.0%） ---
@@ -2048,7 +2048,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://t.me/s/LycorisWorld",
         params={"tg_channel": "LycorisWorld"},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-27 零损停用：34h仅5条且100%覆盖、0独家0胜卡、得物球鞋搬砖群
         interval_seconds=1800,
         lookback_seconds=3600,
         max_pages=3,
@@ -2058,7 +2058,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="proxy",
-        description="Telegram @LycorisWorld（彼岸宇宙，V3 82.1分，48%实图+史低对比，自动过滤非淘京拼）",
+        description="【2026-12-27 零损停用】34h仅5条且100%覆盖、0独家0胜出卡，纯得物搬砖倒卖流",
     ),
     _telegram_channel(
         "TG_彼岸羊毛薅到底",
@@ -2112,7 +2112,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.zhetaoke.com/xianbao.aspx?id=340319271&page=1&q=&plat=",
         params={"group_id": '340319271'},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-27 实证停用：34h仅9条、纯得物球鞋搬砖流，唯一胜卡把利润200元误标为200元到手价
         interval_seconds=1800,
         lookback_seconds=5400,
         max_pages=2,
@@ -2122,7 +2122,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description='折淘客云线报群340319271（V3 79.4分，日进AI≈24，重合37.5%）',
+        description='【2026-12-27 实证停用】34h仅9条、纯得物球鞋搬砖倒卖，唯一胜出卡误将利润200元标为到手价200元',
     ),
     ChannelConfig(
         name='折淘客_托托的吃土兽收容所',
@@ -2166,7 +2166,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.zhetaoke.com/xianbao.aspx?id=10000112&page=1&q=&plat=",
         params={"group_id": '10000112'},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-27 实证停用：34h仅19条、纯得物搬砖流，产出0.8元微折扣与“优先选择大码”黄牛卡
         interval_seconds=1800,
         lookback_seconds=5400,
         max_pages=2,
@@ -2176,7 +2176,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description='折淘客云线报群10000112（V3 75.1分，日进AI≈36，重合22.2%）',
+        description='【2026-12-27 实证停用】34h仅19条、纯得物搬砖流，胜卡含0.8元微小折扣与“优先选择大码”黄牛引导',
     ),
     ChannelConfig(
         name='折淘客_时光京选购物交流1群',
@@ -2184,7 +2184,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.zhetaoke.com/xianbao.aspx?id=10000115&page=1&q=&plat=",
         params={"group_id": '10000115'},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-27 零损停用：219/219=100%覆盖(0独家)、仅3.7%实拍、产出“1元自辩”无图废卡
         interval_seconds=900,
         lookback_seconds=3600,
         max_pages=3,
@@ -2194,7 +2194,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description='折淘客云线报群10000115（V3 72.4分，日进AI≈345，重合47.4%）',
+        description='【2026-12-27 零损停用】34h 219/219=100%覆盖(0独家)、仅3.7%实拍图，还产出“1元自辩”废卡',
     ),
     ChannelConfig(
         name='折淘客_海绵的优惠活动总群',
@@ -2382,7 +2382,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.zhetaoke.com/xianbao.aspx?id=10000152&page=1&q=&plat=",
         params={"group_id": '10000152'},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-27 实证停用：京东批量扫货机器人，34h产27张假0元“免费送”故障卡+56张下5~85件批发单、0.6%实拍
         interval_seconds=900,
         lookback_seconds=3600,
         max_pages=3,
@@ -2392,7 +2392,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description='折淘客云线报群10000152（V3 55.8分，日进AI≈329，重合46.3%）',
+        description='【2026-12-27 实证停用】京东自动扫货批价机器人(165/170模板卡)，产27张假0元“免费送”故障卡与56张下5~85件批发卡',
     ),
     ChannelConfig(
         name='折淘客_守候数码家电优惠群',
@@ -2400,7 +2400,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         default_url="https://www.zhetaoke.com/xianbao.aspx?id=10000157&page=1&q=&plat=",
         params={"group_id": '10000157'},
         fetch_mode="time_window",
-        enabled=True,
+        enabled=False,  # 2026-12-27 实证停用：同源京东批价机器人，产18张假0元“免费送”+23张下5~78件批发单(含78件折叠床误标单件119.32元)
         interval_seconds=1200,
         lookback_seconds=3600,
         max_pages=2,
@@ -2410,7 +2410,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
         rate_limit_cooldown_seconds=300,
         max_age_days=2.0,
         network_mode="direct",
-        description='折淘客云线报群10000157（V3 54.5分，日进AI≈181，重合41.4%）',
+        description='【2026-12-27 实证停用】同源京东批价机器人(0%实拍)，产18张假0元“免费送”与下78件折叠床等批发误导卡',
     ),
     ChannelConfig(
         name='折淘客_熊猫数码分享',
@@ -2492,7 +2492,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
     _zhetaoke_group("折淘客_捡漏大攻略", "10000103", interval_seconds=1200, max_pages=2, description="A档·7.0分·重合52.5%·独38，海天7件套/心相印/雪中飞/回力"),
     _zhetaoke_group("折淘客_好价汇总A11群", "10000178", interval_seconds=1200, max_pages=2, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 41/41品100%被存留源覆盖(39/39在同站Snoopy且与A20一字不差)，0%实拍图且慢4.8分钟，0损品0损图"),
     _zhetaoke_group("折淘客_Tzz宠物圈线报直播", "10000163", interval_seconds=900, max_pages=3, description="A档·7.5分·独166，渴望/弗列加特/朗诺/帕特/pidan中高端宠品"),
-    _zhetaoke_group("折淘客_宠优汇同步采集群", "10000118", interval_seconds=900, max_pages=3, description="A档·7.5分·重合65%·独142，网易猫粮/福丸猫砂/VE冻干"),
+    _zhetaoke_group("折淘客_宠优汇同步采集群", "10000118", interval_seconds=900, max_pages=3, enabled=False, description="【2026-12-27 双胞胎去重停用】34h 99.3%覆盖(438/445与保留主力折淘客_Tzz宠物圈线报直播逐字镜像)、0%实拍"),
     # B档 (4群)
     _zhetaoke_group("折淘客_京东活动群A3", "10000067", interval_seconds=900, max_pages=3, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 204/204品100%被存留源覆盖(202在同站Snoopy+2在既有主力)，0%实拍图、原文一致，0损品0损图"),
     _zhetaoke_group("折淘客_静静的自习室", "10000147", interval_seconds=1200, max_pages=2, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 14/14品100%在同站折淘客_Snoopy大白菜2内，0%实拍图、原文一致且慢8.1分钟，0损品0损图"),
@@ -2501,7 +2501,7 @@ DEFAULT_CHANNEL_CONFIGS: List[ChannelConfig] = [
     # C档 (3群)
     _zhetaoke_group("折淘客_Snoopy大白菜2", "10000057", interval_seconds=900, max_pages=3, description="C档·6.0分品7·独287，大流量综合池试跑1天"),
     _zhetaoke_group("折淘客_多啦C梦线报采集群", "10000042", interval_seconds=900, max_pages=3, enabled=False, description="【2026-12-25 100%完全替代停用】13.5h 167/167品100%被存留源覆盖(166在同站Snoopy+1在既有主力)，0胜卡、0%实拍图、原文一致，0损品0损图"),
-    _zhetaoke_group("折淘客_2023茅台手机VIP线报", "10000102", interval_seconds=1800, max_pages=2, description="C档·5.5分品7·94%直买·日16独8，华为/联想平板/荣耀手机国补"),
+    _zhetaoke_group("折淘客_2023茅台手机VIP线报", "10000102", interval_seconds=1800, max_pages=2, enabled=False, description="【2026-12-27 实证停用】34h仅29条(通过率51.9%)，纯黄牛行清/不盾/学生号倒卖流且0%实拍"),
 
     # 21. 慢慢买免登频道（独立适配器 manmanbuy.py，精选折扣首页实时流 + 三大排行榜，gb18030 解码 + 302 直解电商原链）
     ChannelConfig(

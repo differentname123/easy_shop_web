@@ -40,12 +40,16 @@ def normalize_inline_spaces(text: str) -> str:
 
 
 def strip_markdown_link_wrapper(raw_val: str) -> str:
-    """若字符串被包裹在 `[...](https://...)` Markdown 语法中，提取圆括号内的真实 URL。"""
+    """若字符串被包裹在 `[...](https://...)` Markdown 语法中，提取圆括号内的真实 URL，并剥离网址末尾孤立的右括号/标点。"""
     s = html_lib.unescape(str(raw_val or "")).strip()
     if s.startswith("[") and "](" in s and s.endswith(")"):
         inner = s.split("](", 1)[-1][:-1].strip()
         if inner:
-            return inner
+            s = inner
+    if s.lower().startswith(("http://", "https://")):
+        s = s.rstrip(".,;，。；!！…）]】》>")
+        while s.endswith(")") and s.count("(") < s.count(")"):
+            s = s[:-1]
     return s
 
 

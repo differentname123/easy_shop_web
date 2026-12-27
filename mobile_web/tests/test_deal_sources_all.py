@@ -77,12 +77,12 @@ def _mk_resp(status_code: int = 200, text: str = "", url: str = "", json_data=No
 
 
 # ------------------------------------------------------------------------------
-# 1. 注册表与 182 频道（22 站点：131 启用 / 51 停用）配置中心完整性验证
+# 1. 注册表与 182 频道（22 站点：110 启用 / 72 停用）配置中心完整性验证
 # ------------------------------------------------------------------------------
 def test_catalog_and_registry_completeness():
     assert len(DEFAULT_CHANNEL_CONFIGS) == 182
     active = get_active_channels(DEFAULT_CHANNEL_CONFIGS)
-    assert len(active) == 131
+    assert len(active) == 110
     disabled_names = {c.name for c in DEFAULT_CHANNEL_CONFIGS if not c.enabled}
     assert disabled_names == {
         # 历史实证停用 (3)
@@ -140,6 +140,29 @@ def test_catalog_and_registry_completeness():
         "蓝皮虾_新凯梦全品私家车言",
         "蓝皮虾_Slpy球鞋搬砖10",
         "蓝皮虾_精致女孩的宝藏衣橱",
+        # 2026-12-26 26.5小时全量复核100%确凿停用 (3: 1上游停更空群 + 2纯零损逐字双胞胎)
+        "大淘客_拉面说专业户精选群",
+        "蓝皮虾_喵小可精选跟发采集群",
+        "蓝皮虾_柒柒Pxx仙女集合地",
+        # 2026-12-27 34小时终审复核100%确凿停用 (18: 6严格零损重复 + 8有害/污染/合规红线 + 4极高重合逐字双胞胎弱方)
+        "折淘客_时光京选购物交流1群",
+        "大淘客_大G线报跟推群",
+        "大淘客_小水狗车",
+        "真的值得买_国内优惠",
+        "TG_彼岸宇宙",
+        "TG_福利资源",
+        "折淘客_守候优惠分享二群",
+        "折淘客_守候数码家电优惠群",
+        "线报酷_豆瓣买组",
+        "线报酷_豆瓣拼组",
+        "蓝皮虾_超市信息共享3群",
+        "折淘客_2023茅台手机VIP线报",
+        "折淘客_群10球鞋",
+        "折淘客_酷基一手球鞋搬砖0",
+        "折淘客_宠优汇同步采集群",
+        "蓝皮虾_小蒋2猫车精选采集",
+        "大淘客_福妈母婴",
+        "0818团_最新线报",
     }
 
     names = [c.name for c in DEFAULT_CHANNEL_CONFIGS]
@@ -3675,9 +3698,189 @@ def test_tb3_generic_shortlink_and_jr_jd_and_domain_boundary_isolation():
     ) is False
 
 
+def test_baicaio_strips_empty_ghost_anchors_without_touching_visible_links():
+    """回归测试：白菜哦富文本残留空体锚点（<a href="..."></a>，无字无图）必须在 tgo 解包前剥离，
+    绝不把隐藏跨平台旧链带入 extracted_links 或 tutorial_text，也不浪费 tgo 请求；
+    同时保留所有带文字或图片的合法可见链接。
+    """
+    bc_list = """
+    <ul class="J_item">
+      <li class="item"><a href="https://www.baicaio.com/item/1008375.html"><img src="https://img.test/1008375.jpg"></a><div class="title"><a>船歌鱼水饺 49.9元</a></div></li>
+    </ul>
+    """
+    bc_det = """
+    <h1>船歌鱼水饺 <span class="fc-red">49.9元</span></h1>
+    <div class="mt-15 biaoqian"><a title="商城：京东商城">京东</a></div>
+    <span>发表时间：2026-12-26 10:00</span>
+    <a class="btn-3" href="/?m=item&a=tgo&to=REAL_JD">去购买</a>
+    <!--正文start-->
+    <p><a href="https://s.click.taobao.com/km8RN0u" rel="nofollow" target="_blank"></a></p>
+    <p><a href="/?m=item&a=tgo&to=GHOST_OLD_COUPON" textvalue="历史模板残余"></a></p>
+    <p><a href="/?m=item&a=tgo&to=GHOST_NBSP">&nbsp;</a></p>
+    <p>先领<a href="/?m=item&a=tgo&to=REAL_COUPON">满99减50券</a>，再下单实付49.9元</p>
+    <p><a href="/?m=item&a=tgo&to=REAL_IMG_LINK"><img src="https://img.test/detail.jpg"></a></p>
+    <!--正文end-->
+    """
+    tgo_calls = []
+
+    def fake_get(url, **kw):
+        if "a=tgo" in url:
+            tgo_calls.append(url)
+            if "REAL_JD" in url:
+                return _mk_resp(302, "", headers={"Location": "https://u.jd.com/JD_REAL_ITEM"})
+            if "REAL_COUPON" in url:
+                return _mk_resp(302, "", headers={"Location": "https://coupon.m.jd.com/coupons/show.action?key=1"})
+            if "REAL_IMG_LINK" in url:
+                return _mk_resp(302, "", headers={"Location": "https://u.jd.com/JD_IMG_TARGET"})
+            return _mk_resp(302, "", headers={"Location": "https://s.click.taobao.com/SHOULD_NOT_CALL"})
+        if "1008375.html" in url:
+            return _mk_resp(200, bc_det)
+        return _mk_resp(200, bc_list)
+
+    sess = MagicMock()
+    sess.get.side_effect = fake_get
+    ch = ChannelConfig(
+        name="白菜哦_编辑推荐",
+        site_key="baicaio",
+        default_url="https://www.baicaio.com/nice/",
+        params={"mode": "nice"},
+        max_details=10,
+        detail_delay_seconds=0.0,
+    )
+    res = BaicaioSource().fetch(FetchContext(channel=ch, session=sess)).to_dict()
+    assert res["status"] == "ok"
+    assert len(res["records"]) == 1
+    rec = res["records"][0]
+    urls = [lk["url"] for lk in rec["extracted_links"]]
+    assert "https://u.jd.com/JD_REAL_ITEM" in urls
+    assert "https://coupon.m.jd.com/coupons/show.action?key=1" in urls
+    assert "https://u.jd.com/JD_IMG_TARGET" in urls
+    # 空壳淘宝旧链与空壳 tgo 均被彻底剥离且未发起无用 tgo 请求
+    assert not any("s.click.taobao.com" in u for u in urls)
+    assert "s.click.taobao.com" not in rec["tutorial_text"]
+    assert not any("GHOST_" in call for call in tgo_calls)
+    assert len(tgo_calls) == 3
 
 
+def test_raw_url_extraction_stops_at_chinese_and_splits_glued_urls():
+    """回归测试：parsing 统一复用 models.product.URL_RE，裸链遇到紧贴中文立即截断，
+    防止吞入后续说明文字或把两条紧贴的 URL 粘连成一条失效坏链。
+    """
+    from services.deal_sources.parsing import extract_links_images_and_tokens
+
+    text = (
+        "领券：https://coupon.m.jd.com/coupons/show.action?key=abcJV6gw拍：https://u.jd.com/hgcFctj\n"
+        "直播间：https://m.tb.cn/h.jBa8v1O领5元券加购一件\n"
+        "拼单（https://file-link.pinduoduo.com/43DKfytrKq洗衣液多人拼单）\n"
+        "凑单[https://u.jd.com/ha7daHl]"
+    )
+    links, _, _ = extract_links_images_and_tokens(text)
+    urls = [lk["url"] for lk in links]
+    assert urls == [
+        "https://coupon.m.jd.com/coupons/show.action?key=abcJV6gw",
+        "https://u.jd.com/hgcFctj",
+        "https://m.tb.cn/h.jBa8v1O",
+        "https://file-link.pinduoduo.com/43DKfytrKq",
+        "https://u.jd.com/ha7daHl",
+    ]
 
 
+def test_round3_queshu_https_baicaio_spacer_xianbaofun_amp_and_zhetaoke_qq_reply():
+    """第 3 轮单模块净化回归测试：
+    1. 缺书网把 http://*.360buyimg.com 封面自动升级为 https://；
+    2. parsing 过滤百度编辑器 1x1 占位图 spacer.gif（不区分大小写）且不影响真实商品图；
+    3. 线报酷自动解开双重转义 `&amp;amp;` 还原干净查询参数；
+    4. 折淘客剥离行首 QQ 回复元数据头 `[Reply,MsgID=...][@...]`，不污染正文与锚点。
+    """
+    from services.deal_sources.parsing import extract_links_images_and_tokens
+    from services.deal_sources.queshu import parse_queshu_page
 
+    # 1. 缺书网 http://*.360buyimg.com -> https://
+    qs_html = """
+    <div id="jianlou_book">
+      <a href="/book/888001/"><img class="img120" src="http://img11.360buyimg.com/n1/book888.jpg"></a>
+      <strong><a href="/book/888001/">三体全集精装典藏版</a></strong>
+      <div>捡漏价：39.9 [ 京东 ] 2026-12-27 01:00</div>
+      <a href="/link/888001/1/">去购买</a>
+    </div>
+    """
+    qs_items = parse_queshu_page(qs_html)
+    assert len(qs_items) == 1
+    assert qs_items[0]["images"] == ["https://img11.360buyimg.com/n1/book888.jpg"]
+
+    # 2. parsing 屏蔽 spacer.gif 占位图
+    html_with_spacer = (
+        '<img src="https://www.baicaio.com/static/ueditor/themes/default/images/spacer.gif">'
+        '<img src="https://www.baicaio.com/images/SPACER.GIF">'
+        '<img src="https://img.alicdn.com/real_photo.jpg">'
+        '<a href="https://u.jd.com/h6EbVpC">去购买</a>'
+    )
+    _, imgs, _ = extract_links_images_and_tokens(html_with_spacer)
+    assert imgs == ["https://img.alicdn.com/real_photo.jpg"]
+
+    # 3. 线报酷双转义 &amp;amp; 还原
+    xb_payload = {
+        "code": 0,
+        "data": {
+            "items": [
+                {
+                    "id": 99001,
+                    "title": "维达抽纸24包 19.9元",
+                    "author": "发报员Y",
+                    "published_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "content_html": (
+                        '<p>领券：<a href="https://coupon.m.jd.com/coupons/show.action?key=k1&amp;amp;roleId=r2">'
+                        '满29减10</a> 下单：<a href="https://u.jd.com/h6EbVpC">直达</a></p>'
+                    ),
+                }
+            ]
+        },
+    }
+    sess_xb = MagicMock()
+    sess_xb.get.return_value = _mk_resp(200, json_data=xb_payload)
+    ch_xb = ChannelConfig(
+        name="线报酷_好单线报_发报员Y",
+        site_key="xianbaofun",
+        default_url="https://new.xianbao.fun/category-haodan/",
+        params={"cate": "haodan", "limit": 20, "author_whitelist": ["发报员Y"]},
+    )
+    res_xb = XianbaoFunSource().fetch(FetchContext(channel=ch_xb, session=sess_xb)).to_dict()
+    assert res_xb["status"] == "ok" and len(res_xb["records"]) == 1
+    xb_urls = [lk["url"] for lk in res_xb["records"][0]["extracted_links"]]
+    assert "https://coupon.m.jd.com/coupons/show.action?key=k1&roleId=r2" in xb_urls
+    assert all("&amp;" not in u for u in xb_urls)
+
+    # 4. 折淘客剥离行首 QQ [Reply,...][@...] 头部元数据
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ztk_html = f"""
+    <td>
+      <div class="sc-product">
+        <a data-id="45225832"></a>
+        <div class="product-tit1">
+          [Reply,MsgID=1234567890,SendQQ=10086,Time=1766700000][@10086] 蒙牛特仑苏纯牛奶250ml*16盒<br>
+          叠加券后36.9元<br>
+          https://u.jd.com/h6EbVpC
+        </div>
+        <div><span>{now_str}</span></div>
+      </div></div>
+    </td>
+    """
+    sess_ztk = MagicMock()
+    sess_ztk.get.return_value = _mk_resp(200, text=ztk_html)
+    ch_ztk = ChannelConfig(
+        name="折淘客_阿荣选品群",
+        site_key="zhetaoke",
+        default_url="https://www.zhetaoke.com/xianbao.aspx?id=10000156&page=1&q=&plat=",
+        params={"group_id": "10000156", "lookback_hours": 2.0},
+        max_pages=1,
+        detail_delay_seconds=0.0,
+    )
+    res_ztk = ZhetaokeSource().fetch(FetchContext(channel=ch_ztk, session=sess_ztk)).to_dict()
+    assert res_ztk["status"] == "ok" and len(res_ztk["records"]) == 1
+    rec_ztk = res_ztk["records"][0]
+    assert "[Reply," not in rec_ztk["title"]
+    assert "[Reply," not in rec_ztk["tutorial_text"]
+    assert "SendQQ=" not in rec_ztk["tutorial_text"]
+    assert "蒙牛特仑苏纯牛奶" in rec_ztk["title"]
+    assert [lk["url"] for lk in rec_ztk["extracted_links"]] == ["https://u.jd.com/h6EbVpC"]
 

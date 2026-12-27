@@ -45,10 +45,12 @@ from models.deal_constants import (
     OK_SKIPPED_ALREADY_CLEANED,
     build_deal_official_snapshot,
     coerce_unix_timestamp,
+    evaluate_deal_validity_against_snapshot,
+    first_positive_price,
     parse_publish_time_epoch,
     resolve_reliability_score,
 )
-from models.product import _TB_WRAP_CHARS, get_source_site_name, resolve_pdd_super_rp_flag
+from models.product import _TB_WRAP_CHARS, extract_taobao_token_core, get_source_site_name, resolve_pdd_super_rp_flag
 from services.deal_cleaning.cache_state import (
     AnchorConversionCache,
     query_active_formal_products,
@@ -798,6 +800,19 @@ def _attach_preseeded_default_promotion(
             product_doc["has_super_rp"] = super_rp_flag
 
 
+def _normalize_target_input(target: Dict[str, Any]) -> str:
+    """规范化单条待转链输入：去 Markdown 壳与尾标点；若 AI-1 误剥淘口令包裹符，从 raw_span 还原 `￥口令￥`。"""
+    clean_input = strip_markdown_link_wrapper(str(target.get("clean_input") or ""))
+    if not clean_input or clean_input.lower().startswith(("http://", "https://")):
+        return clean_input
+    if not extract_taobao_token_core(clean_input):
+        raw_span = str(target.get("raw_span") or "").strip()
+        tb_core = extract_taobao_token_core(raw_span) if raw_span else ""
+        if tb_core and tb_core in clean_input:
+            return f"￥{tb_core}￥"
+    return clean_input
+
+
 def convert_single_target(
     cleaner: Any,
     target: Dict[str, Any],
@@ -805,7 +820,7 @@ def convert_single_target(
 ) -> Dict[str, Any]:
     """对单个链接/口令执行官方转链、底牌四态校验（product / degraded_product / coupon_or_venue / error）与通道 2 安全解包。"""
     link_id = str(target.get("link_id") or "L1").strip()
-    clean_input = strip_markdown_link_wrapper(str(target.get("clean_input") or ""))
+    clean_input = _normalize_target_input(target)
     role_hint = str(target.get("text_role_hint") or "main_candidate").strip()
     hint_plat = str(target.get("platform") or default_plat or "unknown").strip().lower()
     plat = detect_candidate_platform(clean_input, hint_plat if hint_plat in ("jd", "taobao", "pdd") else default_plat)
@@ -1322,7 +1337,7 @@ def run_stage3_concurrent_conversions(
     other_targets: List[Tuple[Dict[str, Any], str]] = []
     for it in unique_targets:
         tgt, def_plat = it
-        c_inp = strip_markdown_link_wrapper(str(tgt.get("clean_input") or ""))
+        c_inp = _normalize_target_input(tgt)
         hint_p = str(tgt.get("platform") or def_plat or "unknown").strip().lower()
         det_p = detect_candidate_platform(c_inp, hint_p if hint_p in ("jd", "taobao", "pdd") else def_plat)
         if det_p == "jd":
@@ -1376,7 +1391,7 @@ def run_stage3_concurrent_conversions(
     def _conv_worker(item: Tuple[Dict[str, Any], str], *, is_jd_item: bool = False) -> None:
         nonlocal jd_cooling_degraded_streak
         tgt, def_plat = item
-        c_inp = strip_markdown_link_wrapper(str(tgt.get("clean_input") or ""))
+        c_inp = _normalize_target_input(tgt)
         try:
             res = cleaner.convert_single_target(tgt, default_plat=def_plat)
             if is_jd_item and isinstance(res, dict):
@@ -1435,7 +1450,7 @@ def run_stage3_concurrent_conversions(
                 break
             if jd_batch_short_circuit.is_set():
                 tgt, _def_plat = jd_it
-                c_inp = strip_markdown_link_wrapper(str(tgt.get("clean_input") or ""))
+                c_inp = _normalize_target_input(tgt)
                 if not _is_free_local_jd_target(c_inp):
                     role_hint = ROLE_HINT_NORMALIZE_MAP.get(
                         str(tgt.get("text_role_hint") or "").strip().lower(),
@@ -1857,7 +1872,7 @@ def process_convert_unit(
         for tgt in (ai1_res.get("extracted_targets") or [])[:8]:
             if not isinstance(tgt, dict) or str(tgt.get("text_role_hint") or "").strip() == "filler_candidate":
                 continue
-            c_inp = strip_markdown_link_wrapper(str(tgt.get("clean_input") or ""))
+            c_inp = _normalize_target_input(tgt)
             if not c_inp:
                 continue
             total_target_mentions += 1
@@ -2152,8 +2167,22 @@ def process_convert_unit(
 
         ex_info_s3 = active_formal_products.get(single_main_pid) if single_main_pid is not None else None
         should_upgrade = False
+        upgrade_reason = ""
         if single_main_pid is not None and ex_info_s3 is not None:
-            should_upgrade, upgrade_reason = should_upgrade_existing_deal(ex_info_s3, ai1_res, doc)
+            ex_snap_s3 = ex_info_s3.get("official_snapshot")
+            if isinstance(ex_snap_s3, dict) and ex_snap_s3 and main_prod_convs:
+                live_card_s3, _ = _extract_product_card_from_conv(main_prod_convs[0])
+                if live_card_s3 and first_positive_price(
+                    live_card_s3.get("activity_price"), live_card_s3.get("price")
+                ) is not None:
+                    is_ex_valid_s3, exp_reason_s3 = evaluate_deal_validity_against_snapshot(
+                        {**live_card_s3, "deal_info": {"official_snapshot": ex_snap_s3}}
+                    )
+                    if not is_ex_valid_s3:
+                        should_upgrade = True
+                        upgrade_reason = f"在架旧好价经实时官方底牌证实已失效({exp_reason_s3})"
+            if not should_upgrade:
+                should_upgrade, upgrade_reason = should_upgrade_existing_deal(ex_info_s3, ai1_res, doc)
             if should_upgrade:
                 if not quiet_sub_logs:
                     logger.info(
@@ -2495,6 +2524,9 @@ def process_ai2_unit(
             if price_is_reliable is not None
             else ""
         )
+        if deal_price is None and price_is_reliable is True:
+            price_is_reliable = False
+            price_reliability_reason = "原线报未提供明确到手价"
         reliability_score = resolve_reliability_score(
             doc.get("reliability_score"),
             default=DEFAULT_NORMAL_RELIABILITY_SCORE,

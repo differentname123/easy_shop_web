@@ -56,7 +56,6 @@ _OFFICIAL_ECOMMERCE_HOST_SUFFIXES = (
     "tmall.com",
     "tmall.hk",
     "tb.cn",
-    "tb3.cn",
     "pinduoduo.com",
     "yangkeduo.com",
 )

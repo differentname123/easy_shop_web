@@ -1520,3 +1520,342 @@ def test_strip_taokou_random_digit_prefix_preserves_real_prices():
     assert "48￥拍2件" in ai1_norm["content"]
 
 
+def test_share_code_slash_without_space_token_extraction_and_safety():
+    """回归测试：支持 `CZ007/NLpX6J5FzEN/`、`HU293/cuNq6JVRvyJ//` 等无空格紧贴分享码斜杠淘口令，
+    同时严守 URL 路径与英文型号零误判，且文本清洗可完整剥离。
+    """
+    from models.product import (
+        extract_all_tokens,
+        extract_taobao_token_core,
+        strip_ecommerce_tokens_and_urls,
+    )
+
+    assert extract_taobao_token_core("CZ007/NLpX6J5FzEN/") == "NLpX6J5FzEN"
+    assert extract_all_tokens("17￥ HU293/cuNq6JVRvyJ// 滋源洗发水") == ["/cuNq6JVRvyJ/"]
+    assert extract_all_tokens("08₴CZ007/NLpX6J5FzEN/ 和 HU293/oKJt6qI3sG4/") == [
+        "/NLpX6J5FzEN/",
+        "/oKJt6qI3sG4/",
+    ]
+    cleaned = strip_ecommerce_tokens_and_urls("17￥ HU293/cuNq6JVRvyJ// 滋源洗发水", preserve_newlines=True)
+    assert "cuNq6JVRvyJ" not in cleaned
+    assert "HU293" not in cleaned
+    assert "滋源洗发水" in cleaned
+
+    # 零误判边界：URL 路径段、普通英文/数字斜杠路径、商品型号均不可误命中
+    assert extract_all_tokens("https://example.com/CZ007/NLpX6J5FzEN/detail") == []
+    assert extract_all_tokens("example.com/CZ007/NLpX6J5FzEN/detail") == []
+    assert extract_all_tokens("foo/NLpX6J5FzEN/") == []
+    assert extract_all_tokens("型号 A1234/iPhone16Pro/ 手机壳") == []
+
+
+def test_ai2_missing_deal_price_forces_price_is_reliable_false():
+    """回归测试：当 AI-2 未产出明确到手价 (deal_price=None) 却误标 price_is_reliable=True 时，
+    确定性 Fail-Closed 门禁必须强制纠偏为 False 并重写一致原因；已有 False/None 状态保持原样。
+    """
+    cleaner = DealPoolCleaner(ai_batch_size=3, ai_max_workers=1, convert_max_workers=1)
+    docs = [
+        {
+            "source_site": "guangdiu",
+            "source_channel": "逛丢_首页实时流",
+            "source_item_id": "no_price_true",
+            "title": "某品牌矿泉水领券优惠",
+            "ai_stage1_result": {"combined_raw_text": "某品牌矿泉水领券优惠 [#L1]", "merged_tip_ids": ["no_price_true"], "extracted_targets": []},
+            "full_conv_list": [{"link_id": "L1", "text_role_hint": "main_candidate", "convert_status": "product", "platform": "jd", "goods_id": "NP1", "official_product": {"title": "某品牌矿泉水", "shop_name": "自营", "price": 29.9, "activity_price": 29.9}, "my_promo_link": "https://u.jd.com/np1"}],
+        },
+        {
+            "source_site": "guangdiu",
+            "source_channel": "逛丢_首页实时流",
+            "source_item_id": "no_price_false",
+            "title": "某品牌纸巾领券",
+            "ai_stage1_result": {"combined_raw_text": "某品牌纸巾领券 [#L1]", "merged_tip_ids": ["no_price_false"], "extracted_targets": []},
+            "full_conv_list": [{"link_id": "L1", "text_role_hint": "main_candidate", "convert_status": "product", "platform": "jd", "goods_id": "NP2", "official_product": {"title": "某品牌纸巾", "shop_name": "自营", "price": 19.9, "activity_price": 19.9}, "my_promo_link": "https://u.jd.com/np2"}],
+        },
+    ]
+
+    cleaner.run_ai_stage2_batch = lambda _inputs, quiet_sub_logs=False: {
+        "no_price_true": {
+            "main_tip_id": "no_price_true",
+            "is_valid_deal": True,
+            "main_link_id": "L1",
+            "clean_title": "某品牌矿泉水",
+            "deal_price": None,
+            "card_highlight": "领券优惠",
+            "tutorial_steps": ["1. 直接领券下单"],
+            "price_is_reliable": True,
+            "price_reliability_reason": "官方直降可稳定达成",
+        },
+        "no_price_false": {
+            "main_tip_id": "no_price_false",
+            "is_valid_deal": True,
+            "main_link_id": "L1",
+            "clean_title": "某品牌纸巾",
+            "deal_price": None,
+            "card_highlight": "领券优惠",
+            "tutorial_steps": ["1. 领券后看实时结算价"],
+            "price_is_reliable": False,
+            "price_reliability_reason": "原帖未写具体到手价",
+        },
+    }
+    raw_col = MagicMock()
+    raw_col.find.return_value = []
+    outcomes, _ = cleaner.process_ai2_unit(docs, raw_col=raw_col, quiet_sub_logs=True)
+    out_map = {o["source_item_id"]: o for o in outcomes}
+
+    di_1 = out_map["no_price_true"]["product_doc"]["deal_info"]
+    assert di_1["deal_price"] is None
+    assert di_1["price_is_reliable"] is False
+    assert di_1["price_reliability_reason"] == "原线报未提供明确到手价"
+
+    di_2 = out_map["no_price_false"]["product_doc"]["deal_info"]
+    assert di_2["deal_price"] is None
+    assert di_2["price_is_reliable"] is False
+    assert di_2["price_reliability_reason"] == "原帖未写具体到手价"
+
+
+def test_round3_url_trailing_paren_and_tb3_ssot_alignment():
+    """第 3 轮回归测试：
+    1. strip_markdown_link_wrapper 自动剥离 HTTP 链接末尾未闭合 `)` 与常见尾标点，
+       同时严密保留合法成对括号 URL（如维基/活动路径含 `(bar)`）；
+    2. url_venue 白名单彻底对齐 models/product.py，不再误收 tb3.cn。
+    """
+    from services.deal_cleaning.text_sanitizer import strip_markdown_link_wrapper
+    from services.deal_cleaning.url_venue import (
+        _OFFICIAL_ECOMMERCE_HOST_SUFFIXES,
+        _is_official_ecommerce_http_url,
+    )
+
+    assert strip_markdown_link_wrapper("https://union-click.jd.com/jdc?e=abc123)") == "https://union-click.jd.com/jdc?e=abc123"
+    assert strip_markdown_link_wrapper("https://u.jd.com/h6EbVpC）。") == "https://u.jd.com/h6EbVpC"
+    assert strip_markdown_link_wrapper("[立即购买](https://u.jd.com/h6EbVpC))") == "https://u.jd.com/h6EbVpC"
+    # 合法成对括号 URL 原样保留；多余外层右括号仅剥掉多余那一个
+    assert strip_markdown_link_wrapper("https://example.com/wiki/Item_(v2)") == "https://example.com/wiki/Item_(v2)"
+    assert strip_markdown_link_wrapper("https://example.com/wiki/Item_(v2))") == "https://example.com/wiki/Item_(v2)"
+
+    assert "tb3.cn" not in _OFFICIAL_ECOMMERCE_HOST_SUFFIXES
+    assert _is_official_ecommerce_http_url("https://tb3.cn/AdITaz") is False
+    assert _is_official_ecommerce_http_url("https://m.tb.cn/h.jzIBkOG") is True
+
+
+def test_round3_tb_token_wrapper_recovery_prevents_jd_misrouting():
+    """第 3 轮回归测试：AI-1 误剥淘口令首尾包裹符并幻觉标为 platform='jd'（如含 `JD` 字样的 Wedc6JDqHBL）时，
+    `_normalize_target_input` 必须凭借 `raw_span` 还原 `￥口令￥` 并正确路由到淘宝适配器（京东 0 次调用），
+    且绝不误伤 HTTP 链接或真实京东口令。
+    """
+    from services.deal_cleaning.stages import _normalize_target_input
+
+    assert _normalize_target_input({
+        "raw_span": "(Wedc6JDqHBL// AA00",
+        "clean_input": "Wedc6JDqHBL// AA00",
+        "platform": "jd",
+    }) == "￥Wedc6JDqHBL￥"
+    assert _normalize_target_input({
+        "raw_span": "/jMoj6J5FXDX// AC02",
+        "clean_input": "jMoj6J5FXDX",
+        "platform": "jd",
+    }) == "￥jMoj6J5FXDX￥"
+    # 边界保护：HTTP 链接、京口令（！...！）、不同口令绝不误改
+    assert _normalize_target_input({
+        "raw_span": "https://u.jd.com/abc",
+        "clean_input": "https://u.jd.com/abc",
+        "platform": "jd",
+    }) == "https://u.jd.com/abc"
+    assert _normalize_target_input({
+        "raw_span": "！aBcDeFgHiJk！",
+        "clean_input": "aBcDeFgHiJk",
+        "platform": "jd",
+    }) == "aBcDeFgHiJk"
+
+    # 端到端路由验证：即使 AI-1 错标 platform='jd'，也直接进入淘宝适配器，京东 0 调用
+    tb_calls, jd_calls = [], []
+    cleaner = DealPoolCleaner(ai_batch_size=2, ai_max_workers=1, convert_max_workers=1)
+    cleaner.adapters["taobao"] = SimpleNamespace(
+        resolve_and_convert_universal=lambda inp: (
+            tb_calls.append(inp),
+            {
+                "status": "success",
+                "goods_id": "TB_RECOVERED_1",
+                "goods_sign": "TB_SIG_1",
+                "final_link": "https://s.click.taobao.com/out1",
+                "promotion_token": "￥outToken11￥",
+                "product": {"platform": "taobao", "product_id": "TB_RECOVERED_1", "name": "维达抽纸", "price": 19.9},
+            },
+        )[1]
+    )
+    cleaner.adapters["jd"] = SimpleNamespace(
+        resolve_and_convert_universal=lambda inp: (jd_calls.append(inp), {"status": "failed", "error_msg": "2001102"})[1]
+    )
+    doc = {
+        "source_site": "lanpixia",
+        "source_channel": "蓝皮虾_测试群",
+        "source_item_id": "tb_misroute_1",
+        "platform": "jd",
+        "title": "维达抽纸 19.9元",
+        "ai_stage1_result": {
+            "main_tip_id": "tb_misroute_1",
+            "is_standalone_deal": True,
+            "merged_tip_ids": ["tb_misroute_1"],
+            "deal_price": 19.9,
+            "combined_raw_text": "维达抽纸 [#L1]",
+            "extracted_targets": [
+                {
+                    "link_id": "L1",
+                    "raw_span": "(Wedc6JDqHBL// AA00",
+                    "clean_input": "Wedc6JDqHBL// AA00",
+                    "platform": "jd",
+                    "text_role_hint": "main_candidate",
+                }
+            ],
+        },
+    }
+    outcomes, _ = cleaner.process_convert_unit([doc], formal_col=None, quiet_sub_logs=True)
+    assert outcomes[0]["stage_outcome"] == "advance_to_ai2"
+    assert tb_calls == ["￥Wedc6JDqHBL￥"]
+    assert jd_calls == []
+
+
+def test_round3_live_snapshot_validity_unlocks_expired_zombie_in_stage3_and_stage5():
+    """第 3 轮回归测试（SSOT 实时底牌解锁已失效僵尸卡）：
+    1. Stage 3：当在架旧好价的官方快照价为 19.9 元，但本次实时官方转链查回最新底牌已涨至 29.9 元（>5%），
+       即使新线报 24.9 元高于旧 19.9 且可靠分更低（10 vs 20），也必须判定旧卡已失效并放行推进 AI-2；
+       若实时官方价仍维持 19.9 元未失效，则必须继续保护在架旧卡并提前早停跳过 AI-2。
+    2. Stage 5 (`upsert_cleaned_products_to_formal_table`)：复用同一套快照裁判，已涨价失效的僵尸旧卡被新好价原子接管并记录 replaced_deals；
+       未失效的在架旧卡保持严格受保护 (`protected_high_score == 1`)。
+    """
+    from repositories.product_repo import upsert_cleaned_products_to_formal_table
+
+    # --- Part A: Stage 3 ---
+    def _run_stage3_with_live_price(live_price: float):
+        cleaner = DealPoolCleaner(ai_batch_size=2, ai_max_workers=1, convert_max_workers=1)
+        cleaner.adapters["jd"] = SimpleNamespace(
+            resolve_and_convert_universal=lambda _inp: {
+                "status": "success",
+                "goods_id": "JD_ZOMBIE_1",
+                "goods_sign": "SIG_ZOMBIE_1",
+                "final_link": "https://u.jd.com/z1",
+                "promotion_token": "",
+                "product": {
+                    "platform": "jd",
+                    "product_id": "JD_ZOMBIE_1",
+                    "name": "测试坚果礼盒",
+                    "price": live_price,
+                    "activity_price": live_price,
+                    "original_price": 39.9,
+                    "coupon_amount": 0.0,
+                },
+            }
+        )
+        shared_active = {
+            ("jd", "JD_ZOMBIE_1"): {
+                "platform": "jd",
+                "product_id": "JD_ZOMBIE_1",
+                "official_title": "测试坚果礼盒",
+                "official_price": 19.9,
+                "deal_price": 19.9,
+                "official_snapshot": {
+                    "official_price": 19.9,
+                    "original_price": 39.9,
+                    "coupon_amount": 0.0,
+                    "has_coupon": False,
+                    "coupon_end_ts": None,
+                },
+                "source_site": "tehuicaicai",
+                "reliability_score": 20,
+            }
+        }
+        doc = {
+            "source_site": "guangdiu",
+            "source_channel": "逛丢_首页实时流",
+            "source_item_id": "new_deal_249",
+            "reliability_score": 10,
+            "platform": "jd",
+            "title": "测试坚果礼盒 24.9元",
+            "ai_stage1_result": {
+                "main_tip_id": "new_deal_249",
+                "is_standalone_deal": True,
+                "merged_tip_ids": ["new_deal_249"],
+                "deal_price": 24.9,
+                "combined_raw_text": "测试坚果礼盒 24.9元 [#L1]",
+                "extracted_targets": [
+                    {
+                        "link_id": "L1",
+                        "raw_span": "https://u.jd.com/z1",
+                        "clean_input": "https://u.jd.com/z1",
+                        "platform": "jd",
+                        "text_role_hint": "main_candidate",
+                    }
+                ],
+            },
+        }
+        outcomes, _ = cleaner.process_convert_unit(
+            [doc], formal_col=None, shared_active_products=shared_active, quiet_sub_logs=True
+        )
+        return outcomes[0]
+
+    # 涨价 >5% (19.9 -> 29.9) -> 旧卡已失效，立即解锁推进 AI-2
+    out_unlocked = _run_stage3_with_live_price(29.9)
+    assert out_unlocked["stage_outcome"] == "advance_to_ai2"
+
+    # 价格持平 (19.9 -> 19.9) -> 旧卡依然有效，必须继续受保护早停
+    out_protected = _run_stage3_with_live_price(19.9)
+    assert out_protected["status"] == "early_terminated"
+    assert out_protected["stage_outcome"] == "early_terminated"
+
+    # --- Part B: Stage 5 ---
+    def _run_stage5_with_live_price(live_price: float):
+        ex_record = {
+            "platform": "jd",
+            "product_id": "JD_ZOMBIE_1",
+            "goods_sign": "SIG_ZOMBIE_1",
+            "deal_info": {
+                "is_deal_tip": True,
+                "source_site": "tehuicaicai",
+                "source_item_id": "old_zombie_199",
+                "reliability_score": 20,
+                "deal_price": 19.9,
+                "official_snapshot": {
+                    "official_price": 19.9,
+                    "original_price": 39.9,
+                    "coupon_amount": 0.0,
+                    "has_coupon": False,
+                    "coupon_end_ts": None,
+                },
+                "updated_at": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+            },
+        }
+        fake_col = MagicMock()
+        fake_col.find.return_value = [ex_record]
+        fake_col.bulk_write.return_value = SimpleNamespace(upserted_count=0, modified_count=1, matched_count=1)
+        incoming = {
+            "platform": "jd",
+            "product_id": "JD_ZOMBIE_1",
+            "goods_sign": "SIG_ZOMBIE_1",
+            "name": "测试坚果礼盒",
+            "price": live_price,
+            "activity_price": live_price,
+            "original_price": 39.9,
+            "coupon_amount": 0.0,
+            "deal_info": {
+                "is_deal_tip": True,
+                "source_site": "guangdiu",
+                "source_item_id": "new_deal_249",
+                "reliability_score": 10,
+                "deal_price": 24.9,
+                "seen_count": 1,
+                "seen_channels": ["逛丢_首页实时流"],
+            },
+        }
+        return upsert_cleaned_products_to_formal_table(fake_col, [incoming])
+
+    s5_unlocked = _run_stage5_with_live_price(29.9)
+    assert s5_unlocked["protected_high_score"] == 0
+    assert len(s5_unlocked["replaced_deals"]) == 1
+    assert s5_unlocked["replaced_deals"][0]["old_item_id"] == "old_zombie_199"
+    assert s5_unlocked["replaced_deals"][0]["new_item_id"] == "new_deal_249"
+
+    s5_protected = _run_stage5_with_live_price(19.9)
+    assert s5_protected["protected_high_score"] == 1
+    assert s5_protected["replaced_deals"] == []
+
+
+
+

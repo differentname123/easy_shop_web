@@ -192,6 +192,9 @@ class XianbaoFunSource(BaseDealSource):
             if not content_html:
                 skipped_no_detail += 1
                 continue
+            # 线报酷开放接口偶发对 href 内的 & 做二次转义 (&amp;amp;)，先还原一层再交给通用解析器
+            if "&amp;amp;" in content_html:
+                content_html = content_html.replace("&amp;amp;", "&amp;")
 
             links, images, tokens = extract_links_images_and_tokens(
                 content_html,

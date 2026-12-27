@@ -20,6 +20,8 @@ from models.deal_constants import (
     RELIABILITY_TIER_GAP,
     USER_SUBMIT_SITE,
     evaluate_deal_replacement,
+    evaluate_deal_validity_against_snapshot,
+    first_positive_price,
     format_timestamp_cn,
     get_deal_publish_ts,
     resolve_reliability_score,
@@ -99,6 +101,7 @@ def upsert_cleaned_products_to_formal_table(
                     "deal_info.source_item_id": 1,
                     "deal_info.reliability_score": 1,
                     "deal_info.deal_price": 1,
+                    "deal_info.official_snapshot": 1,
                     "deal_info.updated_at": 1,
                     "user_stats": 1,
                     "user_stats_score": 1,
@@ -181,6 +184,16 @@ def upsert_cleaned_products_to_formal_table(
         ex_deal_updated = _to_naive_utc(ex_di.get("updated_at"))
         ex_age_hours = (now - ex_deal_updated).total_seconds() / 3600.0 if ex_deal_updated is not None else None
         ex_is_active = bool(ex_di.get("is_deal_tip") is True)
+        if ex_is_active:
+            ex_snap = ex_di.get("official_snapshot")
+            if isinstance(ex_snap, dict) and ex_snap and first_positive_price(
+                set_fields.get("activity_price"), set_fields.get("price")
+            ) is not None:
+                is_ex_valid, _ = evaluate_deal_validity_against_snapshot(
+                    {**set_fields, "deal_info": {"official_snapshot": ex_snap}}
+                )
+                if not is_ex_valid:
+                    ex_is_active = False
 
         new_dp = (
             float(deal_info["deal_price"])
