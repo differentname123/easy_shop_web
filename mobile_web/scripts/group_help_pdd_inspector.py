@@ -4513,4 +4513,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) <= 1:
+        raise SystemExit(main(["--login", "--account", "1", "--url", PDD_LOGIN_URL]))
     raise SystemExit(main())
